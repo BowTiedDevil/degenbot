@@ -53,6 +53,26 @@ class AbstractLiquidityPool(AddressComparable, ABC):
         return self._py_pool.pool_family
 
     @property
+    def standing(self) -> str | None:
+        """The identity standing this pool's address guard established.
+
+        `"verified"` when a shipped deployment row's measured derivation
+        reproduces the registered declaration, `"assumed"` when the documented
+        mainnet default was admitted in its place. `None` for a family whose
+        identity is not address-derived (V4's pool key, Curve's coin set,
+        Balancer's Vault pool): no guard ran there, so there is no standing to
+        name.
+
+        Read off the live handle, never a Python cache: the core owns the
+        registered declaration the guard recomputes from.
+
+        Returns:
+            The standing name, or `None` when no address guard ran.
+
+        """
+        return self._py_pool.standing
+
+    @property
     def pool_type(self) -> PoolTypeDescriptor:
         """The immutable resolved identity of this pool.
 

@@ -1031,6 +1031,81 @@ mod tests {
         );
     }
 
+    /// The V4 `PoolManager` — the contract that emits every V4 `Swap` log, and
+    /// the address the seam must report as a captured V4 swap's emitter.
+    const POOL_MANAGER: Address = address!("0x000000000004444c5dc75cb358380d2e3de08a90");
+
+    /// Runtime code emitting one V4 `Swap` log from the `PoolManager`: the
+    /// 192-byte data body is stored word by word at `0x00`, then
+    /// `LOG3(0, 0xC0, poolId, sender)` publishes it and `STOP` commits it.
+    fn v4_swap_code() -> Bytes {
+        use alloy::primitives::I256;
+        let amount0 = I256::try_from(-1_000_i128).expect("an int128 fits");
+        let amount1 = I256::try_from(500_i128).expect("an int128 fits");
+        let tick = I256::try_from(-60_i128).expect("an int24 fits");
+        let words: [B256; 6] = [
+            B256::from(amount0.to_be_bytes::<32>()),
+            B256::from(amount1.to_be_bytes::<32>()),
+            B256::from(U256::from(79_228_162_514_264_337_593_543_950_336_u128).to_be_bytes::<32>()),
+            B256::from(U256::from(1_000_000_u64).to_be_bytes::<32>()),
+            B256::from(tick.to_be_bytes::<32>()),
+            B256::from(U256::from(500_u32).to_be_bytes::<32>()),
+        ];
+        let mut code = Vec::new();
+        for (index, word) in words.iter().enumerate() {
+            code.push(0x7F); // PUSH32 word
+            code.extend_from_slice(word.as_slice());
+            code.push(0x60); // PUSH1 offset
+            code.push(u8::try_from(index * 32).expect("six words fit a byte"));
+            code.push(0x52); // MSTORE
+        }
+        // LOG3 pops offset, size, then the three topics in order, so the
+        // topics are pushed first — signature innermost, sender outermost.
+        for topic in [
+            SENDER.into_word(),
+            B256::repeat_byte(0x9D),
+            degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+        ] {
+            code.push(0x7F); // PUSH32 topic
+            code.extend_from_slice(topic.as_slice());
+        }
+        code.extend_from_slice(&[0x60, 0xC0, 0x60, 0x00, 0xA3, 0x00]);
+        Bytes::from(code)
+    }
+
+    /// The seam decodes committed logs into captured swaps; a V4 `Swap` is
+    /// emitted by the shared `PoolManager`, so that address — the log's own
+    /// emitter — is the captured swap's emitter.
+    #[test]
+    fn a_seam_v4_swap_reports_the_pool_manager_as_its_emitter() {
+        let mut db = seeded();
+        db.insert_account_info(
+            &POOL_MANAGER,
+            AccountInfo::default().with_code(Bytecode::new_raw(v4_swap_code())),
+        );
+        let steps = [Evm2SimStep::Inspect(call(POOL_MANAGER))];
+        let mut evm = build_block_evm2(db, BASE_FEE_GWEI, BLOCK, TIMESTAMP);
+        let capture = Evm2SimSession::new(&mut evm)
+            .run_sequence(&steps, Evm2CaptureMode::Seam)
+            .expect("the swap sequence settles")
+            .capture;
+
+        let swap = capture
+            .swaps
+            .first()
+            .expect("the committed V4 Swap log decodes into a captured swap");
+        assert_eq!(swap.family, crate::sim::capture::SwapFamily::V4);
+        assert_eq!(
+            swap.emitter, POOL_MANAGER,
+            "the captured emitter is the log's own address (the PoolManager)"
+        );
+        assert_ne!(
+            swap.emitter,
+            Address::ZERO,
+            "a V4 swap's emitter is never the zero address"
+        );
+    }
+
     #[test]
     fn log_count_names_one_thing_in_both_capture_modes() {
         for mode in [Evm2CaptureMode::Seam, Evm2CaptureMode::Inspector] {

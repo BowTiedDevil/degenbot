@@ -45,8 +45,8 @@ use degenbot_arbitrage::{
 };
 use degenbot_bot::arb_engine::{
     AccessListRow, CapturedSwapRow, HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegQuote,
-    HookedLegReQuote, InlineSimFailure, InlineSimRequest, InlineSimulator, InlineSwapFamily,
-    SimulatedPathResult,
+    HookedLegReQuote, InlineRevertingFrame, InlineSimFailure, InlineSimRequest, InlineSimulator,
+    InlineSwapFamily, SimulatedPathResult,
 };
 use degenbot_execution::CandidateId;
 use degenbot_rpc::provider::AlloyProvider;
@@ -117,6 +117,22 @@ fn should_reverify(task_excepted: bool, revert_data: Option<&[u8]>) -> bool {
 /// sim's capture (the survivor's record) and a FAILED sim's capture (the
 /// failure dump) must arrive in the identical shape, or the classifier reads
 /// two different `captured_swaps` formats.
+/// The failing frame the engine attributed, restated in the payload's primitive
+/// mirror — one field per field, so nothing the engine attributed is dropped at
+/// the payload boundary.
+fn inline_reverting_frame(frame: &degenbot_arbitrage::RevertingFrame) -> InlineRevertingFrame {
+    InlineRevertingFrame {
+        depth: frame.depth,
+        target: frame.target,
+        selector: frame.selector,
+        pool_id: frame.pool_id,
+        revert_data: frame.revert_data.to_vec(),
+        label: frame.label.clone(),
+        outcome_kind: frame.outcome_kind,
+        gas_used: frame.gas_used,
+    }
+}
+
 fn captured_swap_rows(swaps: &[degenbot_arbitrage::CapturedSwap]) -> Vec<CapturedSwapRow> {
     swaps
         .iter()
@@ -755,6 +771,11 @@ impl InlineSimulator for InlineSimHook {
                         fail_index: f.fail_index,
                         revert_data: f.revert_data.to_vec(),
                         bucket: f.bucket,
+                        // The attribution and the typed deficit the sim produced
+                        // ride the payload too: the failure record downstream
+                        // reports them instead of their absence.
+                        reverting_frame: f.reverting_frame.as_ref().map(inline_reverting_frame),
+                        zero_capital: f.zero_capital,
                     }),
                 })
             }

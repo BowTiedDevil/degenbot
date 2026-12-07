@@ -280,6 +280,10 @@ pub fn simulate_in_process_revert_probe<'py>(
                     "revert_data",
                     format!("0x{}", alloy::primitives::hex::encode(&rf.revert_data)),
                 )?;
+                match rf.pool_id {
+                    Some(id) => rdict.set_item("pool_id", format!("{id:#x}"))?,
+                    None => rdict.set_item("pool_id", py.None())?,
+                }
                 rdict.set_item("label", &rf.label)?;
                 rdict.set_item("outcome_kind", rf.outcome_kind)?;
                 rdict.set_item("gas_used", rf.gas_used)?;

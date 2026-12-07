@@ -136,6 +136,12 @@ impl CapturedSwap {
     /// swap-family event; `None` otherwise (a non-swap log, or a malformed
     /// swap log the decoder rejects). The conversion wraps the `primitives::Log`
     /// into an RPC `Log` (all metadata `None`) for the decoder boundary.
+    ///
+    /// The emitter is the log's own address in every family: V2/V3 pools emit
+    /// their own `Swap`, and every V4 pool lives inside one shared
+    /// `PoolManager` that emits on the pool's behalf. The V4 decoder carries
+    /// the `poolId` (topic 1), not the manager, so the log address is the only
+    /// statement of who emitted it.
     #[must_use]
     pub fn from_log(log: &Log) -> Option<Self> {
         let topic0 = log.topics().first()?;
@@ -162,7 +168,7 @@ impl CapturedSwap {
             let amount0 = u256_to_signed_delta(ev.amount0_out, ev.amount0_in)?;
             let amount1 = u256_to_signed_delta(ev.amount1_out, ev.amount1_in)?;
             Some(Self {
-                emitter: ev.pool_address,
+                emitter: log.address,
                 family: SwapFamily::V2,
                 amount0,
                 amount1,
@@ -173,7 +179,7 @@ impl CapturedSwap {
         } else if *topic0 == V3_SWAP_TOPIC {
             let ev = decode_v3_swap_log(&rpc_log)?;
             Some(Self {
-                emitter: ev.pool_address,
+                emitter: log.address,
                 family: SwapFamily::V3,
                 amount0: ev.amount0,
                 amount1: ev.amount1,
@@ -184,10 +190,10 @@ impl CapturedSwap {
         } else if *topic0 == V4_SWAP_TOPIC {
             let ev = decode_v4_swap_log(&rpc_log)?;
             Some(Self {
-                emitter: Address::ZERO, // V4 emits from the PoolManager; the
-                // decoder's `V4SwapEvent` carries `pool_id`, not the PoolManager
-                // address — the emitter is on the captured `Log.address`,
-                // surfaced separately by the inspector.
+                // V4 emits from the PoolManager, which is the log's address —
+                // the decoder's `V4SwapEvent` carries `pool_id`, not the
+                // emitter, so this is the only statement of it.
+                emitter: log.address,
                 family: SwapFamily::V4,
                 amount0: ev.amount0,
                 amount1: ev.amount1,
@@ -198,20 +204,6 @@ impl CapturedSwap {
         } else {
             None
         }
-    }
-
-    /// Decode a `primitives::Log` into a [`CapturedSwap`], preserving the
-    /// emitter address from the log (the V4 decoder carries `pool_id`, not the
-    /// PoolManager address — the emitter comes from the `Log.address` field).
-    #[must_use]
-    pub fn from_log_with_emitter(log: &Log) -> Option<Self> {
-        let mut swap = Self::from_log(log)?;
-        // For V4, the emitter (PoolManager) is the Log's address, not the
-        // decoded `pool_id`. Override the zeroed emitter set in `from_log`.
-        if swap.family == SwapFamily::V4 {
-            swap.emitter = log.address;
-        }
-        Some(swap)
     }
 }
 
@@ -286,7 +278,7 @@ mod tests {
             U256::ZERO,
             amount1_out,
         );
-        let swap = CapturedSwap::from_log_with_emitter(&log).expect("V2 Swap decodes");
+        let swap = CapturedSwap::from_log(&log).expect("V2 Swap decodes");
         assert_eq!(swap.emitter, pool);
         assert_eq!(swap.family, SwapFamily::V2);
         assert_eq!(
@@ -318,7 +310,7 @@ mod tests {
             U256::from(2_u64),
             U256::ZERO,
         );
-        let swap = CapturedSwap::from_log_with_emitter(&log).expect("V2 Swap decodes");
+        let swap = CapturedSwap::from_log(&log).expect("V2 Swap decodes");
         assert_eq!(swap.amount0, I256::try_from(2_i128).unwrap(), "+2 received");
         assert_eq!(
             swap.amount1,

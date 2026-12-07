@@ -32,8 +32,8 @@
 //! - **Assess** — the built-in gate over the engine's typed
 //!   [`ExecutionObservation`] (sum-of-deltas + `min_net_profit`), or the
 //!   strategy's own override.
-//! - **Fee** — the defaulted pricing half of Assess (built-in
-//!   market-percentile policy).
+//! - **Fee** — the defaulted pricing half of Assess (built-in fixed
+//!   priority-fee floor).
 //!
 //! Guardrails observed:
 //! - **No `degenbot-arbitrage` dependency** (this crate uses only the
@@ -533,7 +533,7 @@ mod tests {
         );
         // Assess — built-in sum-of-deltas + zero min threshold.
         assert_eq!(strat.assess_options, AssessOptions::default());
-        // Fee — built-in market-percentile default.
+        // Fee — built-in fixed priority-fee floor.
         assert!(strat.fee_policy.builtin_floor);
 
         // Built-in assess: gross = Σ deltas, net = gross − gas×fee.

@@ -8,7 +8,7 @@
 
 use crate::record::FailureDetail;
 use alloy::primitives::U256;
-use degenbot_arbitrage::{CapturedSwap, DispatchCandidate, SimResult, SolveStep};
+use degenbot_arbitrage::{CapturedSwap, DispatchCandidate, RevertingFrame, SimResult, SolveStep};
 use degenbot_execution::{CandidateId, DeploymentId, PathInfo};
 
 /// One raw engine-result row — the solver's result for one path.
@@ -93,7 +93,7 @@ pub struct PayloadRow {
     pub net_profit: U256,
     /// The inline sim's raw `gasUsed` (UN-inflated).
     pub gas_used: u64,
-    /// The market-aware priority fee.
+    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
     pub priority_fee: u128,
     /// The base fee of the next block.
     pub base_fee_next: u128,
@@ -123,6 +123,13 @@ pub struct PayloadFailure {
     pub fail_index: Option<usize>,
     /// The raw revert bytes.
     pub revert_data: alloy::primitives::Bytes,
+    /// The failing frame the engine attributed to this failure — the deep
+    /// (depth / target / selector / revert data / label) attribution the sim
+    /// produced, when it produced one.
+    pub reverting_frame: Option<RevertingFrame>,
+    /// The typed capital-policy deficit when this failure is a zero-capital
+    /// refusal (`asset` / `required` / `available`).
+    pub zero_capital: Option<degenbot_execution::ZeroCapitalDeficit>,
 }
 
 impl PayloadRow {
@@ -165,10 +172,11 @@ impl PayloadRow {
     /// batch beside the payload row rather than from the engine's result store,
     /// which a retried or expired candidate has already left.
     ///
-    /// The captured swaps come from the payload itself (the sim's own capture),
-    /// and the EVM-diagnostic extras (reverting frame, reverted swaps, call
-    /// trace) stay empty: the inline sim keeps no inspector trace, so those are
-    /// `[sim-diag]`-class fields the FFI arm fills.
+    /// The captured swaps, the attributed failing frame, and the typed capital
+    /// deficit all come from the payload itself (the sim's own record). The
+    /// reverted-swap set and the call trace stay absent: the inline sim runs the
+    /// seam capture, which classifies no frames and keeps no trace, so those two
+    /// are `[sim-diag]` fields only the inspector arm can fill.
     ///
     /// A missing request row (`None`) yields `optimal_input: 0` /
     /// `hop_outputs: []` — the record still emits (dropping a failure record
@@ -182,18 +190,14 @@ impl PayloadRow {
             bucket: f.bucket.clone(),
             fail_index: f.fail_index,
             revert_data: f.revert_data.clone(),
-            reverting_frame: None,
+            reverting_frame: f.reverting_frame.clone(),
             captured_swaps: self.captured_swaps.clone(),
             log_hook_firings: None,
             reverted_swaps: None,
             optimal_input: request.map_or(0, |r| r.optimal_input),
             hop_outputs: request.map_or_else(Vec::new, |r| r.hop_outputs.clone()),
             call_trace: None,
-            // The payload arm runs the inline sim, which composes and measures
-            // its own stream: a capital-policy refusal comes from the release
-            // encoder (the FFI/fan-out arm), so this record carries no typed
-            // deficit.
-            zero_capital: None,
+            zero_capital: f.zero_capital,
         })
     }
 }

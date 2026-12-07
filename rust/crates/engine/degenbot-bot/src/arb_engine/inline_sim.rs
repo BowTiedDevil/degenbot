@@ -11,10 +11,11 @@
 //! engine construction, exactly mirroring the `set_result_channel`
 //! plumbing.
 //!
-//! Every type here is PRIMITIVE (alloy `Address`/`U256`/`I256`/`u64`/
-//! `u128`, `Vec<u8>` calldata, plain rows): no `degenbot-arbitrage` or
-//! `degenbot-simulation` type appears in this module, and the bot crate
-//! gains no dependency on either.
+//! Every type here is PRIMITIVE (alloy `Address`/`U256`/`I256`/`B256`/`u64`/
+//! `u128`, `Vec<u8>` calldata, plain rows, and `degenbot-execution`'s own
+//! value rows): no `degenbot-arbitrage` or `degenbot-simulation` type appears
+//! in this module, and the bot crate gains no dependency on either. A value the
+//! engine records in one of those crates crosses as its mirror here.
 //!
 //! ## Parity with the FFI contract
 //!
@@ -58,7 +59,7 @@
 use crate::arb_engine::ArbitrageEngine;
 #[cfg(test)]
 use crate::arb_engine::BlockMetadata;
-use alloy::primitives::{Address, I256, U256};
+use alloy::primitives::{Address, B256, I256, U256};
 use degenbot_pools::solve::{MixedPoolRef, SolvePathResult};
 // the pipelined sim scheduler moved here beside `PendingSim` /
 // `SimulatedPathResult`; it takes the cycle context from `solve_cycle` and
@@ -205,6 +206,34 @@ pub struct CapturedSwapRow {
     /// Post-swap tick (V3/V4) or `0` (V2 `Sync`).
     pub tick: i32,
 }
+/// Primitive mirror of `degenbot_arbitrage::RevertingFrame` — the failing
+/// frame the engine attributed, carried across this seam field for field.
+///
+/// The mirror exists because this module holds no strategy-simulation type (see
+/// the module doc) and the bot crate must not depend on `degenbot-arbitrage`,
+/// which already depends on this crate. It is the same shape as
+/// [`CapturedSwapRow`]: a plain row restating the engine type it carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineRevertingFrame {
+    /// The call-stack depth (1 = top-level `execute()`, 2 = first sub-call, …).
+    pub depth: usize,
+    /// The reverting/halting contract's address.
+    pub target: Address,
+    /// The first 4 bytes of the call's calldata (the Solidity selector).
+    pub selector: [u8; 4],
+    /// The V4 pool the frame's call names, when that call is a canonical
+    /// `PoolManager.swap` — the `poolId` the manager indexes the pool under.
+    pub pool_id: Option<B256>,
+    /// The reverting frame's revert data (`0x` for a `Halt`).
+    pub revert_data: Vec<u8>,
+    /// The `classify_revert` label run on `revert_data`.
+    pub label: String,
+    /// Whether the frame was a clean `REVERT` or a hard `HALT` — the engine's
+    /// own `outcome_kind` vocabulary, static by construction.
+    pub outcome_kind: &'static str,
+    /// Gas spent by the failing frame.
+    pub gas_used: u64,
+}
 /// A failed inline simulation, rendered for the `[sim-fail]` rows (T3's
 /// render contract). `fail_index` is `Some(call idx)` when one specific
 /// simulated call reverted; `revert_data` is the raw revert payload.
@@ -218,6 +247,13 @@ pub struct InlineSimFailure {
     /// The bucket label for the `[sim] by reason` breakdown + the
     /// `[sim-fail]` render (the `fail_buckets` key parity).
     pub bucket: String,
+    /// The failing frame the engine attributed to this failure — a traced
+    /// inspector revert, or the seam's frame synthesized from the failing
+    /// step's own identity.
+    pub reverting_frame: Option<InlineRevertingFrame>,
+    /// The typed capital-policy deficit when this failure is a zero-capital
+    /// refusal — `asset` / `required` / `available` as data.
+    pub zero_capital: Option<degenbot_execution::ZeroCapitalDeficit>,
 }
 /// The inline simulation result — THE primitive payload (module doc has the
 /// field-parity table against `SimResult`/`SubmitCandidate`). `None` from
@@ -234,7 +270,7 @@ pub struct SimulatedPathResult {
     /// The simulate's `gasUsed` for `execute()`, UN-inflated (the 1.5×
     /// safety margin is applied at submit time — the `SimResult` contract).
     pub gas_used: u64,
-    /// The market-aware priority fee.
+    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
     pub priority_fee: u128,
     /// The next block's base fee.
     pub base_fee_next: u128,

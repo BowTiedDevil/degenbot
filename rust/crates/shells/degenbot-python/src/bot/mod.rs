@@ -3827,6 +3827,15 @@ mod tests {
         let pool_id = registered.pool_id();
         let err = guarded_registration(registered)
             .expect_err("a guarded verb cannot name a standing the core did not mint");
+        // A caller classifies this wire drift by exception CLASS (the doc
+        // comment's contract), so the message alone would let another class
+        // satisfy the pin.
+        pyo3::Python::attach(|py| {
+            assert!(
+                err.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py),
+                "the refusal must be the documented RuntimeError: {err}"
+            );
+        });
         let rendered = err.to_string();
         assert!(
             rendered.contains(&pool_id.to_string()),

@@ -138,7 +138,7 @@ impl PySimReceipt {
         self.inner.gas_used
     }
 
-    /// The market-aware priority fee.
+    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
     #[getter]
     fn priority_fee(&self) -> u128 {
         self.inner.priority_fee

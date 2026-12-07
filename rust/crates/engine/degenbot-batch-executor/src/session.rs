@@ -43,13 +43,15 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use degenbot_arbitrage::{BlockPriorityFees, CapturedSwap};
+use degenbot_arbitrage::{BlockPriorityFees, CapturedSwap, RevertingFrame};
 use degenbot_bot::arb_engine::AccessListRow;
 use degenbot_bot::arb_engine::{
     BlockNotification, ConsumerClaim, EngineDriver, EventHandoff, Heartbeat, ResultBatch,
     SessionEvent, SessionStream, SimulatedPathResult, TeardownReport,
 };
-use degenbot_bot::arb_engine::{CapturedSwapRow, InlineSimFailure, InlineSwapFamily};
+use degenbot_bot::arb_engine::{
+    CapturedSwapRow, InlineRevertingFrame, InlineSimFailure, InlineSwapFamily,
+};
 use degenbot_core::eip_1559::{next_base_fee, BaseFeeParams};
 use degenbot_pools::solve::SolvePathResult;
 use degenbot_rpc::provider::AlloyProvider;
@@ -988,6 +990,8 @@ pub fn payload_row(
             bucket: failure.bucket.clone(),
             fail_index: failure.fail_index,
             revert_data: alloy::primitives::Bytes::from(failure.revert_data.clone()),
+            reverting_frame: failure.reverting_frame.as_ref().map(engine_reverting_frame),
+            zero_capital: failure.zero_capital,
         }),
         // The sim's own capture rides the row: a failed payload's dump then
         // shows the ACTUAL swap amounts beside the request's expected ones.
@@ -1100,6 +1104,41 @@ fn inline_sim_failure(failure: &PayloadFailure) -> InlineSimFailure {
         fail_index: failure.fail_index,
         revert_data: failure.revert_data.to_vec(),
         bucket: failure.bucket.clone(),
+        reverting_frame: failure
+            .reverting_frame
+            .as_ref()
+            .map(payload_reverting_frame),
+        zero_capital: failure.zero_capital,
+    }
+}
+
+/// The engine's attributed failing frame in the payload's primitive mirror —
+/// field for field, so nothing the engine attributed is dropped crossing in.
+fn payload_reverting_frame(frame: &RevertingFrame) -> InlineRevertingFrame {
+    InlineRevertingFrame {
+        depth: frame.depth,
+        target: frame.target,
+        selector: frame.selector,
+        pool_id: frame.pool_id,
+        revert_data: frame.revert_data.to_vec(),
+        label: frame.label.clone(),
+        outcome_kind: frame.outcome_kind,
+        gas_used: frame.gas_used,
+    }
+}
+
+/// The payload's frame mirror back in the engine's own record — the inverse of
+/// [`payload_reverting_frame`], so the pair round-trips.
+fn engine_reverting_frame(frame: &InlineRevertingFrame) -> RevertingFrame {
+    RevertingFrame {
+        depth: frame.depth,
+        target: frame.target,
+        selector: frame.selector,
+        pool_id: frame.pool_id,
+        revert_data: alloy::primitives::Bytes::from(frame.revert_data.clone()),
+        label: frame.label.clone(),
+        outcome_kind: frame.outcome_kind,
+        gas_used: frame.gas_used,
     }
 }
 
@@ -1400,6 +1439,8 @@ mod tests {
                 fail_index: Some(3),
                 revert_data: vec![0x01, 0x02],
                 bucket: "no-profit".to_string(),
+                reverting_frame: None,
+                zero_capital: None,
             }),
         }
     }
@@ -1459,6 +1500,73 @@ mod tests {
         assert_eq!(
             simulated_path(&payload_row(&sim, deployment_id()), sim.hop_count),
             sim
+        );
+    }
+
+    /// An inline failure carries the two facts its sim DID produce — the frame
+    /// it attributed and the typed capital deficit it refused on — across the
+    /// payload boundary and back out of the failure record, instead of the
+    /// payload dropping them and the record reporting their absence.
+    #[test]
+    fn an_inline_failure_round_trips_its_reverting_frame_and_capital_deficit() {
+        use degenbot_bot::arb_engine::{InlineRevertingFrame, InlineSimFailure};
+        use degenbot_execution::ZeroCapitalDeficit;
+
+        let frame = InlineRevertingFrame {
+            depth: 1,
+            target: alloy::primitives::Address::repeat_byte(0x42),
+            selector: [0xca, 0xfe, 0xba, 0xbe],
+            pool_id: Some(alloy::primitives::B256::repeat_byte(0x9d)),
+            revert_data: vec![0xca, 0xfe, 0xba, 0xbe],
+            label: "unknown:0xcafebabe".to_string(),
+            outcome_kind: "revert",
+            gas_used: 42,
+        };
+        let deficit = ZeroCapitalDeficit {
+            asset: alloy::primitives::Address::repeat_byte(0x11),
+            required: 1_000,
+            available: 250,
+        };
+        let sim = degenbot_bot::arb_engine::SimulatedPathResult {
+            failure: Some(InlineSimFailure {
+                fail_index: Some(3),
+                revert_data: vec![0xca, 0xfe, 0xba, 0xbe],
+                bucket: "insolvent-zero-capital".to_string(),
+                reverting_frame: Some(frame.clone()),
+                zero_capital: Some(deficit),
+            }),
+            ..inline_sim_result()
+        };
+
+        let row = payload_row(&sim, deployment_id());
+        let failure = row.failure.as_ref().expect("the failure projects");
+        assert_eq!(
+            failure.reverting_frame.as_ref(),
+            Some(&engine_reverting_frame(&frame)),
+            "the payload row carries the frame the sim attributed"
+        );
+        assert_eq!(
+            failure.zero_capital,
+            Some(deficit),
+            "the payload row carries the typed deficit the sim refused on"
+        );
+
+        let detail = row.failure_detail(None).expect("the record renders");
+        assert_eq!(
+            detail.reverting_frame.as_ref(),
+            Some(&engine_reverting_frame(&frame)),
+            "the failure record reports the attributed frame"
+        );
+        assert_eq!(
+            detail.zero_capital,
+            Some(deficit),
+            "the failure record reports the typed deficit"
+        );
+
+        assert_eq!(
+            simulated_path(&row, sim.hop_count),
+            sim,
+            "both new fields cross the boundary in both directions"
         );
     }
 

@@ -228,8 +228,8 @@ pub use hooked_leg_requote::{
     HookedLegAnswer, HookedLegPlan, HookedLegQuote, HookedLegReQuote, HookedLegStage,
 };
 pub use inline_sim::{
-    AccessListRow, CapturedSwapRow, InlineSimFailure, InlineSimRequest, InlineSimulator,
-    InlineSwapFamily, SimulatedPathResult,
+    AccessListRow, CapturedSwapRow, InlineRevertingFrame, InlineSimFailure, InlineSimRequest,
+    InlineSimulator, InlineSwapFamily, SimulatedPathResult,
 };
 /// Path registration's rejection vocabulary — the typed refusal the drivers
 /// map onto their own error surfaces.

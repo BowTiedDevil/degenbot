@@ -318,7 +318,37 @@ class TestConstructionStanding:
     and an assumed identity are the same opaque pool id.
     """
 
-    def test_a_pool_built_through_the_door_answers_its_standing(self) -> None:
+    def test_a_fresh_construction_answers_the_standing_its_builder_minted(self) -> None:
+        """The door carries the BUILDER's standing, never a registry recompute.
+
+        Nothing is registered before this build runs, so the only standing the
+        answer can name is the one the address guard minted while constructing:
+        discarding the builder's standing from the construction arm (route.rs's
+        `standing: Some(standing)`) leaves this assertion red. The registered
+        twin below cannot guard that drop — it reads a standing the registry
+        recomputes from a declaration that is already on record.
+        """
+        bot = Bot(chain_id=8453)  # Base — where the Aerodrome row lives
+        bot.attach_construction_io(_aerodrome_v2_offline_provider().to_alloy_provider(), None)
+
+        outcome = bot.construct_pool(
+            PoolConstructionRequest.aerodrome_v2(
+                AERODROME_V2_WETH_AERO_POOL,
+                factory=AERODROME_V2_DEPLOYER,
+            )
+        )
+
+        assert outcome.standing == "verified", (
+            "the shipped Base row reproduced the pair, so the build's guard MEASURED "
+            f"this clone identity; got standing {outcome.standing!r}"
+        )
+        assert outcome.pool.standing == "verified", (
+            "the constructed handle answers the standing the build registered; got "
+            f"{outcome.pool.standing!r}"
+        )
+
+    def test_a_registered_pool_answers_the_same_standing_through_the_door(self) -> None:
+        """The registry-GET arm agrees with the register verb that ran before it."""
         bot = Bot(chain_id=8453)  # Base — where the Aerodrome row lives
         pool_id, verb_standing = _register_weth_aero_v2(bot)
         assert verb_standing == "verified"
@@ -365,7 +395,7 @@ class TestConstructionStanding:
 
         pool = bot.build_pool(AERODROME_V2_WETH_AERO_POOL)
 
-        assert pool._py_pool.standing == "verified", (
+        assert pool.standing == "verified", (
             "a pool BUILT from on-chain reads must answer the standing its guard "
-            f"minted; got {pool._py_pool.standing!r}"
+            f"minted; got {pool.standing!r}"
         )

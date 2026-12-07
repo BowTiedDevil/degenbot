@@ -63,7 +63,8 @@ fn payload_composer_produces_distinct_foreign_bytes() {
 fn payload_adapter_binds_a_composer_to_a_complete_transaction() {
     // An encoding-only composer meets the full `ExecutionAdapter` seam through
     // the binding, which names the target and the native value the bytes
-    // cannot carry. Defaults: no probes, sum-of-deltas assessment, market fee.
+    // cannot carry. Defaults: no probes, sum-of-deltas assessment, the fixed
+    // priority-fee floor.
     let hop_outputs = [7u128, 11u128];
     let inputs = sample_inputs(&hop_outputs);
     let bound = PayloadAdapter::new(ForeignComposer, POOL).with_value(U256::from(3u64));
@@ -162,7 +163,7 @@ fn observed(probe_reads: Vec<ProbeReading>) -> ExecutionObservation {
 }
 
 #[test]
-fn default_assessment_sums_probe_deltas_and_prices_the_market_fee() {
+fn default_assessment_sums_probe_deltas_and_prices_the_floor() {
     // Realistic arb scale: gross = Σ deltas = 1 ETH (1e18 wei); default
     // priority-fee floor is 1 gwei; gas = 100k at 10 wei/gas base
     // → gas_cost ≈ 1e14 wei ≪ gross, so net > 0 → passes the zero threshold.

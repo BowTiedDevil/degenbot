@@ -447,11 +447,149 @@ fn payload_failure_from_dict(failure: &Bound<'_, PyDict>) -> PyResult<PayloadFai
         }
         _ => alloy::primitives::Bytes::new(),
     };
+    let reverting_frame = match failure.get_item("reverting_frame")? {
+        Some(v) if !v.is_none() => {
+            let frame = v.cast::<PyDict>().map_err(|_| {
+                PyValueError::new_err("payload field 'reverting_frame' must be a dict or null")
+            })?;
+            Some(reverting_frame_from_dict(frame)?)
+        }
+        _ => None,
+    };
+    let zero_capital = match failure.get_item("zero_capital")? {
+        Some(v) if !v.is_none() => {
+            let deficit = v.cast::<PyDict>().map_err(|_| {
+                PyValueError::new_err("payload field 'zero_capital' must be a dict or null")
+            })?;
+            Some(zero_capital_from_dict(deficit)?)
+        }
+        _ => None,
+    };
     Ok(PayloadFailure {
         bucket,
         fail_index,
         revert_data,
+        reverting_frame,
+        zero_capital,
     })
+}
+
+/// One hex string from `frame`, decoded to bytes.
+fn hex_bytes(entry: &Bound<'_, PyDict>, key: &str) -> PyResult<alloy::primitives::Bytes> {
+    let raw: String = entry
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("payload failure frame missing '{key}'")))?
+        .extract()
+        .map_err(|_| {
+            PyValueError::new_err(format!(
+                "payload failure frame '{key}' must be a hex string"
+            ))
+        })?;
+    let bytes = alloy::primitives::hex::decode(raw.trim_start_matches("0x")).map_err(|e| {
+        PyValueError::new_err(format!("payload failure frame '{key}' is not hex: {e}"))
+    })?;
+    Ok(alloy::primitives::Bytes::from(bytes))
+}
+
+/// Build the attributed failing frame from its sub-dict — the fields
+/// [`crate::simulation::render::sim_failure_to_dict`] renders, so the two
+/// arms' dict shapes stay one.
+fn reverting_frame_from_dict(
+    frame: &Bound<'_, PyDict>,
+) -> PyResult<degenbot_arbitrage::RevertingFrame> {
+    let target_raw: String = frame
+        .get_item("target")?
+        .ok_or_else(|| PyValueError::new_err("payload failure frame missing 'target'"))?
+        .extract()
+        .map_err(|_| PyValueError::new_err("payload failure frame 'target' must be a string"))?;
+    let target = degenbot_core::address_utils::parse_address(&target_raw)
+        .map_err(|e| PyValueError::new_err(format!("bad failure-frame target: {e}")))?;
+    let selector_bytes = hex_bytes(frame, "selector")?;
+    let selector: [u8; 4] = selector_bytes.as_ref().try_into().map_err(|_| {
+        PyValueError::new_err("payload failure frame 'selector' must be exactly 4 bytes")
+    })?;
+    let pool_id = match frame.get_item("pool_id")? {
+        Some(v) if !v.is_none() => {
+            let raw: String = v.extract().map_err(|_| {
+                PyValueError::new_err(
+                    "payload failure frame 'pool_id' must be a hex string or null",
+                )
+            })?;
+            Some(raw.parse().map_err(|e| {
+                PyValueError::new_err(format!(
+                    "payload failure frame 'pool_id' is not a 32-byte hex word: {e}"
+                ))
+            })?)
+        }
+        _ => None,
+    };
+    let label: String = frame
+        .get_item("label")?
+        .ok_or_else(|| PyValueError::new_err("payload failure frame missing 'label'"))?
+        .extract()
+        .map_err(|_| PyValueError::new_err("payload failure frame 'label' must be a string"))?;
+    let outcome_raw: String = frame
+        .get_item("outcome_kind")?
+        .ok_or_else(|| PyValueError::new_err("payload failure frame missing 'outcome_kind'"))?
+        .extract()
+        .map_err(|_| {
+            PyValueError::new_err("payload failure frame 'outcome_kind' must be a string")
+        })?;
+    // The record vocabulary is the three spellings its constructors emit; any
+    // other spelling is a payload defect, never a fourth kind.
+    let outcome_kind = match outcome_raw.as_str() {
+        "revert" => "revert",
+        "success-unexpected" => "success-unexpected",
+        "halt" => "halt",
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "payload failure frame 'outcome_kind' is not a frame outcome: {other}"
+            )));
+        }
+    };
+    let gas_used: u64 = frame
+        .get_item("gas_used")?
+        .ok_or_else(|| PyValueError::new_err("payload failure frame missing 'gas_used'"))?
+        .extract()
+        .map_err(|_| PyValueError::new_err("payload failure frame 'gas_used' must be an int"))?;
+    Ok(degenbot_arbitrage::RevertingFrame {
+        depth: required_usize(frame, "depth")?,
+        target,
+        selector,
+        pool_id,
+        revert_data: hex_bytes(frame, "revert_data")?,
+        label,
+        outcome_kind,
+        gas_used,
+    })
+}
+
+/// Build the typed capital deficit from its sub-dict (`asset` / `required` /
+/// `available`) — the shape `zero_capital_to_dict` renders.
+fn zero_capital_from_dict(
+    entry: &Bound<'_, PyDict>,
+) -> PyResult<degenbot_execution::ZeroCapitalDeficit> {
+    let asset_raw: String = entry
+        .get_item("asset")?
+        .ok_or_else(|| PyValueError::new_err("payload deficit missing 'asset'"))?
+        .extract()
+        .map_err(|_| PyValueError::new_err("payload deficit 'asset' must be a string"))?;
+    let asset = degenbot_core::address_utils::parse_address(&asset_raw)
+        .map_err(|e| PyValueError::new_err(format!("bad deficit asset: {e}")))?;
+    Ok(degenbot_execution::ZeroCapitalDeficit {
+        asset,
+        required: required_u128(entry, "required")?,
+        available: required_u128(entry, "available")?,
+    })
+}
+
+/// One required `usize` from `entry`.
+fn required_usize(entry: &Bound<'_, PyDict>, key: &str) -> PyResult<usize> {
+    entry
+        .get_item(key)?
+        .ok_or_else(|| PyValueError::new_err(format!("payload failure frame missing '{key}'")))?
+        .extract()
+        .map_err(|_| PyValueError::new_err(format!("payload failure frame '{key}' must be an int")))
 }
 
 /// The per-entry categorization verdict — Python switches its render

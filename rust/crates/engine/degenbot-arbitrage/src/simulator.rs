@@ -282,8 +282,8 @@ impl SimResult {
 /// `CallTraceInspector` (attached at the opportunity's own step) captured the
 /// failing frame — it carries the DEEP attribution (depth, target, selector,
 /// revert data, `classify_revert` label) of the frame that actually reverted,
-/// rather than the top-level bubble. `None` for orchestration-only buckets + the
-/// balance-decode branch (no inspection ran on the failing call).
+/// rather than the top-level bubble. `None` for orchestration-only buckets and
+/// for a balance-decode refusal (nothing reverted, so no frame is attributed).
 #[derive(Debug, Clone)]
 pub struct SimFailure {
     /// The candidate that failed (mirror of `SimulatePath::candidate_id`).
@@ -309,8 +309,9 @@ pub struct SimFailure {
     pub reverting_frame: Option<RevertingFrame>,
     /// The swap events captured BEFORE the revert (the swaps `execute()` did
     /// before reverting) — diagnostic for WHY it reverted (e.g. a partial fill
-    /// that blew the price limit). Empty for orchestration-only buckets + the
-    /// balance-decode branch (no inspection ran).
+    /// that blew the price limit). Empty for orchestration-only buckets (nothing
+    /// reached the EVM); a balance-decode refusal reports the swaps the settled
+    /// transaction emitted, from the capture beside it.
     pub captured_swaps: Vec<CapturedSwap>,
     /// Every `log` hook firing the capture saw during `execute()` (ALL logs,
     /// incl. non-swap + reverted-frame), or `None` when no inspector ran: the
@@ -377,7 +378,7 @@ pub struct SimFailure {
 /// frame's captured calldata — the traced frame's `CallFrame::data`, or the
 /// synthesized frame's own step calldata — so the pool identity is decoded from
 /// the call that reverted, never re-derived from path shapes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevertingFrame {
     /// The call-stack depth (1 = top-level `execute()`, 2 = first sub-call, …).
     pub depth: usize,
@@ -612,24 +613,61 @@ impl FailBuckets {
         bucket: &str,
         fail_index: Option<usize>,
         reverting_frame: RevertingFrame,
-        captured_swaps: Vec<CapturedSwap>,
-        log_hook_firings: Option<usize>,
+        capture: Option<&SimulationCapture>,
         optimal_input: u128,
         hop_outputs: Vec<u128>,
     ) {
         self.tally(bucket);
+        let detail = capture.map_or_else(CapturedFailureDetail::default, capture_detail);
         self.failures.push(SimFailure {
             candidate_id,
             bucket: bucket.to_string(),
             fail_index,
             revert_data: reverting_frame.revert_data.clone(),
             reverting_frame: Some(reverting_frame),
-            captured_swaps,
-            log_hook_firings,
-            reverted_swaps: None,
+            captured_swaps: detail.captured_swaps,
+            log_hook_firings: detail.log_hook_firings,
+            reverted_swaps: detail.reverted_swaps,
             optimal_input,
             hop_outputs,
-            call_trace: None,
+            call_trace: detail.call_trace,
+            zero_capital: None,
+        });
+    }
+
+    /// Record a per-path **evidence refusal**: the transaction settled, but the
+    /// adapter could not assess it for want of evidence — a declared probe read
+    /// with no figure, or an `execute` receipt the call never returned
+    /// (ADR-098 D7). Nothing reverted, so the record carries no reverting frame
+    /// and no revert bytes; the capture IS in scope at this site, so the record
+    /// carries the swaps the transaction emitted rather than an empty set.
+    pub fn record_evidence_refused(
+        &mut self,
+        candidate_id: CandidateId,
+        bucket: &str,
+        fail_index: Option<usize>,
+        capture: &SimulationCapture,
+        optimal_input: u128,
+        hop_outputs: Vec<u128>,
+    ) {
+        self.tally(bucket);
+        degenbot_bot::telemetry::record_exception(
+            degenbot_bot::telemetry::error_kind::SIM_FAILURE,
+            format_args!("path {candidate_id} bucket {bucket} fail_index {fail_index:?}"),
+        );
+        let detail = capture_detail(capture);
+        self.failures.push(SimFailure {
+            candidate_id,
+            bucket: bucket.to_string(),
+            fail_index,
+            revert_data: alloy::primitives::Bytes::new(),
+            reverting_frame: None,
+            captured_swaps: detail.captured_swaps,
+            log_hook_firings: detail.log_hook_firings,
+            reverted_swaps: detail.reverted_swaps,
+            optimal_input,
+            hop_outputs,
+            call_trace: detail.call_trace,
             zero_capital: None,
         });
     }
@@ -1434,11 +1472,13 @@ fn simulate_path_on_evm_seam(
     // did not return (ADR-098 D7). The record names a failing read when the
     // adapter declared one; otherwise the bucket alone carries the verdict.
     let Some(assessment) = assessment else {
-        fail_buckets.record(
+        // The transaction settled before the adapter refused it, so the capture
+        // in scope saw the swaps it emitted — the record reports them.
+        fail_buckets.record_evidence_refused(
             path.candidate_id,
             "balance-decode",
             absent_probe_reading(&observation),
-            alloy::primitives::Bytes::new(),
+            &capture,
             path.optimal_input,
             path.expected_outputs_vec(),
         );
@@ -1644,6 +1684,55 @@ fn synthesized_step_frame(
     }
 }
 
+/// The compact per-frame summary of a captured call trace — one line per frame
+/// in call order (`d<depth>:<target>:0x<selector>:<outcome>=g<gas>`), the shape
+/// the `[sim-diag]` render reads.
+fn trace_lines(trace: &degenbot_simulation::CallTrace) -> Vec<String> {
+    use degenbot_simulation::FrameOutcome as Outcome;
+
+    trace
+        .frames
+        .iter()
+        .map(|frame| {
+            let (kind, gas) = match &frame.outcome {
+                Outcome::Revert { gas_used, .. } => ("revert", gas_used),
+                Outcome::Success { gas_used, .. } => ("ok", gas_used),
+                Outcome::Halt { gas_used, .. } => ("halt", gas_used),
+            };
+            format!(
+                "d{}:{:#x}:0x{}:{}=g{}",
+                frame.depth,
+                frame.target,
+                alloy::primitives::hex::encode(frame.selector),
+                kind,
+                gas
+            )
+        })
+        .collect()
+}
+
+/// The capture-derived half of a failure record: the swap sets, the hook-firing
+/// count, and the compact frame summary. Each field is absent exactly when the
+/// capture could not see it — a seam capture classifies no frames
+/// (`reverted_swaps: None`) and counts no hook (`log_hook_firings: None`).
+#[derive(Debug, Clone, Default)]
+struct CapturedFailureDetail {
+    captured_swaps: Vec<CapturedSwap>,
+    reverted_swaps: Option<Vec<CapturedSwap>>,
+    log_hook_firings: Option<usize>,
+    call_trace: Option<Vec<String>>,
+}
+
+/// Derive the capture half of a failure record from the capture that ran.
+fn capture_detail(capture: &SimulationCapture) -> CapturedFailureDetail {
+    CapturedFailureDetail {
+        captured_swaps: capture.swaps.clone(),
+        reverted_swaps: capture.reverted_swaps.clone(),
+        log_hook_firings: capture.log_hook_firings,
+        call_trace: capture.trace.as_ref().map(trace_lines),
+    }
+}
+
 /// Record the first failing step of the sequence — the bucket/revert taxonomy,
 /// with the deepest captured frame when the capture collected a trace and the
 /// failing step's own identity otherwise.
@@ -1685,8 +1774,7 @@ fn record_failed_step(
             &frame_bucket,
             Some(fail_idx),
             attributed,
-            capture.swaps.clone(),
-            capture.log_hook_firings,
+            Some(capture),
             path.optimal_input,
             path.expected_outputs_vec(),
         );
@@ -1709,8 +1797,7 @@ fn record_failed_step(
         &bucket,
         Some(fail_idx),
         frame,
-        capture.swaps.clone(),
-        capture.log_hook_firings,
+        Some(capture),
         path.optimal_input,
         path.expected_outputs_vec(),
     );
@@ -1723,34 +1810,7 @@ fn record_no_profit(
     fail_buckets: &mut FailBuckets,
     capture: &SimulationCapture,
 ) {
-    use degenbot_simulation::FrameOutcome as FO;
-
-    let call_trace: Option<Vec<String>> = capture.trace.as_ref().map(|trace| {
-        trace
-            .frames
-            .iter()
-            .map(|frame| {
-                let kind = match &frame.outcome {
-                    FO::Revert { .. } => "revert",
-                    FO::Success { .. } => "ok",
-                    FO::Halt { .. } => "halt",
-                };
-                let gas = match &frame.outcome {
-                    FO::Revert { gas_used, .. }
-                    | FO::Halt { gas_used, .. }
-                    | FO::Success { gas_used, .. } => *gas_used,
-                };
-                format!(
-                    "d{}:{:#x}:0x{}:{}=g{}",
-                    frame.depth,
-                    frame.target,
-                    alloy::primitives::hex::encode(frame.selector),
-                    kind,
-                    gas
-                )
-            })
-            .collect()
-    });
+    let call_trace = capture.trace.as_ref().map(trace_lines);
 
     fail_buckets.record_no_profit(
         path.candidate_id,
@@ -2672,32 +2732,37 @@ mod tests {
         assert!(failures[0].fail_index.is_none(), "no read or call to name");
     }
 
+    /// The reverting-frame attribution a `record_revert` test hands over.
+    fn reverting_frame() -> RevertingFrame {
+        RevertingFrame {
+            depth: 1,
+            target: SMOKE_EXECUTOR,
+            selector: [0xca, 0xfe, 0xba, 0xbe],
+            pool_id: None,
+            revert_data: Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]),
+            label: "unknown:0xcafebabe".to_string(),
+            outcome_kind: "revert",
+            gas_used: 42,
+        }
+    }
+
     /// A revert record carries the hook-firing count its capture saw, and
     /// `None` when no inspector ran — the record never manufactures a figure
     /// the capture could not supply.
     #[test]
     fn a_revert_record_carries_the_capture_hook_firings_or_their_absence() {
-        fn frame() -> RevertingFrame {
-            RevertingFrame {
-                depth: 1,
-                target: SMOKE_EXECUTOR,
-                selector: [0xca, 0xfe, 0xba, 0xbe],
-                pool_id: None,
-                revert_data: Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]),
-                label: "unknown:0xcafebabe".to_string(),
-                outcome_kind: "revert",
-                gas_used: 42,
-            }
-        }
+        let inspected = SimulationCapture {
+            log_hook_firings: Some(3),
+            ..SimulationCapture::default()
+        };
 
         let mut buckets = FailBuckets::new();
         buckets.record_revert(
             CandidateId::new(1, smoke_deployment_id()),
             "unknown:0xcafebabe",
             Some(0),
-            frame(),
-            Vec::new(),
-            Some(3),
+            reverting_frame(),
+            Some(&inspected),
             1_000,
             vec![990],
         );
@@ -2705,8 +2770,7 @@ mod tests {
             CandidateId::new(2, smoke_deployment_id()),
             "unknown:0xcafebabe",
             Some(0),
-            frame(),
-            Vec::new(),
+            reverting_frame(),
             None,
             1_000,
             vec![990],
@@ -2722,6 +2786,136 @@ mod tests {
             failures[1].log_hook_firings, None,
             "no inspector ran, so the count is absent rather than zero"
         );
+    }
+
+    /// A revert record round-trips the two capture facts the failure has in
+    /// scope — the reverted-frame swaps and the compact frame summary — so the
+    /// record reports what the inspector saw instead of hardcoding their
+    /// absence.
+    #[test]
+    fn a_revert_record_round_trips_the_capture_it_was_handed() {
+        use degenbot_simulation::{CallFrame, CallTrace, FrameOutcome, SwapFamily};
+
+        fn swap() -> CapturedSwap {
+            CapturedSwap {
+                emitter: Address::repeat_byte(0x42),
+                family: SwapFamily::V3,
+                amount0: alloy::primitives::I256::try_from(-1_000_i128).unwrap(),
+                amount1: alloy::primitives::I256::try_from(990_i128).unwrap(),
+                sqrt_price_x96: U256::ZERO,
+                liquidity: U256::ZERO,
+                tick: 0,
+            }
+        }
+
+        let reverted = swap();
+        let capture = SimulationCapture {
+            trace: Some(CallTrace {
+                frames: vec![CallFrame {
+                    depth: 1,
+                    caller: Address::repeat_byte(0x01),
+                    target: Address::repeat_byte(0x02),
+                    selector: [0xca, 0xfe, 0xba, 0xbe],
+                    gas_limit: 1_000_000,
+                    data: Bytes::new(),
+                    outcome: FrameOutcome::Revert {
+                        gas_used: 42,
+                        data: Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]),
+                    },
+                }],
+            }),
+            swaps: vec![swap()],
+            reverted_swaps: Some(vec![reverted.clone()]),
+            log_hook_firings: Some(3),
+            ..SimulationCapture::default()
+        };
+
+        let mut buckets = FailBuckets::new();
+        buckets.record_revert(
+            CandidateId::new(1, smoke_deployment_id()),
+            "unknown:0xcafebabe",
+            Some(0),
+            reverting_frame(),
+            Some(&capture),
+            1_000,
+            vec![990],
+        );
+
+        let failures = buckets.failures();
+        assert_eq!(
+            failures[0].reverted_swaps.as_deref(),
+            Some(std::slice::from_ref(&reverted)),
+            "the reverted-frame swaps ride the record"
+        );
+        assert_eq!(
+            failures[0].call_trace.as_deref(),
+            Some(
+                [
+                    "d1:0x0202020202020202020202020202020202020202:0xcafebabe:revert=g42"
+                        .to_string()
+                ]
+                .as_slice()
+            ),
+            "the captured frame summary rides the record"
+        );
+        assert_eq!(
+            failures[0].log_hook_firings,
+            Some(3),
+            "the capture's hook-firing count rides the record"
+        );
+    }
+
+    /// The balance-decode refusal happens AFTER the transaction executed, so the
+    /// capture in scope saw the swaps it emitted — the record reports them
+    /// rather than hardcoding an empty set.
+    #[test]
+    fn an_assessment_refusal_reports_the_swaps_the_capture_saw() {
+        use degenbot_simulation::SwapFamily;
+
+        let capture = SimulationCapture {
+            swaps: vec![CapturedSwap {
+                emitter: Address::repeat_byte(0x42),
+                family: SwapFamily::V3,
+                amount0: alloy::primitives::I256::try_from(-1_000_i128).unwrap(),
+                amount1: alloy::primitives::I256::try_from(990_i128).unwrap(),
+                sqrt_price_x96: U256::ZERO,
+                liquidity: U256::ZERO,
+                tick: 0,
+            }],
+            log_hook_firings: Some(2),
+            ..SimulationCapture::default()
+        };
+
+        let mut buckets = FailBuckets::new();
+        buckets.record_evidence_refused(
+            CandidateId::new(9, smoke_deployment_id()),
+            "balance-decode",
+            None,
+            &capture,
+            1_000,
+            vec![990],
+        );
+
+        let failures = buckets.failures();
+        assert_eq!(
+            failures[0].captured_swaps.len(),
+            1,
+            "the swaps the executed transaction emitted ride the record"
+        );
+        assert_eq!(
+            failures[0].log_hook_firings,
+            Some(2),
+            "the capture's hook-firing count rides the record"
+        );
+        assert_eq!(
+            failures[0].reverted_swaps, None,
+            "a seam capture classifies no frames, so the reverted set stays absent"
+        );
+        assert_eq!(
+            failures[0].optimal_input, 1_000,
+            "the request's own figures ride the record"
+        );
+        assert_eq!(failures[0].hop_outputs, vec![990]);
     }
 
     /// The shape discriminator: a zero-gross outcome is named by what the

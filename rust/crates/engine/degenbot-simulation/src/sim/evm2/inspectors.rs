@@ -108,7 +108,7 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
     /// `log_full` analog). A decoded swap is staged in the innermost open frame.
     fn log(&mut self, log: &alloy::primitives::Log, _host: &mut ::evm2::Evm<'_, BaseEvmTypes>) {
         self.log_count += 1;
-        if let Some(swap) = CapturedSwap::from_log_with_emitter(log) {
+        if let Some(swap) = CapturedSwap::from_log(log) {
             self.frames.stage(swap);
         }
     }

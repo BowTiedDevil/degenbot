@@ -15,6 +15,8 @@ success/failure gate, without being wedged into the developer's executor or the
 backrun strategy's 7-call balance bundle.
 
 > **Header note (ADR-087 D5).** The census gate this ADR named was deleted under ADR-087 D1/D5 (`cmd_executor_cutover_symbols_are_absent_from_strategy_callers`) — the link breaks in both directions.
+>
+> **Header note (D2 fee-policy drift).** D2's Fee paragraph below still calls the built-in fee a "market-percentile default". That sentence records the placement this ADR proposed, not what the seam now does: `degenbot_execution::FeePolicy`'s default is a **fixed priority-fee floor** (`PRIORITY_FEE_FLOOR_WEI`, 1 gwei, no market input at all), and the TARGET_PROFIT_RATIO / age-decay computation is the strategy-side `degenbot_arbitrage::compute_priority_fee`, which a deployment reaches only by pricing with `FeePolicy { builtin_floor: false, override_priority_fee: <computed fee> }` (the policy resolution itself is still open on C6SCDA). Read D2's Fee sentence as deployment-selected pricing: the fixed floor by default, the market policy only where a deployment selects it.
 
 ## Context
 

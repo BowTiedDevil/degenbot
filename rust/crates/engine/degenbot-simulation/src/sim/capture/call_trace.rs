@@ -430,7 +430,7 @@ mod tests {
             ],
             Bytes::from(vec![0u8; 128]),
         );
-        let swap = CapturedSwap::from_log_with_emitter(&log);
+        let swap = CapturedSwap::from_log(&log);
         assert!(swap.is_some(), "a V2 swap log decodes");
         if let Some(swap) = swap {
             stack.stage(swap);

@@ -690,7 +690,7 @@ class SimReceipt:
     @property
     def priority_fee(self, /) -> int:
         """
-        The market-aware priority fee.
+        The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
         """
 
 @final

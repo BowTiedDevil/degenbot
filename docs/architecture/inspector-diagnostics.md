@@ -124,8 +124,8 @@ hook with no bracket to close is `Err(UnmatchedBracket)` out of
 `FrameStack::close`, the other half of the same asymmetry.
 
 `CapturedSwap` stores decoded fields, never a raw `Log`. V4 emits from the
-PoolManager while the V4 decoder carries only `pool_id`, so the emitter is
-taken from the log's own address (`from_log_with_emitter`) rather than decoded.
+PoolManager while the V4 decoder carries only `pool_id`, so `from_log` takes the
+emitter from the log's own address rather than from any decoded field.
 
 ## Two capture mechanisms
 
