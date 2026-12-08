@@ -2,8 +2,7 @@
 //! V3/V4 twin batteries (`apply_inherent_tests` + `exact_rewind_tests` in
 //! `v3_state.rs` / `v4_state.rs`) converging at the shared interface: each
 //! behavior is written ONCE against the [`ClStateFixture`] seam and run on
-//! BOTH adapters. Only the panic probes get per-adapter wrappers (both
-//! adapters must be exercised; `#[should_panic]` stops at the first).
+//! BOTH adapters.
 
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
@@ -18,7 +17,7 @@ use crate::families::concentrated_liquidity::state_seeding::SeedingHost;
 use crate::families::concentrated_liquidity::state_walk::{
     get_cached_tick_ranges, CachedTickRanges, WalkHost,
 };
-use crate::state::state_history::{JournalError, ReorgPoolState, V3BlockDelta};
+use crate::state::state_history::{JournalError, V3BlockDelta};
 use crate::state::v3_state::V3PoolState;
 use crate::state::v4_state::V4PoolState;
 use crate::TickInfo;
@@ -874,35 +873,39 @@ fn double_rollback_equals_a_single_rollback_to_the_earlier_target_on_both_adapte
     double_rollback_equals_a_single_rollback_to_the_earlier_target::<V4PoolState>("V4");
 }
 
-/// (h) An empty journal is the registration boundary: the coordinator's
-/// `has_state_prior_to` predicate is false there and the rewind maps to
-/// `NoStatePriorToBlock` (the pool-level surface is the journal's
-/// empty-journal refusal). Per-adapter `#[should_panic]` probes — a shared
-/// test body would stop at the first adapter's panic.
+/// (h) An empty journal is the registration boundary: the rewind reports the
+/// journal's typed `NoStatePriorToBlock` refusal — the same error the
+/// full-state families return for the same condition — and mutates nothing.
 #[test]
-#[should_panic(expected = "No pool state known prior to block")]
-fn rewind_below_the_registration_boundary_is_a_hard_error_v3() {
-    let mut state = V3PoolState::pool_state();
-    assert!(
-        JournalHost::journal(&state).is_empty(),
-        "no anchor - nothing to rewind to"
-    );
-    state
-        .restore_before_block(REG)
-        .expect("unreachable: refuses");
-}
+fn rewind_on_an_empty_journal_is_no_state_prior_to_block_on_both_adapters() {
+    fn rewind_on_an_empty_journal<F: ClStateFixture>(tag: &str) {
+        let mut state = F::pool_state();
+        assert!(
+            JournalHost::journal(&state).is_empty(),
+            "{tag}: no anchor - nothing to rewind to"
+        );
+        let nonce_before = state.state_nonce();
 
-#[test]
-#[should_panic(expected = "No pool state known prior to block")]
-fn rewind_below_the_registration_boundary_is_a_hard_error_v4() {
-    let mut state = V4PoolState::pool_state();
-    assert!(
-        JournalHost::journal(&state).is_empty(),
-        "no anchor - nothing to rewind to"
-    );
-    state
-        .restore_before_block(REG)
-        .expect("unreachable: refuses");
+        let result = state.restore_before_block(REG);
+
+        assert!(
+            matches!(result, Err(JournalError::NoStatePriorToBlock { block }) if block == REG),
+            "{tag}: an empty journal is the typed refusal, not a panic: {result:?}"
+        );
+        assert_same_state(
+            tag,
+            &state,
+            &F::pool_state(),
+            "empty-journal refusal leaves the state untouched",
+        );
+        assert_eq!(
+            state.state_nonce(),
+            nonce_before,
+            "{tag}: a refused rewind does not bump the nonce"
+        );
+    }
+    rewind_on_an_empty_journal::<V3PoolState>("V3");
+    rewind_on_an_empty_journal::<V4PoolState>("V4");
 }
 
 #[test]

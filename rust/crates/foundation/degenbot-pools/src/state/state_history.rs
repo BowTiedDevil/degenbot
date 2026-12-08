@@ -65,8 +65,9 @@ pub trait BlockDelta {
 /// `V3BlockDelta` deliberately does NOT implement this trait: its restore is
 /// a genuinely different algorithm — it pops and *accumulates* `scalar_priors`
 /// and tick priors across the rolled-back range, returning a `V3RestoreResult`
-/// (no `Result`, no single landed delta), so it correctly resists the generic
-/// collapse and keeps its own `impl ReorgJournal<V3BlockDelta>`.
+/// (the `Err` arm is the empty-journal refusal; there is no single landed
+/// delta), so it correctly resists the generic collapse and keeps its own
+/// `impl ReorgJournal<V3BlockDelta>`.
 pub trait FullStateDelta: BlockDelta {
     /// The post-update state projection this delta carries (its `*_after`
     /// values + the block number), returned by the generic `restore_before_block`.
@@ -530,13 +531,6 @@ impl<D: BlockDelta> ReorgJournal<D> {
 
     /// The block number of the earliest (genesis) surviving delta, or `None`
     /// if the journal is empty.
-    ///
-    /// `ReorgCoordinator` checks `earliest_block() < block`
-    /// (plus `newest_block().is_some()`) before calling `restore_before_block`
-    /// for a V3/V4 pool — the V3/V4 journal `restore_before_block` panics on an
-    /// empty journal, and the V2 path returns `Err(NoStatePriorToBlock)` when
-    /// `block <= earliest`. The pre-check unifies the too-deep detection across
-    /// all families so the pump shuts down gracefully instead of panicking.
     #[must_use]
     pub fn earliest_block(&self) -> Option<u64> {
         self.deltas.front().map(BlockDelta::block)
@@ -648,15 +642,15 @@ impl ReorgJournal<V3BlockDelta> {
     /// Returns `V3RestoreResult` carrying the scalar before-values,
     /// per-tick priors, and the block number.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics only if the journal is empty. A pool whose first Swap/Mint/Burn
-    /// is at the target block restores to registration state without panicking.
-    pub fn restore_before_block(&mut self, block: u64) -> V3RestoreResult {
-        assert!(
-            !self.deltas.is_empty(),
-            "No pool state known prior to block {block}"
-        );
+    /// `NoStatePriorToBlock` if the journal is empty — no state is known prior
+    /// to the target. A pool whose first Swap/Mint/Burn is at the target block
+    /// is NOT empty: it restores to registration state.
+    pub fn restore_before_block(&mut self, block: u64) -> Result<V3RestoreResult, JournalError> {
+        if self.deltas.is_empty() {
+            return Err(JournalError::NoStatePriorToBlock { block });
+        }
 
         let len = self.deltas.len();
         let newest_block = self.deltas[len - 1].block();
@@ -671,13 +665,13 @@ impl ReorgJournal<V3BlockDelta> {
         // priors describe the state BEFORE that delta and would roll a landed
         // delta back.
         if newest_block < block {
-            return V3RestoreResult {
+            return Ok(V3RestoreResult {
                 scalar_priors: None,
                 update_block_before: None,
                 tick_data_block_before: None,
                 tick_priors: Vec::new(),
                 block: newest_block,
-            };
+            });
         }
 
         // Pop all deltas at or after the target block, accumulating tick
@@ -756,13 +750,13 @@ impl ReorgJournal<V3BlockDelta> {
         // caller applies each (`liquidity_gross_before: None` → remove tick).
         let tick_priors = accumulated_priors.into_iter().collect::<Vec<_>>();
 
-        V3RestoreResult {
+        Ok(V3RestoreResult {
             scalar_priors,
             update_block_before,
             tick_data_block_before,
             tick_priors,
             block: oldest_block,
-        }
+        })
     }
 }
 
@@ -1180,6 +1174,7 @@ mod tests {
 // V3 delta scalar_priors tests (ADR-004)
 // ---------------------------------------------------------------------------
 
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod v3_delta_priors_tests {
     use super::*;
@@ -1207,6 +1202,21 @@ mod v3_delta_priors_tests {
         }
     }
 
+    /// The boundary the coordinator's too-deep refusal maps onto: an empty
+    /// journal reports `NoStatePriorToBlock` — the same typed error the
+    /// full-state families return for the same condition — instead of
+    /// panicking.
+    #[test]
+    fn restore_errors_on_empty_journal() {
+        let mut j = ReorgJournal::<V3BlockDelta>::new(8);
+        let err = j.restore_before_block(5).unwrap_err();
+        assert!(matches!(
+            err,
+            JournalError::NoStatePriorToBlock { block: 5 }
+        ));
+        assert!(j.is_empty(), "no mutation on error");
+    }
+
     #[test]
     fn tick_only_delta_has_none_scalar_priors() {
         // What: V3BlockDelta permits `scalar_priors: None` (the ADR-004 tick-only
@@ -1232,7 +1242,9 @@ mod v3_delta_priors_tests {
         j.push_delta(v3_delta(1, None));
         j.push_delta(v3_delta(5, None));
 
-        let result = j.restore_before_block(5);
+        let result = j
+            .restore_before_block(5)
+            .expect("non-empty journal restores");
         assert!(
             result.scalar_priors.is_none(),
             "all-tick-only rollback must return None scalar_priors (caller skips scalar write-back)"
@@ -1274,7 +1286,9 @@ mod v3_delta_priors_tests {
         j.push_delta(v3_delta(5, None));
         j.push_delta(v3_delta(10, Some(s1)));
 
-        let result = j.restore_before_block(7);
+        let result = j
+            .restore_before_block(7)
+            .expect("non-empty journal restores");
         assert_eq!(
             result.scalar_priors,
             Some(s1),
@@ -1315,7 +1329,9 @@ mod v3_delta_priors_tests {
         j.push_delta(v3_delta(5, Some(s0))); // Swap @5
         j.push_delta(v3_delta(6, Some(s1))); // in-range Mint @6
 
-        let result = j.restore_before_block(5);
+        let result = j
+            .restore_before_block(5)
+            .expect("non-empty journal restores");
         assert_eq!(
             result.scalar_priors,
             Some(s0),
@@ -1339,7 +1355,9 @@ mod v3_delta_priors_tests {
         let mut j = ReorgJournal::<V3BlockDelta>::new(8);
         j.push_delta(v3_delta(5, None));
 
-        let result = j.restore_before_block(10);
+        let result = j
+            .restore_before_block(10)
+            .expect("non-empty journal restores");
         assert!(
             result.scalar_priors.is_none(),
             "early-return path must propagate scalar_priors: None from the newest delta"
@@ -1382,7 +1400,9 @@ mod v3_delta_priors_tests {
         j.push_delta(v3_delta_with_tick(10, s1, 7));
         assert_eq!(j.len(), 1);
 
-        let result = j.restore_before_block(12);
+        let result = j
+            .restore_before_block(12)
+            .expect("non-empty journal restores");
 
         assert!(
             result.scalar_priors.is_none(),
@@ -1421,7 +1441,9 @@ mod v3_delta_priors_tests {
         j.push_delta(v3_delta(8, Some(s1)));
         j.push_delta(v3_delta_with_tick(12, s2, 7));
 
-        let result = j.restore_before_block(15);
+        let result = j
+            .restore_before_block(15)
+            .expect("non-empty journal restores");
 
         assert!(
             result.scalar_priors.is_none(),
@@ -1501,7 +1523,9 @@ mod v3_delta_priors_tests {
         assert_eq!(j.len(), 2, "two distinct blocks: genesis(5) + coalesced(9)");
 
         // Reorg rolls block B out: restore to before block B (== 9).
-        let result = j.restore_before_block(9);
+        let result = j
+            .restore_before_block(9)
+            .expect("non-empty journal restores");
         assert_eq!(
             result.scalar_priors,
             Some(pre_b),
@@ -1626,6 +1650,7 @@ mod v3_delta_priors_tests {
 /// Two-stamp rule: a Swap-style delta records both clock before-
 /// values; restoring before it returns them so the caller rewinds the
 /// price AND liquidity clocks to their exact pre-target values.
+#[expect(clippy::expect_used)]
 #[test]
 fn restore_returns_clock_priors_for_scalar_delta() {
     let mut j = ReorgJournal::<V3BlockDelta>::new(8);
@@ -1636,7 +1661,9 @@ fn restore_returns_clock_priors_for_scalar_delta() {
         tick_data_block_before: Some(6),
         tick_priors: vec![],
     });
-    let result = j.restore_before_block(7);
+    let result = j
+        .restore_before_block(7)
+        .expect("non-empty journal restores");
     assert_eq!(result.update_block_before, Some(5));
     assert_eq!(result.tick_data_block_before, Some(6));
 }
@@ -1676,6 +1703,7 @@ fn push_delta_same_block_coalesces_clock_priors_oldest_wins() {
 
 /// restore across a tick-only delta (no clock prior) keeps the
 /// older scalar delta's clock priors — the pre-target clock state.
+#[expect(clippy::expect_used)]
 #[test]
 fn restore_keeps_oldest_clock_prior_when_newest_delta_is_tick_only() {
     let mut j = ReorgJournal::<V3BlockDelta>::new(8);
@@ -1696,7 +1724,9 @@ fn restore_keeps_oldest_clock_prior_when_newest_delta_is_tick_only() {
     // Restore before 6 pops block 6 (and only 6), returning its priors:
     // price None (not advanced by 6) → caller leaves price clock as-is;
     // liquidity Some(5) → caller rewinds liquidity clock to 5.
-    let result = j.restore_before_block(6);
+    let result = j
+        .restore_before_block(6)
+        .expect("non-empty journal restores");
     assert_eq!(result.update_block_before, None);
     assert_eq!(result.tick_data_block_before, Some(5));
 }

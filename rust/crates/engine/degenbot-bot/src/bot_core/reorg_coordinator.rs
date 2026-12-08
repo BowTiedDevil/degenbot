@@ -11,9 +11,9 @@
 //! - `ReorgCoordinator::dispatch_reorg_log` decodes the log to resolve the
 //!   target `pool_id` (V2/V3 via `pool_id_by_address`, V4 via
 //!   `pool_id_by_key`), RESTORES that pool's state via
-//!   `BotState::restore_before_block` (V2 path returns `Result`; V3/V4 via
-//!   pre-checked `*_restore_before_block`), releases the write guard, then
-//!   records the pool into the `EpochDelta` (the sole dirt owner).
+//!   `BotState::restore_before_block` (every family reports `Result`), and
+//!   only on `Ok` records the pool into the `EpochDelta` (the sole dirt
+//!   owner).
 //!
 //! **Optimistic + order-insensitive.** The WS `removed: true` replay ordering
 //! is unspecified by any standard. `ReorgJournal::restore_before_block` is
@@ -22,12 +22,13 @@
 //! `back().block() >= B`. Chronological / reverse-chronological / out-of-order
 //! all land at the same state.
 //!
-//! **`max_depth` graceful shutdown (NOT panic).** A `removed: true` event
-//! whose block is at or below the journal's earliest surviving delta →
-//! `Err(NoStatePriorToBlock)` (V2) or pre-check failure (V3/V4 — the V3/V4
-//! journal `restore_before_block` panics on an empty journal, so this module
-//! pre-checks `has_state_prior_to` to avoid the panic and return `Err`
-//! uniformly). `dispatch_reorg_log` returns `Result<(), ReorgError>`;
+//! **`max_depth` graceful shutdown (NOT panic).** A `removed: true` event the
+//! journal cannot serve → `Err(NoStatePriorToBlock)`, classified by
+//! `has_state_prior_to` before any restore and re-checked from the restore's
+//! own refusal. What that means is per family (see [`ReorgError`]): a
+//! genesis-anchored journal rejects a target at or before its earliest
+//! surviving delta, an anchorless V3/V4 journal only an empty one.
+//! `dispatch_reorg_log` returns `Result<(), ReorgError>`;
 //! the pump sees the error, logs it, sets its shutdown flag, and exits the
 //! loop — graceful shutdown, not a task panic. Skipping a too-deep pool
 //! silently would leave stale state, a correctness bug, so the restore is
@@ -46,9 +47,14 @@ use crate::bot_core::Bot;
 #[cfg(test)]
 use degenbot_core::fee::fee_ratio;
 
-/// A too-deep reorg — the removed event's block is at or below the journal's
-/// earliest surviving delta. There is no known state before it, so the bot
-/// cannot safely continue; the pump shuts down gracefully.
+/// A reorg the journal cannot serve: it holds no state prior to the target.
+///
+/// What that means is per family, matching `BotState::has_state_prior_to` in
+/// `degenbot-substrate`: a **genesis-anchored** journal (V2, Curve, Balancer,
+/// Aerodrome) refuses a target at or before its earliest surviving delta,
+/// while an **anchorless** V3/V4 journal refuses only an EMPTY one — its first
+/// delta at the target pops back to registration state. Either way the pool
+/// cannot be restored, so the pump shuts down gracefully.
 #[derive(Debug)]
 pub enum ReorgError {
     /// `pool_id`'s journal has no state at or before `block`.
@@ -80,16 +86,15 @@ impl ReorgCoordinator {
     /// span before the caller shuts the pump down.
     ///
     /// Returns `Ok(ReorgOutcome)` on success (including the no-op cases).
-    /// Returns `Err(NoStatePriorToBlock)` if the reorg target is at or below
-    /// the journal's earliest delta (the pump shuts down gracefully).
     ///
     /// The removed event's CONTENT is unused — only its block number + pool
     /// identity (the journal's stored "before" values are the source of truth).
     ///
     /// # Errors
     ///
-    /// Returns `Err(NoStatePriorToBlock)` if the target is at/below the
-    /// journal's earliest surviving delta (no known state before it).
+    /// Returns `Err(NoStatePriorToBlock)` when the pool's journal holds no
+    /// state prior to the target — the refusal [`ReorgError`] documents per
+    /// family. The pump shuts down gracefully.
     pub fn dispatch_reorg_log(
         &self,
         log: &Log,
@@ -128,10 +133,9 @@ impl ReorgCoordinator {
         };
         span.record("pool.id", pool_id);
 
-        // Restore under the write guard. Pre-check `has_state_prior_to` for
-        // V3/V4 (whose journal `restore_before_block` panics on empty); the
-        // V2 path's `Result` would catch too-deep natively, but the pre-check
-        // unifies V2/V3/V4 onto one `Err` path before any mutation.
+        // Classify too-deep before restoring: one predicate spans every
+        // journal shape (genesis-anchored vs. anchorless), so all families
+        // take the same `Err` path with no mutation attempted.
         if !bot.has_state_prior_to(pool_id, block) {
             span.record("reorg.action", "too_deep");
             op_error!(
@@ -149,7 +153,10 @@ impl ReorgCoordinator {
         // diagnostic of the node's replay behavior.
         let newest_delta = bot.newest_journal_block(pool_id);
         let idempotent = newest_delta.is_some_and(|b| b < block);
-        bot.restore_pool_before_block(pool_id, block);
+        // The verb's refusal is the second chance to catch a journal that no
+        // longer serves the target; nothing below records an outcome until it
+        // returns `Ok`.
+        self.restore_or_too_deep(&span, pool_id, block)?;
         if idempotent {
             span.record("reorg.action", "idempotent_noop");
             // restored pool re-enters the epoch ledger (its family
@@ -175,6 +182,36 @@ impl ReorgCoordinator {
         );
         bot.record_pool_state_changed(pool_id, decoded.hop_type(), block);
         Ok(ReorgOutcome::Restored)
+    }
+
+    /// Restore `pool_id` before `block`, mapping the journal's refusal onto
+    /// [`ReorgError::NoStatePriorToBlock`] and recording
+    /// `reorg.action = too_deep` on `span` — exactly once per refused reorg.
+    ///
+    /// The pre-classification in `dispatch_reorg_log` reads the journal under
+    /// its own read guard and the verb takes its own write guard, so a journal
+    /// that shrank between the two (a concurrent discard, a `max_depth` trim)
+    /// refuses here instead of at the pre-check.
+    fn restore_or_too_deep(
+        &self,
+        span: &tracing::Span,
+        pool_id: u64,
+        block: u64,
+    ) -> Result<(), ReorgError> {
+        match self.bot.restore_pool_before_block(pool_id, block) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                span.record("reorg.action", "too_deep");
+                op_error!(
+                    domain = pump,
+                    pool_id,
+                    block,
+                    restore.error = ?err,
+                    "ReorgCoordinator: the journal refused the restore — no state prior to the target"
+                );
+                Err(ReorgError::NoStatePriorToBlock { pool_id, block })
+            }
+        }
     }
 }
 
@@ -476,14 +513,92 @@ mod tests {
         );
     }
 
+    // --- The verb's refusal is reported, not swallowed -----------------------
+
+    /// Bot level: a V3 pool that has received no forward event has an EMPTY
+    /// journal, so the restore reports the refusal instead of returning
+    /// silently (the journal's typed error reaches the caller).
+    #[test]
+    fn bot_restore_reports_a_refused_v3_restore() {
+        let pool_addr = Address::from([0x36u8; 20]);
+        let (bot, pool_id) = bot_with_v3(pool_addr, 5);
+
+        let err = bot
+            .restore_pool_before_block(pool_id, 7)
+            .expect_err("an empty V3 journal holds no state prior to any target");
+
+        assert!(matches!(
+            err,
+            degenbot_pools::JournalError::NoStatePriorToBlock { block: 7 }
+        ));
+    }
+
+    /// Bot level: a genesis-anchored V2 journal refuses a target at its genesis
+    /// block. This is the too-deep refusal the pump shuts down on, so it must
+    /// reach the caller rather than vanish into a silent no-op.
+    #[test]
+    fn bot_restore_reports_a_refused_v2_restore() {
+        let pool_addr = Address::from([0x37u8; 20]);
+        let (bot, pool_id) = bot_with_v2(pool_addr, 5);
+
+        let err = bot
+            .restore_pool_before_block(pool_id, 5)
+            .expect_err("no state lands before the genesis delta");
+
+        assert!(matches!(
+            err,
+            degenbot_pools::JournalError::NoStatePriorToBlock { block: 5 }
+        ));
+    }
+
+    /// An unregistered pool is the documented no-op arm: nothing to refuse and
+    /// no journal to roll back.
+    #[test]
+    fn bot_restore_of_an_unregistered_pool_is_ok() {
+        let bot = Arc::new(Bot::new(1));
+        assert!(bot.restore_pool_before_block(u64::MAX, 7).is_ok());
+    }
+
+    /// The restore-layer refusal — the pre-classification read a journal that
+    /// still had deltas, the verb found none (a concurrent discard or a
+    /// `max_depth` trim between the two guards). The coordinator takes the same
+    /// too-deep path and records no epoch dirt, so such a race can never be
+    /// recorded as `restored`.
+    #[test]
+    fn a_refused_restore_takes_the_too_deep_path_and_records_no_dirt() {
+        let pool_addr = Address::from([0x38u8; 20]);
+        let (bot, pool_id) = bot_with_v3(pool_addr, 5);
+        let coordinator = ReorgCoordinator::new(Arc::clone(&bot));
+        let span = tracing::info_span!(
+            "degenbot.reorg.restore",
+            reorg.block = 7u64,
+            reorg.action = tracing::field::Empty,
+        );
+
+        let err = coordinator
+            .restore_or_too_deep(&span, pool_id, 7)
+            .expect_err("an empty V3 journal refuses the restore");
+
+        assert!(matches!(
+            err,
+            ReorgError::NoStatePriorToBlock { pool_id: refused, block: 7 } if refused == pool_id
+        ));
+        assert!(
+            !bot.active_delta()
+                .snapshot_keys()
+                .contains(&AffectedKey::new(HopType::V3, pool_id)),
+            "a refused restore records no epoch dirt"
+        );
+    }
+
     // ── V3 mirror helpers ───────────────────────────────────────────
     //
     // V3/V4 journals have NO genesis anchor (registration pushes no delta),
     // so the "before" values of the FIRST forward event ARE the registration
     // state. A too-deep reorg is therefore ONLY the empty-journal case —
-    // `restore_before_block(block)` panics iff the journal is empty, and
-    // handles single-delta-at-target by popping it and returning registration
-    // state. The pre-check must reflect that, not the V2 rule.
+    // `restore_before_block(block)` reports `NoStatePriorToBlock` for an empty
+    // journal, and handles single-delta-at-target by popping it and returning
+    // registration state. The pre-check must reflect that, not the V2 rule.
 
     /// Build a `Bot` with a V3 pool registered at `update_block` (no tick data,
     /// `Sparse` coverage). Registration scalars:
@@ -644,12 +759,11 @@ mod tests {
     }
 
     /// The flip side of the single-delta-at-target regression: a V3 pool that
-    /// has received NO forward event has an EMPTY journal, and
-    /// `restore_before_block` would panic on it. `has_state_prior_to` MUST
-    /// return `false` here (→ `Err(NoStatePriorToBlock)` → graceful shutdown)
-    /// even after the V3/V4 predicate relaxation. This pins that the relaxed
-    /// predicate didn't drop the empty-journal guard — only an empty V3/V4
-    /// journal is too-deep.
+    /// has received NO forward event has an EMPTY journal. `has_state_prior_to`
+    /// MUST return `false` here (→ `Err(NoStatePriorToBlock)` → graceful
+    /// shutdown) even after the V3/V4 predicate relaxation. This pins that the
+    /// relaxed predicate didn't drop the empty-journal case — only an empty
+    /// V3/V4 journal is too-deep.
     #[test]
     fn dispatch_reorg_log_v3_empty_journal_is_too_deep() {
         let pool_addr = Address::from([0x34u8; 20]);
@@ -865,7 +979,8 @@ mod tests {
     }
 
     /// V4 mirror of the empty-journal guard: a V4 pool with no forward event
-    /// has an empty journal → too-deep (would panic in `restore_before_block`).
+    /// has an empty journal → too-deep (the restore reports
+    /// `NoStatePriorToBlock`).
     #[test]
     fn dispatch_reorg_log_v4_empty_journal_is_too_deep() {
         let pool_manager = Address::from([0x44u8; 20]);

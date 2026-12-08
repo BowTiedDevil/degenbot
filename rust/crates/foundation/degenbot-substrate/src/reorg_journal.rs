@@ -27,8 +27,7 @@ impl BotState {
             // Peek the per-pool newest delta block without a mutable borrow
             // (ADR-016). Only pools with a delta at/after the reorg target
             // need rollback; untouched pools keep their current state
-            // (idempotent restore). The peek also guards the concentrated liquidity family's
-            // panic-on-empty journal: an empty journal reports `None` → skip.
+            // (idempotent restore), and an empty journal reports `None`.
             let needs_restore = self
                 .pools
                 .get(pool_id)
@@ -65,9 +64,9 @@ impl BotState {
     ///
     /// # Errors
     ///
-    /// `NoStatePriorToBlock` if the target is at/before the registration
-    /// (genesis) delta. The concentrated liquidity family's journal panics on empty instead —
-    /// callers must pre-check [`has_state_prior_to`](Self::has_state_prior_to).
+    /// `NoStatePriorToBlock` if no state is known prior to the target — the
+    /// target is at/before the registration (genesis) delta, or the journal is
+    /// empty. Every family reports that one error for that one condition.
     pub fn restore_pool_before_block(
         &mut self,
         pool_id: u64,
@@ -138,8 +137,7 @@ impl BotState {
     ///   values of the first forward event ARE the registration state, so
     ///   `restore_before_block(B)` handles a single delta at `B` (and any
     ///   target below the earliest delta) by popping down to registration
-    ///   state. The ONLY unrecoverable case is an empty journal
-    ///   (`restore_before_block` panics on empty) → `!is_empty()`.
+    ///   state. The only too-deep case is an empty journal → `!is_empty()`.
     ///
     /// A pool whose newest delta is below `block` (idempotent no-op restore)
     /// returns `true` under both predicates.

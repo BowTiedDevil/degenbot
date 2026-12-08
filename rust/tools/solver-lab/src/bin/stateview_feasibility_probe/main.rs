@@ -182,7 +182,11 @@ fn main() {
         let mut reps = Vec::with_capacity(1001);
         for mut jj in pre.drain(..) {
             let t0 = Instant::now();
-            let res = jj.restore_before_block(25_900_000);
+            // The synthetic journals are 32 deltas deep, so the restore is
+            // always Ok; an empty journal is the typed refusal, not a panic.
+            let Ok(res) = jj.restore_before_block(25_900_000) else {
+                continue;
+            };
             apply_v3(&mut target, &res);
             reps.push(t0.elapsed().as_nanos() as f64);
         }

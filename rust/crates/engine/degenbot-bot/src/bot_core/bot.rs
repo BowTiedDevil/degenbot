@@ -325,16 +325,28 @@ impl Bot {
     }
 
     /// Restore `pool_id`'s state to just before `block`.
-    /// Writes the journal's landed-at state into the current mutable fields.
-    /// Pre-check [`has_state_prior_to`](Self::has_state_prior_to) first — the
-    /// V3/V4 journal `restore_before_block` panics on an empty journal.
-    pub fn restore_pool_before_block(&self, pool_id: u64, block: u64) {
-        // Discard the trait result — the reorg coordinator path is fire-and-
-        // forget (too-deep was pre-checked via `has_state_prior_to`).
-        let _ = self
-            .state
+    /// Writes the journal's landed-at state into the current mutable fields; a
+    /// refused restore mutates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`JournalError::NoStatePriorToBlock`](degenbot_pools::JournalError::NoStatePriorToBlock)
+    /// when the journal holds no state prior to `block`: the genesis-anchored
+    /// families refuse a target at or before their earliest surviving delta,
+    /// the anchorless V3/V4 journals an empty one.
+    ///
+    /// An unregistered pool is a no-op (`Ok(())`): it has no journal to
+    /// refuse and no epoch-ledger entry this reorg could dirty.
+    pub fn restore_pool_before_block(
+        &self,
+        pool_id: u64,
+        block: u64,
+    ) -> Result<(), degenbot_pools::JournalError> {
+        self.state
             .write_at(degenbot_substrate::state_lock::LockSite::Core)
-            .restore_pool_before_block(pool_id, block);
+            .restore_pool_before_block(pool_id, block)
+            // Unregistered (or non-journalled) pool → nothing to roll back.
+            .unwrap_or(Ok(()))
     }
 
     /// Peek the newest reorg-journal delta block for `pool_id` (
@@ -570,14 +582,9 @@ impl Bot {
     /// unregistered or not a concentrated liquidity pool.
     ///
     /// # Errors
-    /// [`JournalError`](degenbot_pools::JournalError) when the target is at/before the
-    /// registration delta.
-    ///
-    /// # Panics
-    /// The concentrated liquidity journal panics on an empty journal, so a caller must
-    /// pre-check [`has_state_prior_to`](Self::has_state_prior_to) — same
-    /// discipline as
-    /// [`restore_pool_before_block`](Self::restore_pool_before_block).
+    /// [`JournalError`](degenbot_pools::JournalError) (`NoStatePriorToBlock`)
+    /// when no state is known prior to the target: the registration boundary
+    /// or an empty journal.
     pub fn v3_restore_before_block(
         &self,
         pool_id: u64,

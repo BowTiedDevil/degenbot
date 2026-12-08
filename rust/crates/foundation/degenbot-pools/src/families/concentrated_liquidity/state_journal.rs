@@ -50,12 +50,14 @@ pub(crate) trait JournalHost {
 /// `ReorgPoolState::restore_before_block` — written once for both designs.
 ///
 /// Pops the rolled-back range from the journal and reverse-applies its priors
-/// into the live fields through the [`JournalHost`] seam. The journal's own
-/// `restore_before_block` panics on an empty journal (an invariant violation
-/// for a registered pool, not a recoverable error), so the verb itself cannot
-/// fail — the trait's `Result` is wrapped by the forwarding impls.
-pub(crate) fn restore_before_block<H: JournalHost>(host: &mut H, block: u64) {
-    let result = host.journal_mut().restore_before_block(block);
+/// into the live fields through the [`JournalHost`] seam. An empty journal (no
+/// state known prior to `block`) is the journal's `NoStatePriorToBlock`
+/// refusal, propagated unchanged — the live fields are untouched on that path.
+pub(crate) fn restore_before_block<H: JournalHost>(
+    host: &mut H,
+    block: u64,
+) -> Result<(), JournalError> {
+    let result = host.journal_mut().restore_before_block(block)?;
 
     // Sync scalar fields if the rolled-back range had scalar changes.
     // If scalar_priors is None (tick-only event(s) rolled back), the
@@ -95,6 +97,8 @@ pub(crate) fn restore_before_block<H: JournalHost>(host: &mut H, block: u64) {
             }
         }
     }
+
+    Ok(())
 }
 
 /// `ReorgPoolState::discard_before_block` — trims old deltas without

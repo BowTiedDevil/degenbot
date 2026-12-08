@@ -758,8 +758,7 @@ impl V3PoolState {
 // own.
 impl ReorgPoolState for V3PoolState {
     fn restore_before_block(&mut self, block: u64) -> Result<(), JournalError> {
-        state_journal::restore_before_block(self, block);
-        Ok(())
+        state_journal::restore_before_block(self, block)
     }
 
     fn discard_before_block(&mut self, block: u64) -> Result<(), JournalError> {
