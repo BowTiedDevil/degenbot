@@ -37,7 +37,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy::primitives::{Address, Bytes, B256};
+use alloy::primitives::{Address, Bytes, B256, U256};
 use futures_util::SinkExt;
 use serde_json::Value as Json;
 use tokio_tungstenite::tungstenite::Message;
@@ -301,6 +301,76 @@ impl FeedSession for TxpoolWire {
     }
 }
 
+/// One frame quantity under the capture pair's whole absent/present split:
+/// ABSENT (or JSON null) is the documented omission and keeps `default`, a
+/// PRESENT spelling must read through `read`, and one that does not REFUSES the
+/// frame — counted here so no arm can forget it.
+///
+/// The omission and the refusal are separate outcomes because folding them
+/// together is exactly the silent-default family: `frame_pipeline::parse_frame_line`
+/// keeps this same split, so a spelling folded into the default would emit a
+/// value the wire never sent, and the replay corpus would carry a transaction
+/// that never existed.
+fn quantity_field<T>(
+    shared: &PumpShared,
+    v: &Json,
+    key: &str,
+    default: T,
+    read: impl FnOnce(&Json) -> Option<T>,
+) -> Option<T> {
+    let Some(present) = v.get(key).filter(|value| !value.is_null()) else {
+        return Some(default);
+    };
+    let Some(value) = read(present) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    Some(value)
+}
+
+/// A frame quantity's wire spelling: at most one `0x` prefix and a NON-EMPTY
+/// body. The empty body needs its own refuse because `ruint`'s
+/// `from_str_radix("", 16)` answers ZERO: without this, `"value": ""` and
+/// `"value": "0x"` would land as the quantity zero the wire never sent.
+/// `frame_pipeline::quantity` refuses the empty body for exactly this reason.
+fn hex_quantity(s: &str) -> Option<U256> {
+    if s.strip_prefix("0x").unwrap_or(s).is_empty() {
+        return None;
+    }
+    hex_u256(s)
+}
+
+/// A frame byte (the EIP-2718 type) under the same split: a value wider than
+/// its byte is a malformed frame, not legacy type 0.
+fn byte_field(shared: &PumpShared, v: &Json, key: &str, default: u8) -> Option<u8> {
+    let value = quantity_field(shared, v, key, u64::from(default), |x| hex_u64(Some(x)))?;
+    let Ok(byte) = u8::try_from(value) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    Some(byte)
+}
+
+/// The frame's calldata: `input` and `data` are one fact under two spellings,
+/// and a node may spell it either way. `input` SHADOWS `data` when present, so
+/// an unreadable spelling refuses the frame instead of emitting the shadowed
+/// field's bytes. The readable shapes are the capture loader's `data` ones:
+/// absent (or null) is empty calldata, and the empty string IS empty calldata.
+fn calldata(v: &Json, shared: &PumpShared) -> Option<Bytes> {
+    let selected = match v.get("input") {
+        None | Some(Json::Null) => v.get("data"),
+        Some(input) => Some(input),
+    };
+    let Some(x) = selected.filter(|value| !value.is_null()) else {
+        return Some(Bytes::new());
+    };
+    let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    Some(Bytes::from(bytes))
+}
+
 fn parse_full_tx(
     v: &Json,
     hash: B256,
@@ -311,17 +381,45 @@ fn parse_full_tx(
         shared.count(Count::RejectedParse);
         return None;
     };
-    let chain_id = hex_u64(v.get("chainId")).unwrap_or_default();
+    // A chain statement is what attributes the frame to this feed's chain:
+    // absent, null and every unreadable present spelling are malformed frames,
+    // while a readable id that is not this feed's is the chain gate's own reject.
+    // No sentinel stands in for the omission — a chain id the wire never stated
+    // is not chain 0.
+    let chain_id = match v.get("chainId") {
+        None | Some(Json::Null) => {
+            shared.count(Count::RejectedParse);
+            return None;
+        }
+        Some(x) => {
+            let Some(id) = hex_u64(Some(x)) else {
+                shared.count(Count::RejectedParse);
+                return None;
+            };
+            id
+        }
+    };
     if chain_id != expected_chain_id {
         shared.count(Count::RejectedChainId);
         return None;
     }
-    let data = v
-        .get("input")
-        .or_else(|| v.get("data"))
-        .and_then(Json::as_str)
-        .and_then(|raw| alloy::hex::decode(raw).ok())
-        .map_or_default(Bytes::from);
+    // `to` has three states and each one replays as a DIFFERENT transaction: an
+    // ABSENT target (no key, or JSON null) is a contract creation — the
+    // capture's own spelling of one — a readable address is the call target, and
+    // any OTHER present spelling (a number, or the empty string, which names no
+    // account) is a malformed frame. Folding one into the creation arm would
+    // capture a transaction the wire never sent.
+    let to = match v.get("to") {
+        None | Some(Json::Null) => None,
+        Some(x) => {
+            let Some(address) = x.as_str().and_then(|s| s.parse::<Address>().ok()) else {
+                shared.count(Count::RejectedParse);
+                return None;
+            };
+            Some(address)
+        }
+    };
+    let data = calldata(v, shared)?;
     // `raw` is the feed's own extension (a node's tx object has no such field)
     // and it feeds the signed bytes a bundle carries. A zero-length spelling
     // ("0x", "") carries none: it is the same fact as an absent `raw` — the
@@ -372,25 +470,28 @@ fn parse_full_tx(
         };
         (price, price)
     };
+    // Every remaining quantity keeps that same split: absent (or null) is the
+    // documented omission and keeps the frame's default, a present one must read
+    // — never a default standing in for a spelling the wire did send.
+    let value = quantity_field(shared, v, "value", U256::ZERO, |x| {
+        x.as_str().and_then(hex_quantity)
+    })?;
+    let gas = quantity_field(shared, v, "gas", 0_u64, |x| hex_u64(Some(x)))?;
+    let nonce = quantity_field(shared, v, "nonce", 0_u64, |x| hex_u64(Some(x)))?;
+    let tx_type = byte_field(shared, v, "type", 0)?;
     Some(PendingTx {
         chain_id,
         from,
-        to: str_field(v, "to").and_then(|x| x.parse::<Address>().ok()),
-        value: v
-            .get("value")
-            .and_then(Json::as_str)
-            .map_or_default(hex_u256)
-            .unwrap_or_default(),
+        to,
+        value,
         data,
-        gas: hex_u64(v.get("gas")).unwrap_or_default(),
+        gas,
         max_fee_per_gas: max_fee,
         max_priority_fee_per_gas: max_priority,
-        nonce: hex_u64(v.get("nonce")).unwrap_or_default(),
+        nonce,
         hash,
         access_list,
-        tx_type: hex_u64(v.get("type"))
-            .and_then(|t| u8::try_from(t).ok())
-            .unwrap_or_default(),
+        tx_type,
         received_unix_ms: unix_ms(),
         raw_signed_tx,
     })
@@ -400,7 +501,7 @@ fn parse_full_tx(
 mod tests {
     use super::parse_full_tx;
     use crate::feed_pump::PumpShared;
-    use alloy::primitives::{Bytes, B256};
+    use alloy::primitives::{Bytes, B256, U256};
     use degenbot_eventhub::detached_pending_ring;
     use serde_json::Value as Json;
     use std::num::NonZeroUsize;
@@ -467,6 +568,15 @@ mod tests {
     /// The same body with one slot PRESENT and spelled by the caller.
     fn with_slot(mut obj: Json, slot: &str, value: Json) -> Json {
         obj[slot] = value;
+        obj
+    }
+
+    /// The same body with one slot ABSENT — no key at all, which is the
+    /// omission; JSON null is the other spelling of it.
+    fn without_slot(mut obj: Json, slot: &str) -> Json {
+        if let Some(map) = obj.as_object_mut() {
+            map.remove(slot);
+        }
         obj
     }
 
@@ -578,5 +688,319 @@ mod tests {
         )
         .expect("a bare hex spelling decodes");
         assert_eq!(ev.raw_signed_tx, Some(Bytes::from(vec![0x02, 0xf8, 0x72])));
+    }
+
+    /// `to` has three states and each one replays as a DIFFERENT transaction:
+    /// absent (no key, or JSON null) is a contract creation, a readable address
+    /// is the call target, and every other PRESENT spelling is a malformed frame
+    /// — never a creation the wire did not state.
+    /// `str_field(..).and_then(|x| x.parse().ok())` collapsed the last two, so a
+    /// numeric or garbage-spelled target was captured as a creation and
+    /// simulated as a call to the zero address.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_to_is_rejected_not_a_creation() {
+        let hash = B256::repeat_byte(0x66);
+
+        for bad in [
+            serde_json::json!(1234),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x0x1"),
+        ] {
+            let shared = shared();
+            let ev = parse_full_tx(&with_slot(body(None), "to", bad.clone()), hash, 1, &shared);
+            assert!(
+                ev.is_none(),
+                "to {bad} is present but unreadable: rejected, not read as a creation"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "to {bad} is a parse reject"
+            );
+        }
+
+        // An ABSENT target — no key at all, or an explicit null — is the
+        // capture's own spelling of a contract creation.
+        for absent in [None, Some(Json::Null)] {
+            let shared = shared();
+            let obj = match absent.clone() {
+                None => without_slot(body(None), "to"),
+                Some(value) => with_slot(body(None), "to", value),
+            };
+            let ev = parse_full_tx(&obj, hash, 1, &shared).expect("an absent target is a creation");
+            assert_eq!(ev.to, None, "no target: {absent:?}");
+            assert_eq!(
+                shared.counters().rejected_parse,
+                0,
+                "a creation is a fact about the frame, not a malformed payload"
+            );
+        }
+
+        // The canonical spelling lands the target verbatim.
+        let target = "0x30b28ed8aa581fbc0191c3b532b0697773070e97";
+        let shared = shared();
+        let ev = parse_full_tx(
+            &with_slot(body(None), "to", Json::from(target)),
+            hash,
+            1,
+            &shared,
+        )
+        .expect("the canonical target reads");
+        assert_eq!(ev.to, Some(target.parse().expect("a canonical address")));
+        assert_eq!(shared.counters().rejected_parse, 0);
+    }
+
+    /// `input` and `data` are one fact under two spellings, and `input` SHADOWS
+    /// `data` when present. The old `v.get("input").or_else(|| v.get("data"))`
+    /// chain sunk an unreadable `input` into the shadowed `data` — or into empty
+    /// calldata when no `data` came with it — so a frame whose calldata the wire
+    /// spelled unreadably was captured as a plain transfer, or as bytes the
+    /// calldata field never carried.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_input_is_rejected_and_never_falls_back_to_data() {
+        let hash = B256::repeat_byte(0x77);
+        let shadowed = Json::from("0xdeadbeef");
+
+        for bad in [
+            serde_json::json!(1234),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x0x1"),
+        ] {
+            let shared = shared();
+            // A readable `data` is present beside it: the shadowed spelling must
+            // NOT stand in for the `input` that shadows it.
+            let obj = with_slot(
+                with_slot(body(None), "input", bad.clone()),
+                "data",
+                shadowed.clone(),
+            );
+            let ev = parse_full_tx(&obj, hash, 1, &shared);
+            assert!(
+                ev.is_none(),
+                "input {bad} is present but unreadable: rejected, never the `data` fallback"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "input {bad} is a parse reject"
+            );
+        }
+
+        // The empty string is a PRESENT spelling of empty calldata — the loader
+        // reads it as a plain transfer — so the frame is kept, and it still
+        // shadows the `data` it is spelled beside.
+        {
+            let shared = shared();
+            let ev = parse_full_tx(
+                &with_slot(
+                    with_slot(body(None), "input", Json::from("")),
+                    "data",
+                    shadowed.clone(),
+                ),
+                hash,
+                1,
+                &shared,
+            )
+            .expect("empty calldata is a fact about the frame");
+            assert!(
+                ev.data.is_empty(),
+                "the shadowed `data` must not fill in for an empty `input`"
+            );
+            assert_eq!(shared.counters().rejected_parse, 0);
+        }
+
+        // `input` absent (and null) leaves `data` as the one calldata field.
+        for absent in [None, Some(Json::Null)] {
+            let shared = shared();
+            let spelled = with_slot(body(None), "data", Json::from("0xdeadbeef"));
+            let obj = match absent.clone() {
+                None => without_slot(spelled, "input"),
+                Some(value) => with_slot(spelled, "input", value),
+            };
+            let ev = parse_full_tx(&obj, hash, 1, &shared).expect("`data` carries the calldata");
+            assert_eq!(ev.data.as_ref(), [0xde, 0xad, 0xbe, 0xef]);
+            assert_eq!(
+                shared.counters().rejected_parse,
+                0,
+                "input {absent:?} is the omission"
+            );
+        }
+
+        // A present-but-unreadable `data` with no `input` is the same refusal.
+        for bad in [
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x0x1"),
+            serde_json::json!(1234),
+            serde_json::json!(true),
+        ] {
+            let shared = shared();
+            let ev = parse_full_tx(
+                &with_slot(without_slot(body(None), "input"), "data", bad.clone()),
+                hash,
+                1,
+                &shared,
+            );
+            assert!(ev.is_none(), "data {bad} is present but unreadable");
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "data {bad} is a parse reject"
+            );
+        }
+
+        // The empty spellings are a plain transfer, NOT a refusal: the loader
+        // reads both as empty calldata, so the frame keeps zero bytes there.
+        for empty in [Json::from(""), Json::from("0x")] {
+            let shared = shared();
+            let ev = parse_full_tx(
+                &with_slot(without_slot(body(None), "input"), "data", empty.clone()),
+                hash,
+                1,
+                &shared,
+            )
+            .expect("empty calldata is a fact about the frame");
+            assert!(ev.data.is_empty(), "data {empty} is empty calldata");
+            assert_eq!(shared.counters().rejected_parse, 0);
+        }
+    }
+
+    /// `value` is a negotiated quantity: a present spelling must read. The old
+    /// `and_then(Json::as_str).map_or_default(hex_u256).unwrap_or_default()`
+    /// chain folded every unreadable spelling into native value ZERO — a plain
+    /// transfer the wire never sent.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_value_is_rejected_not_zero() {
+        let hash = B256::repeat_byte(0x88);
+
+        for bad in [
+            serde_json::json!(1234),
+            serde_json::json!(true),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("0x"),
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x0x1"),
+        ] {
+            let shared = shared();
+            let ev = parse_full_tx(
+                &with_slot(body(None), "value", bad.clone()),
+                hash,
+                1,
+                &shared,
+            );
+            assert!(
+                ev.is_none(),
+                "value {bad} is present but unreadable: rejected, not native value zero"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "value {bad} is a parse reject"
+            );
+        }
+
+        // An ABSENT (or null) value is the documented omission — the loader's
+        // own default is zero.
+        for absent in [None, Some(Json::Null)] {
+            let shared = shared();
+            let obj = match absent.clone() {
+                None => without_slot(body(None), "value"),
+                Some(value) => with_slot(body(None), "value", value),
+            };
+            let ev =
+                parse_full_tx(&obj, hash, 1, &shared).expect("an absent value is the omission");
+            assert_eq!(ev.value, U256::ZERO, "no value: {absent:?}");
+            assert_eq!(shared.counters().rejected_parse, 0);
+        }
+
+        // The canonical spelling lands verbatim.
+        let shared = shared();
+        let ev = parse_full_tx(
+            &with_slot(body(None), "value", Json::from("0x1a")),
+            hash,
+            1,
+            &shared,
+        )
+        .expect("a hex quantity reads");
+        assert_eq!(ev.value, U256::from(0x1a));
+    }
+
+    /// Every remaining quantity keeps that same split, the EIP-2718 `type`
+    /// included: `unwrap_or_default()` answered 0 for every unreadable spelling,
+    /// so a gas limit, nonce or type the wire never stated reached the frame as
+    /// a default. A type wider than its byte is a malformed frame, not legacy 0.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_quantity_is_rejected_not_a_default() {
+        let hash = B256::repeat_byte(0x99);
+
+        for slot in ["chainId", "gas", "nonce", "type"] {
+            for bad in [
+                serde_json::json!(1234),
+                serde_json::json!(true),
+                serde_json::json!({}),
+                serde_json::json!(""),
+                serde_json::json!("0xzz"),
+                serde_json::json!("0x0x1"),
+            ] {
+                let shared = shared();
+                let ev = parse_full_tx(&with_slot(body(None), slot, bad.clone()), hash, 1, &shared);
+                assert!(
+                    ev.is_none(),
+                    "{slot} {bad} is present but unreadable: rejected, not a default"
+                );
+                assert_eq!(
+                    shared.counters().rejected_parse,
+                    1,
+                    "{slot} {bad} is a parse reject"
+                );
+            }
+        }
+
+        {
+            let shared = shared();
+            let ev = parse_full_tx(
+                &with_slot(body(None), "type", Json::from("0x1234")),
+                hash,
+                1,
+                &shared,
+            );
+            assert!(ev.is_none(), "type 0x1234 does not fit the frame's byte");
+            assert_eq!(shared.counters().rejected_parse, 1);
+        }
+
+        // An ABSENT chain statement is unattributable, so it is malformed
+        // rather than a chain-id mismatch: the chain gate's own reject is
+        // reserved for a readable id that names another chain.
+        {
+            let shared = shared();
+            let ev = parse_full_tx(&without_slot(body(None), "chainId"), hash, 1, &shared);
+            assert!(
+                ev.is_none(),
+                "a frame with no chain statement cannot be attributed to this chain"
+            );
+            assert_eq!(shared.counters().rejected_parse, 1);
+            assert_eq!(shared.counters().rejected_chain_id, 0);
+        }
+
+        // A readable type still lands.
+        let readable = shared();
+        let ev = parse_full_tx(
+            &with_slot(body(None), "type", Json::from("0x1")),
+            hash,
+            1,
+            &readable,
+        )
+        .expect("a readable type");
+        assert_eq!(ev.tx_type, 1);
+        assert_eq!(readable.counters().rejected_parse, 0);
     }
 }
