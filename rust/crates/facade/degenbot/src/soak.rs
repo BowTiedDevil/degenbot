@@ -1372,14 +1372,27 @@ fn refused_frames_clean(trace: &Path) -> (usize, usize) {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .collect();
+    refused_frames_verdict(&events)
+}
+
+/// The refused-frames invariant over a parsed trace: one count of the
+/// `aave_work_refused` records, and how many of those frames also carry a
+/// pipeline record.
+fn refused_frames_verdict(events: &[serde_json::Value]) -> (usize, usize) {
+    // The two record shapes name the frame's identity differently: a `stages`
+    // record spells it under `tx` (like the refusal event) and a `frame`
+    // record is the captured wire payload, which spells it under `hash`. Both
+    // spell the same lowercase `0x` hex, so one set spans them; reading only
+    // `tx` made every `frame` record invisible and a refused frame that had
+    // reached one still read clean.
     let pipelined: BTreeSet<&str> = events
         .iter()
         .filter(|event| event["kind"] == "frame" || event["kind"] == "stages")
-        .filter_map(|event| event["tx"].as_str())
+        .filter_map(|event| event["tx"].as_str().or_else(|| event["hash"].as_str()))
         .collect();
     let mut refused = 0;
     let mut dirty = 0;
-    for event in &events {
+    for event in events {
         if event["kind"] != "aave_work_refused" {
             continue;
         }
@@ -1392,6 +1405,63 @@ fn refused_frames_clean(trace: &Path) -> (usize, usize) {
         }
     }
     (refused, dirty)
+}
+
+#[cfg(test)]
+mod refused_frames_tests {
+    use super::refused_frames_verdict;
+    use serde_json::json;
+
+    const FRAME_HASH: &str = "0x9e66dcbc05cf6731b6b43394f2e53769e3481e0b0d67d984b0cd969c181c155a";
+    const OTHER_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    /// The invariant's two record shapes do not spell the frame's identity the
+    /// same way: a refusal and a `stages` record name it under `tx`, while a
+    /// `frame` record IS the captured wire payload, which names it under
+    /// `hash`. A filter that reads only `tx` cannot see a `frame` record at
+    /// all, so a refused frame that had reached the frame record still read
+    /// clean — half the invariant was unobservable.
+    #[test]
+    fn a_refused_frame_that_reached_a_pipeline_record_is_dirty_under_either_spelling() {
+        let (refused, dirty) = refused_frames_verdict(&[
+            json!({"kind": "aave_work_refused", "tx": FRAME_HASH}),
+            json!({"kind": "frame", "hash": FRAME_HASH, "from": "0x00"}),
+        ]);
+        assert_eq!(
+            (refused, dirty),
+            (1, 1),
+            "the frame record names the refused frame under `hash`"
+        );
+
+        // Either pipelined spelling under the refused hash is the leak.
+        for record in [
+            json!({"kind": "stages", "tx": FRAME_HASH}),
+            json!({"kind": "frame", "hash": FRAME_HASH}),
+        ] {
+            let (_, dirty) = refused_frames_verdict(&[
+                json!({"kind": "aave_work_refused", "tx": FRAME_HASH}),
+                record,
+            ]);
+            assert_eq!(dirty, 1, "a pipelined record for a refused frame is a leak");
+        }
+
+        // Another frame's records are not this refusal's leak...
+        assert_eq!(
+            refused_frames_verdict(&[
+                json!({"kind": "aave_work_refused", "tx": FRAME_HASH}),
+                json!({"kind": "frame", "hash": OTHER_HASH}),
+                json!({"kind": "stages", "tx": OTHER_HASH}),
+            ]),
+            (1, 0),
+            "the refusal's own identity is untouched"
+        );
+
+        // ...and a trace with no refusal at all counts nothing.
+        assert_eq!(
+            refused_frames_verdict(&[json!({"kind": "frame", "hash": FRAME_HASH})]),
+            (0, 0)
+        );
+    }
 }
 
 /// Every completed Aave frame anchored on ITS OWN admitted pin, and every

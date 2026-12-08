@@ -654,6 +654,13 @@ pub async fn build_block_handle<'a>(
 /// the byte fields (`data`, `raw_signed_tx`) and `hash` hold the workspace's
 /// one prefix rule ([`degenbot_core::hex_utils::strip_hex_prefix`]) and an even
 /// digit count.
+///
+/// The two fee fields are `u128` and are written as single-`0x` hex strings, the
+/// same spelling as `value`: a JSON number cannot carry a price above
+/// `u64::MAX` (`serde_json`'s `u128` serializer has no numeric representation and
+/// the capture would panic inside `run_frame`), and the loader reads the string
+/// into the frame's own `u128` domain rather than refusing a price the frame
+/// can hold.
 #[must_use]
 pub fn load_fixture_frames(path: &std::path::Path) -> Vec<PendingTx> {
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -733,6 +740,12 @@ pub(crate) fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
     let u64_field = |k: &str, default: u64| -> Option<u64> {
         u64::try_from(quantity_field(k, U256::from(default))?).ok()
     };
+    // The fee fields' own width: a price above `u64::MAX` is a value the frame
+    // can HOLD (both are `u128`), so the loader reads it through `U256` and
+    // refuses only what exceeds the field, not what exceeds a wire `u64`.
+    let u128_field = |k: &str, default: u128| -> Option<u128> {
+        u128::try_from(quantity_field(k, U256::from(default))?).ok()
+    };
     // One capture address field under the same absent/present split the
     // quantity and `data` fields use: an ABSENT (or null) field is the
     // capture's documented omission, and a PRESENT one must read. The EMPTY
@@ -798,8 +811,8 @@ pub(crate) fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
         value: quantity_field("value", U256::ZERO)?,
         data,
         gas: u64_field("gas", 120_000)?,
-        max_fee_per_gas: u128::from(u64_field("max_fee_per_gas", 0)?),
-        max_priority_fee_per_gas: u128::from(u64_field("max_priority_fee_per_gas", 0)?),
+        max_fee_per_gas: u128_field("max_fee_per_gas", 0)?,
+        max_priority_fee_per_gas: u128_field("max_priority_fee_per_gas", 0)?,
         nonce: u64_field("nonce", 0)?,
         // The workspace's one prefix rule, not `trim_start_matches`: a `0x0x…`
         // spelling is not the hash it resembles, and a line that carries one —
@@ -842,8 +855,11 @@ pub(crate) fn frame_trace_payload(ev: &PendingTx) -> serde_json::Value {
         "value": format!("0x{:x}", ev.value),
         "data": format!("0x{}", alloy::hex::encode(&ev.data)),
         "gas": ev.gas,
-        "max_fee_per_gas": ev.max_fee_per_gas,
-        "max_priority_fee_per_gas": ev.max_priority_fee_per_gas,
+        // The two `u128` fees, spelled like `value`: a JSON number above
+        // `u64::MAX` has no serde_json representation and the `json!` macro's
+        // `unwrap` would panic the hot loop on a frame a node can deliver.
+        "max_fee_per_gas": format!("0x{:x}", ev.max_fee_per_gas),
+        "max_priority_fee_per_gas": format!("0x{:x}", ev.max_priority_fee_per_gas),
         "nonce": ev.nonce,
         "access_list": ev.access_list,
         "tx_type": ev.tx_type,
@@ -2204,7 +2220,9 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_frame_line, FrameArtifacts, FrameProduct, StageTimings};
+    use super::{
+        frame_trace_payload, parse_frame_line, FrameArtifacts, FrameProduct, StageTimings,
+    };
     use crate::backrun::ObserveReason;
     use crate::backrun_strategy::net_bid;
     use degenbot_simulation::sim::frame_replay::ReplayFrameError;
@@ -2517,6 +2535,205 @@ mod tests {
             assert!(
                 parse_frame_line(&with_field(key, spelling.clone()), 0).is_none(),
                 "{key} {spelling} is present-but-unreadable; the line is skipped"
+            );
+        }
+    }
+
+    /// Both fee fields are `u128` in the frame vocabulary, and a node can
+    /// deliver a price above `u64::MAX` (the txpool feed reads the caps straight
+    /// off the wire, unchecked). Written as a JSON number a price that large
+    /// reaches `serde_json`'s `u128` serializer, which has no numeric
+    /// representation for it: the capture PANICS inside `run_frame`, on a live
+    /// frame, contradicting the capture's best-effort contract. Both fields are
+    /// therefore spelled as `0x` hex strings (like `value`), and the loader
+    /// reads them into the full `u128` domain instead of through the `u64` door
+    /// that would refuse the same price.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    fn a_fee_above_u64_max_round_trips_without_a_panic() {
+        for (max_fee, max_priority) in [
+            (u128::from(u64::MAX) + 1, u128::from(u64::MAX)),
+            (u128::MAX, u128::MAX - 1),
+        ] {
+            let driven = PendingTx {
+                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: max_priority,
+                ..sim_frame()
+            };
+            let line = frame_trace_payload(&driven).to_string();
+            let reloaded =
+                parse_frame_line(&line, 0).expect("a fee the frame can hold must reload");
+            assert_eq!(
+                reloaded.max_fee_per_gas, max_fee,
+                "the max fee lands verbatim"
+            );
+            assert_eq!(
+                reloaded.max_priority_fee_per_gas, max_priority,
+                "the priority fee lands verbatim"
+            );
+        }
+
+        // The spelling is a `0x` hex string, not a JSON number: the number is
+        // exactly what cannot carry the price.
+        let payload = frame_trace_payload(&sim_frame());
+        for key in ["max_fee_per_gas", "max_priority_fee_per_gas"] {
+            assert!(
+                payload[key].as_str().is_some_and(|s| s.starts_with("0x")),
+                "{key} is spelled as a 0x hex string: {}",
+                payload[key]
+            );
+        }
+    }
+
+    /// A frame whose every field differs from the loader's documented default,
+    /// so the round-trip below can see a key the writer dropped.
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn non_default_frame() -> PendingTx {
+        PendingTx {
+            chain_id: 5,
+            from: "0x5c603b8a137a40426e0ddfa981ec10c245af080e"
+                .parse::<Address>()
+                .expect("a sender"),
+            to: Some(
+                "0x30b28ed8aa581fbc0191c3b532b0697773070e97"
+                    .parse::<Address>()
+                    .expect("a target"),
+            ),
+            value: U256::from(5_u64),
+            data: Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
+            gas: 210_000,
+            max_fee_per_gas: 1_000_000_007,
+            max_priority_fee_per_gas: 250_000_003,
+            nonce: 7,
+            hash: CLEAN_HASH.parse::<B256>().expect("a frame identity"),
+            access_list: serde_json::json!([{
+                "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+                "storageKeys": ["0x00"],
+            }]),
+            tx_type: 3,
+            received_unix_ms: 12_345,
+            raw_signed_tx: Some(Bytes::from(vec![0x02, 0xf8, 0x72])),
+        }
+    }
+
+    /// The capture pair is symmetric across EVERY field the frame vocabulary
+    /// carries — all fourteen, not just the two the loader once hardcoded. The
+    /// driven frame's values differ from every loader default, so a key the
+    /// writer drops (or the loader ignores) changes the reloaded frame: the
+    /// earlier test drove values that coincided with those defaults, which is
+    /// why dropping any of the other twelve keys left the suite green.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    fn the_capture_pair_round_trips_every_field_at_non_default_values() {
+        /// The loader's stamp for an absent `received_unix_ms`, deliberately not
+        /// the driven value so dropping the key is observable.
+        const LOADER_STAMP: u64 = 999_999;
+
+        let driven = non_default_frame();
+
+        // Exhaustive destructuring: a new `PendingTx` field breaks this test
+        // instead of being silently absent from both halves of the capture.
+        let PendingTx {
+            chain_id,
+            from,
+            to,
+            value,
+            data,
+            gas,
+            max_fee_per_gas,
+            max_priority_fee_per_gas,
+            nonce,
+            hash,
+            access_list,
+            tx_type,
+            received_unix_ms,
+            raw_signed_tx,
+        } = driven.clone();
+
+        // Every driven value differs from the loader's documented default, so
+        // the equality below is only reachable by carrying the value.
+        assert_ne!(chain_id, 1, "the loader's chain_id default");
+        assert_ne!(to, None, "the loader's absent-`to` default");
+        assert_ne!(value, U256::ZERO, "the loader's value default");
+        assert!(!data.is_empty(), "the loader's empty-calldata default");
+        assert_ne!(gas, 120_000, "the loader's gas default");
+        assert_ne!(max_fee_per_gas, 0, "the loader's max-fee default");
+        assert_ne!(
+            max_priority_fee_per_gas, 0,
+            "the loader's priority-fee default"
+        );
+        assert_ne!(nonce, 0, "the loader's nonce default");
+        assert_ne!(
+            access_list,
+            serde_json::Value::Null,
+            "the loader's access-list default"
+        );
+        assert_ne!(tx_type, 2, "the loader's tx-type default");
+        assert_ne!(received_unix_ms, LOADER_STAMP, "the loader's own stamp");
+        assert_ne!(raw_signed_tx, None, "the loader's unsigned default");
+
+        let payload = frame_trace_payload(&driven);
+        let keys: std::collections::BTreeSet<&str> = payload
+            .as_object()
+            .expect("the payload is one JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "hash",
+                "chain_id",
+                "from",
+                "to",
+                "value",
+                "data",
+                "gas",
+                "max_fee_per_gas",
+                "max_priority_fee_per_gas",
+                "nonce",
+                "access_list",
+                "tx_type",
+                "received_unix_ms",
+                "raw_signed_tx",
+            ]),
+            "the writer carries exactly the frame's own fields"
+        );
+
+        let reloaded = parse_frame_line(&payload.to_string(), LOADER_STAMP)
+            .expect("a capture line the writer produced reloads");
+        assert_eq!(
+            reloaded, driven,
+            "the capture pair is symmetric field for field"
+        );
+        // Named per field, so a future drift says which fact moved.
+        assert_eq!(reloaded.chain_id, chain_id);
+        assert_eq!(reloaded.from, from);
+        assert_eq!(reloaded.to, to);
+        assert_eq!(reloaded.value, value);
+        assert_eq!(reloaded.data, data);
+        assert_eq!(reloaded.gas, gas);
+        assert_eq!(reloaded.max_fee_per_gas, max_fee_per_gas);
+        assert_eq!(reloaded.max_priority_fee_per_gas, max_priority_fee_per_gas);
+        assert_eq!(reloaded.nonce, nonce);
+        assert_eq!(reloaded.hash, hash);
+        assert_eq!(reloaded.access_list, access_list);
+        assert_eq!(reloaded.tx_type, tx_type);
+        assert_eq!(reloaded.received_unix_ms, received_unix_ms);
+        assert_eq!(reloaded.raw_signed_tx, raw_signed_tx);
+
+        // Every key is load-bearing: dropping exactly one from the line must
+        // change the frame the loader answers with.
+        for key in &keys {
+            let mut stripped: serde_json::Value = payload.clone();
+            stripped
+                .as_object_mut()
+                .expect("the payload is one JSON object")
+                .remove(*key);
+            let reloaded = parse_frame_line(&stripped.to_string(), LOADER_STAMP);
+            assert!(
+                reloaded.as_ref() != Some(&driven),
+                "dropping `{key}` from the capture line must be observable"
             );
         }
     }

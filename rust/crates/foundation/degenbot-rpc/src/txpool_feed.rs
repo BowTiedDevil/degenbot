@@ -322,11 +322,19 @@ fn parse_full_tx(
         .and_then(Json::as_str)
         .and_then(|raw| alloy::hex::decode(raw).ok())
         .map_or_default(Bytes::from);
+    // `raw` is the feed's own extension (a node's tx object has no such field)
+    // and it feeds the signed bytes a bundle carries. A zero-length spelling
+    // ("0x", "") carries none: it is the same fact as an absent `raw` — the
+    // frame reveals no signed transaction — so it lands as `None` rather than
+    // `Some(empty)`, which the capture pair's loader refuses ("zero bytes are
+    // present but are not a transaction") and would drop the whole captured
+    // frame from reload.
     let raw = v
         .get("raw")
         .and_then(Json::as_str)
         .and_then(|x| alloy::hex::decode(x).ok())
-        .map(Bytes::from);
+        .map(Bytes::from)
+        .filter(|bytes| !bytes.is_empty());
     // Fee normalization: resource pricing collapses to the EIP-1559 caps.
     // 1559 -> direct; legacy/access-list -> the gas price IS the effective
     // fee, so it fills both caps.
@@ -363,4 +371,73 @@ fn parse_full_tx(
         received_unix_ms: unix_ms(),
         raw_signed_tx: raw,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_full_tx;
+    use crate::feed_pump::PumpShared;
+    use alloy::primitives::{Bytes, B256};
+    use degenbot_eventhub::detached_pending_ring;
+    use serde_json::Value as Json;
+    use std::num::NonZeroUsize;
+
+    /// One `eth_getTransactionByHash` body in the node's own shape, with the
+    /// feed's `raw` extension spelled by the caller.
+    fn body(raw: Option<&str>) -> Json {
+        let mut obj = serde_json::json!({
+            "from": "0x5c603b8a137a40426e0ddfa981ec10c245af080e",
+            "to": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+            "chainId": "0x1",
+            "gasPrice": "0x3b9aca00",
+            "gas": "0x33450",
+            "nonce": "0x7",
+            "value": "0x5",
+            "input": "0xdeadbeef",
+            "type": "0x2",
+        });
+        if let Some(raw) = raw {
+            obj["raw"] = Json::from(raw);
+        }
+        obj
+    }
+
+    /// Counters over a ring nobody drains: `parse_full_tx` only classifies, so
+    /// the smallest legal capacity carries the whole test.
+    fn shared() -> PumpShared {
+        let (publisher, _view) = detached_pending_ring(NonZeroUsize::MIN);
+        PumpShared::new(publisher)
+    }
+
+    /// A zero-byte `raw` spelling carries no wire bytes, and the capture pair's
+    /// loader refuses zero bytes ("zero bytes are present but are not a
+    /// transaction"), so leaving it as `Some(empty)` made a captured frame
+    /// vanish from reload. An empty spelling is the same fact as an absent
+    /// `raw` — the frame reveals no signed bytes — so it lands as the omission.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn an_empty_raw_spelling_is_the_unsigned_omission_not_zero_bytes() {
+        let hash = B256::repeat_byte(0x33);
+
+        // Absent, and the two spellings of zero bytes.
+        for raw in [None, Some(""), Some("0x")] {
+            let shared = shared();
+            let ev = parse_full_tx(&body(raw), hash, 1, &shared)
+                .expect("a frame whose raw spelling carries no bytes still parses");
+            assert_eq!(
+                ev.raw_signed_tx, None,
+                "raw {raw:?} reveals no signed bytes: it is the omission, not Some(empty)"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                0,
+                "raw {raw:?} is a fact about the frame, not a malformed payload"
+            );
+        }
+
+        // A non-empty encoding is the target's wire bytes, verbatim.
+        let shared = shared();
+        let ev = parse_full_tx(&body(Some("0x02f872")), hash, 1, &shared).expect("a signed frame");
+        assert_eq!(ev.raw_signed_tx, Some(Bytes::from(vec![0x02, 0xf8, 0x72])));
+    }
 }
