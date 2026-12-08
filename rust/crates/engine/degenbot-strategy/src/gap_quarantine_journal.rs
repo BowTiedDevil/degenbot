@@ -225,7 +225,7 @@ impl WireFields {
     pub fn decode(&self) -> Result<FrameWire, JournalError> {
         let to = self.to.as_deref().map(str::parse::<Address>).transpose()?;
         let value = parse_u256(&self.value)?;
-        let data = Bytes::from(alloy::hex::decode(self.data.trim_start_matches("0x"))?);
+        let data = Bytes::from(hex_bytes(&self.data)?);
         let max_fee_per_gas = self
             .max_fee_per_gas
             .parse::<u128>()
@@ -247,20 +247,29 @@ impl WireFields {
             received_unix_ms: self.received_unix_ms,
             raw_signed_tx: match self.raw_signed_tx.as_deref() {
                 None => None,
-                Some(s) => Some(Bytes::from(
-                    alloy::hex::decode(s.trim_start_matches("0x"))
-                        .map_err(|e| JournalError::Field(e.to_string()))?,
-                )),
+                Some(s) => Some(Bytes::from(hex_bytes(s)?)),
             },
         })
     }
 }
 
-/// Parse a `0x`-prefixed (or bare) hex `U256`.
+/// One journal hex field's bytes under the workspace's one prefix rule
+/// ([`degenbot_core::hex_utils::strip_hex_prefix`]): at most one `0x`/`0X`, a
+/// second refused. `trim_start_matches` stripped EVERY repeat, so a
+/// `0x0x…`-spelled field decoded to the bytes it resembled — this writer emits
+/// one prefix, so a second is a corrupt line, not a spelling to absorb.
+fn hex_bytes(raw: &str) -> Result<Vec<u8>, JournalError> {
+    let body = degenbot_core::hex_utils::strip_hex_prefix(raw.trim())
+        .map_err(|e| JournalError::Field(e.to_string()))?;
+    alloy::hex::decode(body).map_err(|e| JournalError::Field(e.to_string()))
+}
+
+/// Parse a `0x`-prefixed (or bare) hex `U256` under that same rule.
 fn parse_u256(raw: &str) -> Result<U256, JournalError> {
     let hex = raw.trim();
-    let hex = hex.strip_prefix("0x").unwrap_or(hex);
-    U256::from_str_radix(hex, 16).map_err(|e| JournalError::Field(e.to_string()))
+    let body = degenbot_core::hex_utils::strip_hex_prefix(hex)
+        .map_err(|e| JournalError::Field(e.to_string()))?;
+    U256::from_str_radix(body, 16).map_err(|e| JournalError::Field(e.to_string()))
 }
 
 /// The wire a park record persists: the complete wire, or the reason it is
@@ -1100,6 +1109,48 @@ mod tests {
             record.clone(),
         ))))
         .expect("serialize")
+    }
+
+    /// The journal's wire fields decode under the workspace's one prefix rule.
+    /// `trim_start_matches("0x")` stripped EVERY repeat, so a `0x0x…`-spelled
+    /// calldata or signed envelope decoded to the bytes it resembled — a journal
+    /// line this writer never emits, read back as the frame's payload.
+    #[test]
+    #[expect(clippy::panic, reason = "a fixture that lost its wire fails loudly")]
+    fn a_second_prefix_on_a_wire_field_is_a_corrupt_line() {
+        let original = event(2, 13, 1_700_000_000_000);
+        let record = ParkRecord::new(&original, 10, now_ms());
+        let ParkWire::Complete { fields } = &record.wire else {
+            panic!("a freshly parked frame keeps its whole wire");
+        };
+
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let mut doubled = (**fields).clone();
+            doubled.data = format!("{spelling}abcd");
+            assert!(
+                doubled.decode().is_err(),
+                "{spelling} on the calldata must not decode as the frame's payload"
+            );
+
+            let mut doubled_value = (**fields).clone();
+            doubled_value.value = format!("{spelling}7b");
+            assert!(
+                doubled_value.decode().is_err(),
+                "{spelling} on the value must not decode as a quantity"
+            );
+
+            let mut doubled_raw = (**fields).clone();
+            doubled_raw.raw_signed_tx = Some(format!("{spelling}02f8"));
+            assert!(
+                doubled_raw.decode().is_err(),
+                "{spelling} on the signed envelope must not decode as raw bytes"
+            );
+        }
+
+        // The canonical spellings still round-trip.
+        let decoded = fields.decode().expect("the writer's own spellings decode");
+        assert_eq!(decoded.data.as_ref(), [0xab, 0xcd].as_slice());
+        assert_eq!(decoded.value, U256::from(123u64));
     }
 
     #[test]

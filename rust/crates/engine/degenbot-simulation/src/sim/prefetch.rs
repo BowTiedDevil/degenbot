@@ -352,8 +352,15 @@ fn holds_weth(tokens: &[Address], facts: &PrefetchFacts) -> Option<Address> {
 /// The 32-byte V4 pool id behind a path hop's `0x`-prefixed hex, if it is
 /// well-formed. A malformed id derives no slots (the frame's own read would
 /// fail long before a prefetch could help).
+///
+/// The text is held to the workspace's one prefix rule
+/// (`degenbot_core::hex_utils::strip_hex_prefix`): `alloy::hex::decode`
+/// strips a prefix of its own, so stripping every repeat first read a
+/// `0x0x…`-spelled id as the pool it resembles and prefetched another pool's
+/// slots under this hop.
 fn parse_pool_id(pool_id_hex: &str) -> Option<B256> {
-    let bytes = alloy::hex::decode(pool_id_hex.trim_start_matches("0x")).ok()?;
+    let body = degenbot_core::hex_utils::strip_hex_prefix(pool_id_hex).ok()?;
+    let bytes = alloy::hex::decode(body).ok()?;
     let array: [u8; 32] = bytes.try_into().ok()?;
     Some(B256::from(array))
 }
@@ -953,6 +960,27 @@ mod tests {
         );
     }
 
+    /// The V4 pool id door holds the workspace's one prefix rule:
+    /// `alloy::hex::decode` strips a prefix of its own, so a `0x0x…`-spelled
+    /// id derived the PoolManager slots of the pool it resembles — a prefetch
+    /// for a hop the path never named.
+    #[test]
+    fn a_second_prefix_is_not_a_pool_id() {
+        let id = B256::from([0x5au8; 32]);
+        let canonical = format!("{id}");
+        assert_eq!(parse_pool_id(&canonical), Some(id));
+        assert_eq!(parse_pool_id(&format!("0X{}", &canonical[2..])), Some(id));
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let doubled = format!("{spelling}{}", &canonical[2..]);
+            assert_eq!(
+                parse_pool_id(&doubled),
+                None,
+                "{doubled} must derive no slots"
+            );
+        }
+        assert_eq!(parse_pool_id("0x5a"), None, "a short id is not a pool id");
+    }
+
     /// A malformed V4 pool id derives nothing rather than a bogus slot.
     #[test]
     fn a_malformed_pool_id_derives_nothing() {
@@ -1030,14 +1058,13 @@ mod tests {
         assert_eq!(req.method(), "eth_getStorageAt");
         let params: serde_json::Value =
             serde_json::from_str(req.params().expect("params").get()).expect("params JSON");
-        let slot = U256::from_str_radix(
+        let slot_digits = degenbot_core::hex_utils::strip_hex_prefix(
             params[1]
                 .as_str()
-                .expect("the member's second param is the slot")
-                .trim_start_matches("0x"),
-            16,
+                .expect("the member's second param is the slot"),
         )
-        .expect("a hex quantity");
+        .expect("the requested slot spells one 0x prefix");
+        let slot = U256::from_str_radix(slot_digits, 16).expect("a hex quantity");
         let result = serde_json::Value::String(format!("0x{:064x}", chain_value(slot)));
         Response {
             id: req.id().clone(),

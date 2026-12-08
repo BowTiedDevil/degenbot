@@ -40,14 +40,26 @@ pub fn tick_map(data: &HashMap<String, TickJson>, block: u64) -> HashMap<i32, Ti
 }
 
 /// Parse a 32-byte `pool_id` hex string (`0x`+64) into the decoder's `V4PoolId`.
-pub fn v4_pool_id_bytes(hex: &str) -> V4PoolId {
-    hex.trim_start_matches("0x")
-        .as_bytes()
-        .chunks(2)
-        .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
-        .collect::<Vec<u8>>()
+///
+/// The text is held to the workspace's one prefix rule
+/// (`degenbot_core::hex_utils::strip_hex_prefix`) and decoded by the shared
+/// decoder — the hand-rolled chunk loop this replaced was a second decoder, and
+/// `trim_start_matches` stripped every repeat, so a `0x0x…`-spelled captured
+/// id registered a pool the fixture never named.
+///
+/// # Errors
+///
+/// Returns the refusal when the text is not one-prefixed 64-digit hex: a
+/// best-guess id would register and simulate the wrong pool under the fixture's
+/// captured identity.
+pub fn v4_pool_id_bytes(hex: &str) -> Result<V4PoolId, String> {
+    let body = degenbot_core::hex_utils::strip_hex_prefix(hex)
+        .map_err(|error| format!("v4 pool id {hex:?}: {error}"))?;
+    let bytes = alloy::hex::decode(body).map_err(|error| format!("v4 pool id {hex:?}: {error}"))?;
+    let array: [u8; 32] = bytes
         .try_into()
-        .unwrap()
+        .map_err(|bytes: Vec<u8>| format!("v4 pool id {hex:?}: {} bytes, not 32", bytes.len()))?;
+    Ok(array)
 }
 
 /// Default V2 fee (Sushi/Uni 0.3%) when the fixture carries no
@@ -142,7 +154,7 @@ pub fn register_v4_with(
 ) -> Result<u64, String> {
     core.register_v4_pool(&RegisterV4PoolParams {
         pool_manager: p.pool_manager.expect("v4 pool_manager"),
-        pool_id: v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id")),
+        pool_id: v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id"))?,
         pool_key: V4PoolKey {
             currency0: p.currency0.expect("v4 currency0"),
             currency1: p.currency1.expect("v4 currency1"),
@@ -203,7 +215,8 @@ pub fn build_v3_state(p: &PoolData) -> V3PoolState {
 pub fn build_v4_state(p: &PoolData) -> V4PoolState {
     let params = RegisterV4PoolParams {
         pool_manager: p.pool_manager.expect("v4 pool_manager"),
-        pool_id: v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id")),
+        pool_id: v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id"))
+            .expect("v4 pool_id is one-prefixed hex"),
         pool_key: V4PoolKey {
             currency0: p.currency0.expect("v4 currency0"),
             currency1: p.currency1.expect("v4 currency1"),
@@ -280,6 +293,42 @@ mod hook_wiring_tests {
             degenbot_pools::v4_pool_id(&identity.pool_key),
             identity.pool_id,
             "replayed identity must round-trip the pool_id hash",
+        );
+    }
+}
+
+/// The captured `pool_id` door: a fixture's V4 id is a 32-byte hex string, and
+/// a `0x0x…`-spelled one is not the id it resembles. The door refuses rather
+/// than returning a best-guess id: a wrong id would register and simulate the
+/// wrong pool under the fixture's captured identity.
+#[cfg(test)]
+mod v4_pool_id_tests {
+    use super::v4_pool_id_bytes;
+
+    fn canonical() -> String {
+        format!("0x{}", "ab".repeat(32))
+    }
+
+    #[test]
+    fn a_second_prefix_is_not_a_v4_pool_id() {
+        let id = v4_pool_id_bytes(&canonical()).unwrap();
+        assert_eq!(id, [0xabu8; 32], "the captured spelling parses");
+        assert_eq!(
+            v4_pool_id_bytes(&format!("0X{}", &canonical()[2..])).unwrap(),
+            id,
+            "one capital prefix names the same id"
+        );
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let doubled = format!("{spelling}{}", "ab".repeat(32));
+            let refusal = v4_pool_id_bytes(&doubled).expect_err("a second prefix is not a pool id");
+            assert!(
+                refusal.contains("more than one"),
+                "{doubled}: the refusal names the rule it broke: {refusal}"
+            );
+        }
+        assert!(
+            v4_pool_id_bytes(&format!("0x{}", "ab".repeat(31))).is_err(),
+            "a 31-byte id is not a V4 pool id"
         );
     }
 }

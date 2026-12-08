@@ -488,7 +488,15 @@ pub fn parse_foundry_creation_bytecode(artifact_json: &str) -> Result<Vec<u8>, S
     let hex_str = v["bytecode"]["object"]
         .as_str()
         .ok_or_else(|| "artifact has no bytecode.object".to_string())?;
-    alloy::hex::decode(hex_str.trim_start_matches("0x")).map_err(|e| format!("hex decode: {e}"))
+    // The door's one prefix rule (`strip_hex_prefix`): `alloy::hex::decode`
+    // strips a prefix of its own, so stripping every repeat first read a
+    // `0x0x…`-spelled object as the creation code it resembles. The shared
+    // decoder's odd-length padding is deliberately NOT used here: creation
+    // bytecode has one width, and padding would deploy a program the artifact
+    // never carried.
+    let body = degenbot_core::hex_utils::strip_hex_prefix(hex_str)
+        .map_err(|e| format!("hex decode: {e}"))?;
+    alloy::hex::decode(body).map_err(|e| format!("hex decode: {e}"))
 }
 
 /// Load a foundry build artifact from an `out/` tree at `dir`:
@@ -506,4 +514,44 @@ pub fn load_foundry_creation_bytecode(
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("read artifact {}: {e}", path.display()))?;
     parse_foundry_creation_bytecode(&raw)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::parse_foundry_creation_bytecode;
+
+    fn artifact(object: &str) -> String {
+        serde_json::json!({ "bytecode": { "object": object } }).to_string()
+    }
+
+    /// The creation-bytecode door holds the workspace's one prefix rule:
+    /// `alloy::hex::decode` strips a prefix of its own, so stripping every
+    /// repeat first read a `0x0x…`-spelled object as the code it resembles —
+    /// the harness would deploy bytecode the artifact never carried.
+    #[test]
+    fn a_second_prefix_is_not_creation_bytecode() {
+        for canonical in ["0x6000", "0X6000"] {
+            assert_eq!(
+                parse_foundry_creation_bytecode(&artifact(canonical)).unwrap(),
+                vec![0x60, 0x00],
+                "{canonical} is one prefix"
+            );
+        }
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let doubled = format!("{spelling}6000");
+            let error = parse_foundry_creation_bytecode(&artifact(&doubled))
+                .expect_err("a second prefix is not creation bytecode");
+            assert!(
+                error.contains("hex decode"),
+                "{doubled}: the refusal names the decode: {error}"
+            );
+        }
+        // Creation bytecode has one width: half a byte is not a shorter
+        // program, so the shared decoder's odd-length padding must not apply.
+        assert!(
+            parse_foundry_creation_bytecode(&artifact("0x600")).is_err(),
+            "odd-length hex is not bytecode"
+        );
+    }
 }

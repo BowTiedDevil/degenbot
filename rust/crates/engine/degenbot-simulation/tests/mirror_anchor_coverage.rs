@@ -56,13 +56,16 @@ fn addr(s: &str) -> Address {
 }
 
 fn word(s: &str) -> B256 {
-    let digits = s.trim_start_matches("0x");
+    let digits =
+        degenbot_core::hex_utils::strip_hex_prefix(s).expect("a fixture word spells one prefix");
     let padded = format!("{digits:0>64}");
     B256::from_str(&format!("0x{padded}")).expect("fixture word")
 }
 
 fn u256(s: &str) -> U256 {
-    U256::from_str_radix(s.trim_start_matches("0x"), 16).expect("fixture word")
+    let body =
+        degenbot_core::hex_utils::strip_hex_prefix(s).expect("a fixture word spells one prefix");
+    U256::from_str_radix(body, 16).expect("fixture word")
 }
 
 /// One measured storage read: the account, the slot, the chain's pre-word,

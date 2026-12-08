@@ -256,7 +256,12 @@ impl ScratchChain {
                 )
             }
         };
-        let slot_digits = slot_text.strip_prefix("0x").unwrap_or(slot_text);
+        let Ok(slot_digits) = degenbot_core::hex_utils::strip_hex_prefix(slot_text) else {
+            return failure_payload(
+                -32602,
+                &format!("eth_getStorageAt slot {slot_text:?} carries more than one 0x prefix"),
+            );
+        };
         let Ok(slot) = U256::from_str_radix(slot_digits, 16) else {
             return failure_payload(
                 -32602,
@@ -895,7 +900,10 @@ fn parse_block_tag(tag: &Value) -> Result<u64, String> {
     if s == "earliest" {
         return Ok(0);
     }
-    if let Some(hex) = s.strip_prefix("0x") {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        // One prefix rule, either case; the workspace's rule refuses a second.
+        let hex = degenbot_core::hex_utils::strip_hex_prefix(s)
+            .map_err(|e| format!("block tag {s:?}: {e}"))?;
         let digits = if hex.is_empty() { "0" } else { hex };
         return u64::from_str_radix(digits, 16).map_err(|e| format!("block tag {s:?}: {e}"));
     }
@@ -1015,13 +1023,17 @@ fn parse_call_to(tx: &Value) -> Result<Address, String> {
 
 fn parse_call_input(tx: &Value) -> Result<Bytes, String> {
     // alloy serializes the calldata under `input`; `data` is the legacy
-    // alias some callers use. Both decode strictly.
+    // alias some callers use. Both read through the workspace's one prefix rule
+    // (`strip_hex_prefix`): `alloy::hex::decode` strips a prefix of its own,
+    // so stripping the `0x` here and handing the body on read `0x0xdead` as
+    // `dead` — the capture served a call the recording never made.
     let field = tx.get("input").or_else(|| tx.get("data"));
     match field {
         None | Some(Value::Null) => Ok(Bytes::new()),
         Some(Value::String(s)) => {
-            let hex = s.strip_prefix("0x").unwrap_or(s);
-            alloy::primitives::hex::decode(hex)
+            let body = degenbot_core::hex_utils::strip_hex_prefix(s)
+                .map_err(|e| format!("eth_call input {s:?}: {e}"))?;
+            alloy::primitives::hex::decode(body)
                 .map(Bytes::from)
                 .map_err(|e| format!("eth_call input {s:?}: {e}"))
         }
@@ -1365,6 +1377,42 @@ mod tests {
         assert_eq!(hex_data(&[0x06, 0xfd, 0xde, 0x03]), "0x06fdde03");
     }
 
+    /// An `eth_call` tx object's calldata under the workspace's one prefix
+    /// rule: `alloy::hex::decode` strips a prefix of its own, so prefiltering
+    /// the `0x` here read a `0x0x…`-spelled input as the calldata it
+    /// resembles, and the capture served a call the recording never made.
+    #[test]
+    fn a_second_prefix_is_not_eth_call_input() {
+        let swap = [0xc0, 0x4b, 0x8d, 0x59];
+        assert_eq!(
+            parse_call_input(&serde_json::json!({ "input": "0xc04b8d59" }))
+                .expect("the canonical spelling is calldata")
+                .as_ref(),
+            swap.as_slice()
+        );
+        assert_eq!(
+            parse_call_input(&serde_json::json!({ "data": "0Xc04b8d59" }))
+                .expect("the legacy alias reads one capital prefix")
+                .as_ref(),
+            swap.as_slice()
+        );
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let tx = serde_json::json!({ "input": format!("{spelling}c04b8d59") });
+            assert!(
+                parse_call_input(&tx).is_err(),
+                "{spelling} is not calldata; the call must be refused"
+            );
+        }
+        // An absent input is a bare call — a fact about the tx object, not a
+        // malformed field.
+        assert!(
+            parse_call_input(&serde_json::json!({}))
+                .expect("no input field")
+                .is_empty(),
+            "a tx object with no input is a call with no calldata"
+        );
+    }
+
     #[test]
     fn block_tag_parsing_is_strict() {
         assert_eq!(parse_block_tag(&Value::String("0x10".into())).unwrap(), 16);
@@ -1549,7 +1597,8 @@ mod tests {
         };
         let body: Value = serde_json::from_str(raw.get()).unwrap();
         let number = body["number"].as_str().unwrap_or_default();
-        u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap()
+        let digits = degenbot_core::hex_utils::strip_hex_prefix(number).unwrap();
+        u64::from_str_radix(digits, 16).unwrap()
     }
 
     /// A pinned ceiling answers both tags at the pinned heights whatever the

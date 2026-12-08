@@ -1258,11 +1258,13 @@ async fn live_v2_router_swap_replay_matches_chain_post_state() {
 
     // reth trims leading hex zeros in diff keys/values — left-pad to width.
     let padded = |s: &str, width: usize| -> String {
-        let hex = s.trim_start_matches("0x");
+        let hex = degenbot_core::hex_utils::strip_hex_prefix(s)
+            .expect("a reth diff word spells one 0x prefix");
         format!("0x{hex:0>width$}")
     };
     let hex_u256 = |s: &str| {
-        let t = s.trim_start_matches("0x");
+        let t = degenbot_core::hex_utils::strip_hex_prefix(s)
+            .expect("a reth diff word spells one 0x prefix");
         if t.is_empty() {
             U256::ZERO
         } else {

@@ -316,16 +316,11 @@ impl<'de> Deserialize<'de> for CapabilityCommitment {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        if !raw.starts_with("0x") {
-            return Err(serde::de::Error::custom(format!(
-                "capability commitment {raw:?} is not 0x-prefixed hex"
-            )));
-        }
-        // The declaration carries exactly one prefix; the shared rule refuses a
-        // second, which the prefix-tolerant decoder below would otherwise strip
-        // and read as the same 32-byte word.
-        let body =
-            degenbot_core::hex_utils::strip_hex_prefix(&raw).map_err(serde::de::Error::custom)?;
+        // The manifest's one spelling rule, shared with every other hex door in
+        // this module: one `0x`/`0X` prefix is required, and a second is
+        // refused — the prefix-tolerant decoder below would otherwise strip it
+        // and read a `0x0x…` word as the declared commitment.
+        let body = prefixed_hex_body(&raw).map_err(serde::de::Error::custom)?;
         let bytes = alloy::hex::decode(body).map_err(serde::de::Error::custom)?;
         let word: [u8; 32] = bytes.try_into().map_err(|_| {
             serde::de::Error::custom(format!("capability commitment {raw:?} is not 32 bytes"))
@@ -1886,12 +1881,22 @@ pub fn known_field_width(field_type: &str) -> Option<u32> {
     }
 }
 
+/// The manifest's one hex spelling rule, applied by BOTH hex doors in this
+/// module — the capability commitment and the opcode/sentinel bytes: exactly one
+/// `0x`/`0X` prefix is required, and a second is refused. The commitment door
+/// once refused a capital prefix while the byte door accepted it, so whether a
+/// spelling named a byte depended on which field the reader was looking at.
+fn prefixed_hex_body(value: &str) -> Result<&str, String> {
+    if !(value.starts_with("0x") || value.starts_with("0X")) {
+        return Err(format!("{value:?} is not 0x-prefixed hex"));
+    }
+    degenbot_core::hex_utils::strip_hex_prefix(value).map_err(|e| e.to_string())
+}
+
 fn parse_hex_byte(what: &'static str, value: &str) -> Result<u8, ManifestError> {
-    let body = degenbot_core::hex_utils::strip_hex_prefix(value).map_err(|_| {
-        ManifestError::MalformedByte {
-            what,
-            value: value.to_owned(),
-        }
+    let body = prefixed_hex_body(value).map_err(|_| ManifestError::MalformedByte {
+        what,
+        value: value.to_owned(),
     })?;
     if body.len() != 2 {
         return Err(ManifestError::MalformedByte {
@@ -2146,6 +2151,55 @@ mod tests {
             matches!(error, super::ManifestError::Json(_)),
             "a doubly prefixed commitment is malformed JSON: {error:?}"
         );
+    }
+
+    /// The manifest's ONE hex spelling rule, proven at both doors that apply it:
+    /// a `0x`/`0X` prefix is required, and exactly one is allowed. The
+    /// commitment door refused `0X` while the opcode/sentinel byte door
+    /// accepted it, so whether a spelling named a byte depended on which field
+    /// the reader was looking at — one dialect, two rules.
+    #[test]
+    fn a_capital_prefix_is_one_prefix_at_both_manifest_hex_doors() {
+        let declared = CURRENT_COMMITMENT;
+        let body = &declared[2..];
+
+        // The capability commitment door.
+        let mut capital: Value = serde_json::from_str(RELEASE_MANIFEST_V2).unwrap();
+        capital["capabilities"]["commitment"] = json!(format!("0X{body}"));
+        let parsed =
+            ReleaseManifest::parse(&capital.to_string()).expect("0X names the same word as 0x");
+        assert_eq!(parsed.capabilities.commitment.to_string(), declared);
+
+        for spelling in ["", "0x0x", "0x0X", "0X0x", "0X0X"] {
+            let mut mutated: Value = serde_json::from_str(RELEASE_MANIFEST_V2).unwrap();
+            mutated["capabilities"]["commitment"] = json!(format!("{spelling}{body}"));
+            let error = ReleaseManifest::parse(&mutated.to_string())
+                .expect_err("a commitment is 0x-prefixed hex or it is not the declared word");
+            assert!(
+                matches!(error, super::ManifestError::Json(_)),
+                "{spelling:?} is malformed JSON: {error:?}"
+            );
+        }
+
+        // The opcode/sentinel byte door, at the same rule.
+        for spelling in ["0x", "0X"] {
+            mutate_manifest(|value| {
+                value["call_encoding"]["command_stream"]["opcodes"][0]["opcode"] =
+                    json!(format!("{spelling}00"));
+            })
+            .expect("0x and 0X name the same byte");
+        }
+        for spelling in ["", "0x0x", "0x0X", "0X0x", "0X0X"] {
+            let error = mutate_manifest(|value| {
+                value["call_encoding"]["command_stream"]["opcodes"][0]["opcode"] =
+                    json!(format!("{spelling}00"));
+            })
+            .expect_err("an opcode byte is 0x-prefixed hex or it is malformed");
+            assert!(
+                matches!(error, super::ManifestError::MalformedByte { .. }),
+                "{spelling:?} is a malformed byte: {error:?}"
+            );
+        }
     }
 
     /// The four getter answers a faithful deployment of the current release

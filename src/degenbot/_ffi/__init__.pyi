@@ -1664,8 +1664,12 @@ class Bot:
         `known_bitmap_words` are the tick-bitmap WORD positions the caller
         looked up on-chain and found EMPTY. They are seeded INLINE (same write
         lock as the `tick_data` seed), so a checked word is never re-fetched —
-        no post-register seed call is needed. Any iterable of word ints (a
-        `list`/`set`/`tuple`, or a `dict` whose keys are the words) works.
+        no post-register seed call is needed. It takes any iterable of word ints
+        (a `list`/`set`/`tuple`, a `range`, a `frozenset`, a one-shot generator,
+        or a `dict` whose keys are the words) EXCEPT `str` and `bytes`: both are
+        iterable — `bytes` is mathematically an `Iterable[int]` — but they are a
+        byte string and text rather than a declaration of words, so they are
+        refused by name with `TypeError`.
         Sparse pools record them; Tracked pools ignore them (a complete bitmap
         has no miss to prevent).
         """
@@ -1717,7 +1721,11 @@ class Bot:
 
         `known_bitmap_words` is the V4 twin of the V3 argument — the checked
         (on-chain-empty) tick-bitmap WORD positions, seeded INLINE in the
-        registration (Sparse pools only; Tracked pools ignore them).
+        registration (Sparse pools only; Tracked pools ignore them). Its
+        accepted shapes are the V3 argument's, `str` and `bytes` excluded: both
+        are iterable (`bytes` is mathematically an `Iterable[int]`), yet they are
+        a byte string and text, never a declaration of words, so they are
+        refused by name with `TypeError`.
 
         Raises:
             `HighFeePoolRejectedError`: If `fee > 65535` (executor can't encode;

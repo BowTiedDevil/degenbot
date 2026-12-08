@@ -705,6 +705,61 @@ fn hashless_predecessor_never_enters_guard_content() {
     assert!(!usable.is_zero());
 }
 
+/// One prefix rule at the hydration doors: a node field that carries a second
+/// `0x` is not the value it resembles. `trim_start_matches("0x")` stripped EVERY
+/// repeat, so `0x0x14` hydrated as nonce 20 and a `0x0x`-spelled `hash` became
+/// the predecessor's content identity — a shape no node returns, read as truth
+/// and carried into the guard and the replays it licenses.
+#[test]
+fn a_second_prefix_is_not_a_predecessor_field() {
+    for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+        let hash =
+            format!("{spelling}00000000000000000000000000000000000000000000000000000000000000ab");
+        assert_eq!(
+            predecessor_hash(&serde_json::json!({ "hash": hash })),
+            None,
+            "{hash} must not enter guard content"
+        );
+    }
+
+    let doubled_input = serde_json::json!({
+        "to": "0x0000000000000000000000000000000000000001",
+        "value": "0x0",
+        "input": "0x0xdeadbeef",
+        "gas": "0x5208",
+        "maxFeePerGas": "0x1",
+        "maxPriorityFeePerGas": "0x1",
+        "nonce": "0xa",
+    });
+    assert!(
+        decode_predecessor(Address::ZERO, 10, &doubled_input).is_err(),
+        "0x0x calldata is not the predecessor's input"
+    );
+
+    for (key, doubled) in [
+        ("value", "0x0x0"),
+        ("gas", "0x0x5208"),
+        ("maxFeePerGas", "0x0x1"),
+        ("maxPriorityFeePerGas", "0x0x1"),
+        ("nonce", "0x0xa"),
+    ] {
+        let mut field = serde_json::json!({
+            "to": "0x0000000000000000000000000000000000000001",
+            "value": "0x0",
+            "input": "0x",
+            "gas": "0x5208",
+            "maxFeePerGas": "0x1",
+            "maxPriorityFeePerGas": "0x1",
+            "nonce": "0xa",
+        });
+        field[key] = serde_json::json!(doubled);
+        assert!(
+            decode_predecessor(Address::ZERO, 10, &field).is_err(),
+            "{key} {doubled} is not a quantity and must not hydrate"
+        );
+    }
+}
+
 #[test]
 fn nonce_lane_failure_is_no_evidence_never_max() {
     // D1 pin: a failed read must not fabricate u64::MAX consumption

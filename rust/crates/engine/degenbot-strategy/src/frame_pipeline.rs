@@ -634,16 +634,19 @@ pub fn load_fixture_frames(path: &std::path::Path) -> Vec<PendingTx> {
 }
 
 /// A capture quantity: an unsigned JSON integer, or a string in decimal or
-/// `0x` hex form. The capture mixes encodings across eras, and every one of
-/// them must read to the same value — or a corpus line silently loses its
+/// `0x`/`0X` hex form. The capture mixes encodings across eras, and every one
+/// of them must read to the same value — or a corpus line silently loses its
 /// gas price, value, or nonce at replay.
 fn quantity(value: &serde_json::Value) -> Option<U256> {
     match value {
         serde_json::Value::Number(n) => n.as_u64().map(U256::from),
         serde_json::Value::String(s) => {
-            let (body, radix) = match s.strip_prefix("0x") {
-                Some(hex) => (hex, 16),
-                None => (s.as_str(), 10),
+            // One prefix rule: `0x`/`0X` spells hex, and a second prefix is a
+            // quantity in NO radix.
+            let (body, radix) = if s.starts_with("0x") || s.starts_with("0X") {
+                (degenbot_core::hex_utils::strip_hex_prefix(s).ok()?, 16)
+            } else {
+                (s.as_str(), 10)
             };
             if body.is_empty() {
                 None
@@ -655,6 +658,26 @@ fn quantity(value: &serde_json::Value) -> Option<U256> {
     }
 }
 
+/// One capture byte field under the workspace's one prefix rule
+/// ([`degenbot_core::hex_utils::strip_hex_prefix`]): at most one `0x`/`0X`, a
+/// second refused. The digit count must be even — the shared decoder's
+/// leading-zero padding would otherwise replay a DIFFERENT calldata than the
+/// line carries.
+fn capture_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let body = degenbot_core::hex_utils::strip_hex_prefix(text).ok()?;
+    if body.len() % 2 != 0 {
+        return None;
+    }
+    alloy::hex::decode(body).ok()
+}
+
+/// One capture `bytes32` identity field under that same rule. The field is
+/// required: a frame with no hash has no identity to replay under.
+fn capture_hash(text: &str) -> Option<B256> {
+    let body = degenbot_core::hex_utils::strip_hex_prefix(text).ok()?;
+    body.parse::<B256>().ok()
+}
+
 fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
     let obj = serde_json::from_str::<serde_json::Value>(line)
         .ok()?
@@ -664,33 +687,48 @@ fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
     };
-    let uint_field = |k: &str| {
-        obj.get(k)
-            .and_then(quantity)
-            .and_then(|n| u64::try_from(n).ok())
+    // An ABSENT (or null) quantity is the capture era's omission and keeps the
+    // loader's documented default; a PRESENT one must read. `and_then(quantity)
+    // .unwrap_or(default)` collapsed the two, so the `0x0x…` spelling the one
+    // prefix rule refuses came back as the default — value 0, gas 120_000,
+    // nonce 0 — and a mangled line replayed as a transaction it never described.
+    let quantity_field = |k: &str, default: U256| -> Option<U256> {
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Some(default),
+            Some(value) => quantity(value),
+        }
+    };
+    let u64_field = |k: &str, default: u64| -> Option<u64> {
+        u64::try_from(quantity_field(k, U256::from(default))?).ok()
     };
     let address_field = |k: &str| string_field(k).and_then(|s| s.parse().ok());
     Some(PendingTx {
-        chain_id: uint_field("chain_id").unwrap_or(1),
+        chain_id: u64_field("chain_id", 1)?,
         from: address_field("from")?,
         to: address_field("to"),
-        value: obj.get("value").and_then(quantity).unwrap_or_default(),
-        data: string_field("data")
-            .and_then(|s| alloy::hex::decode(s).ok())
-            .map_or_default(Bytes::from),
-        gas: uint_field("gas").unwrap_or(120_000),
-        max_fee_per_gas: u128::from(uint_field("max_fee_per_gas").unwrap_or(0)),
-        max_priority_fee_per_gas: u128::from(uint_field("max_priority_fee_per_gas").unwrap_or(0)),
-        nonce: uint_field("nonce").unwrap_or(0),
-        // `trim_start_matches` strips ALL leading repeats — the captured
-        // feed carries `hash` as `0x0x…` (kept verbatim in the fixture; the
-        // loader is the tolerant side of the contract).
-        hash: string_field("hash")
-            .and_then(|s| s.trim_start_matches("0x").parse().ok())
-            .unwrap_or_default(),
+        value: quantity_field("value", U256::ZERO)?,
+        // An absent `data` field is a plain transfer (empty calldata is a fact
+        // about the line); a PRESENT one must decode, or the line is malformed
+        // and the loader skips it. Defaulting a failed decode to empty bytes
+        // replayed a mangled line as a different transaction wearing the
+        // captured identity.
+        data: match string_field("data") {
+            None => Bytes::new(),
+            Some(s) => Bytes::from(capture_hex_bytes(s)?),
+        },
+        gas: u64_field("gas", 120_000)?,
+        max_fee_per_gas: u128::from(u64_field("max_fee_per_gas", 0)?),
+        max_priority_fee_per_gas: u128::from(u64_field("max_priority_fee_per_gas", 0)?),
+        nonce: u64_field("nonce", 0)?,
+        // The workspace's one prefix rule, not `trim_start_matches`: a `0x0x…`
+        // spelling is not the hash it resembles, and a line that carries one —
+        // or no hash at all — is malformed, so the loader drops it rather than
+        // replaying it under a zero identity no node ever returned.
+        hash: capture_hash(string_field("hash")?)?,
         access_list: serde_json::Value::Null,
-        tx_type: u8::try_from(uint_field("tx_type").unwrap_or(2)).unwrap_or(2),
-        received_unix_ms: uint_field("received_unix_ms").unwrap_or(now),
+        // A tx type wider than its byte is a malformed line, not tx type 2.
+        tx_type: u8::try_from(u64_field("tx_type", 2)?).ok()?,
+        received_unix_ms: u64_field("received_unix_ms", now)?,
         raw_signed_tx: None,
     })
 }
@@ -2095,6 +2133,161 @@ mod tests {
         );
     }
 
+    /// One capture line in the committed corpus's shape: a frame event with its
+    /// identity (`hash`), sender, target, gas and nonce. Fields the test omits
+    /// stay absent, exactly as a real capture line can.
+    fn capture_line(hash: &str, data: Option<&str>) -> String {
+        let mut obj = serde_json::json!({
+            "chain_id": 1,
+            "from": "0x5c603b8a137a40426e0ddfa981ec10c245af080e",
+            "to": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+            "gas": 120_000,
+            "nonce": 3,
+            "hash": hash,
+        });
+        if let Some(data) = data {
+            obj["data"] = serde_json::json!(data);
+        }
+        obj.to_string()
+    }
+
+    const CLEAN_HASH: &str = "0x9e66dcbc05cf6731b6b43394f2e53769e3481e0b0d67d984b0cd969c181c155a";
+
+    /// The dry-run loader is a PRODUCTION door: it reads an operator's captured
+    /// JSONL and replays it as frames. A `hash` that carries a second prefix is
+    /// not that hash, so the line is malformed — dropped by the loader's
+    /// documented contract, never replayed under an identity no node returns.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    fn a_second_prefix_on_the_capture_hash_loads_no_frame() {
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let hash = format!("{spelling}{}", &CLEAN_HASH[2..]);
+            assert!(
+                parse_frame_line(&capture_line(&hash, Some("0xdead")), 0).is_none(),
+                "{hash} is not a frame identity and must not load"
+            );
+        }
+        let clean = parse_frame_line(&capture_line(CLEAN_HASH, Some("0xdead")), 0)
+            .expect("the canonical spelling loads");
+        assert_eq!(format!("{:?}", clean.hash), CLEAN_HASH);
+    }
+
+    /// The capture's calldata is the frame's whole meaning: a doubled prefix
+    /// once decoded to NOTHING (the `.ok()` swallowed the error and defaulted
+    /// the field), so a mangled line replayed as a call with empty calldata —
+    /// a different transaction wearing the captured identity.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    fn a_malformed_capture_data_field_loads_no_frame() {
+        assert!(
+            parse_frame_line(&capture_line(CLEAN_HASH, Some("0x0xc04b8d59")), 0).is_none(),
+            "a doubled prefix is not calldata"
+        );
+        assert!(
+            parse_frame_line(&capture_line(CLEAN_HASH, Some("0xzz")), 0).is_none(),
+            "non-hex is not calldata"
+        );
+        let clean = parse_frame_line(&capture_line(CLEAN_HASH, Some("0xc04b8d59")), 0)
+            .expect("the canonical calldata loads");
+        assert_eq!(clean.data.as_ref(), [0xc0, 0x4b, 0x8d, 0x59].as_slice());
+        // A transfer with no `data` field at all is a frame with no calldata,
+        // which is a fact about the capture line — not a malformed field.
+        let transfer = parse_frame_line(&capture_line(CLEAN_HASH, None), 0)
+            .expect("a data-less line is a plain transfer, not malformed");
+        assert!(transfer.data.is_empty());
+    }
+
+    /// A PRESENT but unreadable quantity is a malformed line, not the loader's
+    /// default. `and_then(quantity).unwrap_or(default)` collapsed the two: the
+    /// `0x0x…` spelling the one prefix rule refuses came back as the DEFAULT —
+    /// value 0, gas 120_000, nonce 0 — so a mangled line replayed as a
+    /// transaction it never described.
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures fail loudly"
+    )]
+    fn a_present_but_unreadable_quantity_drops_the_line() {
+        for (key, spelling) in [
+            ("value", "0x0x14"),
+            ("gas", "0x0x5208"),
+            ("max_fee_per_gas", "0x0x1"),
+            ("max_priority_fee_per_gas", "0x0x1"),
+            ("nonce", "0x0xa"),
+            ("chain_id", "0x0x1"),
+            ("tx_type", "0x0x2"),
+            ("received_unix_ms", "0x0x1"),
+        ] {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+            line[key] = serde_json::json!(spelling);
+            assert!(
+                parse_frame_line(&line.to_string(), 0).is_none(),
+                "{key} {spelling} is not a quantity; the line is skipped, never defaulted"
+            );
+        }
+
+        // A value the frame cannot carry is the same class: a tx type wider than
+        // its byte, and a quantity wider than the u64 the field holds.
+        for (key, value) in [
+            ("tx_type", serde_json::json!(300)),
+            ("nonce", serde_json::json!("18446744073709551616")),
+        ] {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+            line[key] = serde_json::json!(value);
+            assert!(
+                parse_frame_line(&line.to_string(), 0).is_none(),
+                "{key} {value} does not fit the frame's field"
+            );
+        }
+
+        // An ABSENT field is the capture era's omission, and keeps the loader's
+        // documented default.
+        let mut bare: serde_json::Value =
+            serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+        for key in ["gas", "nonce", "chain_id", "tx_type"] {
+            bare.as_object_mut().unwrap().remove(key);
+        }
+        let frame = parse_frame_line(&bare.to_string(), 7).expect("a bare line loads");
+        assert_eq!(frame.gas, 120_000);
+        assert_eq!(frame.nonce, 0);
+        assert_eq!(frame.chain_id, 1);
+        assert_eq!(frame.tx_type, 2);
+        assert_eq!(frame.received_unix_ms, 7);
+    }
+
+    /// Canonicalizing the fixture costs the committed corpus nothing: every line
+    /// of the archived capture carries one prefix and loads under the strict
+    /// rule. A loader that needs the tolerance would report fewer frames here.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    fn every_committed_capture_line_loads_under_the_one_prefix_rule() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/frame_replay_capture.jsonl");
+        let text = std::fs::read_to_string(&path).expect("the committed capture is readable");
+        let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+        let frames = super::load_fixture_frames(&path);
+        assert_eq!(
+            frames.len(),
+            lines,
+            "the strict rule drops no committed line ({lines} lines)"
+        );
+        assert!(lines >= 2, "the corpus carries the archived frames");
+        for frame in &frames {
+            assert_ne!(
+                frame.hash,
+                alloy::primitives::B256::ZERO,
+                "no zero identity"
+            );
+            assert!(
+                !frame.data.is_empty(),
+                "every archived frame carries calldata"
+            );
+        }
+    }
+
     /// The park's nonce pair is one fact: the park decision and the gap probe
     /// read it through the same accessor, so the two can never derive it
     /// differently.
@@ -2755,9 +2948,11 @@ mod tests {
             &Bytes::from(vec![0x01, 0x02]),
             priced.base_fee_next,
         );
-        let leg_price = transactions[1]["gasPrice"]
-            .as_str()
-            .and_then(|price| u128::from_str_radix(price.trim_start_matches("0x"), 16).ok());
+        let leg_price = transactions[1]["gasPrice"].as_str().and_then(|price| {
+            degenbot_core::hex_utils::strip_hex_prefix(price)
+                .ok()
+                .and_then(|body| u128::from_str_radix(body, 16).ok())
+        });
         assert_eq!(
             leg_price,
             Some(30_000_000_000),
@@ -2781,9 +2976,11 @@ mod tests {
             77_000_000_000,
         );
 
-        let leg_price = transactions[1]["gasPrice"]
-            .as_str()
-            .and_then(|price| u128::from_str_radix(price.trim_start_matches("0x"), 16).ok());
+        let leg_price = transactions[1]["gasPrice"].as_str().and_then(|price| {
+            degenbot_core::hex_utils::strip_hex_prefix(price)
+                .ok()
+                .and_then(|body| u128::from_str_radix(body, 16).ok())
+        });
         assert_eq!(
             leg_price,
             Some(77_000_000_000),

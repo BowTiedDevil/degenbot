@@ -578,6 +578,15 @@ pub(super) fn pool_known_gap_for_tick(
     })
 }
 
+/// The body of a node hex field under the workspace's one prefix rule
+/// ([`degenbot_core::hex_utils::strip_hex_prefix`]): at most one `0x`/`0X`, a
+/// second refused. `trim_start_matches` stripped EVERY repeat, so a
+/// `0x0x…`-spelled field read as the value it resembled — a shape no endpoint
+/// returns, hydrated as though the node had said it.
+fn hex_body(text: &str) -> Option<&str> {
+    degenbot_core::hex_utils::strip_hex_prefix(text).ok()
+}
+
 /// Decode one `eth_getTransactionBySenderAndNonce` result into the replay
 /// shape. A null result (no such tx) and a missing or unparseable field are
 /// both hydration failures: the frame must never replay against a guessed
@@ -598,22 +607,22 @@ pub(super) fn decode_predecessor(
     let data_hex = get_str("input")
         .or_else(|| get_str("data"))
         .ok_or("missing data")?;
-    let data =
-        alloy::hex::decode(data_hex.trim_start_matches("0x")).map_err(|_| "unparseable data")?;
+    let data = alloy::hex::decode(hex_body(data_hex).ok_or("unparseable data")?)
+        .map_err(|_| "unparseable data")?;
     let value_wei = get_str("value")
-        .and_then(|s| U256::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        .and_then(hex_body)
+        .and_then(|body| U256::from_str_radix(body, 16).ok())
         .ok_or("unparseable value")?;
     let gas = u64::from_str_radix(
-        get_str("gas")
-            .ok_or("missing gas")?
-            .trim_start_matches("0x"),
+        hex_body(get_str("gas").ok_or("missing gas")?).ok_or("unparseable gas")?,
         16,
     )
     .map_err(|_| "unparseable gas")?;
     // A type-0 (legacy) envelope carries a single `gasPrice`; the node may
     // return that shape for the pending lookup, so accept it for both fee
     // fields. Missing both is structural: the replay cannot price from nothing.
-    let parse_u128_hex = |raw: &str| u128::from_str_radix(raw.trim_start_matches("0x"), 16).ok();
+    let parse_u128_hex =
+        |raw: &str| hex_body(raw).and_then(|body| u128::from_str_radix(body, 16).ok());
     let gas_price = get_str("gasPrice").and_then(parse_u128_hex);
     let max_fee_per_gas = get_str("maxFeePerGas")
         .and_then(parse_u128_hex)
@@ -624,9 +633,7 @@ pub(super) fn decode_predecessor(
         .or(gas_price)
         .ok_or("missing maxPriorityFeePerGas and gasPrice")?;
     let tx_nonce = u64::from_str_radix(
-        get_str("nonce")
-            .ok_or("missing nonce")?
-            .trim_start_matches("0x"),
+        hex_body(get_str("nonce").ok_or("missing nonce")?).ok_or("unparseable nonce")?,
         16,
     )
     .map_err(|_| "unparseable nonce")?;
@@ -690,7 +697,8 @@ pub(super) fn predecessor_hash(value: &serde_json::Value) -> Option<B256> {
     value
         .get("hash")
         .and_then(serde_json::Value::as_str)
-        .and_then(|raw| raw.trim_start_matches("0x").parse::<B256>().ok())
+        .and_then(hex_body)
+        .and_then(|body| body.parse::<B256>().ok())
         .filter(|hash| !hash.is_zero())
 }
 
@@ -831,7 +839,8 @@ async fn classify_consumption(
         let block = value
             .get("blockNumber")
             .and_then(serde_json::Value::as_str)
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())?;
+            .and_then(hex_body)
+            .and_then(|body| u64::from_str_radix(body, 16).ok())?;
         let block_hash = value
             .get("blockHash")
             .and_then(serde_json::Value::as_str)

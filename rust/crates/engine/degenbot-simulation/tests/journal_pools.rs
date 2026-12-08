@@ -923,7 +923,8 @@ async fn node_post_diff(
         .unwrap();
 
     let hex_u256 = |s: &str| {
-        let t = s.trim_start_matches("0x");
+        let t = degenbot_core::hex_utils::strip_hex_prefix(s)
+            .expect("a reth diff word spells one 0x prefix");
         if t.is_empty() {
             U256::ZERO
         } else {

@@ -101,8 +101,13 @@ fn ok_answer(value: &Value) -> ResponsePayload {
 
 fn requested_number(params: &Value) -> Option<u64> {
     let raw = params.get(0)?.as_str()?;
-    raw.strip_prefix("0x")
-        .map_or_else(|| raw.parse().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+    if raw.starts_with("0x") || raw.starts_with("0X") {
+        // One prefix rule at the stub's request door: a second prefix is not a
+        // height, and it is never read as the block number it resembles.
+        let body = degenbot_core::hex_utils::strip_hex_prefix(raw).ok()?;
+        return u64::from_str_radix(body, 16).ok();
+    }
+    raw.parse().ok()
 }
 
 impl ChainStub {

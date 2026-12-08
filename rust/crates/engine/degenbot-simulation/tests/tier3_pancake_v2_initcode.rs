@@ -73,7 +73,9 @@ fn pinned_pair_creation_code_hits_init_code_pair_hash() {
     let obj = v["bytecode"]["object"]
         .as_str()
         .expect("creation bytecode.object");
-    let bytes = hex::decode(obj.trim_start_matches("0x")).expect("hex creation bytecode");
+    let body =
+        degenbot_core::hex_utils::strip_hex_prefix(obj).expect("the artifact spells one 0x prefix");
+    let bytes = hex::decode(body).expect("hex creation bytecode");
     let got = keccak256(&bytes);
     let expected: B256 = INIT_CODE_PAIR_HASH
         .parse()
@@ -106,7 +108,9 @@ fn pinned_pair_runtime_embeds_canonical_metadata_hash() {
     let deployed = v["deployedBytecode"]["object"]
         .as_str()
         .expect("runtime bytecode.object");
-    let hex_s = deployed.trim_start_matches("0x").to_lowercase();
+    let hex_s = degenbot_core::hex_utils::strip_hex_prefix(deployed)
+        .expect("the artifact spells one 0x prefix")
+        .to_lowercase();
     let idx = hex_s
         .rfind(DSOLC_MARKER)
         .expect("deployed runtime must carry the solc metadata marker (dsolc)");

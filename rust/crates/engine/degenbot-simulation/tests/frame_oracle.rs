@@ -9,10 +9,12 @@
 //!   can never flag while any tracked-field disagreement always does.
 //! - The archived capture loader classifies frames to router archetypes and
 //!   dedupes (the capture loader is best-effort by contract, so replay skips a
-//!   line it cannot parse). The corpus itself is validated strict-clean AT
-//!   REST: a `0x0x`-prefixed hash — which the loader's tolerance would resolve
-//!   to the right value — is a shape violation, because tolerance is right at
-//!   replay time and wrong as the corpus's only check.
+//!   line it cannot parse). The loader holds every hex field to the
+//!   workspace's one prefix rule (`degenbot_core::hex_utils::strip_hex_prefix`):
+//!   a `0x0x`-prefixed hash is not the hash it resembles, so the line is
+//!   malformed and dropped. The corpus is additionally validated strict-clean
+//!   AT REST — the loader cannot type a hash's case, a `chain_id`, or a
+//!   zero identity, and those are corpus contract, not replay tolerance.
 //!
 //! Live claims (ignored by default, network-gated, the same tier as the
 //! sibling suites): for one frame per live router archetype — a captured
@@ -210,9 +212,9 @@ fn archetype_of(to: Address, input: &[u8]) -> Option<Archetype> {
         .find(|arch| classifies_as(*arch, to, input))
 }
 
-/// The archived capture loader's tolerance surface, narrowed to the fields
-/// the oracle consumes (the loader contract is best-effort: skip malformed
-/// lines, keep the rest).
+/// The archived capture loader's frame surface, narrowed to the fields the
+/// oracle consumes (the loader contract is best-effort: skip malformed lines,
+/// keep the rest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CapturedFrame {
     hash: B256,
@@ -282,11 +284,11 @@ fn classify_capture_text(text: &str) -> Vec<ClassifiedFrame> {
     out
 }
 
-/// A capture line → frame. The loader is the tolerant side of the contract
-/// (replay skips what it cannot parse), so it strips every leading `0x` before
-/// re-parsing — the same tolerance the frame pipeline's fixture loader applies.
-/// The committed corpus never needs that tolerance: [`capture_shape_violations`]
-/// is the at-rest gate that rejects the doubled-prefix class outright.
+/// A capture line → frame, under the same one-prefix rule the frame pipeline's
+/// production loader applies (`degenbot_core::hex_utils::strip_hex_prefix`): at
+/// most one `0x`/`0X`, a second refused, so a `0x0x`-spelled hash or calldata
+/// drops the line instead of resolving to the value it resembles.
+/// [`capture_shape_violations`] remains the corpus's stricter at-rest gate.
 fn parse_captured_frame(line: &str) -> Option<CapturedFrame> {
     let obj = serde_json::from_str::<Value>(line)
         .ok()?
@@ -299,8 +301,8 @@ fn parse_captured_frame(line: &str) -> Option<CapturedFrame> {
             .and_then(|n| u64::try_from(n).ok())
     };
     let addr = |k: &str| sget(k).and_then(|s| s.parse().ok());
-    let hash = sget("hash")?.trim_start_matches("0x");
-    let input = sget("data")?.trim_start_matches("0x");
+    let hash = degenbot_core::hex_utils::strip_hex_prefix(sget("hash")?).ok()?;
+    let input = degenbot_core::hex_utils::strip_hex_prefix(sget("data")?).ok()?;
     Some(CapturedFrame {
         hash: format!("0x{hash}").parse().ok()?,
         from: addr("from")?,
@@ -334,9 +336,13 @@ fn json_quantity(value: &Value) -> Option<U256> {
     match value {
         Value::Number(n) => n.as_u64().map(U256::from),
         Value::String(s) => {
-            let (body, radix) = match s.strip_prefix("0x") {
-                Some(hex) => (hex, 16),
-                None => (s.as_str(), 10),
+            // The same one prefix rule the production loader applies
+            // (`frame_pipeline::quantity`): `0x`/`0X` spells hex once, and a
+            // second prefix is a quantity in NO radix.
+            let (body, radix) = if s.starts_with("0x") || s.starts_with("0X") {
+                (degenbot_core::hex_utils::strip_hex_prefix(s).ok()?, 16)
+            } else {
+                (s.as_str(), 10)
             };
             if body.is_empty() {
                 None
@@ -351,10 +357,11 @@ fn json_quantity(value: &Value) -> Option<U256> {
 /// The strict at-rest shape gate for one capture line: an empty result is a
 /// clean frame, and every message names what a mangled entry broke.
 ///
-/// The replay loader is deliberately tolerant (a line it cannot parse is
-/// skipped), which is right at replay time and wrong as the corpus's only
-/// check: a `0x0x`-prefixed hash parses back to the right value by tolerance, so
-/// nothing catches a hash that no longer resolves on-chain until a live leg
+/// The replay loader is best-effort (a line it cannot parse is skipped), which
+/// is right at replay time and wrong as the corpus's only check: the loader
+/// types the fields, not the corpus's shape contract — it accepts uppercase
+/// hex, any `chain_id`, and (before the one-prefix rule) a doubled prefix — so
+/// nothing catches an entry that no longer resolves on-chain until a live leg
 /// tries to fetch it weeks later. This gate is the corpus's other half.
 fn capture_line_violations(line: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -851,8 +858,9 @@ fn direct_v3_classification_is_selector_gated() {
 }
 
 /// The capture loader classifies by the captured calldata: an archived
-/// V3-router frame carrying a direct selector lands in the direct-V3 seat,
-/// the loader's `0x`-strip tolerance covers a doubled prefix, and a frame
+/// V3-router frame carrying a direct selector lands in the direct-V3 seat, a
+/// doubled `0x` prefix on that calldata is refused at the door (no frame — the
+/// line is malformed, never a call with the body it resembles), and a frame
 /// outside the direct form carries no seat there.
 #[test]
 fn capture_loader_classifies_frames_by_calldata() {
@@ -860,14 +868,22 @@ fn capture_loader_classifies_frames_by_calldata() {
         classify_capture_text(&capture_line(to, data, CONTROL_CAPTURE_HASH))
     };
 
-    for data in ["0xc04b8d59", "0x0xc04b8d59"] {
-        let frames = classify(SWAP_ROUTER_V1, data);
-        assert_eq!(frames.len(), 1, "{data} parses to one frame");
-        assert_eq!(frames[0].archetype, Archetype::DirectV3Router, "{data}");
-        assert_eq!(
-            frames[0].frame.input.as_ref(),
-            [0xc0, 0x4b, 0x8d, 0x59].as_slice(),
-            "{data} threads its calldata through"
+    let frames = classify(SWAP_ROUTER_V1, "0xc04b8d59");
+    assert_eq!(
+        frames.len(),
+        1,
+        "the canonical spelling parses to one frame"
+    );
+    assert_eq!(frames[0].archetype, Archetype::DirectV3Router);
+    assert_eq!(
+        frames[0].frame.input.as_ref(),
+        [0xc0, 0x4b, 0x8d, 0x59].as_slice(),
+        "the frame threads its calldata through"
+    );
+    for spelling in ["0x0xc04b8d59", "0x0Xc04b8d59"] {
+        assert!(
+            classify(SWAP_ROUTER_V1, spelling).is_empty(),
+            "{spelling} is not calldata; the line is malformed and contributes no frame"
         );
     }
 
@@ -942,10 +958,10 @@ fn capture_frames_classify_to_archetypes_and_dedupe() {
     }
 
     // At rest: every committed line satisfies the strict shape gate, not just
-    // the loader's tolerance. A doubled `0x0x` hash parses to the right value
-    // here, which is exactly why the corpus needs a check that is not the
-    // loader — tolerance at replay is correct, tolerance as the only check
-    // hides a hash that no longer resolves on-chain.
+    // the loader. The loader applies the one prefix rule but types nothing
+    // else — case, `chain_id`, a zero identity — which is exactly why the
+    // corpus needs a check that is not the loader: those classes would
+    // otherwise surface only as a live leg that cannot resolve its frame.
     let text = std::fs::read_to_string(capture_path()).expect("the capture is readable");
     let violations = capture_shape_violations(&text);
     assert!(
@@ -1099,7 +1115,8 @@ async fn node_post_diff(
     );
 
     let hex_u256 = |s: &str| {
-        let t = s.trim_start_matches("0x");
+        let t = degenbot_core::hex_utils::strip_hex_prefix(s)
+            .expect("a reth diff word spells one 0x prefix");
         if t.is_empty() {
             U256::ZERO
         } else {

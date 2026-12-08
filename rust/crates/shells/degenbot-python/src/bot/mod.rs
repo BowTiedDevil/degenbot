@@ -2419,8 +2419,12 @@ impl PyBot {
     /// `known_bitmap_words` are the tick-bitmap WORD positions the caller
     /// looked up on-chain and found EMPTY. They are seeded INLINE (same write
     /// lock as the `tick_data` seed), so a checked word is never re-fetched —
-    /// no post-register seed call is needed. Any iterable of word ints (a
-    /// `list`/`set`/`tuple`, or a `dict` whose keys are the words) works.
+    /// no post-register seed call is needed. It takes any iterable of word ints
+    /// (a `list`/`set`/`tuple`, a `range`, a `frozenset`, a one-shot generator,
+    /// or a `dict` whose keys are the words) EXCEPT `str` and `bytes`: both are
+    /// iterable — `bytes` is mathematically an `Iterable[int]` — but they are a
+    /// byte string and text rather than a declaration of words, so they are
+    /// refused by name with `TypeError`.
     /// Sparse pools record them; Tracked pools ignore them (a complete bitmap
     /// has no miss to prevent).
     #[pyo3(signature = (address, token0, token1, fee, tick_spacing, factory, sqrt_price_x96, liquidity, tick, tick_data=None, update_block=0, coverage="sparse", tick_data_fetcher=None, tick_data_block=None, slot_layout=None, known_bitmap_words=None))]
@@ -2542,7 +2546,11 @@ impl PyBot {
     ///
     /// `known_bitmap_words` is the V4 twin of the V3 argument — the checked
     /// (on-chain-empty) tick-bitmap WORD positions, seeded INLINE in the
-    /// registration (Sparse pools only; Tracked pools ignore them).
+    /// registration (Sparse pools only; Tracked pools ignore them). Its
+    /// accepted shapes are the V3 argument's, `str` and `bytes` excluded: both
+    /// are iterable (`bytes` is mathematically an `Iterable[int]`), yet they are
+    /// a byte string and text, never a declaration of words, so they are
+    /// refused by name with `TypeError`.
     ///
     /// Raises:
     ///     `HighFeePoolRejectedError`: If `fee > 65535` (executor can't encode;
@@ -3424,7 +3432,7 @@ impl PyBot {
     }
 }
 
-/// Extract checked tick-bitmap WORD positions from any Python iterable of word
+/// Extract checked tick-bitmap WORD positions from a Python iterable of word
 /// ints — the `list`/`set`/`tuple` the call sites spell, a `range`, a
 /// `frozenset`, a one-shot generator or other iterator, and a `dict` whose keys
 /// are the words (`iter(dict)` yields the keys). That is the shape
@@ -3437,10 +3445,13 @@ impl PyBot {
 /// iterator restates nothing on a second pass, so a declaration read twice
 /// would report the caller's checked words as never looked up.
 ///
-/// A string and bytes ARE iterable but are NOT that declaration: a string
-/// iterates to characters and bytes to ints, so reading them would seed no
-/// checked word — the caller's lookup of an empty word silently forgotten, and
-/// the word re-fetched. They are refused by name here, before any iteration.
+/// A `str` and `bytes` ARE iterable and are EXCLUDED deliberately — `bytes` is
+/// mathematically an `Iterable[int]`. Both are text and a byte string, never a
+/// declaration of the words the caller looked up: iterating non-empty `bytes`
+/// yields the bytes' integer VALUES, so reading it would seed the caller's
+/// encoding as its checked words, and a `str` iterates to characters that are
+/// refused one per entry. The exclusion is the argument's contract, so both are
+/// refused by name, before any iteration.
 fn extract_checked_bitmap_words(
     words: Option<&Bound<'_, PyAny>>,
     door: &str,
@@ -3462,10 +3473,10 @@ fn extract_checked_bitmap_words(
     if words.is_instance_of::<pyo3::types::PyString>()
         || words.is_instance_of::<pyo3::types::PyBytes>()
     {
-        // Named before iteration: iterating these would either refuse per
-        // entry (a character is not a word) or, when empty, seed nothing.
+        // Refused by name, before iteration: a non-empty `bytes` would iterate
+        // to its integer values and seed them as the caller's checked words.
         return Err(refused_words(&format!(
-            "a {} (a str/bytes iterates to characters/ints, never the words looked up)",
+            "a {} (a str/bytes is text or a byte string, never a declaration of word ints)",
             type_name(words)
         )));
     }
@@ -5462,10 +5473,10 @@ mod tests {
     /// The checked bitmap words are the caller's DECLARATION of the words it
     /// looked up and found empty: a list, a set and a tuple all state them, and
     /// so does the documented dict whose keys are the words. A string and bytes
-    /// are not that declaration — a string iterates to characters and bytes and
-    /// empty bytes to nothing — so they are refused BY NAME rather than seeding
-    /// no checked word and reading as "nothing was looked up". The remaining
-    /// documented shapes (any other iterable, read in one pass) are
+    /// are not that declaration — they are text and a byte string — so they are
+    /// refused BY NAME, empty or not: a non-empty `bytes` would iterate to the
+    /// bytes' integer values and seed them as the caller's checked words. The
+    /// remaining documented shapes (any other iterable, read in one pass) are
     /// `the_checked_bitmap_words_read_any_iterable_in_one_pass`'s.
     #[test]
     fn the_checked_bitmap_words_refuse_shape_spellings() {
@@ -5498,7 +5509,12 @@ mod tests {
 
             for (not_a_word_source, shape) in [
                 (pyo3::types::PyString::new(py, "").into_any(), "str"),
+                (pyo3::types::PyString::new(py, "0").into_any(), "str"),
                 (pyo3::types::PyBytes::new(py, &[]).into_any(), "bytes"),
+                (
+                    pyo3::types::PyBytes::new(py, &[0u8, 1u8]).into_any(),
+                    "bytes",
+                ),
                 // Not iterable at all: the refusal names the type it got.
                 (pyo3::types::PyInt::new(py, 5i32).into_any(), "int"),
             ] {
@@ -5513,6 +5529,40 @@ mod tests {
                     message.contains(shape),
                     "the refusal names the shape it refused ({shape}): {message}"
                 );
+            }
+
+            // Non-empty bytes iterate to the bytes' integer VALUES, and those
+            // extract as words: the exclusion is the argument's contract (a
+            // byte string is not a declaration of words), never an extraction
+            // accident. That is why the refusal is spoken by name.
+            let byte_values: Vec<i32> = pyo3::types::PyBytes::new(py, &[0u8, 1u8])
+                .try_iter()
+                .expect("bytes iterate")
+                .map(|item| {
+                    item.expect("a byte")
+                        .extract::<i32>()
+                        .expect("a byte is an int")
+                })
+                .collect();
+            assert_eq!(byte_values, vec![0, 1]);
+
+            // The refusal states what the argument is (text, a byte string),
+            // which is the reason it is excluded; emptiness is not.
+            for shape in ["str", "bytes"] {
+                let source = if shape == "str" {
+                    pyo3::types::PyString::new(py, "01").into_any()
+                } else {
+                    pyo3::types::PyBytes::new(py, &[0u8, 1u8]).into_any()
+                };
+                let message = extract_checked_bitmap_words(Some(&source), "door")
+                    .expect_err("refused")
+                    .to_string();
+                for named in ["byte string", "text"] {
+                    assert!(
+                        message.contains(named),
+                        "the refusal states what a {shape} is ({named}): {message}"
+                    );
+                }
             }
 
             assert!(extract_checked_bitmap_words(None, "door")

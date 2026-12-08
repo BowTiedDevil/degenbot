@@ -225,13 +225,10 @@ fn frame_event(value: U256, data: Bytes, nonce: u64) -> PendingTx {
 }
 
 fn hex_str_to_bytes(s: &'static str) -> Bytes {
-    let s = s.strip_prefix("0x").unwrap();
-    Bytes::from(
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect::<Vec<u8>>(),
-    )
+    // The shared decoder, not a hand-rolled chunk loop: `strip_hex_prefix`
+    // holds the one prefix rule (`0x`/`0X` once) and refuses a second.
+    let body = degenbot_core::hex_utils::strip_hex_prefix(s).expect("one 0x prefix");
+    Bytes::from(alloy::hex::decode(body).expect("hex bytes"))
 }
 
 async fn live_nonce(provider: &AlloyProvider) -> u64 {

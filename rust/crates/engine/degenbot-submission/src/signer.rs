@@ -56,20 +56,34 @@ impl TxSigner {
         Ok(Self { signer, chain_id })
     }
 
-    /// Construct from a hex-encoded private key (with or without `0x` prefix)
-    /// + a chain id.
+    /// Construct from a hex-encoded private key (with or without one `0x`/`0X`
+    /// prefix) + a chain id.
+    ///
+    /// The text is held to the workspace's one prefix rule
+    /// ([`degenbot_core::hex_utils::strip_hex_prefix`]): at most one prefix, and
+    /// a second is refused. A key is also exactly 64 hex digits — the shared
+    /// decoder's leading-zero padding for odd-length text would otherwise sign
+    /// from a curve point the operator never typed.
     ///
     /// # Errors
     ///
-    /// Returns [`SubmissionError::Sign`] if the hex is malformed or decodes
-    /// to an invalid secp256k1 scalar.
+    /// Returns [`SubmissionError::Sign`] if the hex carries a second prefix, is
+    /// not exactly 32 bytes, or decodes to an invalid secp256k1 scalar.
     pub fn from_key_hex(hex: &str, chain_id: u64) -> SubmissionResult<Self> {
-        let hex_stripped = hex.trim_start_matches("0x");
-        let key_bytes = alloy::hex::decode(hex_stripped).map_err(|e| {
+        let invalid = |what: &str| {
             SubmissionError::Sign(alloy::signers::Error::other(format!(
-                "invalid private key hex: {e}"
+                "invalid private key hex: {what}"
             )))
-        })?;
+        };
+        let body = degenbot_core::hex_utils::strip_hex_prefix(hex.trim())
+            .map_err(|e| invalid(&e.to_string()))?;
+        if body.len() != 64 {
+            return Err(invalid(&format!(
+                "expected 64 hex digits, got {}",
+                body.len()
+            )));
+        }
+        let key_bytes = alloy::hex::decode(body).map_err(|e| invalid(&e.to_string()))?;
         let signer =
             PrivateKeySigner::from_slice(&key_bytes).map_err(alloy::signers::Error::other)?;
         Ok(Self { signer, chain_id })
@@ -228,6 +242,38 @@ mod tests {
     fn rejects_malformed_hex() {
         assert!(TxSigner::from_key_hex("nothex", 1).is_err());
         assert!(TxSigner::from_key_hex("0xdeadbeef", 1).is_err()); // too short
+    }
+
+    /// The money path refuses text that a prefix-tolerant strip reads as the
+    /// operator key. `trim_start_matches("0x")` strips EVERY repeat, and the
+    /// decoder strips one more, so `0x0x<key>` decoded to the operator's own
+    /// scalar and the signer would spend from an address the operator spelled
+    /// wrongly — the one door where "close enough" costs funds.
+    #[test]
+    fn a_second_prefix_is_not_the_operator_key() {
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let text = format!("{spelling}{ANVIL_KEY_HEX}");
+            assert!(
+                TxSigner::from_key_hex(&text, 1).is_err(),
+                "{text} must not construct the operator signer"
+            );
+        }
+    }
+
+    /// A private key has one spelling width. The shared decoder pads odd-length
+    /// text with a leading zero, so a 63-digit key would sign from a DIFFERENT
+    /// address than the operator typed; the money path refuses the shape rather
+    /// than defaulting it.
+    #[test]
+    fn a_key_that_is_not_exactly_64_hex_digits_is_refused() {
+        assert!(
+            TxSigner::from_key_hex(&ANVIL_KEY_HEX[1..], 1).is_err(),
+            "63 digits are not the operator key"
+        );
+        assert!(
+            TxSigner::from_key_hex(&format!("{ANVIL_KEY_HEX}0"), 1).is_err(),
+            "65 digits are not the operator key"
+        );
     }
 
     #[test]

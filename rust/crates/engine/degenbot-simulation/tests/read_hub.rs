@@ -153,8 +153,11 @@ impl ChainStub {
             serde_json::from_str(req.params().expect("a member carries params").get())
                 .expect("member params are JSON");
         match params.get(position) {
-            Some(Value::String(tag)) => u64::from_str_radix(tag.trim_start_matches("0x"), 16)
-                .map_err(|error| format!("block tag {tag}: {error}")),
+            Some(Value::String(tag)) => {
+                let body = degenbot_core::hex_utils::strip_hex_prefix(tag)
+                    .map_err(|error| format!("block tag {tag}: {error}"))?;
+                u64::from_str_radix(body, 16).map_err(|error| format!("block tag {tag}: {error}"))
+            }
             Some(identifier) => {
                 if identifier.get("requireCanonical").and_then(Value::as_bool) != Some(true) {
                     return Err(format!(

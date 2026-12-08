@@ -141,16 +141,45 @@ impl GapProbe {
     }
 }
 
-/// A JSON-RPC quantity (`"0x1f"`) as a `u64`.
+/// A JSON-RPC quantity (`"0x1f"`) as a `u64`, under the workspace's one prefix
+/// rule ([`degenbot_core::hex_utils::strip_hex_prefix`]): at most one `0x`/`0X`,
+/// a second refused. `trim_start_matches` stripped EVERY repeat, so `0x0x1f`
+/// read as 31 — a spelling no endpoint returns, taken as evidence.
 ///
 /// A nonce lane that answers with a value too wide for `u64` is NO evidence,
 /// not a saturated one: the callers turn `None` into a skipped tick, so a
 /// fabricated `u64::MAX` would read as consumption.
 #[must_use]
 pub fn quantity_u64(value: &serde_json::Value) -> Option<u64> {
-    u64::from_str_radix(value.as_str()?.trim_start_matches("0x"), 16).ok()
+    let body = degenbot_core::hex_utils::strip_hex_prefix(value.as_str()?).ok()?;
+    u64::from_str_radix(body, 16).ok()
 }
 
 fn elapsed_ms(start: &Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantity_u64;
+
+    /// The quantity door holds the workspace's one prefix rule: `0x`/`0X` once.
+    /// `trim_start_matches` stripped EVERY repeat, so `0x0x1f` read as 31 — a
+    /// nonce spelling no JSON-RPC endpoint returns, accepted as consumption
+    /// evidence the probe would then act on.
+    #[test]
+    fn a_second_prefix_is_not_a_quantity() {
+        assert_eq!(quantity_u64(&serde_json::json!("0x1f")), Some(31));
+        assert_eq!(quantity_u64(&serde_json::json!("0X1f")), Some(31));
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let value = format!("{spelling}1f");
+            assert_eq!(
+                quantity_u64(&serde_json::json!(value)),
+                None,
+                "{value} is not a quantity"
+            );
+        }
+        assert_eq!(quantity_u64(&serde_json::json!("latest")), None);
+        assert_eq!(quantity_u64(&serde_json::json!(31)), None);
+    }
 }
