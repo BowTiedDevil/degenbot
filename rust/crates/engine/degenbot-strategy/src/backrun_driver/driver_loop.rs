@@ -33,9 +33,9 @@ use parking_lot::Mutex as ParkingMutex;
 
 use crate::backrun_strategy::BackrunStrategy;
 use crate::frame_pipeline::{
-    build_block_handle, dispatch_frame, load_fixture_frames, process_frame_with_prefix,
-    trace_jsonl, FrameDispatch, FrameProduct, FrameSubmit, MarketContext, PipelineConfig,
-    PricedHead,
+    build_block_handle, dispatch_frame, frame_trace_payload, load_fixture_frames,
+    process_frame_with_prefix, trace_jsonl, FrameDispatch, FrameProduct, FrameSubmit,
+    MarketContext, PipelineConfig, PricedHead,
 };
 use crate::gap_quarantine::{NonceConsumed, ParkedFrame, Quarantine, QuarantineDecision};
 use crate::gap_quarantine_journal::{
@@ -384,23 +384,7 @@ pub(super) async fn run_frame(
 
     // Offline-review capture: the feed wire shape, verbatim in all its
     // fields (doc how-to/searchers/listen) keyed by frame hash.
-    trace_jsonl(
-        "frame",
-        serde_json::json!({
-            "hash": ev.hash.to_string(),
-            "chain_id": ev.chain_id,
-            "from": format!("0x{}", alloy::hex::encode(ev.from)),
-            "to": ev.to.map(|a| format!("0x{}", alloy::hex::encode(a))),
-            "value": format!("0x{:x}", ev.value),
-            "data": format!("0x{}", alloy::hex::encode(&ev.data)),
-            "gas": ev.gas,
-            "max_fee_per_gas": ev.max_fee_per_gas,
-            "max_priority_fee_per_gas": ev.max_priority_fee_per_gas,
-            "nonce": ev.nonce,
-            "tx_type": ev.tx_type,
-            "received_unix_ms": ev.received_unix_ms,
-        }),
-    );
+    trace_jsonl("frame", frame_trace_payload(ev));
     let artifacts = process_frame_with_prefix(
         strategy,
         rt,

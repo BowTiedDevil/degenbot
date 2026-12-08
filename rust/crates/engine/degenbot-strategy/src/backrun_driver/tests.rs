@@ -2980,6 +2980,95 @@ mod aave_admission {
         );
     }
 
+    /// One capture line per frame is the frame's whole fact set: the writer
+    /// emits it and the loader reads it back. A frame's access list and its
+    /// signed wire bytes are facts the vocabulary carries
+    /// (`PendingTx::access_list`, `PendingTx::raw_signed_tx`) and the loader has
+    /// a documented rule for each, so both must survive that round trip. The
+    /// writer emitted neither key, so a captured frame reloaded as a frame with
+    /// no access list and no wire bytes — a present fact silently replaced by an
+    /// absence, and the builder-relay arm left asking for target bytes the
+    /// capture had already dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_captured_frame_carries_its_access_list_and_signed_bytes_through_the_loader() {
+        let provider = offline();
+        let (_trace_slot, trace) = traced("roundtrip").await;
+        let mut ev = frame(0x55);
+        let access_list = serde_json::json!([{
+            "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+            "storageKeys": [
+                "0x0000000000000000000000000000000000000000000000000000000000000001",
+            ],
+        }]);
+        let signed = alloy::primitives::Bytes::from(vec![0x02, 0xf8, 0x72, 0x01]);
+        ev.access_list = access_list.clone();
+        ev.raw_signed_tx = Some(signed.clone());
+        let mut rt = MarketContext::new(
+            1,
+            None,
+            crate::strategy_kit::StrategyKit::resolve(
+                None,
+                None,
+                None,
+                None,
+                degenbot_substrate::pool_ingress::VerifyLevel::default(),
+                None,
+            ),
+            8,
+            4,
+        );
+
+        let outcome = Box::pin(drive_frame(&mut rt, &provider, 7, &ev, true)).await;
+        assert!(
+            !matches!(
+                outcome,
+                FrameOutcome::Terminal(ObserveReason::AaveWorkRefused)
+            ),
+            "an ungated frame never meets the Aave seam: {outcome:?}"
+        );
+        let captured = frame_events(&trace, &ev)
+            .into_iter()
+            .find(|event| event["kind"] == "frame")
+            .expect("the frame's own capture line is written");
+        let reloaded = crate::frame_pipeline::parse_frame_line(&captured.to_string(), 0)
+            .expect("the captured frame reloads");
+        assert_eq!(
+            reloaded.access_list, access_list,
+            "the captured access list survives the round trip verbatim: {captured}"
+        );
+        assert_eq!(
+            reloaded.raw_signed_tx,
+            Some(signed),
+            "the captured signed bytes survive the round trip: {captured}"
+        );
+
+        // The loader's drop rule holds on the round trip's own line: the same
+        // captured frame with a mangled spelling describes no transaction, so a
+        // loader that kept the identity would replay a frame the capture never
+        // stated.
+        let with_raw = |spelling: serde_json::Value| {
+            let mut line = captured.clone();
+            line["raw_signed_tx"] = spelling;
+            line.to_string()
+        };
+        for spelling in [
+            serde_json::json!("0x0x02f872"),
+            serde_json::json!("0x02f87"),
+            serde_json::json!("0x"),
+        ] {
+            assert!(
+                crate::frame_pipeline::parse_frame_line(&with_raw(spelling.clone()), 0).is_none(),
+                "raw_signed_tx {spelling} is present-but-unreadable on the captured line"
+            );
+        }
+        let mut with_list = captured;
+        with_list["access_list"] = serde_json::json!("0xdead");
+        assert!(
+            crate::frame_pipeline::parse_frame_line(&with_list.to_string(), 0).is_none(),
+            "an access list's readable shape is a JSON array, on the captured line too"
+        );
+    }
+
     /// The trace-slot ownership mechanism the traced windows stand on:
     /// concurrent windows must serialize on one process-global slot. A window
     /// spans install, scattered emissions, and read — exactly like a traced

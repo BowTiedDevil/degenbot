@@ -710,7 +710,7 @@ fn capture_hash(text: &str) -> Option<B256> {
     body.parse::<B256>().ok()
 }
 
-fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
+pub(crate) fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
     let obj = serde_json::from_str::<serde_json::Value>(line)
         .ok()?
         .take_object()?;
@@ -827,6 +827,32 @@ impl TakeObject for serde_json::Value {
             _ => None,
         }
     }
+}
+
+/// The write half of the capture pair — the line [`parse_frame_line`] reads
+/// back. Every field the loader's table names belongs here, so a fact the frame
+/// vocabulary carries cannot be dropped between the feed and the capture: a
+/// capture missing a key reloads as a frame the wire never delivered.
+pub(crate) fn frame_trace_payload(ev: &PendingTx) -> serde_json::Value {
+    serde_json::json!({
+        "hash": ev.hash.to_string(),
+        "chain_id": ev.chain_id,
+        "from": format!("0x{}", alloy::hex::encode(ev.from)),
+        "to": ev.to.map(|a| format!("0x{}", alloy::hex::encode(a))),
+        "value": format!("0x{:x}", ev.value),
+        "data": format!("0x{}", alloy::hex::encode(&ev.data)),
+        "gas": ev.gas,
+        "max_fee_per_gas": ev.max_fee_per_gas,
+        "max_priority_fee_per_gas": ev.max_priority_fee_per_gas,
+        "nonce": ev.nonce,
+        "access_list": ev.access_list,
+        "tx_type": ev.tx_type,
+        "received_unix_ms": ev.received_unix_ms,
+        "raw_signed_tx": ev
+            .raw_signed_tx
+            .as_ref()
+            .map(|bytes| format!("0x{}", alloy::hex::encode(bytes))),
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────
