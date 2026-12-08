@@ -184,6 +184,11 @@ fn answer(stream: &mut TcpStream, chain: &Arc<Mutex<Chain>>) -> std::io::Result<
     stream.flush()
 }
 
+/// The height a JSON-RPC quantity names: hex carrying at most one `0x` prefix.
+fn quantity(raw: &str) -> Option<u64> {
+    u64::from_str_radix(degenbot_core::hex_utils::strip_hex_prefix(raw).ok()?, 16).ok()
+}
+
 fn block_answer(
     id: &serde_json::Value,
     chain: &Arc<Mutex<Chain>>,
@@ -223,9 +228,9 @@ fn block_answer(
             });
         }
         "finalized" => state.plan.finalized,
-        raw => match u64::from_str_radix(raw.trim_start_matches("0x"), 16) {
-            Ok(number) => number,
-            Err(_) => {
+        raw => match quantity(raw) {
+            Some(number) => number,
+            None => {
                 return serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": request_id,

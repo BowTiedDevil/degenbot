@@ -68,7 +68,7 @@ use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::{PoolLookup, PoolRegistration};
 use degenbot_uniswap::deployments::IdentityStanding;
 use degenbot_uniswap::dex_identity::DexVariant;
-use pyo3::types::{PyDict, PyList, PySet, PyTuple};
+use pyo3::types::{PyDict, PyList};
 use pyo3::Bound;
 
 /// The construction database half a boot opens (ADR-070 D7: the open lives in
@@ -3424,17 +3424,23 @@ impl PyBot {
     }
 }
 
-/// Extract checked tick-bitmap WORD positions from a Python collection (a
-/// `list`/`set`/`tuple` of word ints, or a `dict` whose keys are the words) —
-/// the shapes `register_v3_pool`'s `known_bitmap_words` argument documents.
+/// Extract checked tick-bitmap WORD positions from any Python iterable of word
+/// ints — the `list`/`set`/`tuple` the call sites spell, a `range`, a
+/// `frozenset`, a one-shot generator or other iterator, and a `dict` whose keys
+/// are the words (`iter(dict)` yields the keys). That is the shape
+/// `register_v3_pool`'s `known_bitmap_words` argument documents.
 /// `None` (or `None` passed as the value) means "no words checked at
 /// registration", which a missing declaration and an empty collection both
 /// state.
 ///
-/// A string and bytes are NOT that declaration: a string iterates to
-/// characters and bytes and empty bytes to nothing, so reading them would seed
-/// no checked word — the caller's lookup of an empty word silently forgotten,
-/// and the word re-fetched.
+/// The iterable is entered exactly ONCE and consumed to exhaustion: a one-shot
+/// iterator restates nothing on a second pass, so a declaration read twice
+/// would report the caller's checked words as never looked up.
+///
+/// A string and bytes ARE iterable but are NOT that declaration: a string
+/// iterates to characters and bytes to ints, so reading them would seed no
+/// checked word — the caller's lookup of an empty word silently forgotten, and
+/// the word re-fetched. They are refused by name here, before any iteration.
 fn extract_checked_bitmap_words(
     words: Option<&Bound<'_, PyAny>>,
     door: &str,
@@ -3442,28 +3448,37 @@ fn extract_checked_bitmap_words(
     let Some(words) = words.filter(|w| !w.is_none()) else {
         return Ok(Vec::new());
     };
-    let not_a_collection = || {
+    let type_name = |value: &Bound<'_, PyAny>| {
+        value
+            .get_type()
+            .name()
+            .map_or_else(|_| String::from("<unknown>"), |name| name.to_string())
+    };
+    let refused_words = |shape: &str| {
         pyo3::exceptions::PyTypeError::new_err(format!(
-            "{door}: known_bitmap_words must be a list, set, tuple, or dict of word ints"
+            "{door}: known_bitmap_words must be an iterable of word ints, got {shape}"
         ))
     };
-    let items: Vec<Bound<'_, PyAny>> = if let Ok(list) = words.cast::<PyList>() {
-        list.iter().collect()
-    } else if let Ok(set) = words.cast::<PySet>() {
-        set.iter().collect()
-    } else if let Ok(tuple) = words.cast::<PyTuple>() {
-        tuple.iter().collect()
-    } else if let Ok(dict) = words.cast::<PyDict>() {
-        dict.keys().iter().collect()
-    } else {
-        return Err(not_a_collection());
-    };
-    items
-        .into_iter()
+    if words.is_instance_of::<pyo3::types::PyString>()
+        || words.is_instance_of::<pyo3::types::PyBytes>()
+    {
+        // Named before iteration: iterating these would either refuse per
+        // entry (a character is not a word) or, when empty, seed nothing.
+        return Err(refused_words(&format!(
+            "a {} (a str/bytes iterates to characters/ints, never the words looked up)",
+            type_name(words)
+        )));
+    }
+    let iterable = words
+        .try_iter()
+        .map_err(|_| refused_words(&type_name(words)))?;
+    iterable
         .map(|item| {
+            let item = item?;
             item.extract::<i32>().map_err(|_| {
                 pyo3::exceptions::PyTypeError::new_err(format!(
-                    "{door}: known_bitmap_words entries must be ints"
+                    "{door}: known_bitmap_words entries must be ints, got {}",
+                    type_name(&item)
                 ))
             })
         })
@@ -5448,8 +5463,10 @@ mod tests {
     /// looked up and found empty: a list, a set and a tuple all state them, and
     /// so does the documented dict whose keys are the words. A string and bytes
     /// are not that declaration — a string iterates to characters and bytes and
-    /// empty bytes to nothing — so they are refused rather than seeding no
-    /// checked word and reading as "nothing was looked up".
+    /// empty bytes to nothing — so they are refused BY NAME rather than seeding
+    /// no checked word and reading as "nothing was looked up". The remaining
+    /// documented shapes (any other iterable, read in one pass) are
+    /// `the_checked_bitmap_words_read_any_iterable_in_one_pass`'s.
     #[test]
     fn the_checked_bitmap_words_refuse_shape_spellings() {
         Python::attach(|py| {
@@ -5479,21 +5496,101 @@ mod tests {
                 vec![4]
             );
 
-            for not_a_collection in [
-                pyo3::types::PyString::new(py, "").into_any(),
-                pyo3::types::PyBytes::new(py, &[]).into_any(),
+            for (not_a_word_source, shape) in [
+                (pyo3::types::PyString::new(py, "").into_any(), "str"),
+                (pyo3::types::PyBytes::new(py, &[]).into_any(), "bytes"),
+                // Not iterable at all: the refusal names the type it got.
+                (pyo3::types::PyInt::new(py, 5i32).into_any(), "int"),
             ] {
-                let err = extract_checked_bitmap_words(Some(&not_a_collection), "door")
+                let err = extract_checked_bitmap_words(Some(&not_a_word_source), "door")
                     .expect_err("refused");
+                let message = err.to_string();
                 assert!(
-                    err.to_string().contains("list, set, tuple, or dict"),
-                    "the refusal names the shapes: {err}"
+                    message.contains("iterable of word ints"),
+                    "the refusal names the contract it refused: {message}"
+                );
+                assert!(
+                    message.contains(shape),
+                    "the refusal names the shape it refused ({shape}): {message}"
                 );
             }
 
             assert!(extract_checked_bitmap_words(None, "door")
                 .expect("an omitted declaration means no words checked")
                 .is_empty());
+        });
+    }
+
+    /// A word source whose `__iter__` refuses a second entry: the door's
+    /// contract is ONE pass, so a second entry is a bug this raises on rather
+    /// than a state to read.
+    const ONE_PASS_WORD_SOURCE: &std::ffi::CStr = c"class OnePassWordSource:
+    def __init__(self, words):
+        self._words = list(words)
+        self.passes = 0
+
+    def __iter__(self):
+        self.passes += 1
+        if self.passes > 1:
+            raise AssertionError('known_bitmap_words was iterated twice')
+        return iter(self._words)
+";
+
+    /// The declaration is documented as ANY iterable of word ints, so the
+    /// shapes that iterate without being one of the four named containers state
+    /// it too: a `range`, a `frozenset`, a one-shot generator, and an
+    /// arbitrary iterable. Each is read in exactly ONE pass — a second pass over
+    /// a one-shot iterator reports every word as unchecked.
+    #[test]
+    fn the_checked_bitmap_words_read_any_iterable_in_one_pass() {
+        Python::attach(|py| {
+            let range = py.eval(c"range(3)", None, None).expect("the test's range");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(&range), "door").expect("a range of words"),
+                vec![0, 1, 2]
+            );
+
+            let frozenset =
+                pyo3::types::PyFrozenSet::new(py, [7i32]).expect("the test's frozenset");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(frozenset.as_any()), "door")
+                    .expect("a frozenset of words"),
+                vec![7]
+            );
+
+            let generator = py
+                .eval(c"(word for word in [-2, 9])", None, None)
+                .expect("the test's one-shot generator");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(&generator), "door")
+                    .expect("a one-shot generator of words"),
+                vec![-2, 9]
+            );
+
+            let one_pass_globals = PyDict::new(py);
+            py.run(ONE_PASS_WORD_SOURCE, Some(&one_pass_globals), None)
+                .expect("the one-pass word source class");
+            let one_pass = one_pass_globals
+                .get_item("OnePassWordSource")
+                .expect("the class is defined")
+                .expect("the class is a name, not a miss")
+                .call1((vec![5i32, 6],))
+                .expect("a one-pass word source");
+
+            assert_eq!(
+                extract_checked_bitmap_words(Some(one_pass.as_any()), "door")
+                    .expect("an arbitrary one-pass iterable"),
+                vec![5, 6]
+            );
+            assert_eq!(
+                one_pass
+                    .getattr("passes")
+                    .expect("the pass counter")
+                    .extract::<u32>()
+                    .expect("a pass count"),
+                1,
+                "the declaration is read in one pass"
+            );
         });
     }
 }

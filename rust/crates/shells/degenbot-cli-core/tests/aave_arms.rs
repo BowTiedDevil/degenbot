@@ -226,7 +226,8 @@ fn names_head_pin(params: &serde_json::Value) -> bool {
 fn head_header(params: &serde_json::Value) -> serde_json::Value {
     let asked = params[0]
         .as_str()
-        .and_then(|raw| u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok());
+        .and_then(|raw| degenbot_core::hex_utils::strip_hex_prefix(raw).ok())
+        .and_then(|raw| u64::from_str_radix(raw, 16).ok());
     if asked == Some(HEAD_BLOCK) {
         serde_json::json!({
             "number": format!("0x{HEAD_BLOCK:x}"),

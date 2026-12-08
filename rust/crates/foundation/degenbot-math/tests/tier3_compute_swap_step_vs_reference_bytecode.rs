@@ -101,7 +101,9 @@ fn load_harness_bytecode(contract_dir: &str, contract: &str) -> Vec<u8> {
         .and_then(|v| v.get("object"))
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("harness JSON missing deployedBytecode.object: {path_display}"));
-    alloy::primitives::hex::decode(hex_str.trim_start_matches("0x"))
+    // The decoder strips exactly one `0x` prefix; a second is a non-hex body
+    // and fails the expect below rather than reading as the artifact.
+    alloy::primitives::hex::decode(hex_str)
         .expect("deployedBytecode.object must be valid 0x-prefixed hex")
 }
 

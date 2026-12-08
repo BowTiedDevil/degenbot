@@ -278,7 +278,8 @@ impl ManagedLiquidityPoolRow {
 ///
 /// Returns [`DbError::Decode`] if `s` is not valid 32-byte hex.
 pub(crate) fn decode_pool_hash(s: &str) -> Result<B256, DbError> {
-    let stripped = s.trim().trim_start_matches("0x");
+    let stripped = degenbot_core::hex_utils::strip_hex_prefix(s.trim())
+        .map_err(|e| DbError::Decode(format!("pool_hash parse of {s:?}: {e}")))?;
     let bytes = alloy::hex::decode(stripped)
         .map_err(|e| DbError::Decode(format!("pool_hash parse of {s:?}: {e}")))?;
     if bytes.len() != 32 {
@@ -307,3 +308,36 @@ pub fn is_v4_kind(kind: &str) -> bool {
 }
 
 pub const SELECT_V2_AERODROME: &str = "pool_id, fee_token0, fee_token1, fee_denominator, stable";
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::decode_pool_hash;
+
+    fn word() -> String {
+        "ab".repeat(32)
+    }
+
+    #[test]
+    fn one_prefix_or_none_decodes() {
+        let expected = alloy::primitives::B256::from_slice(&[0xab; 32]);
+        assert_eq!(
+            decode_pool_hash(&format!("0x{}", word())).unwrap(),
+            expected
+        );
+        assert_eq!(decode_pool_hash(&word()).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_second_prefix_is_refused_in_every_spelling() {
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let error = decode_pool_hash(&format!("{spelling}{}", word()))
+                .expect_err("a second prefix is not a pool hash");
+            let message = error.to_string();
+            assert!(
+                message.contains("pool_hash parse of"),
+                "{spelling}: {message}"
+            );
+        }
+    }
+}

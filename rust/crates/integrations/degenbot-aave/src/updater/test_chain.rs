@@ -473,7 +473,8 @@ impl ScriptedChain {
 
     fn answer_of(&self, to: Address, data: &str) -> Answer {
         let selector: [u8; 4] = {
-            let raw = data.trim_start_matches("0x");
+            let raw = degenbot_core::hex_utils::strip_hex_prefix(data)
+                .expect("calldata carries at most one 0x prefix");
             let mut selector = [0u8; 4];
             for (slot, byte) in selector.iter_mut().zip(raw.as_bytes().chunks(2)) {
                 *slot = u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap();
@@ -570,7 +571,7 @@ fn tag_reply(state: &ChainState, answer: TagAnswer) -> ResponsePayload {
 
 /// The number a raw JSON-RPC quantity states.
 fn quantity(raw: &str) -> Option<u64> {
-    u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok()
+    u64::from_str_radix(degenbot_core::hex_utils::strip_hex_prefix(raw).ok()?, 16).ok()
 }
 
 /// Whether `id` names a block this chain has served, as EIP-1898 states it.
@@ -680,8 +681,9 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
                 "latest" => tag_reply(&state, state.latest),
                 "finalized" => tag_reply(&state, state.finalized),
                 raw => {
-                    let header = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
+                    let header = degenbot_core::hex_utils::strip_hex_prefix(raw)
                         .ok()
+                        .and_then(|body| u64::from_str_radix(body, 16).ok())
                         .and_then(|number| header_at(&state, number).map(|pair| (number, pair)));
                     match header {
                         Some((number, (hash, parent))) => {

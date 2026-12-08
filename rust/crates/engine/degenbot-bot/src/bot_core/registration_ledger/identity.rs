@@ -57,10 +57,12 @@ impl PreBuildIdentity {
     }
 
     /// Decode a hex identity field of an exact byte width.
+    ///
+    /// `alloy::hex::decode` owns the prefix rule and strips exactly one
+    /// `0x`/`0X`, counting a second as a non-hex body, so the text arrives
+    /// unstripped.
     fn parse_hex(text: &str, width: usize) -> Option<Vec<u8>> {
-        let hex = text.trim();
-        let hex = hex.strip_prefix("0x").unwrap_or(hex);
-        let bytes = alloy::hex::decode(hex).ok()?;
+        let bytes = alloy::hex::decode(text.trim()).ok()?;
         (bytes.len() == width).then_some(bytes)
     }
 }
@@ -102,6 +104,61 @@ impl std::str::FromStr for PreBuildIdentity {
                 .map(Self::V4)
                 .ok_or_else(|| format!("memo key {text:?} is not a 32-byte pool id")),
             other => Err(format!("memo key {text:?} names an unknown kind {other:?}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreBuildIdentity;
+    use degenbot_pathfinding::PoolKind;
+
+    #[test]
+    fn one_prefix_or_none_names_an_identity() {
+        let address = "ab".repeat(20);
+        let expected = PreBuildIdentity::Address(alloy::primitives::Address::from([0xab; 20]));
+        assert_eq!(
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some(&address), None),
+            Some(expected)
+        );
+        assert_eq!(
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some(&format!("0x{address}")), None),
+            Some(expected)
+        );
+        assert_eq!(
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some(&format!("0X{address}")), None),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_second_prefix_is_not_an_identity() {
+        let address = "ab".repeat(20);
+        let hash = "cd".repeat(32);
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            assert_eq!(
+                PreBuildIdentity::pool_memo_key(
+                    PoolKind::V3,
+                    Some(&format!("{spelling}{address}")),
+                    None
+                ),
+                None,
+                "{spelling} address"
+            );
+            assert_eq!(
+                PreBuildIdentity::pool_memo_key(
+                    PoolKind::V4,
+                    None,
+                    Some(&format!("{spelling}{hash}"))
+                ),
+                None,
+                "{spelling} pool id"
+            );
+            assert_eq!(
+                PreBuildIdentity::parse(&format!("p:{spelling}{address}")),
+                None,
+                "{spelling} memo key"
+            );
         }
     }
 }

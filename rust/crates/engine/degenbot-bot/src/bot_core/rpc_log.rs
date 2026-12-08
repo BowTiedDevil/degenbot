@@ -6,8 +6,9 @@
 //! (ADR-006 D4): the standalone driver rebuilds the same
 //! [`alloy::rpc::types::Log`] the `BlockPump` feeds
 //! [`Bot::dispatch_log`](crate::bot_core::bot::Bot::dispatch_log), reusing
-//! the pure-logic dispatcher untouched. Hex strings accept an optional
-//! `0x` prefix.
+//! the pure-logic dispatcher untouched. Hex strings accept exactly one
+//! `0x`/`0X` prefix: the tolerant parsers below strip one and refuse a second,
+//! so none of these fields is pre-stripped.
 
 /// Build an [`alloy::rpc::types::Log`] from the WS-log shape
 /// `(address, topics, data, block_number)`. The `Err` carries the exact
@@ -27,15 +28,12 @@ pub fn build_rpc_log(
         .map_err(|e| format!("Invalid address '{address}': {e}"))?;
     let mut topic_hashes = Vec::with_capacity(topics.len());
     for t in topics {
-        let stripped = t.strip_prefix("0x").unwrap_or(&t);
-        let b: alloy::primitives::B256 = stripped
-            .parse()
-            .map_err(|e| format!("Invalid topic '{t}': {e}"))?;
+        let b: alloy::primitives::B256 =
+            t.parse().map_err(|e| format!("Invalid topic '{t}': {e}"))?;
         topic_hashes.push(b);
     }
-    let data_stripped = data.strip_prefix("0x").unwrap_or(data);
     let data_bytes =
-        alloy::hex::decode(data_stripped).map_err(|e| format!("Invalid data hex '{data}': {e}"))?;
+        alloy::hex::decode(data).map_err(|e| format!("Invalid data hex '{data}': {e}"))?;
     let inner = alloy::primitives::Log::new_unchecked(
         addr,
         topic_hashes,
@@ -98,5 +96,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("Invalid data hex 'zz'"), "{err}");
+    }
+
+    #[test]
+    fn a_second_prefix_is_refused_for_topics_and_data() {
+        let address = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa";
+        let topic = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+        for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+            let err = build_rpc_log(address, vec![format!("{spelling}{topic}")], "0x", 1)
+                .expect_err("a second topic prefix is not a topic");
+            assert!(err.contains("Invalid topic"), "{spelling}: {err}");
+            let err = build_rpc_log(address, vec![], &format!("{spelling}deadbeef"), 1)
+                .expect_err("a second data prefix is not data");
+            assert!(err.contains("Invalid data hex"), "{spelling}: {err}");
+        }
     }
 }

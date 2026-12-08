@@ -166,7 +166,13 @@ fn answer(
         "safe" => SAFE,
         "pending" => PENDING,
         "earliest" => EARLIEST,
-        other => u64::from_str_radix(other.trim_start_matches("0x"), 16).unwrap_or_default(),
+        other => {
+            // A block id states one 0x prefix; a second is a malformed request,
+            // not a silent height zero.
+            let body = degenbot_core::hex_utils::strip_hex_prefix(other)
+                .expect("a block id carries at most one 0x prefix");
+            u64::from_str_radix(body, 16).expect("a block id is a hex quantity")
+        }
     };
     write_json(
         stream,

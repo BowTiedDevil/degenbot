@@ -215,6 +215,10 @@ pub fn load_runtime_file(path: &Path) -> Result<Bytes, ExecutorRuntimeError> {
 /// `0x`), an odd number of hex digits, or a non-hex character would otherwise
 /// produce an overlay account whose code cannot execute the bundle, and the
 /// failure would surface as a sim revert far from the artifact that caused it.
+///
+/// The artifact states one `0x` prefix. `decode_hex` owns that rule and is
+/// handed the whole trimmed text: pre-stripping here would have left the second
+/// prefix of `0x0x…` for the tolerant decoder underneath to strip.
 fn parse_bytecode(path: &Path, text: &str) -> Result<Bytes, ExecutorRuntimeError> {
     let parse_error = |detail: String| ExecutorRuntimeError::Parse {
         path: path.to_path_buf(),
@@ -235,7 +239,7 @@ fn parse_bytecode(path: &Path, text: &str) -> Result<Bytes, ExecutorRuntimeError
             body.len()
         )));
     }
-    let bytes = degenbot_core::hex_utils::decode_hex(body)
+    let bytes = degenbot_core::hex_utils::decode_hex(trimmed)
         .map_err(|error| parse_error(error.to_string()))?;
     Ok(Bytes::from(bytes))
 }
@@ -415,5 +419,45 @@ mod tests {
 
         assert!(matches!(error, ExecutorRuntimeError::Parse { .. }));
         assert!(error.to_string().contains("is empty"));
+    }
+
+    #[test]
+    fn a_second_prefix_is_a_parse_error() {
+        for spelling in ["0x0x", "0x0X"] {
+            let scratch = ScratchDir::new("second-prefix");
+            let file = ScratchDir::write_artifact(scratch.path(), &format!("{spelling}deadbeef"));
+
+            let error = load_executor_runtime(Some(file.as_path()), None)
+                .expect_err("a second prefix is not bytecode");
+
+            assert!(
+                matches!(error, ExecutorRuntimeError::Parse { .. }),
+                "{spelling}"
+            );
+            assert!(
+                error.to_string().contains("more than one"),
+                "{spelling}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_uppercase_prefix_is_not_the_artifact_prefix() {
+        for spelling in ["0X0x", "0X0X"] {
+            let scratch = ScratchDir::new("uppercase-prefix");
+            let file = ScratchDir::write_artifact(scratch.path(), &format!("{spelling}deadbeef"));
+
+            let error = load_executor_runtime(Some(file.as_path()), None)
+                .expect_err("the artifact states a lowercase 0x prefix");
+
+            assert!(
+                matches!(error, ExecutorRuntimeError::Parse { .. }),
+                "{spelling}"
+            );
+            assert!(
+                error.to_string().contains("expected a 0x prefix"),
+                "{spelling}: {error}"
+            );
+        }
     }
 }

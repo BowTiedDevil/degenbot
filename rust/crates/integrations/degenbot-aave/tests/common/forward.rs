@@ -233,6 +233,16 @@ pub fn with_block_chain(cassette: &Cassette, domain: &str, first_block: u64) -> 
     out
 }
 
+/// The height a recorded header states: one-prefixed hex, or decimal when no
+/// prefix is present. A second prefix names nothing rather than a height.
+fn recorded_height(text: &str) -> Option<u64> {
+    match degenbot_core::hex_utils::strip_hex_prefix(text) {
+        Err(_) => None,
+        Ok(body) if body.len() == text.len() => text.parse().ok(),
+        Ok(body) => u64::from_str_radix(body, 16).ok(),
+    }
+}
+
 /// Every height the ledger's recorded headers name: a header's own height, and the parent
 /// height its `parentHash` names. A height stated twice keeps the first identity.
 fn named_hashes(cassette: &Cassette) -> std::collections::BTreeMap<u64, String> {
@@ -242,12 +252,7 @@ fn named_hashes(cassette: &Cassette) -> std::collections::BTreeMap<u64, String> 
             continue;
         };
         let (Some(number), Some(hash), Some(parent_hash)) = (
-            result["number"].as_str().and_then(|text| {
-                text.strip_prefix("0x").map_or_else(
-                    || text.parse().ok(),
-                    |hex| u64::from_str_radix(hex, 16).ok(),
-                )
-            }),
+            result["number"].as_str().and_then(recorded_height),
             result["hash"].as_str(),
             result["parentHash"].as_str(),
         ) else {
@@ -567,7 +572,7 @@ fn recorded_child_parent(cassette: &Cassette, number: u64) -> Option<String> {
         };
         let child = result.get("number")?.as_str()?;
         let parent = result.get("parentHash")?.as_str()?;
-        let child_height = u64::from_str_radix(child.trim_start_matches("0x"), 16).ok()?;
+        let child_height = recorded_height(child)?;
         (child_height == number.saturating_add(1)).then(|| parent.to_string())
     })
 }

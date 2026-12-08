@@ -384,7 +384,7 @@ mod tests {
     use super::*;
 
     fn hex_to_bytes(hex: &str) -> Vec<u8> {
-        let hex = hex.strip_prefix("0x").unwrap_or(hex);
+        let hex = crate::hex_utils::strip_hex_prefix(hex).unwrap();
         (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())

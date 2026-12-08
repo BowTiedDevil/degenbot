@@ -170,6 +170,34 @@ pub fn create2_address(
     ))
 }
 
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::parse_b256_hex;
+
+    /// The CREATE2 call's salt and init-code hash are the only hex fields the
+    /// derivation parses, so a refusal there is a refusal of the call: every
+    /// error this door raises crosses the binding as a `PyValueError`.
+    #[test]
+    fn create2_salt_and_init_code_hash_refuse_a_second_prefix() {
+        pyo3::Python::attach(|_py| {
+            let word = "ab".repeat(32);
+            let expected = alloy::primitives::B256::from_slice(&[0xab; 32]);
+            assert_eq!(
+                parse_b256_hex(&format!("0x{word}"), "salt").unwrap(),
+                expected
+            );
+            assert_eq!(parse_b256_hex(&word, "salt").unwrap(), expected);
+            for spelling in ["0x0x", "0x0X", "0X0x", "0X0X"] {
+                let error = parse_b256_hex(&format!("{spelling}{word}"), "salt")
+                    .expect_err("a second prefix must not read as the salt");
+                let message = error.to_string();
+                assert!(message.contains("invalid salt"), "{spelling}: {message}");
+            }
+        });
+    }
+}
+
 /// Compute a Uniswap V2-style CREATE2 pool address — byte-exact counterpart
 /// of the Python `degenbot.uniswap.v2_functions.generate_v2_pool_address`.
 ///

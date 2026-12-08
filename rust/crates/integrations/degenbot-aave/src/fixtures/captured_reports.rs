@@ -136,13 +136,10 @@ fn captured_log(entry: &serde_json::Value) -> CapturedLog {
                 .expect("a topic is 32 bytes")
         })
         .collect();
-    let data = alloy::hex::decode(
-        entry["data"]
-            .as_str()
-            .expect("the log states its data")
-            .trim_start_matches("0x"),
-    )
-    .expect("the payload is hex");
+    // The decoder strips exactly one `0x`; a second is a non-hex body and
+    // fails here rather than reading as the payload.
+    let data = alloy::hex::decode(entry["data"].as_str().expect("the log states its data"))
+        .expect("the payload is hex");
     CapturedLog {
         role: token_role_named(
             entry["contract_role"]

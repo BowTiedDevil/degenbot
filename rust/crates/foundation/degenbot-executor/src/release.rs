@@ -316,11 +316,16 @@ impl<'de> Deserialize<'de> for CapabilityCommitment {
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        let body = raw.strip_prefix("0x").ok_or_else(|| {
-            serde::de::Error::custom(format!(
+        if !raw.starts_with("0x") {
+            return Err(serde::de::Error::custom(format!(
                 "capability commitment {raw:?} is not 0x-prefixed hex"
-            ))
-        })?;
+            )));
+        }
+        // The declaration carries exactly one prefix; the shared rule refuses a
+        // second, which the prefix-tolerant decoder below would otherwise strip
+        // and read as the same 32-byte word.
+        let body =
+            degenbot_core::hex_utils::strip_hex_prefix(&raw).map_err(serde::de::Error::custom)?;
         let bytes = alloy::hex::decode(body).map_err(serde::de::Error::custom)?;
         let word: [u8; 32] = bytes.try_into().map_err(|_| {
             serde::de::Error::custom(format!("capability commitment {raw:?} is not 32 bytes"))
@@ -1882,7 +1887,12 @@ pub fn known_field_width(field_type: &str) -> Option<u32> {
 }
 
 fn parse_hex_byte(what: &'static str, value: &str) -> Result<u8, ManifestError> {
-    let body = value.strip_prefix("0x").unwrap_or(value);
+    let body = degenbot_core::hex_utils::strip_hex_prefix(value).map_err(|_| {
+        ManifestError::MalformedByte {
+            what,
+            value: value.to_owned(),
+        }
+    })?;
     if body.len() != 2 {
         return Err(ManifestError::MalformedByte {
             what,
@@ -2118,6 +2128,24 @@ mod tests {
         value["capabilities"]["ids"] = Value::Array(declared);
         value["capabilities"]["commitment"] = json!(CapabilityCommitment::derive(ids).to_string());
         ReleaseManifest::parse(&value.to_string()).expect("the derived manifest validates")
+    }
+
+    #[test]
+    fn a_second_prefix_on_the_commitment_is_not_the_declared_word() {
+        let mut value: Value = serde_json::from_str(RELEASE_MANIFEST_V2).unwrap();
+        let declared = value["capabilities"]["commitment"]
+            .as_str()
+            .expect("the committed manifest declares its commitment")
+            .to_owned();
+        value["capabilities"]["commitment"] = json!(format!("0x{declared}"));
+
+        let error = ReleaseManifest::parse(&value.to_string())
+            .expect_err("a 0x0x commitment must not read as the declared word");
+
+        assert!(
+            matches!(error, super::ManifestError::Json(_)),
+            "a doubly prefixed commitment is malformed JSON: {error:?}"
+        );
     }
 
     /// The four getter answers a faithful deployment of the current release
