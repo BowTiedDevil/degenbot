@@ -38,8 +38,8 @@ use degenbot_core::{op_info, time::unix_ms};
 use degenbot_eventhub::{detached_pending_ring, PendingTx, PendingTxPublisher, PendingTxView};
 
 use crate::feed_pump::{
-    hex_u128, hex_u256, hex_u64, run_loop, Count, FeedSession, FrameVerdict, PumpConfig,
-    PumpCounters, PumpShared, WsStream,
+    hex_u128, hex_u256, hex_u64, raw_wire_bytes, run_loop, Count, FeedSession, FrameVerdict,
+    PumpConfig, PumpCounters, PumpShared, WsStream,
 };
 use crate::feed_shell::{spawn_feed_loop, DeferredFeedShell};
 
@@ -476,22 +476,9 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
         }
     };
     // The searcher stream carries the UNSIGNED pending tx, so `raw` is normally
-    // absent and `None` is the frame's honest state. A node that does deliver
-    // wire bytes must be read, not dropped: the capture loader refuses a present
-    // non-string or undecodable `raw_signed_tx` and drops that line, and reading
-    // one as the omission would capture a signed frame as unsigned. The two
-    // zero-byte spellings ("", "0x") are the documented omission — zero bytes
-    // are present but are not a transaction — exactly as the txpool feed's `raw`.
-    let raw_signed_tx = match v.get("raw") {
-        None | Some(Json::Null) => None,
-        Some(x) => {
-            let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
-                shared.count(Count::RejectedParse);
-                return None;
-            };
-            Some(Bytes::from(bytes)).filter(|bytes: &Bytes| !bytes.is_empty())
-        }
-    };
+    // absent; the zero-byte rule's one home is `feed_pump::raw_wire_bytes`,
+    // shared with the txpool feed.
+    let raw_signed_tx = raw_wire_bytes(shared, v)?;
     Some(PendingTx {
         chain_id,
         from,

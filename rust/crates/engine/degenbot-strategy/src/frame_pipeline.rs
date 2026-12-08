@@ -648,7 +648,7 @@ pub async fn build_block_handle<'a>(
 /// | `access_list` | JSON `null` (the wire feeds' own default) | drops the line | drops the line — its readable shape is a JSON array |
 /// | `tx_type` | `2` | drops the line | drops the line |
 /// | `received_unix_ms` | the loader's own stamp | drops the line | drops the line |
-/// | `raw_signed_tx` | `None` — the unsigned `MEVBlocker` source | drops the line — zero bytes are no transaction | drops the line |
+/// | `raw_signed_tx` | `None` — the unsigned `MEVBlocker` source | drops the line — the guard over the feeds' zero-byte rule below | drops the line |
 ///
 /// Quantities read as a JSON unsigned integer or a decimal / single-`0x` string;
 /// the byte fields (`data`, `raw_signed_tx`) and `hash` hold the workspace's
@@ -784,9 +784,15 @@ pub(crate) fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
     // readable value is preserved as delivered, and any OTHER present spelling
     // drops the line. An access list's readable shape is a JSON array — the shape
     // the frame vocabulary's own consumer decodes — and the empty string is not
-    // one. Wire bytes are a NON-EMPTY even-length hex blob: `""` and `"0x"` are
-    // the two spellings of zero bytes, and zero bytes are present but are not a
-    // transaction, so they drop rather than standing in for "unsigned".
+    // one. Wire bytes defer to the feeds' ONE rule for the zero-byte spellings:
+    // `""` and `"0x"` ARE the unsigned omission, whose home is the feeds'
+    // shared `raw_wire_bytes` (`degenbot_rpc`'s `feed_pump`), and the feeds fold
+    // them to `None` before a frame is ever captured. This arm is therefore a
+    // hand-authored GUARD, not a second reading of that fact: the capture's
+    // write half spells the omission as absent, so no producer writes zero bytes
+    // here and such a spelling can only be hand-authored or foreign-written —
+    // reinterpreting it as "unsigned" would launder a line no feed produced, so
+    // it drops instead.
     let access_list = match obj.get("access_list") {
         None | Some(serde_json::Value::Null) => serde_json::Value::Null,
         Some(value) if value.is_array() => value.clone(),

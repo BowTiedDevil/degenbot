@@ -18,7 +18,8 @@
 //!   result is also accepted).
 //! - fetch: `eth_getTransactionByHash` with a self-incrementing request id;
 //!   a `null` result means the tx mined before it could be fetched, which is
-//!   counted and dropped (never fatal).
+//!   counted and dropped (never fatal). A reply with no `result` at all — a
+//!   JSON-RPC error — states no such thing and is counted as a parse reject.
 //!
 //! Fee normalization: a post-London endpoint always prices via max-fee caps;
 //! a pre-1559 (legacy or access-list) tx's `gasPrice` is the effective fee,
@@ -46,8 +47,8 @@ use degenbot_core::{op_info, op_warn, time::unix_ms};
 use degenbot_eventhub::{PendingTx, PendingTxPublisher};
 
 use crate::feed_pump::{
-    hex_u128, hex_u256, hex_u64, run_loop, str_field, Count, FeedSession, FrameVerdict, PumpConfig,
-    PumpCounters, PumpShared, WsStream,
+    hex_u128, hex_u256, hex_u64, raw_wire_bytes, run_loop, str_field, Count, FeedSession,
+    FrameVerdict, PumpConfig, PumpCounters, PumpShared, WsStream,
 };
 use crate::feed_shell::{spawn_feed_loop, DeferredFeedShell};
 
@@ -222,8 +223,16 @@ impl FeedSession for TxpoolWire {
                 .and_then(|id| self.fetches.remove(&id).map(|hash| (id, hash)));
             if let Some((_, hash)) = resolved {
                 match v.get("result") {
-                    Some(Json::Null) | None => {
+                    // `null` is the node's own statement that the hash is no
+                    // longer pending: the tx mined before the fetch arrived.
+                    Some(Json::Null) => {
                         shared.count(Count::MineMisses);
+                    }
+                    // No `result` at all is NOT that statement. A JSON-RPC
+                    // error reply carries only `error`, so counting it as a
+                    // mine miss manufactured "mined first" from a failed fetch.
+                    None => {
+                        shared.count(Count::RejectedParse);
                     }
                     Some(result) => {
                         if let Some(ev) =
@@ -420,27 +429,10 @@ fn parse_full_tx(
         }
     };
     let data = calldata(v, shared)?;
-    // `raw` is the feed's own extension (a node's tx object has no such field)
-    // and it feeds the signed bytes a bundle carries. A zero-length spelling
-    // ("0x", "") carries none: it is the same fact as an absent `raw` — the
-    // frame reveals no signed transaction — so it lands as `None` rather than
-    // `Some(empty)`, which the capture pair's loader refuses ("zero bytes are
-    // present but are not a transaction") and would drop the whole captured
-    // frame from reload. Every OTHER present spelling must read: the loader
-    // refuses a present non-string or undecodable `raw_signed_tx` and drops that
-    // line too, so folding one into the omission would capture a frame the
-    // corpus then refuses — silent loss either way. The present/present-but-
-    // unreadable split is the sibling `to`/`value` arms': reject the frame.
-    let raw_signed_tx = match v.get("raw") {
-        None | Some(Json::Null) => None,
-        Some(x) => {
-            let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
-                shared.count(Count::RejectedParse);
-                return None;
-            };
-            Some(Bytes::from(bytes)).filter(|bytes: &Bytes| !bytes.is_empty())
-        }
-    };
+    // The zero-byte rule's one home is `feed_pump::raw_wire_bytes`, shared with
+    // the backrun feed: `""`/`"0x"` ARE the unsigned omission, and any other
+    // present but unreadable spelling refuses the frame.
+    let raw_signed_tx = raw_wire_bytes(shared, v)?;
     // The access list is a FACT the frame vocabulary carries, and the capture
     // loader preserves it only in its readable shape (a JSON array: a present
     // non-array drops the whole captured line). Passing a node's spelling
@@ -499,12 +491,13 @@ fn parse_full_tx(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_full_tx;
-    use crate::feed_pump::PumpShared;
+    use super::{parse_full_tx, TxpoolWire};
+    use crate::feed_pump::{FeedSession as _, FrameVerdict, PumpShared, WsStream};
     use alloy::primitives::{Bytes, B256, U256};
     use degenbot_eventhub::detached_pending_ring;
     use serde_json::Value as Json;
     use std::num::NonZeroUsize;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     /// One `eth_getTransactionByHash` body in the node's own shape, with the
     /// feed's `raw` extension spelled by the caller.
@@ -533,11 +526,10 @@ mod tests {
         PumpShared::new(publisher)
     }
 
-    /// A zero-byte `raw` spelling carries no wire bytes, and the capture pair's
-    /// loader refuses zero bytes ("zero bytes are present but are not a
-    /// transaction"), so leaving it as `Some(empty)` made a captured frame
-    /// vanish from reload. An empty spelling is the same fact as an absent
-    /// `raw` — the frame reveals no signed bytes — so it lands as the omission.
+    /// The zero-byte rule's one home is `feed_pump::raw_wire_bytes`: `""` and
+    /// `"0x"` ARE the unsigned omission, the same fact as an absent `raw`. This
+    /// pins the feed side of that rule; the loader's guard over the same
+    /// spelling is pinned in `frame_pipeline`.
     #[test]
     #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
     fn an_empty_raw_spelling_is_the_unsigned_omission_not_zero_bytes() {
@@ -1002,5 +994,91 @@ mod tests {
         .expect("a readable type");
         assert_eq!(ev.tx_type, 1);
         assert_eq!(readable.counters().rejected_parse, 0);
+    }
+
+    /// One connected client socket against a mock server that accepts and then
+    /// holds the connection open: neither by-hash reply arm writes, so a live
+    /// socket is all `handle_frame` needs to be driven directly.
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    async fn mock_socket() -> WsStream {
+        use futures_util::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a mock server");
+        let addr = listener.local_addr().expect("the bound address");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}", addr.port());
+        let request = url.as_str().into_client_request().expect("a ws request");
+        tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect to the mock server")
+            .0
+    }
+
+    /// A by-hash reply that carries NO `result` is not the node's "mined first"
+    /// answer: a JSON-RPC error reply spells `error` and no `result`, so
+    /// counting every result-less reply as a mine miss manufactured "mined
+    /// first" out of a failed fetch. Only the explicit `null` result — the
+    /// node's statement that the hash is no longer pending — is that fact.
+    #[tokio::test]
+    async fn a_fetch_reply_without_a_result_is_a_parse_reject_not_a_mine_miss() {
+        let shared = shared();
+        let mut ws = mock_socket().await;
+        let mut wire = TxpoolWire::new(1);
+
+        // The node answering `null`: the tx mined before the fetch arrived.
+        let null_id = wire.next_fetch_id;
+        wire.next_fetch_id += 1;
+        wire.fetches.insert(null_id, B256::repeat_byte(0xa1));
+        let verdict = wire
+            .handle_frame(
+                &mut ws,
+                &shared,
+                Some("0x1"),
+                serde_json::json!({ "jsonrpc": "2.0", "id": null_id, "result": null }),
+            )
+            .await;
+        assert_eq!(verdict, FrameVerdict::Continue);
+        assert_eq!(
+            shared.counters().mine_misses,
+            1,
+            "an explicit null result is the mined-first fact"
+        );
+        assert_eq!(shared.counters().rejected_parse, 0);
+
+        // A failed fetch: the reply is the error alone.
+        let error_id = wire.next_fetch_id;
+        wire.next_fetch_id += 1;
+        wire.fetches.insert(error_id, B256::repeat_byte(0xb2));
+        let verdict = wire
+            .handle_frame(
+                &mut ws,
+                &shared,
+                Some("0x1"),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": error_id,
+                    "error": { "code": -32000, "message": "transaction not found" }
+                }),
+            )
+            .await;
+        assert_eq!(verdict, FrameVerdict::Continue);
+        assert_eq!(
+            shared.counters().mine_misses,
+            1,
+            "a reply with no result states nothing about mining"
+        );
+        assert_eq!(
+            shared.counters().rejected_parse,
+            1,
+            "the error reply is counted exactly once"
+        );
     }
 }

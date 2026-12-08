@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy::primitives::U256;
+use alloy::primitives::{Bytes, U256};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value as Json;
 use tokio::net::TcpStream;
@@ -186,13 +186,18 @@ pub(crate) struct PumpCounters {
     pub(crate) last_event_unix_ms: u64,
 }
 
-/// How a session ended: the host stopped it, the server closed it, or the
-/// watchdog reaped a frame-silent socket.
+/// How a session ended: the host stopped it, the server closed it, the
+/// watchdog reaped a frame-silent socket, or the subscribe handshake came back
+/// without a subscription id.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SessionEnd {
     Stopped,
     Closed,
     Stall,
+    /// The subscribe ack carried no subscription id — an error reply, or a
+    /// result that is not a string — so no notification on this socket could
+    /// ever be matched. The session ends so the reconnect loop re-dials.
+    Handshake,
     /// The peer closed the socket and supplied its own close evidence, if
     /// any was present on the frame.
     PeerClose {
@@ -207,6 +212,7 @@ impl SessionEnd {
     fn disconnect_evidence(&self) -> (&'static str, Option<u16>, Option<&str>) {
         match self {
             Self::Stall => ("stall", None, None),
+            Self::Handshake => ("handshake", None, None),
             Self::PeerClose { code, reason } => ("peer close", *code, reason.as_deref()),
             Self::Stopped | Self::Closed => ("closed", None, None),
         }
@@ -265,6 +271,38 @@ pub(crate) fn hex_u256(s: &str) -> Option<U256> {
     U256::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()
 }
 
+/// The frame's signed wire bytes — `raw`, the feeds' own extension (a node's tx
+/// object has no such field).
+///
+/// ONE rule governs the zero-byte spellings `""` and `"0x"`: they carry no wire
+/// bytes, so they ARE the unsigned omission — the same fact as an absent `raw`
+/// — and land as `None`. This is that rule's one home; the capture loader
+/// (`degenbot_strategy::frame_pipeline::parse_frame_line`) drops a line that
+/// spells one as a hand-authored guard, not as a second reading of the fact,
+/// because a capture is written from these frames and the write half
+/// (`frame_trace_payload`) spells the omission as absent — no producer ever
+/// writes zero bytes there.
+///
+/// `Some(None)` is the omission, `Some(Some(bytes))` the wire bytes verbatim,
+/// and `None` a present spelling that does not read, which the caller counts
+/// and drops the frame for.
+#[expect(
+    clippy::option_option,
+    reason = "the wire's three outcomes: None is a refused spelling, Some(None) the omission, Some(Some) the signed bytes"
+)]
+pub(crate) fn raw_wire_bytes(shared: &PumpShared, v: &Json) -> Option<Option<Bytes>> {
+    match v.get("raw") {
+        None | Some(Json::Null) => Some(None),
+        Some(x) => {
+            let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
+                shared.count(Count::RejectedParse);
+                return None;
+            };
+            Some(Some(Bytes::from(bytes)).filter(|bytes: &Bytes| !bytes.is_empty()))
+        }
+    }
+}
+
 /// The pump's reconnect loop: dial, run one session, wait the reconnect
 /// curve, repeat — until the host stops it. A session that delivered events
 /// resets the curve before the next wait.
@@ -311,7 +349,10 @@ pub(crate) async fn run_loop<S: FeedSession>(
                 op_info!(domain = rpc, url = %cfg.url, "{}: stopped", S::LABEL);
                 return;
             }
-            end @ (SessionEnd::Closed | SessionEnd::Stall | SessionEnd::PeerClose { .. }) => {
+            end @ (SessionEnd::Closed
+            | SessionEnd::Stall
+            | SessionEnd::Handshake
+            | SessionEnd::PeerClose { .. }) => {
                 let session_accepted = shared.accepted.load(Ordering::Relaxed) - accepted_before;
                 if session_accepted > 0 {
                     reconnect.reset();
@@ -384,10 +425,27 @@ async fn run_session<S: FeedSession>(
                 if v.get("method").is_none()
                     && v.get("id").and_then(Json::as_u64) == Some(SUBSCRIBE_ID)
                 {
-                    if let Some(id) = v.get("result").and_then(Json::as_str) {
-                        sub_id = Some(id.to_string());
-                        op_info!(domain = rpc, subscription = %id, "{}: subscribed", S::LABEL);
-                    }
+                    // An ack with no subscription id leaves every later
+                    // notification unmatchable, and pumping on kept the watchdog
+                    // fed: the socket neither reconnected nor subscribed while
+                    // deliveries counted as parse rejects. The handshake failed,
+                    // so the session ends and the reconnect loop re-dials.
+                    let Some(id) = v.get("result").and_then(Json::as_str) else {
+                        shared.count(Count::RejectedParse);
+                        op_warn!(
+                            domain = rpc,
+                            error = ?v
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Json::as_str),
+                            result_present = v.get("result").is_some(),
+                            "{}: subscribe ack carried no subscription id",
+                            S::LABEL
+                        );
+                        return SessionEnd::Handshake;
+                    };
+                    sub_id = Some(id.to_string());
+                    op_info!(domain = rpc, subscription = %id, "{}: subscribed", S::LABEL);
                     continue;
                 }
                 match wire
@@ -423,6 +481,7 @@ async fn run_session<S: FeedSession>(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::Mutex;
 
     use tokio_tungstenite::accept_async;
 
@@ -507,5 +566,121 @@ mod tests {
             SessionEnd::Stopped,
             "a dropped stop sender must end the session as Stopped, not wait out the watchdog"
         );
+    }
+
+    /// A client socket against a mock server that answers the subscribe request
+    /// with `ack`; when `then` carries a frame the server relays it and closes,
+    /// and otherwise it holds the socket open (an ack-driven end needs no close).
+    async fn socket_answered_with(ack: String, then: Option<String>) -> WsStream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut ws) = accept_async(stream).await {
+                    let _ = ws.next().await;
+                    let _ = ws.send(Message::Text(ack.into())).await;
+                    if let Some(frame) = then {
+                        let _ = ws.send(Message::Text(frame.into())).await;
+                        let _ = ws.send(Message::Close(None)).await;
+                    }
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        });
+        let ws_url = format!("ws://127.0.0.1:{}", addr.port());
+        let request = ws_url.as_str().into_client_request().unwrap();
+        let (ws, _resp) = connect_async(request).await.unwrap();
+        ws
+    }
+
+    /// A wire that records the subscription id the pump hands it, and never
+    /// ends the session.
+    struct RecordingWire {
+        seen: Arc<Mutex<Option<String>>>,
+    }
+
+    impl FeedSession for RecordingWire {
+        const LABEL: &'static str = "recording feed";
+        const SUBSCRIBE_METHOD: &'static str = "test_subscription";
+
+        fn handle_frame(
+            &mut self,
+            _ws: &mut WsStream,
+            _shared: &PumpShared,
+            sub_id: Option<&str>,
+            _frame: Json,
+        ) -> impl Future<Output = FrameVerdict> + Send {
+            *self.seen.lock().unwrap() = sub_id.map(str::to_owned);
+            std::future::ready(FrameVerdict::Continue)
+        }
+    }
+
+    /// The handshake contract: an ack that carries no subscription id — a
+    /// JSON-RPC error reply here — must END the session so the reconnect loop
+    /// re-dials and re-subscribes. Leaving `sub_id` at `None` and pumping on
+    /// kept the socket alive behind a watchdog every frame resets, so the feed
+    /// neither reconnected nor resubscribed while each delivery counted as a
+    /// parse reject and nothing was accepted.
+    #[tokio::test]
+    async fn an_ack_without_a_subscription_id_ends_the_session() {
+        let ack = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": SUBSCRIBE_ID,
+            "error": { "code": -32601, "message": "the method does not exist" }
+        })
+        .to_string();
+        let ws = socket_answered_with(ack, None).await;
+
+        let (source, _ring) = detached_pending_ring(NonZeroUsize::new(8).unwrap());
+        let shared = PumpShared::new(source);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut wire = SilentWire;
+        let end = run_session(ws, &shared, Duration::from_secs(2), &mut wire, &mut stop_rx).await;
+
+        assert_eq!(
+            end,
+            SessionEnd::Handshake,
+            "an ack with no subscription id must end the session, never leave it pumping unsubscribed"
+        );
+        assert_eq!(
+            shared.counters().rejected_parse,
+            1,
+            "the refused ack is counted exactly once"
+        );
+    }
+
+    /// The other side of the same arm: a string result IS the subscription id,
+    /// and it reaches the wire so a notification can be matched against it.
+    #[tokio::test]
+    async fn a_string_ack_subscribes_and_hands_the_id_to_the_wire() {
+        let ack = serde_json::json!({ "jsonrpc": "2.0", "id": SUBSCRIBE_ID, "result": "0xabc" })
+            .to_string();
+        let notice = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": { "subscription": "0xabc", "result": {} }
+        })
+        .to_string();
+        let ws = socket_answered_with(ack, Some(notice)).await;
+
+        let (source, _ring) = detached_pending_ring(NonZeroUsize::new(8).unwrap());
+        let shared = PumpShared::new(source);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let seen = Arc::new(Mutex::new(None));
+        let mut wire = RecordingWire {
+            seen: Arc::clone(&seen),
+        };
+        let end = run_session(ws, &shared, Duration::from_secs(2), &mut wire, &mut stop_rx).await;
+
+        assert!(
+            matches!(end, SessionEnd::Closed | SessionEnd::PeerClose { .. }),
+            "the mock holds the socket until the test drops it: {end:?}"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some("0xabc".to_string()),
+            "the ack's string result is the subscription id the wire matches against"
+        );
+        assert_eq!(shared.counters().rejected_parse, 0);
     }
 }
