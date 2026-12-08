@@ -447,11 +447,83 @@ fn hosted_lanes(
     (lanes, backruns, settlement_lane)
 }
 
+/// What the configured backrun key files yield for the reconciliation's
+/// operator account. The three outcomes are distinct because they mean
+/// different things to an operator: a boot that names no key file is the old
+/// loop's `signer` gate (a documented absence — nothing reconciles), while a
+/// key the boot READ AND REFUSED is a configured boot that lost its per-head
+/// nonce settlement.
+#[cfg(feature = "submission")]
+#[derive(Debug, PartialEq, Eq)]
+enum OperatorKey {
+    /// No key file configured: a documented absence, not a failure.
+    Unconfigured,
+    /// One configured key file, read and parsed: the operator account.
+    Ready(alloy::primitives::Address),
+    /// A configured key file the boot cannot sign with: the file and the cause.
+    Refused {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+}
+
+/// Resolve the operator account from the configured backrun key files: the
+/// mevblocker facet's file first, the txpool facet's as the fallback (the two
+/// facets name one account). Pure apart from the key file's own read.
+#[cfg(feature = "submission")]
+fn operator_key(cfg: &degenbot_config::schema::BotConfig) -> OperatorKey {
+    let facets = &cfg.strategy;
+    let configured = facets
+        .mevblocker_backrun
+        .key_file
+        .as_ref()
+        .or(facets.txpool_backrun.key_file.as_ref());
+    let Some(path) = configured else {
+        return OperatorKey::Unconfigured;
+    };
+    let refused = |reason: String| OperatorKey::Refused {
+        path: path.clone(),
+        reason,
+    };
+    let hex = match std::fs::read_to_string(path) {
+        Ok(hex) => hex,
+        Err(error) => return refused(format!("the key file is unreadable ({error})")),
+    };
+    match degenbot_submission::TxSigner::from_key_hex(hex.trim(), 1) {
+        Ok(signer) => OperatorKey::Ready(signer.address()),
+        Err(error) => refused(format!("the key file is not a signing key ({error})")),
+    }
+}
+
+/// The reconciliation's operator account, or the reason it has none. A REFUSED
+/// key is an error event, never a quiet `None`: the head reconciliation settles
+/// the nonce lanes per head, so a refused key disables that whole arm while the
+/// rest of the boot runs.
+#[cfg(feature = "submission")]
+fn reconciliation_operator(
+    cfg: &degenbot_config::schema::BotConfig,
+) -> Option<alloy::primitives::Address> {
+    match operator_key(cfg) {
+        OperatorKey::Unconfigured => None,
+        OperatorKey::Ready(operator) => Some(operator),
+        OperatorKey::Refused { path, reason } => {
+            tracing::error!(
+                path = %path.display(),
+                %reason,
+                "the configured backrun key file was refused; the per-head nonce settlement reconciles nothing"
+            );
+            None
+        }
+    }
+}
+
 /// The drivers' once-per-head reconciliation: one instance per process,
 /// built over the resolved node join's provider (a joinless boot drives no
 /// head-feed reconciliation) and the operator address the signing key
 /// names. No configured key is the old loop's `signer` gate: a boot with no
-/// signer reconciles nothing.
+/// signer reconciles nothing. A key that IS configured but refused is not that
+/// gate — it is a boot that lost its settlement arm, and
+/// `reconciliation_operator` says so at error level.
 ///
 /// The reconciliation is built over the host itself, which exists only once
 /// the session boot mints it — so this returns the composer that receives the
@@ -464,15 +536,7 @@ fn head_trigger(
     lanes: HeadLanes,
     backrun_resources: &degenbot_strategy::backrun_driver::BackrunBootResources,
 ) -> Option<HeadTriggerComposer> {
-    let operator = cfg
-        .strategy
-        .mevblocker_backrun
-        .key_file
-        .as_ref()
-        .or(cfg.strategy.txpool_backrun.key_file.as_ref())
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|hex| degenbot_submission::TxSigner::from_key_hex(hex.trim(), 1).ok())
-        .map(|signer| signer.address());
+    let operator = reconciliation_operator(cfg);
     let provider = backrun_resources.node_provider().cloned();
     let (Some(provider), Some(operator)) = (provider, operator) else {
         return None;
@@ -1087,5 +1151,246 @@ mod tests {
                 "the activated facet registers configured"
             );
         }
+    }
+
+    /// A test subscriber capturing every event's level and rendered fields, so a
+    /// boot signal is asserted where it is emitted rather than through a log
+    /// file that a test boot never opens.
+    #[derive(Clone, Default)]
+    struct EventCapture(Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl EventCapture {
+        fn events(&self) -> Vec<(tracing::Level, String)> {
+            self.0.lock().clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct FieldCapture(Vec<String>);
+
+    impl tracing::field::Visit for FieldCapture {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = FieldCapture::default();
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .push((*event.metadata().level(), fields.0.join(" ")));
+        }
+    }
+
+    /// The fixture key files the operator-key tests write, removed on drop so a
+    /// failing case leaves no stray file behind the next run.
+    struct KeyFiles {
+        dir: std::path::PathBuf,
+        suffix: String,
+    }
+
+    impl KeyFiles {
+        fn new(suffix: &str) -> Self {
+            Self {
+                dir: std::env::temp_dir(),
+                suffix: format!("{suffix}-{}", std::process::id()),
+            }
+        }
+
+        fn path(&self, stamp: &str) -> std::path::PathBuf {
+            self.dir
+                .join(format!("degenbot-operator-key-{}-{stamp}.key", self.suffix))
+        }
+    }
+
+    impl Drop for KeyFiles {
+        fn drop(&mut self) {
+            for stamp in ["readable", "notakey", "absent"] {
+                let _ = std::fs::remove_file(self.path(stamp));
+            }
+        }
+    }
+
+    /// The two facets name ONE operator account, so the resolver reads the
+    /// mevblocker facet's key file first and the txpool facet's as the fallback
+    /// — never a second account.
+    #[test]
+    fn the_operator_key_prefers_the_mevblocker_facet_and_falls_back_to_the_peer() {
+        let files = KeyFiles::new("precedence");
+        let hex = format!("0x{}", "02".repeat(32));
+        let mevblocker = files.path("readable");
+        std::fs::write(&mevblocker, format!("{hex}\n")).expect("write the operator key");
+        let peer = files.path("notakey");
+        std::fs::write(&peer, "nothex").expect("write the refused key");
+        let expected = degenbot_submission::TxSigner::from_key_hex(&hex, 1)
+            .expect("the fixture key is a secp256k1 scalar")
+            .address();
+
+        let mut peer_only = degenbot_config::schema::BotConfig::default();
+        peer_only.strategy.txpool_backrun.key_file = Some(mevblocker.clone());
+        assert_eq!(
+            operator_key(&peer_only),
+            OperatorKey::Ready(expected),
+            "the peer facet's key file names the operator when the mevblocker facet has none"
+        );
+
+        let mut both = degenbot_config::schema::BotConfig::default();
+        both.strategy.mevblocker_backrun.key_file = Some(mevblocker);
+        both.strategy.txpool_backrun.key_file = Some(peer);
+        assert_eq!(
+            operator_key(&both),
+            OperatorKey::Ready(expected),
+            "one operator: the mevblocker facet's key file wins, the peer's is a fallback"
+        );
+    }
+
+    /// A refused key file is NOT the absent-key case. No key configured is the
+    /// old loop's `signer` gate — a documented absence, nothing reconciles —
+    /// while a key the boot REFUSED is a configured boot that lost its per-head
+    /// nonce settlement. `read_to_string(..).ok()` and `from_key_hex(..).ok()`
+    /// welded both into one quiet `None`, so an unreadable or non-key file
+    /// disabled the arm with no trace.
+    #[test]
+    fn a_configured_key_file_is_not_confused_with_an_absent_one() {
+        let files = KeyFiles::new("outcomes");
+        let readable = files.path("readable");
+        let notakey = files.path("notakey");
+        let absent = files.path("absent");
+        let hex = format!("0x{}", "02".repeat(32));
+        std::fs::write(&readable, format!("{hex}\n")).expect("write the operator key");
+        std::fs::write(&notakey, "nothex").expect("write the refused key");
+        let _ = std::fs::remove_file(&absent);
+        let expected = degenbot_submission::TxSigner::from_key_hex(&hex, 1)
+            .expect("the fixture key is a secp256k1 scalar")
+            .address();
+        let with_key = |path: &std::path::Path| {
+            let mut cfg = degenbot_config::schema::BotConfig::default();
+            cfg.strategy.mevblocker_backrun.key_file = Some(path.to_path_buf());
+            cfg
+        };
+
+        let unconfigured = degenbot_config::schema::BotConfig::default();
+        assert_eq!(
+            operator_key(&unconfigured),
+            OperatorKey::Unconfigured,
+            "a boot that names no key file reconciles nothing, by design"
+        );
+        assert_eq!(reconciliation_operator(&unconfigured), None);
+
+        assert_eq!(
+            operator_key(&with_key(&readable)),
+            OperatorKey::Ready(expected),
+            "a readable key names the operator account verbatim"
+        );
+        assert_eq!(
+            reconciliation_operator(&with_key(&readable)),
+            Some(expected)
+        );
+
+        for (label, path) in [("unreadable", &absent), ("not a key", &notakey)] {
+            let resolved = operator_key(&with_key(path));
+            let refused = match &resolved {
+                OperatorKey::Refused {
+                    path: named,
+                    reason,
+                } => {
+                    assert_eq!(named, path, "the refusal names the file it read");
+                    assert!(!reason.is_empty(), "the refusal carries its cause");
+                    true
+                }
+                OperatorKey::Unconfigured | OperatorKey::Ready(_) => false,
+            };
+            assert!(
+                refused,
+                "a {label} key file is REFUSED, never the absent-key case: {resolved:?}"
+            );
+            // The reconciliation still has no operator — the arm is disabled —
+            // but the reason is no longer silent (see the signal test).
+            assert_eq!(reconciliation_operator(&with_key(path)), None);
+        }
+    }
+
+    /// The refusal is a VISIBLE signal: one error event naming the file and the
+    /// cause, emitted where the resolution loses its operator. An unconfigured
+    /// boot emits none — the absence is documented, not a failure — and a
+    /// readable key is silent too, so the event is exactly the refusal.
+    #[test]
+    fn a_refused_key_file_emits_one_error_event_and_nothing_else_does() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let files = KeyFiles::new("signal");
+        let readable = files.path("readable");
+        let notakey = files.path("notakey");
+        let absent = files.path("absent");
+        let hex = format!("0x{}", "02".repeat(32));
+        std::fs::write(&readable, format!("{hex}\n")).expect("write the operator key");
+        std::fs::write(&notakey, "nothex").expect("write the refused key");
+        let _ = std::fs::remove_file(&absent);
+        let with_key = |path: &std::path::Path| {
+            let mut cfg = degenbot_config::schema::BotConfig::default();
+            cfg.strategy.mevblocker_backrun.key_file = Some(path.to_path_buf());
+            cfg
+        };
+
+        let capture = EventCapture::default();
+        let subscriber = tracing_subscriber::Registry::default().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let unconfigured = degenbot_config::schema::BotConfig::default();
+            assert_eq!(reconciliation_operator(&unconfigured), None);
+            assert!(
+                capture.events().is_empty(),
+                "no key configured is a documented absence, not a failure: {:?}",
+                capture.events()
+            );
+
+            assert_eq!(
+                reconciliation_operator(&with_key(&readable)),
+                Some(
+                    degenbot_submission::TxSigner::from_key_hex(&hex, 1)
+                        .expect("the fixture key is a secp256k1 scalar")
+                        .address()
+                )
+            );
+            assert!(
+                capture.events().is_empty(),
+                "a readable key signals nothing: {:?}",
+                capture.events()
+            );
+
+            for (label, path) in [("unreadable", &absent), ("not a key", &notakey)] {
+                let before = capture.events().len();
+                assert_eq!(reconciliation_operator(&with_key(path)), None);
+                let events = capture.events();
+                assert_eq!(
+                    events.len(),
+                    before + 1,
+                    "a {label} key file is one visible signal: {events:?}"
+                );
+                let event = &events[before];
+                assert_eq!(
+                    event.0,
+                    tracing::Level::ERROR,
+                    "a lost head settlement is an error, never a debug note: {event:?}"
+                );
+                assert!(
+                    event.1.contains(&path.display().to_string()),
+                    "the signal names the refused file: {event:?}"
+                );
+                assert!(
+                    event.1.contains("refused"),
+                    "the signal says the key was refused, not missing: {event:?}"
+                );
+            }
+        });
     }
 }

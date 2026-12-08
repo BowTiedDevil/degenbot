@@ -963,6 +963,19 @@ fn capture_frames_classify_to_archetypes_and_dedupe() {
     // corpus needs a check that is not the loader: those classes would
     // otherwise surface only as a live leg that cannot resolve its frame.
     let text = std::fs::read_to_string(capture_path()).expect("the capture is readable");
+    // The loader is best-effort BY CONTRACT, so nothing above proves it kept the
+    // committed lines: each one must classify on its own, or a re-capture that
+    // mangles a target would silently shrink the archived route.
+    let committed: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    for (index, line) in committed.iter().enumerate() {
+        assert_eq!(
+            classify_capture_text(line).len(),
+            1,
+            "committed capture line {} of {} classifies: {line}",
+            index + 1,
+            committed.len()
+        );
+    }
     let violations = capture_shape_violations(&text);
     assert!(
         violations.is_empty(),

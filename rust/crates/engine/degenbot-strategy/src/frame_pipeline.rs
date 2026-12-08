@@ -701,21 +701,42 @@ fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
     let u64_field = |k: &str, default: u64| -> Option<u64> {
         u64::try_from(quantity_field(k, U256::from(default))?).ok()
     };
-    let address_field = |k: &str| string_field(k).and_then(|s| s.parse().ok());
+    // One capture address field under the same absent/present split the
+    // quantity and `data` fields use: an ABSENT (or null, or empty) field is
+    // the capture's documented omission, and a PRESENT one must read.
+    // `string_field(k).and_then(|s| s.parse().ok())` collapsed the two, so a
+    // `0x0x…`- or garbage-spelled `to` came back as `None` — contract
+    // creation — and the line replayed as a transaction it never described
+    // (and simulated as a call to the zero address).
+    let address_field = |k: &str| -> Option<Option<Address>> {
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Some(None),
+            Some(serde_json::Value::String(s)) if s.is_empty() => Some(None),
+            Some(serde_json::Value::String(s)) => Some(Some(s.parse().ok()?)),
+            Some(_) => None,
+        }
+    };
+    // One capture bytes field under the same absent/present split: an ABSENT
+    // (or null, or empty) `data` is a plain transfer — empty calldata is a fact
+    // about the line — while a PRESENT one must decode as hex. `string_field`
+    // answered `None` for a present NON-STRING (number, bool, array, object),
+    // and the absence arm turned that into empty calldata: a mangled line
+    // replayed as a plain transfer wearing the captured identity.
+    let data = match obj.get("data") {
+        None | Some(serde_json::Value::Null) => Bytes::new(),
+        Some(serde_json::Value::String(s)) if s.is_empty() => Bytes::new(),
+        Some(serde_json::Value::String(s)) => Bytes::from(capture_hex_bytes(s)?),
+        Some(_) => return None,
+    };
     Some(PendingTx {
         chain_id: u64_field("chain_id", 1)?,
-        from: address_field("from")?,
-        to: address_field("to"),
+        // A frame with no sender has no replay: an absent `from` is malformed.
+        from: address_field("from")??,
+        // `to` keeps its three states: absent = contract creation (a
+        // documented fact), readable = the call target, unreadable = dropped.
+        to: address_field("to")?,
         value: quantity_field("value", U256::ZERO)?,
-        // An absent `data` field is a plain transfer (empty calldata is a fact
-        // about the line); a PRESENT one must decode, or the line is malformed
-        // and the loader skips it. Defaulting a failed decode to empty bytes
-        // replayed a mangled line as a different transaction wearing the
-        // captured identity.
-        data: match string_field("data") {
-            None => Bytes::new(),
-            Some(s) => Bytes::from(capture_hex_bytes(s)?),
-        },
+        data,
         gas: u64_field("gas", 120_000)?,
         max_fee_per_gas: u128::from(u64_field("max_fee_per_gas", 0)?),
         max_priority_fee_per_gas: u128::from(u64_field("max_priority_fee_per_gas", 0)?),
@@ -1272,14 +1293,21 @@ fn sim_transactions(
     cd: &Bytes,
     base_fee_next: u128,
 ) -> Vec<serde_json::Value> {
-    let target_call = serde_json::json!({
+    let mut target_call = serde_json::json!({
         "from": format!("0x{}", alloy::hex::encode(ev.from)),
-        "to": format!("0x{}", alloy::hex::encode(ev.to.unwrap_or_default())),
         "data": format!("0x{}", alloy::hex::encode(&ev.data)),
         "value": format!("0x{:x}", ev.value),
         "gas": format!("0x{:x}", ev.gas.max(120_000)),
         "gasPrice": format!("0x{:x}", ev.max_fee_per_gas.max(1)),
     });
+    // The target leg asks the FRAME's question, so a targetless frame is a
+    // contract creation — a call object spells that by omitting `to`.
+    // `unwrap_or_default()` sent the zero address instead: a call to an account
+    // no frame ever named, which the node answers under a different rule than
+    // the creation the frame actually is.
+    if let Some(to) = ev.to {
+        target_call["to"] = serde_json::json!(format!("0x{}", alloy::hex::encode(to)));
+    }
     let backrun_call =
         degenbot_submission::bundle::backrun_sim_call(owner, exec, cd, 900_000, base_fee_next);
     vec![target_call, backrun_call]
@@ -2177,7 +2205,11 @@ mod tests {
     /// the field), so a mangled line replayed as a call with empty calldata —
     /// a different transaction wearing the captured identity.
     #[test]
-    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures fail loudly"
+    )]
     fn a_malformed_capture_data_field_loads_no_frame() {
         assert!(
             parse_frame_line(&capture_line(CLEAN_HASH, Some("0x0xc04b8d59")), 0).is_none(),
@@ -2187,14 +2219,152 @@ mod tests {
             parse_frame_line(&capture_line(CLEAN_HASH, Some("0xzz")), 0).is_none(),
             "non-hex is not calldata"
         );
+        assert!(
+            parse_frame_line(&capture_line(CLEAN_HASH, Some("0xc04b8")), 0).is_none(),
+            "an odd digit count is not calldata"
+        );
         let clean = parse_frame_line(&capture_line(CLEAN_HASH, Some("0xc04b8d59")), 0)
             .expect("the canonical calldata loads");
         assert_eq!(clean.data.as_ref(), [0xc0, 0x4b, 0x8d, 0x59].as_slice());
-        // A transfer with no `data` field at all is a frame with no calldata,
-        // which is a fact about the capture line — not a malformed field.
-        let transfer = parse_frame_line(&capture_line(CLEAN_HASH, None), 0)
-            .expect("a data-less line is a plain transfer, not malformed");
-        assert!(transfer.data.is_empty());
+
+        // A PRESENT `data` of any other JSON type is present-but-unreadable, not
+        // an absence: `string_field` answered `None` for a number, bool, array
+        // or object, and the loader's absence arm turned that into empty
+        // calldata — a plain transfer wearing the captured identity.
+        let with_data = |value: serde_json::Value| {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xc04b8d59"))).unwrap();
+            line["data"] = value;
+            line.to_string()
+        };
+        for value in [
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([0xc0, 0x4b, 0x8d, 0x59]),
+            serde_json::json!({"0x": "c04b8d59"}),
+        ] {
+            assert!(
+                parse_frame_line(&with_data(value.clone()), 0).is_none(),
+                "data {value} is not calldata; the line is skipped, never replayed as a transfer"
+            );
+        }
+
+        // An ABSENT or null `data`, and the empty-string spelling, are a plain
+        // transfer: empty calldata is a fact about the capture line.
+        for absent in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("")),
+        ] {
+            let line = match absent.clone() {
+                None => capture_line(CLEAN_HASH, None),
+                Some(value) => with_data(value),
+            };
+            let transfer = parse_frame_line(&line, 0)
+                .expect("a data-less line is a plain transfer, not malformed");
+            assert!(transfer.data.is_empty(), "no calldata: {absent:?}");
+        }
+    }
+
+    /// The `to` field has three states and each one replays as a DIFFERENT
+    /// transaction: an ABSENT target is the capture's contract creation (a
+    /// documented fact about the line), a readable one is the call target, and a
+    /// PRESENT-but-unreadable one is a malformed line. `address_field`'s
+    /// `and_then(|s| s.parse().ok())` collapsed the last into the first, so a
+    /// `0x0x…`- or garbage-spelled target replayed as a CREATION under the
+    /// captured identity — and simulated as a call to the zero address.
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures fail loudly"
+    )]
+    fn a_present_but_unreadable_to_field_drops_the_line() {
+        let target = "0x30b28ed8aa581fbc0191c3b532b0697773070e97";
+        let with_to = |value: serde_json::Value| {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+            line["to"] = value;
+            line.to_string()
+        };
+        for spelling in [
+            format!("0x{target}"),
+            format!("0x0X{}", &target[2..]),
+            String::from("0xzz"),
+            String::from("0x30b2"),
+            target[..target.len() - 1].to_string(),
+        ] {
+            assert!(
+                parse_frame_line(&with_to(serde_json::json!(spelling)), 0).is_none(),
+                "to {spelling:?} is not an address; the line is skipped, never replayed as a creation"
+            );
+        }
+        assert!(
+            parse_frame_line(&with_to(serde_json::json!(1234)), 0).is_none(),
+            "a numeric `to` is present-but-unreadable, not a creation"
+        );
+
+        // An ABSENT target is a contract creation — the documented fact, never a
+        // default — and the empty string is the same spelling of "no target" the
+        // neighbouring `data` field's rule already folds into an absence.
+        for absent in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("")),
+        ] {
+            let line = match absent.clone() {
+                None => {
+                    let mut line: serde_json::Value =
+                        serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+                    line.as_object_mut().unwrap().remove("to");
+                    line.to_string()
+                }
+                Some(value) => with_to(value),
+            };
+            let frame = parse_frame_line(&line, 0).expect("an absent target is a creation");
+            assert_eq!(frame.to, None, "no target: {absent:?}");
+            assert_eq!(
+                frame.from,
+                "0x5c603b8a137a40426e0ddfa981ec10c245af080e"
+                    .parse::<Address>()
+                    .unwrap(),
+                "the sender is untouched by the target's absence"
+            );
+        }
+
+        // The canonical spelling lands the target verbatim.
+        let frame = parse_frame_line(&with_to(serde_json::json!(target)), 0)
+            .expect("the canonical `to` loads");
+        assert_eq!(frame.to, Some(target.parse().unwrap()));
+    }
+
+    /// The sim's target leg asks the frame's own question: a targetless frame is
+    /// a CONTRACT CREATION, which a call object spells by omitting `to`.
+    /// `ev.to.unwrap_or_default()` sent the zero address instead, so the node was
+    /// asked to call an account no frame ever named.
+    #[test]
+    fn the_sim_target_leg_omits_to_for_a_contract_creation() {
+        let leg_target = |ev: &super::PendingTx| {
+            super::sim_transactions(
+                ev,
+                Address::repeat_byte(0x44),
+                Address::repeat_byte(0x55),
+                &Bytes::from(vec![0x01, 0x02]),
+                1,
+            )[0]
+            .get("to")
+            .cloned()
+        };
+        let mut ev = sim_frame();
+        assert_eq!(
+            leg_target(&ev),
+            Some(serde_json::json!(
+                "0x2222222222222222222222222222222222222222"
+            )),
+            "a frame with a target asks for that target"
+        );
+        ev.to = None;
+        assert_eq!(leg_target(&ev), None, "a creation asks for no target");
     }
 
     /// A PRESENT but unreadable quantity is a malformed line, not the loader's
@@ -2284,6 +2454,10 @@ mod tests {
             assert!(
                 !frame.data.is_empty(),
                 "every archived frame carries calldata"
+            );
+            assert!(
+                frame.to.is_some(),
+                "every archived frame names its target: the strict `to` rule costs the corpus nothing"
             );
         }
     }
