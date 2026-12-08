@@ -186,14 +186,16 @@ RUN uv tool install prek
 # reference channel (1.100.1) for rustup hosts and CI/release. clippy/rustfmt
 # cover the lint/format gates, rust-src serves rust-analyzer;
 # llvm-cov/llvm-profdata come from the llvm-devel layer above (coverage.sh
-# finds them on PATH).
-RUN dnf install -y \
+# finds them on PATH). sudo because this layer lives AFTER the USER switch
+# (below the tool layers, so a Fedora Rust bump does not invalidate them) and
+# dnf refuses to run unprivileged.
+RUN sudo dnf install -y \
         rust \
         cargo \
         clippy \
         rustfmt \
         rust-src \
-    && dnf clean all
+    && sudo dnf clean all
 
 # `cargo-edit` provides `cargo upgrade` (rewrites Cargo.toml version requirements
 # to latest published, across semver majors — `cargo update` alone can't cross
