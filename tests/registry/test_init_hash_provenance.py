@@ -169,7 +169,8 @@ class TestTheAdmittedChainsKeepTheDocumentedAdHocDefault:
     def test_a_refusal_names_the_chains_that_do_admit(self) -> None:
         """A real network's refusal says where the default belongs."""
 
-        with pytest.raises(ValueError) as excinfo:
+        # The next two assertions pin the message substrings this case is about.
+        with pytest.raises(ValueError) as excinfo:  # ruff: ignore[pytest-raises-too-broad]
             resolve_v2_init_hash(BSC_CHAIN_ID, UNSHIPPED_FACTORY)
         message = str(excinfo.value)
         assert "chain 1" in message, message

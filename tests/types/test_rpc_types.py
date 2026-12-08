@@ -27,7 +27,8 @@ def test_parse_maps_the_three_canonical_tags(raw: str, expected: BlockTag) -> No
 
 def test_parse_raises_the_exact_message_on_an_unsupported_identifier() -> None:
     # The exact contract callers pin against — NOT the raw enum error text.
-    with pytest.raises(ValueError) as ei:
+    # The next statement pins the exact message.
+    with pytest.raises(ValueError) as ei:  # ruff: ignore[pytest-raises-too-broad]
         BlockTag.parse("banana")
     assert str(ei.value) == "Unsupported block identifier: 'banana'"
 

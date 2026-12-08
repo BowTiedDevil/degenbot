@@ -33,19 +33,22 @@ from tests.conftest import SUITE_ENV
 from tests.helpers.seam import reinstall_config_holder_for_tests
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 
-#: The chain-1 loopback endpoints. Request scope prefers a WS endpoint over an
-#: HTTP one, so the WS twin is what the request-scope resolution observes.
+#: The chain-1 loopback endpoints, spelled as ONE ordered list under the chain's
+#: single env name (order IS priority). The WS twin leads, so request scope keeps
+#: resolving it -- the value ``tests/test_rpc_env_guard.py`` pins -- and the HTTP
+#: twin stays installed beside it. The list shape is what keeps both: the retired
+#: ``_HTTP_``/``_WS_`` families migrated onto one key, and two entries spelling
+#: that key collapsed into the last one, silently dropping the HTTP endpoint.
 _LOOPBACK_ENV: dict[str, str] = {
-    "DEGENBOT_RPC_CHAINID_1": "http://localhost:8545",
-    "DEGENBOT_RPC_CHAINID_1": "ws://localhost:8546",
+    "DEGENBOT_RPC_CHAINID_1": "ws://localhost:8546,http://localhost:8545",
 }
 
 
 @contextmanager
-def rpc_env() -> Iterator[None]:
+def rpc_env() -> Generator[None]:
     """Govern the chain-1 RPC endpoints + config holder for one test.
 
     Installs the loopback ``DEGENBOT_RPC_*`` overrides as the captured
@@ -62,7 +65,7 @@ def rpc_env() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def rpc_env_autouse() -> Iterator[None]:
+def rpc_env_autouse() -> Generator[None]:
     """Install the loopback endpoints for every test in the importing module.
 
     Autouse scope follows where a fixture is VISIBLE, so a module that imports

@@ -458,7 +458,7 @@ async def test_prep_never_blocks_the_event_loop(tmp_path: pathlib.Path) -> None:
     # invariant: an inline prep would stall this await into the failure
     # timeout below instead of ever observing prep_started.
     async def wait_for_prep_started() -> None:
-        while not prep_started.is_set():
+        while not prep_started.is_set():  # ruff: ignore[async-busy-wait] -- the loop turns ARE the invariant: Event.wait() would collapse them into one await
             await asyncio.sleep(0)
 
     # Deadlock guard only — not an ordering assertion: `prep_started` is set
@@ -520,7 +520,7 @@ def test_typed_config_env_override_reaches_the_getter() -> None:
 def test_out_of_range_batch_size_refuses_at_the_load() -> None:
     """The key's floor is one: a zero refuses at the load, it is not clamped."""
 
-    with pytest.raises(ValueError, match="pathfinding.discovery_batch_size"):
+    with pytest.raises(ValueError, match=r"pathfinding\.discovery_batch_size"):
         _run_ffi_getter({"DEGENBOT_DISCOVERY_BATCH_SIZE": "0"})
 
 
@@ -530,7 +530,7 @@ class _Context:
     chain_id = 1
     construction_route = None
 
-    class bot:
+    class bot:  # ruff: ignore[invalid-class-name] -- the class spells the construction context's `bot` seam attribute (ADR-097), not a type
         """The native-token seam the configuration reads (ADR-097)."""
 
         @staticmethod

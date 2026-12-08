@@ -174,6 +174,13 @@ hooks = [
   # live-invariant gate (ADR-087 D2): watches the live registry against the hook lines prek loads; not tripwire precedent.
   { id = "gate-registry", name = "Gate registry drift", language = "system", entry = "just gates-check", files = '^prek\.toml$|^scripts/gates\.toml$|^scripts/gate_registry\.py$|^scripts/just_recipe_index\.py$|^\.github/workflows/ci\.yml$|^docs/gates\.md$|^tests/', stages = ["pre-commit"], pass_filenames = false },
 
+
+  # The hex family's live-invariant scan (docs/gates.md 9): a strip that spends
+  # hex_utils' one prefix rule and hands the residue to a decoder that strips
+  # another. A row in scripts/hex-strip-decode-exceptions.txt excuses a reader
+  # that must spell the shape; a row no violation matches fails the run.
+  { id = "hex-strip-decode", name = "Hex strip-then-decode family", language = "system", entry = "scripts/hex_strip_decode_gate.py", files = '\.rs$|^scripts/hex_strip_decode_gate\.py$|^scripts/hex-strip-decode-exceptions\.txt$', stages = ["pre-commit"], pass_filenames = false },
+
   # --- commit-msg -----------------------------------------------------------
   # The @commitlint/cli version is pinned to `just lint-commits`'s rule set, the
   # recipe CI's commitlint job runs (tests/test_commitlint_push_gate.py fails if

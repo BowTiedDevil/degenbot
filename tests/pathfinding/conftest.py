@@ -24,12 +24,10 @@ from tests.helpers.fake_head_node import FakeHeadNode
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from pytest import FixtureRequest
-
 
 @pytest.fixture(autouse=True)
 def _loopback_chain_observation(
-    request: FixtureRequest,
+    request: pytest.FixtureRequest,
     governed_holder: Callable[[dict[str, str]], None],
 ) -> Iterator[None]:
     """Govern the offline suite's chain-1 endpoint onto a loopback head."""

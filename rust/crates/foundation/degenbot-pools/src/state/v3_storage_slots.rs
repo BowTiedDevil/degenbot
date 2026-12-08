@@ -373,7 +373,7 @@ mod tests {
     }
 
     fn u256_from_hex(s: &str) -> U256 {
-        U256::from_str_radix(s.trim_start_matches("0x"), 16).expect("valid hex U256")
+        degenbot_core::hex_utils::parse_hex_quantity::<U256>(s).expect("valid hex U256")
     }
 
     /// Decode → re-encode round-trips the pinned mainnet `slot0` byte-exact,

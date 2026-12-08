@@ -35,7 +35,7 @@ DECIMALS_UPPER_SELECTOR = "0x" + function_selector("DECIMALS()").hex()
 # Canonical Aave V3 Ethereum mainnet addresses (check the real deployments
 # module).
 POOL_ADDRESS_PROVIDER_ADDRESS = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e"
-GHO_TOKEN_ADDRESS = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f"
+GHO_TOKEN_ADDRESS = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f"  # ruff: ignore[hardcoded-password-string] -- an on-chain address constant, not a credential
 
 
 def _encode_dynamic_string(s: str) -> str:
@@ -80,7 +80,7 @@ def _dump_market(db_path: Path) -> dict[str, Any]:
 
 def _count_rows(db_path: Path, table_and_where: str) -> int:
     with sqlite_connection(db_path) as connection:
-        row = connection.execute(f"SELECT COUNT(*) FROM {table_and_where}").fetchone()
+        row = connection.execute(f"SELECT COUNT(*) FROM {table_and_where}").fetchone()  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
         assert row is not None
         return int(row[0])
 
@@ -123,7 +123,7 @@ def test_activate_seeds_market_contract_gho_token(tmp_path: Path) -> None:
     # GHO erc20 row with metadata.
     with sqlite_connection(db_path) as connection:
         row = connection.execute(
-            "SELECT symbol, decimals FROM erc20_tokens "
+            "SELECT symbol, decimals FROM erc20_tokens "  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
             f"WHERE chain = 1 AND address = '{GHO_TOKEN_ADDRESS}'"
         ).fetchone()
         assert row is not None

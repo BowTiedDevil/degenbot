@@ -428,7 +428,7 @@ class TestPoolHandleState:
 class TestTokenHandle:
     """Test the thin Token handle over Bot."""
 
-    TOKEN_ADDR = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+    TOKEN_ADDR = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"  # ruff: ignore[hardcoded-password-string] -- an on-chain address constant, not a credential
 
     def test_register_and_get_token(self):
         """Can register and retrieve a token handle."""
@@ -971,7 +971,7 @@ class TestDexIdentityPresets:
         assert ident is not None
         assert (
             repr(ident)
-            == 'DexIdentity(variant="uniswap-v2", factory=0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f)'
+            == 'DexIdentity(variant="uniswap-v2", factory=0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f)'  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
         )
 
     def test_pyconstructor_builds_custom_identity(self) -> None:
@@ -1035,7 +1035,8 @@ class TestDexIdentityPresets:
         assert ident.variant == "pancakeswap-v2"
 
         # Unknown variant → ValueError (no PanicException).
-        with pytest.raises(ValueError):
+        # The refusal wording is the Rust door's own; this case pins the type.
+        with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
             DexIdentity(
                 factory="0x" + "aa" * 20,
                 init_hash="0x" + "ab" * 32,

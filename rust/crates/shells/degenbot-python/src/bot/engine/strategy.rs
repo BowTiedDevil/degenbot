@@ -152,6 +152,18 @@ pub(crate) fn session_phase_next(current: &str, operation: &str) -> PyResult<Opt
 fn backrun_boot_resources(
     config: Arc<degenbot_config::schema::BotConfig>,
 ) -> degenbot_strategy::backrun_driver::BackrunBootResources {
+    // The boot is ONE record scope in the driver's log bridge: every record it
+    // emits is written before this call returns, so a boot that finishes (or
+    // whose test finishes) can never land its log lines in a later capture. The
+    // bridge owns the mechanism; the boot owns the boundary (VTGI4B).
+    crate::python_log_layer::log_scope(|| backrun_boot_resolution(config))
+}
+
+/// Resolve the boot product for `backrun_boot_resources`'s record scope.
+#[cfg(feature = "submission")]
+fn backrun_boot_resolution(
+    config: Arc<degenbot_config::schema::BotConfig>,
+) -> degenbot_strategy::backrun_driver::BackrunBootResources {
     // The four layers this process booted with, so the database path is the
     // same value the console and a pure-Rust consumer resolve (ADR-062 D7).
     let loaded = match degenbot_config::load_process_config() {

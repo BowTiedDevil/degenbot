@@ -17,6 +17,9 @@
 //!   chainId/to/value/data/accessList/nonce/fees/gas/type/hash/from. The
 //!   tx is unsigned, so `raw` is normally absent; when a node delivers it the
 //!   feed reads it on the same absent/present split as the txpool feed.
+//! - the gas limit and the EIP-2718 `type` are REQUIRED: the frame vocabulary
+//!   carries no sound default for either, so a result that omits one is refused
+//!   and counted, never captured as the zero the wire did not send.
 //!
 //! Robustness is the shared feed pump's (`crate::feed_pump`): a frame-silent
 //! socket is torn down and reconnected, any server close reconnects with the
@@ -370,10 +373,34 @@ fn hex_quantity(s: &str) -> Option<U256> {
     degenbot_core::hex_utils::parse_hex_digits::<U256>(s.strip_prefix("0x").unwrap_or(s)).ok()
 }
 
-/// A frame byte (the EIP-2718 type) under the same split: a value wider than
-/// its byte is a malformed frame, not legacy type 0.
-fn byte_field(shared: &PumpShared, v: &Json, key: &str, default: u8) -> Option<u8> {
-    let value = quantity_field(shared, v, key, u64::from(default), |x| hex_u64(Some(x)))?;
+/// One frame quantity the wire MUST state. The frame vocabulary has no sound
+/// default for these — a gas limit the wire never sent is not zero gas, and a
+/// missing EIP-2718 type is not legacy 0 — so an ABSENT (or null) spelling is
+/// refused exactly as an unreadable one is, the direction the chain statement
+/// already takes. The capture loader's defaults for such keys therefore describe
+/// hand-authored lines only: a frame a feed emits always carries both, so a
+/// fabricated zero can never reach the replay corpus.
+fn required_quantity_field<T>(
+    shared: &PumpShared,
+    v: &Json,
+    key: &str,
+    read: impl FnOnce(&Json) -> Option<T>,
+) -> Option<T> {
+    let Some(present) = v.get(key).filter(|value| !value.is_null()) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    let Some(value) = read(present) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    Some(value)
+}
+
+/// A frame byte (the EIP-2718 type): the wire must state one, and a value wider
+/// than its byte is a malformed frame, not legacy type 0.
+fn required_byte_field(shared: &PumpShared, v: &Json, key: &str) -> Option<u8> {
+    let value = required_quantity_field(shared, v, key, |x| hex_u64(Some(x)))?;
     let Ok(byte) = u8::try_from(value) else {
         shared.count(Count::RejectedParse);
         return None;
@@ -463,14 +490,14 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
     let value = quantity_field(shared, v, "value", U256::ZERO, |x| {
         x.as_str().and_then(hex_quantity)
     })?;
-    let gas = quantity_field(shared, v, "gas", 0_u64, |x| hex_u64(Some(x)))?;
+    let gas = required_quantity_field(shared, v, "gas", |x| hex_u64(Some(x)))?;
     let max_fee_per_gas = quantity_field(shared, v, "maxFeePerGas", 0_u128, |x| hex_u128(Some(x)))?;
     let max_priority_fee_per_gas =
         quantity_field(shared, v, "maxPriorityFeePerGas", 0_u128, |x| {
             hex_u128(Some(x))
         })?;
     let nonce = quantity_field(shared, v, "nonce", 0_u64, |x| hex_u64(Some(x)))?;
-    let tx_type = byte_field(shared, v, "type", 0)?;
+    let tx_type = required_byte_field(shared, v, "type")?;
     // The access list is a FACT the frame vocabulary carries, and the capture
     // loader preserves it only in its readable shape (a JSON array: a present
     // non-array drops the whole captured line). Passing a node's spelling
@@ -506,6 +533,19 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
         received_unix_ms: unix_ms(),
         raw_signed_tx,
     })
+}
+
+/// The feed-parse probe for a DOWNSTREAM crate's tests (crate feature
+/// `test-utils`): one notification result through this stream's own arms, with
+/// the parse-reject count the arms spent. A library crate's `#[cfg(test)]` is
+/// invisible to its consumers, so this is the seam that lets the capture pair's
+/// cross-crate round trip drive the REAL feed parse instead of a copy of it.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn probe_wire_parse_event(v: &Json, expected_chain_id: u64) -> (Option<PendingTx>, u64) {
+    let shared = PumpShared::new(degenbot_eventhub::detached_pending_ring(NonZeroUsize::MIN).0);
+    let tx = parse_event(v, expected_chain_id, &shared);
+    (tx, shared.counters().rejected_parse)
 }
 
 #[cfg(test)]
@@ -560,6 +600,42 @@ mod tests {
             "nonce": "0x7",
             "type": "0x2",
         })
+    }
+
+    /// The frame vocabulary has no sound default for a gas limit or an
+    /// EIP-2718 type: a gas limit the wire never stated is not zero gas, and a
+    /// missing type is not legacy 0. The stream therefore REFUSES such a
+    /// notification — the same direction the chain statement takes — instead of
+    /// writing the fabricated zero the loader then replays as a fact.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn an_absent_gas_limit_or_type_is_rejected_not_a_fabricated_zero() {
+        for slot in ["gas", "type"] {
+            for absent in [None, Some(Json::Null)] {
+                let shared = shared();
+                let obj = match absent.clone() {
+                    None => without_slot(result(), slot),
+                    Some(value) => with_slot(result(), slot, value),
+                };
+                let ev = parse_event(&obj, 1, &shared);
+                assert!(
+                    ev.is_none(),
+                    "{slot} {absent:?}: the wire states no value, so the feed states none either"
+                );
+                assert_eq!(
+                    shared.counters().rejected_parse,
+                    1,
+                    "{slot} {absent:?} is a parse reject"
+                );
+            }
+        }
+
+        // A stated gas limit and type land verbatim.
+        let shared = shared();
+        let ev = parse_event(&result(), 1, &shared).expect("a stated gas limit and type");
+        assert_eq!(ev.gas, 0x3_3450);
+        assert_eq!(ev.tx_type, 2);
+        assert_eq!(shared.counters().rejected_parse, 0);
     }
 
     /// The same result with one slot PRESENT and spelled by the caller.

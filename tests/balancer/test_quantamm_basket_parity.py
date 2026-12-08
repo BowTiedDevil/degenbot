@@ -17,7 +17,7 @@ only FFI seam. The Rust `#[cfg(test)]` corpus in
 module is the arg-marshalling + result-shaping seam.
 
 Fixture: 3-token WETH/USDC/DAI 50/25/25 weighted pool (the QuantAMM doctest).
-"""
+"""  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
 
 from __future__ import annotations
 
@@ -117,5 +117,6 @@ class TestQuantAMMBasketPyfunctionSeam:
             "max_input": None,
         }
         kwargs.update(overrides)
-        with pytest.raises(ValueError):
+        # The refusal wording is the Rust solver's own; this case pins the type.
+        with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
             solve_balancer_weighted_basket(**kwargs)

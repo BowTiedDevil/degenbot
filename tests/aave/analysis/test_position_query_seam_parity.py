@@ -223,7 +223,9 @@ class TestObservation:
             DatabasePositionQuery(tmp_path, node.url)
         assert node.tag_reads, "the observation was acquired before the open refused"
 
-        with pytest.raises(ValueError) as unreachable:
+        # The case pins that the refusal is NOT the open failure, so no single
+        # message pattern can express it.
+        with pytest.raises(ValueError) as unreachable:  # ruff: ignore[pytest-raises-too-broad]
             DatabasePositionQuery(tmp_path, "http://127.0.0.1:1")
         assert "cannot open database at" not in str(unreachable.value)
 
@@ -239,7 +241,6 @@ class TestEndToEndAnalysis:
     ) -> None:
         """The orchestrator resolves its endpoint, reads the aggregates, and buckets."""
         from degenbot.aave.analysis.orchestrator import (
-            PositionAnalysisResult,
             analyze_positions_for_market,
         )
 

@@ -19,12 +19,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from degenbot.runner._relay_posture import RelayPosture
-from degenbot.runner.config import ArbitrageConfig, RpcCascadeOverrides
 from degenbot.runner._session_construction import (
     InjectedActors,
     ResolvedSessionActors,
     SessionConstructionGate,
 )
+from degenbot.runner.config import ArbitrageConfig, RpcCascadeOverrides
 from degenbot.runner.session import Session
 from tests.fakes.bot import FakeBot
 from tests.fakes.engine import FakeEngineRegistry

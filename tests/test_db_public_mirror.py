@@ -7,7 +7,7 @@ from pathlib import Path
 
 import degenbot.db as public_db
 import degenbot.updater as public_updater
-from tests.helpers.seam import REGISTRATION_SURFACE as ffi
+from tests.helpers.seam import REGISTRATION_SURFACE as FFI
 from tests.helpers.seam import Erc20TokenRow
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +21,7 @@ UPDATER_OWNED = frozenset({
 
 
 def _stub_exports(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(), filename=str(path))
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
@@ -52,14 +52,14 @@ def test_updater_owns_pool_update_types_excluded_from_public_db() -> None:
     assert updater_exports >= UPDATER_OWNED
     assert UPDATER_OWNED.isdisjoint(public_db.__all__)
     for name in UPDATER_OWNED:
-        assert getattr(public_updater, name) is getattr(ffi.db, name)
+        assert getattr(public_updater, name) is getattr(FFI.db, name)
 
 
 def test_public_db_mirror_keeps_ffi_symbol_identity() -> None:
     for name in public_db.__all__:
         if name == "Erc20TokenRow":
             continue
-        assert getattr(public_db, name) is getattr(ffi.db, name)
+        assert getattr(public_db, name) is getattr(FFI.db, name)
 
     assert public_db.Erc20TokenRow is Erc20TokenRow
 

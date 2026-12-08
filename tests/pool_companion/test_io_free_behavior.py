@@ -293,7 +293,7 @@ class TestBotTokenIOMethods:
 
     def test_get_token_balance_cache_miss(self, tmp_path: pathlib.Path) -> None:
         """Fetched through the stateless read on a miss, then cached at the resolved block."""
-        token_address = "0xDe30239bB7673E3021A8cF8c6B7Df7Af60e9C0d6"
+        token_address = "0xDe30239bB7673E3021A8cF8c6B7Df7Af60e9C0d6"  # ruff: ignore[hardcoded-password-string] -- an on-chain address constant, not a credential
         holder = "0x" + "11" * 20
         expected_balance = 5 * 10**18
 

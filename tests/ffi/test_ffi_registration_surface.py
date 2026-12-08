@@ -32,7 +32,7 @@ PyO3 pyclasses report __module__ as the Python module they were registered
 on (degenbot._ffi or a degenbot._ffi.* submodule), which is what makes the
 walk precise: Python-side wrapper classes in the degenbot.* consumer
 package never match.
-"""
+"""  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ import pathlib
 import sys
 from typing import TYPE_CHECKING
 
-from tests.helpers.seam import REGISTRATION_SURFACE as ffi
+from tests.helpers.seam import REGISTRATION_SURFACE as FFI
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -65,11 +65,11 @@ def _registered_classes() -> Mapping[str, type]:
             if isinstance(obj, type) and getattr(obj, "__module__", "").startswith("degenbot._ffi"):
                 found[name] = obj
 
-    scan(ffi)
+    scan(FFI)
     submods = [
         name
-        for name in dir(ffi)
-        if not name.startswith("_") and isinstance(getattr(ffi, name), type(ffi.abi))
+        for name in dir(FFI)
+        if not name.startswith("_") and isinstance(getattr(FFI, name), type(FFI.abi))
     ]
     for sub in submods:
         scan(importlib.import_module(f"degenbot._ffi.{sub}"))

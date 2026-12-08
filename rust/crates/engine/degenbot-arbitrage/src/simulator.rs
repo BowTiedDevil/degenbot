@@ -776,32 +776,91 @@ impl FailBuckets {
 // The market-aware age-decay priority fee (C4)
 // ─────────────────────────────────────────────────────────────────────────
 
-/// Compute the market-aware priority fee with age decay.
+/// The priority-fee **policy** the block's market data names.
 ///
-/// The fee is:
-/// 1. **Target fee** — the priority fee that achieves `TARGET_PROFIT_RATIO`
-///    (1.25): `int((gross_profit / 1.25 - gas_used * base_fee_next) / gas_used)`,
-///    floored at 1.
-/// 2. **Age decay** — older results are worth exponentially less:
-///    `priority_fee = int(target_priority_fee * (1 / (1 + 0.25 * age)))`,
-///    where `age = max(0, current_block - solve_block)`.
-/// 3. **Market bounds** — clamped to `[min_priority_fee, max_priority_fee]`,
-///    where `min = max(p10 + 1, 1)` and `max = max(p50 + 1, min)`. If no
-///    feeHistory percentiles are available, `min = 1` and `max = target`.
+/// This is the ONE place a market-aware deployment's priority fee is decided,
+/// and it answers with the POLICY rather than a bare figure, so no caller picks
+/// between the fixed floor and a market bid on its own initiative:
+///
+/// - **No gas priced** — there is nothing to bid for, so the answer is
+///   [`FeePolicy::BuiltinFloor`]: the operator's named fixed floor
+///   ([`FeePolicy::builtin_priority_fee`]), the only fee a policy names without
+///   market input and without a margin to size one from.
+/// - **Otherwise** — [`FeePolicy::Fixed`] carrying the resolved fee:
+///   1. **Target fee** — the priority fee that achieves `TARGET_PROFIT_RATIO`
+///      (1.25): `int((gross_profit / 1.25 - gas_used * base_fee_next) / gas_used)`.
+///   2. **Age decay** — older results are worth exponentially less:
+///      `int(target * (1 / (1 + 0.25 * age)))`, where
+///      `age = max(0, current_block - solve_block)`.
+///   3. **Market bounds** — where the block carries feeHistory percentiles the
+///      fee is clamped to `[p10 + 1, p50 + 1]`. The bounds are the market's,
+///      not a literal; a block with no percentile has none, so there the
+///      margin's own target is the fee rather than a figure squeezed between
+///      bounds nothing observed.
 ///
 /// # Float→int truncate semantics
 ///
-/// Both `target_priority_fee` and `priority_fee` land via `as u128` casts on
-/// `f64`, which truncate toward zero — a priority fee is never rounded up past
-/// what the margin supports. The only values reachable here are non-negative
-/// (non-negative inputs, and the floor at 1 keeps the target positive), so the
-/// cast never saturates.
+/// The fee lands via an `as u128` cast on `f64`, which truncates toward zero —
+/// a priority fee is never rounded up past what the margin supports. A
+/// non-positive target (a candidate whose base fee already spends the margin)
+/// saturates to zero and is then raised by the market's `p10 + 1` floor, so no
+/// fee is fabricated for it.
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
+pub fn market_fee_policy(
+    gross_profit: U256,
+    gas_used: u64,
+    base_fee_next: u128,
+    solve_block: u64,
+    current_block: u64,
+    block_priority_fees: Option<&BlockPriorityFees>,
+) -> FeePolicy {
+    // Nothing priced means nothing to bid: the policy names its own floor.
+    if gas_used == 0 {
+        return FeePolicy::BuiltinFloor;
+    }
+
+    let gas_f64 = gas_used as f64;
+    let target_raw = (u256_to_f64_lossy(gross_profit) / TARGET_PROFIT_RATIO
+        - gas_f64 * base_fee_next as f64)
+        / gas_f64;
+    let age = current_block.saturating_sub(solve_block);
+    let age_factor = 1.0 / (1.0 + AGE_DECAY_CONSTANT * age as f64);
+    let target_fee = (target_raw * age_factor) as u128;
+
+    // No percentile: there is no market to bound the bid, so the margin's own
+    // target IS the fee — stated as an absolute policy rather than squeezed
+    // between bounds nothing observed.
+    let Some(fees) = block_priority_fees else {
+        return FeePolicy::Fixed(target_fee);
+    };
+
+    // Market bounds: the block's own percentiles, one wei above each.
+    let min_priority_fee = fees.p10.to::<u128>().saturating_add(1);
+    let max_priority_fee = fees
+        .p50
+        .to::<u128>()
+        .saturating_add(1)
+        .max(min_priority_fee);
+
+    FeePolicy::Fixed(target_fee.clamp(min_priority_fee, max_priority_fee))
+}
+
+/// The market-aware priority fee (wei/gas) — [`market_fee_policy`] resolved to
+/// the figure it selects, for a caller that already knows it is pricing a
+/// market-aware deployment.
+///
+/// A block that carries no feeHistory percentile resolves to the margin's own
+/// age-decayed target, stated as an absolute fee: with no percentile there is no
+/// market bound to clamp against, and the target is the only figure the
+/// candidate's own evidence supports. Zero gas resolves to the policy-named
+/// fixed floor ([`FeePolicy::builtin_priority_fee`]) — nothing priced, nothing
+/// to bid.
+#[must_use]
 pub fn compute_priority_fee(
     gross_profit: U256,
     gas_used: u64,
@@ -810,34 +869,15 @@ pub fn compute_priority_fee(
     current_block: u64,
     block_priority_fees: Option<&BlockPriorityFees>,
 ) -> u128 {
-    // Target fee from profit ratio.
-    if gas_used == 0 {
-        return 1;
-    }
-    let gross_f64 = u256_to_f64_lossy(gross_profit);
-    let gas_f64 = gas_used as f64;
-    let base_f64 = base_fee_next as f64;
-    // `target_priority_fee = max(1, int((gross / 1.25 - gas * base) / gas))`.
-    let target_raw = (gross_f64 / TARGET_PROFIT_RATIO - gas_f64 * base_f64) / gas_f64;
-    let target_priority_fee = target_raw.max(1.0) as u128;
-
-    // Age decay: factor = 1 / (1 + 0.25 * age). `age = max(0, current - solve)`.
-    let age = current_block.saturating_sub(solve_block);
-    let age_factor = 1.0 / (1.0 + AGE_DECAY_CONSTANT * age as f64);
-    let priority_fee = (target_priority_fee as f64 * age_factor) as u128;
-
-    // Market bounds from feeHistory.
-    let mut min_priority_fee: u128 = 1;
-    let mut max_priority_fee: u128 = target_priority_fee;
-    if let Some(fees) = block_priority_fees {
-        let p10 = fees.p10.to::<u128>();
-        let p50 = fees.p50.to::<u128>();
-        min_priority_fee = p10.saturating_add(1).max(1);
-        max_priority_fee = p50.saturating_add(1).max(min_priority_fee);
-    }
-
-    // Clamp: `max(min, min(priority_fee, max))`.
-    priority_fee.clamp(min_priority_fee, max_priority_fee)
+    market_fee_policy(
+        gross_profit,
+        gas_used,
+        base_fee_next,
+        solve_block,
+        current_block,
+        block_priority_fees,
+    )
+    .priority_fee()
 }
 
 /// Lossy `U256` → `f64` — the promotion the fee sizing needs to mix an integer
@@ -1568,7 +1608,7 @@ fn price_gross(
     ctx: &SimulateContext<'_>,
     solve_block: u64,
 ) -> ExecutionResult {
-    let priority_fee = compute_priority_fee(
+    let fee_policy = market_fee_policy(
         gross_profit,
         observation.gas_used,
         ctx.block.base_fee_next,
@@ -1576,10 +1616,6 @@ fn price_gross(
         ctx.block.current_block,
         ctx.block.block_priority_fees.as_ref(),
     );
-    let fee_policy = FeePolicy {
-        builtin_floor: false,
-        override_priority_fee: priority_fee,
-    };
     ExecutionResult::price(
         gross_profit,
         deltas.to_vec(),
@@ -2239,10 +2275,10 @@ mod tests {
         assert!(!fits_int128(u128::MAX));
     }
 
-    // ── C4: compute_priority_fee — parity gate vs _compute_priority_fee ──
+    // ── C4: the market-aware fee policy — gross, age and market bounds ────
 
     #[test]
-    fn priority_fee_zero_gas_returns_one() {
+    fn priority_fee_without_gas_names_the_policy_floor() {
         let fees = BlockPriorityFees {
             block: 100,
             p10: U256::ZERO,
@@ -2250,17 +2286,17 @@ mod tests {
         };
         assert_eq!(
             compute_priority_fee(U256::from(1_000u128), 0, 1, 100, 100, Some(&fees)),
-            1
+            FeePolicy::builtin_priority_fee(),
+            "no gas priced means no fee to bid: the policy names the floor, not a literal 1 wei"
         );
     }
 
     #[test]
     fn priority_fee_target_truncates_toward_zero() {
         // gross=1000 wei, gas=100, base=0, age=0.
-        // target = max(1, int((1000/1.25 - 0)/100)) = int(800/100) = int(8.0) = 8.
+        // target = int((1000/1.25 - 0)/100) = int(800/100) = int(8.0) = 8.
         // age_factor = 1/(1+0) = 1.0. priority_fee = int(8*1.0) = 8.
-        // bounds: p10=p50=0 → min=max(1,1)=1, max=max(1,1)=1.
-        // clamp(8, 1, 1) = 1.
+        // bounds: p10=p50=0 → min = 0+1 = 1, max = 0+1 = 1. clamp(8, 1, 1) = 1.
         let fees = BlockPriorityFees {
             block: 100,
             p10: U256::ZERO,
@@ -2332,7 +2368,7 @@ mod tests {
         // gross=1e9, gas=1000, base=0, solve=100, current=104 → age=4.
         // target = int(1e9/1.25/1000) = int(800_000.0) = 800_000.
         // age_factor = 1/(1+0.25*4) = 1/2 = 0.5. priority_fee = int(400_000.0) = 400_000.
-        // bounds: p10=0, p50=0 → min=1, max=max(1,1)=1. clamp(400_000, 1, 1) = 1.
+        // bounds: p10=0, p50=0 → min = 0+1 = 1, max = 0+1 = 1. clamp(400_000, 1, 1) = 1.
         let fees = BlockPriorityFees {
             block: 100,
             p10: U256::ZERO,
@@ -2375,13 +2411,18 @@ mod tests {
     }
 
     #[test]
-    fn priority_fee_no_market_uses_target_as_ceiling() {
-        // No feeHistory → min=1, max=target. age=0 → priority=target.
-        // gross=1e6, gas=100, base=0 → target=8000, priority=8000.
-        // clamp(8000, 1, 8000) = 8000.
+    fn priority_fee_without_market_data_states_the_target() {
+        // No feeHistory → no percentile to clamp against, so the margin's own
+        // target is the whole fee, stated as an absolute policy.
+        // gross=1e6, gas=100, base=0 → target = int(1e6/1.25/100) = 8000.
         assert_eq!(
             compute_priority_fee(U256::from(1_000_000u128), 100, 0, 100, 100, None),
             8000
+        );
+        assert_eq!(
+            market_fee_policy(U256::from(1_000_000u128), 100, 0, 100, 100, None),
+            FeePolicy::Fixed(8000),
+            "the policy states the target as an absolute fee, not as a bound"
         );
     }
 

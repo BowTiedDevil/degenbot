@@ -108,10 +108,7 @@ impl TargetAdapter {
     }
 
     const fn fee_policy() -> FeePolicy {
-        FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 0,
-        }
+        FeePolicy::Fixed(0)
     }
 }
 

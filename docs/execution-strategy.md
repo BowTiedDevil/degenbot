@@ -422,8 +422,7 @@ verdict and the fee to the fixed priority-fee floor (`PRIORITY_FEE_FLOOR_WEI`,
 data at all). Market-aware age-decay sizing is not a default: a deployment
 reaches the strategy's `compute_priority_fee` only by selecting it (the
 built-in settlement binding opts its own deployment in; a foreign one keeps its
-adapter's Assess, or states `FeePolicy { builtin_floor: false,
-override_priority_fee }`).
+adapter's Assess, or states `FeePolicy::Fixed(<computed fee>)`).
 
 ### Python — putting that adapter in a session (heterogeneous deployments)
 

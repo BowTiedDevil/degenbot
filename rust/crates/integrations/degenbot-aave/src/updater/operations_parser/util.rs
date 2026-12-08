@@ -28,7 +28,9 @@ pub(crate) fn addr_to_hex(addr: Address) -> String {
 /// Parse a hex string (with or without `0x` prefix) to an alloy `Address`.
 /// Returns `None` on malformed input.
 pub(crate) fn parse_address(s: &str) -> Option<Address> {
-    let trimmed = s.strip_prefix("0x").unwrap_or(s);
+    // One prefix rule: a second 0x is refused here rather than trimmed into
+    // validity by the decoder underneath.
+    let trimmed = degenbot_core::hex_utils::strip_hex_prefix(s).ok()?;
     if trimmed.len() != 40 {
         return None;
     }

@@ -255,23 +255,25 @@ impl AdmittedInitHash {
 /// The two stay distinct on purpose: an assumed identity is registered, never
 /// verified. A consumer that needs to know what stands behind a stored identity
 /// asks the table's provenance ([`resolve_v2_init_hash`] /
-/// [`resolve_v3_init_hash`]) or this standing, never a guard's success value.
+/// [`resolve_v3_init_hash`]) or this standing, and the standing is what the
+/// guard's own answer carries.
 ///
 /// The variants are private and minted only by [`IdentityStanding::mint`],
-/// reached through the two doors that establish evidence: [`identity_standing`]
-/// (a guard recomputed the declared address) and [`admit_init_hash`] (the
-/// table's provenance for the resolved hash). A consumer reads the standing,
-/// and "verified" stays a fact a check established rather than a value any
-/// caller can construct for itself.
+/// reached through the two doors that establish evidence: `identity_standing`
+/// (a guard recomputed or admitted the declared address, module-private) and
+/// [`admit_init_hash`] (the table's provenance for the resolved hash). A
+/// consumer reads the standing, and "verified" stays a fact a check established
+/// rather than a value any caller can construct for itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IdentityStanding(Standing);
 
 /// A declaration a guard RECOMPUTED and reproduced: the only value
-/// [`identity_standing`] accepts as a success. Its field is private and this
-/// module's guards are the only constructors, so a caller cannot hand the door
-/// a success it did not compute.
+/// [`identity_standing`] accepts as a success. Its field is private, this
+/// module's guards are the only constructors, and the type is not exported, so
+/// no caller can hold a success it did not compute — the standing the guards
+/// answer is the only observable form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reproduced(());
+struct Reproduced(());
 
 /// [`IdentityStanding`]'s two values, private to this module so the standing
 /// has no constructor outside it.
@@ -341,8 +343,8 @@ pub enum IdentityDerivation {
 
 /// The one admission policy for an identity no measurement stands behind:
 /// whether this refusal may be ADMITTED as an assumed identity, for this
-/// derivation. Read through [`identity_standing`], the door that answers with
-/// the standing rather than a yes/no.
+/// derivation. Read through [`identity_standing`], the mapping every guard
+/// applies to the reproduction answer its own family's derivation produced.
 ///
 /// One ground, and no second: the standard V2/V3 families, where resolution
 /// answers the documented Uniswap mainnet default and [`admit_init_hash`]
@@ -377,26 +379,32 @@ fn admits_assumed_identity(unverifiable: Unverifiable, derivation: IdentityDeriv
     }
 }
 
-/// The one standing door: what a guard's outcome earned, as a named value.
+/// What a guard's reproduction earned, as a named value: the mapping every
+/// `verify_*_pool_address` door applies with the derivation its own family
+/// names.
+///
+/// Not exported, and the guards are its only callers: no call site can obtain a
+/// standing without the guard having produced it, and no caller can pair a
+/// declaration with another family's derivation.
 ///
 /// A guard that reproduced a shipped row's measured derivation answers
 /// [`Reproduced`] — the sealed success value only a guard in this module can
-/// construct — and that earns the VERIFIED standing. A caller cannot reach
-/// this door with a success it typed itself, so "verified" stays a fact a
-/// guard established rather than a claim a consumer makes. A measured
-/// disagreement ([`AddressRefusal::Mismatch`]) is not an admission question and
-/// passes through as the refusal it is. An [`AddressRefusal::Unverifiable`]
+/// construct — and that earns the VERIFIED standing. No caller can reach this
+/// mapping with a success it typed itself, so "verified" stays a fact a guard
+/// established rather than a claim a consumer makes. A measured disagreement
+/// ([`AddressRefusal::Mismatch`]) is not an admission question and passes
+/// through as the refusal it is. An [`AddressRefusal::Unverifiable`]
 /// declaration is admitted as ASSUMED where the table carries an assumed
 /// derivation for `derivation`, and stays the refusal it is everywhere else.
-/// "Admitted, but only assumed" is therefore a value a caller names
-/// ([`IdentityStanding`]) — never a `bool` it has to interpret, and never a
-/// claim of verification.
+/// "Admitted, but only assumed" is therefore a standing the guard answers
+/// ([`IdentityStanding`]) — never a `bool` a consumer has to interpret, and
+/// never a claim of verification.
 ///
 /// # Errors
 ///
 /// The refusal itself, unchanged, when the guard refused and no assumed
 /// derivation stands in for the declaration.
-pub fn identity_standing(
+fn identity_standing(
     guard: Result<Reproduced, AddressRefusal>,
     derivation: IdentityDerivation,
 ) -> Result<IdentityStanding, AddressRefusal> {
@@ -997,16 +1005,18 @@ fn unverifiable(chain_id: u64, factory: Address, reason: UnverifiableReason) -> 
 /// Recompute the V2 CREATE2 address for a pool registration against the
 /// JSON-sourced deployer + init hash.
 ///
-/// `Ok(Reproduced)` only when the row's measured derivation reproduces the
-/// declared address: this guard reports a verification it performed, never a
-/// check it skipped, and its success value is the sealed [`Reproduced`] only a
-/// guard can construct. `Err(AddressRefusal::Unverifiable)` when there is nothing to check
-/// the declaration against — no shipped row, a row with no address-derived
-/// identity (Balancer), or an EIP-1167 clone row (whose address
+/// `Ok(Verified)` when the row's measured derivation reproduces the declared
+/// address, `Ok(Assumed)` where nothing can be checked but the table carries an
+/// assumed derivation for the V2 salt on this chain, and `Err(AddressRefusal)`
+/// everywhere else. This guard reports a verification it performed, never a
+/// check it skipped, and the admission is its own answer — the derivation is a
+/// parameter of the guard, not of its caller. When there is nothing to check the
+/// declaration against — no shipped row, a row with no address-derived identity
+/// (Balancer), or an EIP-1167 clone row (whose address
 /// [`verify_aerodrome_v2_pool_address`] derives from its
-/// `implementation_address`). Which of those `Unverifiable` cases may still be
-/// ADMITTED as an assumed identity is [`admits_assumed_identity`]'s answer, per
-/// derivation — never this guard's.
+/// `implementation_address`) — the refusal stays a refusal: only the
+/// no-shipped-row case is ever ADMITTED, and only [`admits_assumed_identity`]
+/// admits it.
 ///
 /// The applicability condition is read off [`resolve_v2_init_hash`] plus the
 /// row's clone shape rather than re-derived from `init_hash`, so "this guard has
@@ -1021,11 +1031,28 @@ fn unverifiable(chain_id: u64, factory: Address, reason: UnverifiableReason) -> 
 ///
 /// Returns `Err(AddressRefusal::Mismatch)` for a standard CREATE2 row whose
 /// recomputed address differs from `expected`, and
-/// `Err(AddressRefusal::Unverifiable)` for the cases it cannot check: no
-/// shipped row, a row with no address-derived identity, and the EIP-1167 clone
-/// rows the clone guard owns.
+/// `Err(AddressRefusal::Unverifiable)` for the cases it cannot check or admit:
+/// no shipped row off the chains the documented mainnet default is truthful
+/// on, a row with no address-derived identity, and the EIP-1167 clone rows the
+/// clone guard owns.
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_v2_pool_address(
+    chain_id: u64,
+    factory: Address,
+    expected: Address,
+    token0: Address,
+    token1: Address,
+) -> Result<IdentityStanding, AddressRefusal> {
+    identity_standing(
+        reproduce_v2_address(chain_id, factory, expected, token0, token1),
+        IdentityDerivation::V2InitHash,
+    )
+}
+
+/// The V2 recomputation [`verify_v2_pool_address`] turns into a standing: the
+/// sealed [`Reproduced`] success or the refusal, before the standard salt's
+/// admission is applied.
+fn reproduce_v2_address(
     chain_id: u64,
     factory: Address,
     expected: Address,
@@ -1097,17 +1124,36 @@ pub fn layout_verdict(onchain_liq: u128, stored_liq: u128) -> LayoutVerdict {
 }
 
 /// Recompute the V3 CREATE2 address for a pool registration against the
-/// JSON-sourced deployer + init hash. Mirrors [`verify_v2_pool_address`] with
-/// the V3 salt (tokens + fee).
+/// JSON-sourced deployer + init hash, and answer with the standing it
+/// established. Mirrors [`verify_v2_pool_address`] with the V3 salt
+/// (tokens + fee), including the assumed admission of the documented mainnet
+/// default.
 ///
 /// # Errors
 ///
 /// Returns `Err(AddressRefusal::Mismatch)` when the `(chain_id, factory)` is in
 /// the shipped JSON with a CREATE2 `init_hash` AND the recomputed address
 /// differs from `expected`, and `Err(AddressRefusal::Unverifiable)` when the
-/// guard has nothing to check (see [`verify_v2_pool_address`]).
+/// guard has nothing to check or admit (see [`verify_v2_pool_address`]).
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_v3_pool_address(
+    chain_id: u64,
+    factory: Address,
+    expected: Address,
+    token0: Address,
+    token1: Address,
+    fee: u32,
+) -> Result<IdentityStanding, AddressRefusal> {
+    identity_standing(
+        reproduce_v3_address(chain_id, factory, expected, token0, token1, fee),
+        IdentityDerivation::V3InitHash,
+    )
+}
+
+/// The V3 recomputation [`verify_v3_pool_address`] turns into a standing: the
+/// sealed [`Reproduced`] success or the refusal, before the standard salt's
+/// admission is applied.
+fn reproduce_v3_address(
     chain_id: u64,
     factory: Address,
     expected: Address,
@@ -1166,39 +1212,58 @@ pub fn verify_v3_pool_address(
 // PancakeSwap V3 separate-deployer case — and (b) retires the per-class
 // `_verified_address` second copy.
 //
-// Semantics:
-// - `Ok(Reproduced)` only when the (chain, factory) resolves to a `Record` init hash
-//   AND the recomputed CREATE2 matches. The guard reports a check it performed,
-//   never one it skipped.
+// Semantics (each guard answers the standing it established):
+// - `Ok(VERIFIED)` only when the (chain, factory) resolves to a `Record` init
+//   hash AND the recomputed CREATE2 matches. The guard reports a check it
+//   performed, never one it skipped.
 // - `Err(AddressRefusal::Mismatch)` if resolution answered `Record` for a
 //   standard CREATE2 row but the recomputed address != expected.
-// - `Err(AddressRefusal::Unverifiable)` when there is nothing to check the
-//   declaration against: no shipped row, a row with no address-derived identity
-//   (Balancer), or an EIP-1167 clone row the clone guard owns. Whether such a
-//   refusal may still be ADMITTED as an assumed identity is
-//   [`identity_standing`]'s answer, per derivation — never the guard's.
+// - `Ok(ASSUMED)` when there is nothing to check the declaration against — no
+//   shipped row — and the table carries an assumed derivation for that family on
+//   this chain. `Err(AddressRefusal::Unverifiable)` everywhere else: off the
+//   admitted chains, a row with no address-derived identity (Balancer), or an
+//   EIP-1167 clone row the clone guard owns.
 
 /// Recompute an Aerodrome V2 EIP-1167 clone address for a pool registration
 /// against the JSON-sourced deployer + implementation address. Mirrors
 /// [`verify_v2_pool_address`] with the Aerodrome V2 salt (tokens + `stable`).
 ///
-/// `Ok(Reproduced)` only on a match (see [`verify_v2_pool_address`]).
-/// `Err(AddressMismatch)` on a verified mismatch. The reported `init_hash`
-/// field is the CREATE2 init code hash for the EIP-1167 clone —
+/// `Ok(Verified)` only on a match (see [`verify_v2_pool_address`]):
+/// `Err(AddressRefusal::Mismatch)` on a verified mismatch. The reported
+/// `init_hash` field is the CREATE2 init code hash for the EIP-1167 clone —
 /// [`create2::eip1167_init_code_hash`] of the implementation — so the
 /// mismatch context reproduces the same derivation.
 ///
 /// # Errors
 ///
-/// Returns `Err(AddressMismatch)` when the `(chain_id, factory)` is in the
-/// shipped JSON with an `implementation_address` AND the recomputed EIP-1167
+/// Returns `Err(AddressRefusal::Mismatch)` when the `(chain_id, factory)` is in
+/// the shipped JSON with an `implementation_address` AND the recomputed EIP-1167
 /// clone address differs from `expected`, and `Err(AddressRefusal::Unverifiable)`
 /// when no shipped row names the pair (`NoShippedRow`) or the row names no
 /// implementation (`NoCloneIdentity`). The clone derivation has no assumed
 /// stand-in on any chain: [`admits_assumed_identity`] refuses a `NoShippedRow`
-/// declaration everywhere, the offline placeholder included.
+/// declaration everywhere, the offline placeholder included, so this guard
+/// never answers ASSUMED.
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_aerodrome_v2_pool_address(
+    chain_id: u64,
+    factory: Address,
+    expected: Address,
+    token0: Address,
+    token1: Address,
+    stable: bool,
+) -> Result<IdentityStanding, AddressRefusal> {
+    identity_standing(
+        reproduce_aerodrome_v2_address(chain_id, factory, expected, token0, token1, stable),
+        IdentityDerivation::AerodromeV2Clone,
+    )
+}
+
+/// The EIP-1167 V2 clone recomputation
+/// [`verify_aerodrome_v2_pool_address`] turns into a standing: the sealed
+/// [`Reproduced`] success or the refusal, before the clone derivation's
+/// (non-existent) admission is applied.
+fn reproduce_aerodrome_v2_address(
     chain_id: u64,
     factory: Address,
     expected: Address,
@@ -1239,21 +1304,38 @@ pub fn verify_aerodrome_v2_pool_address(
 }
 
 /// Recompute an Aerodrome V3 (Slipstream) EIP-1167 clone address for a pool
-/// registration against the JSON-sourced deployer + implementation address.
-/// Mirrors [`verify_aerodrome_v2_pool_address`] with the V3 salt (tokens +
-/// `tick_spacing`).
+/// registration against the JSON-sourced deployer + implementation address,
+/// and answer with the standing it established. Mirrors
+/// [`verify_aerodrome_v2_pool_address`] with the V3 salt (tokens +
+/// `tick_spacing`), and like it never answers ASSUMED.
 ///
 /// # Errors
 ///
-/// Returns `Err(AddressMismatch)` when the `(chain_id, factory)` is in the
-/// shipped JSON with an `implementation_address` AND the recomputed EIP-1167
+/// Returns `Err(AddressRefusal::Mismatch)` when the `(chain_id, factory)` is in
+/// the shipped JSON with an `implementation_address` AND the recomputed EIP-1167
 /// clone address differs from `expected`, and `Err(AddressRefusal::Unverifiable)`
 /// when no shipped row names the pair (`NoShippedRow`) or the row names no
-/// implementation (`NoCloneIdentity`). The clone derivation has no assumed
-/// stand-in on any chain: [`admits_assumed_identity`] refuses a `NoShippedRow`
-/// declaration everywhere, the offline placeholder included.
+/// implementation (`NoCloneIdentity`).
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_aerodrome_v3_pool_address(
+    chain_id: u64,
+    factory: Address,
+    expected: Address,
+    token0: Address,
+    token1: Address,
+    tick_spacing: i32,
+) -> Result<IdentityStanding, AddressRefusal> {
+    identity_standing(
+        reproduce_aerodrome_v3_address(chain_id, factory, expected, token0, token1, tick_spacing),
+        IdentityDerivation::AerodromeV3Clone,
+    )
+}
+
+/// The EIP-1167 V3 clone recomputation
+/// [`verify_aerodrome_v3_pool_address`] turns into a standing: the sealed
+/// [`Reproduced`] success or the refusal, before the clone derivation's
+/// (non-existent) admission is applied.
+fn reproduce_aerodrome_v3_address(
     chain_id: u64,
     factory: Address,
     expected: Address,
@@ -1502,6 +1584,66 @@ mod tests {
         );
     }
 
+    /// The guard answers the standing it established — one answer, not a
+    /// success value plus a second authority that admits it.
+    #[test]
+    fn the_guard_answers_the_standing_it_established() {
+        let v2 = verify_v2_pool_address(1, UNISWAP_V2_MAINNET_FACTORY, V2_DAI_WETH_ADDR, WETH, DAI)
+            .expect("the shipped mainnet row reproduces the recorded pair");
+        assert!(v2.is_verified(), "a reproduced V2 derivation is VERIFIED");
+        assert!(!v2.is_assumed(), "the two standings stay distinct");
+
+        let v3 = verify_v3_pool_address(
+            1,
+            UNISWAP_V3_MAINNET_FACTORY,
+            V3_UNI_USDC_WETH_500,
+            USDC,
+            WETH,
+            500,
+        )
+        .expect("the shipped Uniswap V3 mainnet row reproduces the recorded pair");
+        assert!(v3.is_verified(), "a reproduced V3 derivation is VERIFIED");
+
+        let clone = verify_aerodrome_v2_pool_address(
+            8453,
+            AERODROME_V2_BASE_FACTORY,
+            address!("7f670f78B17dEC44d5Ef68a48740b6f8849cc2e6"),
+            address!("4200000000000000000000000000000000000006"),
+            address!("940181a94a35a4569e4529a3cdfb74e38fd98631"),
+            false,
+        )
+        .expect("the shipped Aerodrome V2 row reproduces the clone");
+        assert!(
+            clone.is_verified(),
+            "a reproduced clone derivation is VERIFIED"
+        );
+
+        // The V3 clone family's derivation is the guard's own parameter: the
+        // expected address is derived from the row's implementation, and the
+        // guard must still answer VERIFIED rather than an assumed standing.
+        let deployer = resolve_deployer(8453, AERODROME_V3_BASE_FACTORY);
+        let slipstream = create2::compute_aerodrome_v3_address(
+            deployer,
+            WETH,
+            USDC,
+            1,
+            AERODROME_V3_POOL_IMPLEMENTATION,
+        );
+        let slipstream = verify_aerodrome_v3_pool_address(
+            8453,
+            AERODROME_V3_BASE_FACTORY,
+            slipstream,
+            WETH,
+            USDC,
+            1,
+        )
+        .expect("the shipped Aerodrome V3 row reproduces its own clone derivation");
+        assert!(
+            slipstream.is_verified(),
+            "a reproduced V3 clone derivation is VERIFIED, never assumed"
+        );
+    }
+
     #[test]
     fn verify_v2_wrong_address_is_rejected() {
         // A deliberately-wrong address must fail registration with a mismatch.
@@ -1563,29 +1705,58 @@ mod tests {
         .is_ok());
     }
 
+    /// An unshipped `(chain, factory)` declaration is never verified. Where the
+    /// documented mainnet default is truthful the guard itself answers ASSUMED;
+    /// on a real foreign network it answers the refusal, and the clone families
+    /// are refused on every chain because no row names the implementation to
+    /// clone.
     #[test]
-    fn a_guard_with_no_shipped_row_refuses_instead_of_verifying() {
+    fn a_guard_with_no_shipped_row_answers_assumed_or_refuses() {
         let unshipped = address!("1234567890123456789012345678901234567890");
+        let assumed = verify_v2_pool_address(1, unshipped, Address::ZERO, WETH, DAI)
+            .expect("the documented mainnet default admits an assumed V2 identity");
+        assert!(assumed.is_assumed(), "an unverified declaration is ASSUMED");
         assert!(
-            verify_v2_pool_address(1, unshipped, Address::ZERO, WETH, DAI).is_err(),
-            "an unverifiable V2 declaration must be refused, not verified"
+            !assumed.is_verified(),
+            "an admission is never a verification"
         );
+        for chain_id in [MAINNET_CHAIN_ID, PLACEHOLDER_CHAIN_ID] {
+            assert!(
+                verify_v3_pool_address(chain_id, unshipped, Address::ZERO, WETH, DAI, 500)
+                    .is_ok_and(IdentityStanding::is_assumed),
+                "chain {chain_id}: the documented mainnet default is ASSUMED, not verified"
+            );
+        }
         assert!(
-            verify_v3_pool_address(1, unshipped, Address::ZERO, WETH, DAI, 500).is_err(),
-            "an unverifiable V3 declaration must be refused, not verified"
+            verify_v2_pool_address(BSC, unshipped, Address::ZERO, WETH, DAI).is_err(),
+            "an unverifiable V2 declaration off the admitted chains is refused"
         );
-        assert!(
-            verify_aerodrome_v2_pool_address(
-                8453,
-                unshipped,
-                Address::ZERO,
-                Address::ZERO,
-                Address::ZERO,
-                false
-            )
-            .is_err(),
-            "an unverifiable Aerodrome V2 declaration must be refused, not verified"
-        );
+        for chain_id in [MAINNET_CHAIN_ID, PLACEHOLDER_CHAIN_ID, BSC] {
+            assert!(
+                verify_aerodrome_v2_pool_address(
+                    chain_id,
+                    unshipped,
+                    Address::ZERO,
+                    Address::ZERO,
+                    Address::ZERO,
+                    false
+                )
+                .is_err(),
+                "an unverifiable Aerodrome V2 declaration is refused on chain {chain_id}"
+            );
+            assert!(
+                verify_aerodrome_v3_pool_address(
+                    chain_id,
+                    unshipped,
+                    Address::ZERO,
+                    Address::ZERO,
+                    Address::ZERO,
+                    1
+                )
+                .is_err(),
+                "an unverifiable Aerodrome V3 declaration is refused on chain {chain_id}"
+            );
+        }
     }
 
     #[test]
@@ -2031,15 +2202,13 @@ mod tests {
     }
 
     /// The door's other arm: a guard that reproduced a shipped row's measured
-    /// derivation answers VERIFIED. The success value is sealed, so the only
-    /// way to hold one is to have run a guard.
+    /// derivation answers VERIFIED, and the standing cannot be obtained any
+    /// other way — the success value stays sealed inside this module.
     #[test]
-    fn the_identity_door_names_verified_for_a_matched_guard() {
-        let reproduced =
+    fn the_guard_names_verified_for_a_matched_declaration() {
+        let standing =
             verify_v2_pool_address(1, UNISWAP_V2_MAINNET_FACTORY, V2_DAI_WETH_ADDR, WETH, DAI)
                 .expect("the shipped mainnet row reproduces the recorded pair");
-        let standing = identity_standing(Ok(reproduced), IdentityDerivation::V2InitHash)
-            .expect("a matched guard earns a standing");
         assert!(
             standing.is_verified(),
             "a guard that performed the check answered VERIFIED"
@@ -2213,14 +2382,16 @@ mod tests {
         }
     }
 
-    /// What the CREATE2 guard did with a deliberately-wrong declared address:
-    /// [`VerifyVerdict::Enforced`] means it compared (and refused the nonsense
-    /// address), [`VerifyVerdict::Unverifiable`] means it refused because the
-    /// deployment table holds no derivation for this `(chain, factory)`.
+    /// What the CREATE2 guard answered for a deliberately-wrong declared
+    /// address: [`VerifyVerdict::Enforced`] means it compared (and refused the
+    /// nonsense address), [`VerifyVerdict::Assumed`] means it admitted the
+    /// declaration as an assumed identity, and [`VerifyVerdict::Refused`] means
+    /// it refused because nothing can stand behind this `(chain, factory)`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum VerifyVerdict {
         Enforced,
-        Unverifiable,
+        Assumed,
+        Refused,
     }
 
     /// One cell of the resolve / verify / admission agreement matrix.
@@ -2238,17 +2409,19 @@ mod tests {
 
     fn v2_verdict(chain_id: u64, factory: Address) -> VerifyVerdict {
         match verify_v2_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI) {
-            Ok(_) => panic!("no derivation produces the nonsense address"),
+            Ok(standing) if standing.is_assumed() => VerifyVerdict::Assumed,
+            Ok(standing) => panic!("no derivation produces the nonsense address: {standing:?}"),
             Err(AddressRefusal::Mismatch(_)) => VerifyVerdict::Enforced,
-            Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Unverifiable,
+            Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Refused,
         }
     }
 
     fn v3_verdict(chain_id: u64, factory: Address) -> VerifyVerdict {
         match verify_v3_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI, 500) {
-            Ok(_) => panic!("no derivation produces the nonsense address"),
+            Ok(standing) if standing.is_assumed() => VerifyVerdict::Assumed,
+            Ok(standing) => panic!("no derivation produces the nonsense address: {standing:?}"),
             Err(AddressRefusal::Mismatch(_)) => VerifyVerdict::Enforced,
-            Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Unverifiable,
+            Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Refused,
         }
     }
 
@@ -2291,6 +2464,17 @@ mod tests {
                     && implementation_address(cell.chain_id, cell.factory).is_none(),
                 cell.verify == VerifyVerdict::Enforced,
                 "{}: resolution and verification disagree",
+                cell.label
+            );
+
+            // The guard's own answer and the init-hash admission are ONE
+            // policy: the guard answers ASSUMED exactly where an unverified
+            // hash is admitted, so a consumer reading the standing and one
+            // reading the admission cannot disagree.
+            assert_eq!(
+                verdict(cell.chain_id, cell.factory) == VerifyVerdict::Assumed,
+                admitted.is_ok() && !provenance.is_verified(),
+                "{}: the guard's standing and the admission disagree",
                 cell.label
             );
 
@@ -2349,7 +2533,7 @@ mod tests {
                 chain_id: 1,
                 factory: BALANCER_WEIGHTED_FACTORY,
                 provenance: Provenance::NoCreate2,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Refused,
                 admitted: false,
             },
             AgreementCell {
@@ -2357,7 +2541,7 @@ mod tests {
                 chain_id: 1,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Assumed,
                 admitted: true,
             },
             AgreementCell {
@@ -2376,7 +2560,7 @@ mod tests {
                 chain_id: 8453,
                 factory: AERODROME_V2_BASE_FACTORY,
                 provenance: Provenance::Record,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Refused,
                 admitted: true,
             },
             AgreementCell {
@@ -2384,7 +2568,7 @@ mod tests {
                 chain_id: PLACEHOLDER_CHAIN_ID,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Assumed,
                 admitted: true,
             },
             AgreementCell {
@@ -2392,7 +2576,7 @@ mod tests {
                 chain_id: BSC,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Refused,
                 admitted: false,
             },
         ];
@@ -2418,7 +2602,7 @@ mod tests {
                 chain_id: 1,
                 factory: BALANCER_WEIGHTED_FACTORY,
                 provenance: Provenance::NoCreate2,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Refused,
                 admitted: false,
             },
             AgreementCell {
@@ -2426,7 +2610,7 @@ mod tests {
                 chain_id: 1,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Assumed,
                 admitted: true,
             },
             AgreementCell {
@@ -2443,7 +2627,7 @@ mod tests {
                 chain_id: 8453,
                 factory: AERODROME_V3_BASE_FACTORY,
                 provenance: Provenance::Record,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Refused,
                 admitted: true,
             },
             AgreementCell {
@@ -2451,7 +2635,7 @@ mod tests {
                 chain_id: PLACEHOLDER_CHAIN_ID,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Assumed,
                 admitted: true,
             },
             AgreementCell {
@@ -2459,7 +2643,7 @@ mod tests {
                 chain_id: BSC,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Unverifiable,
+                verify: VerifyVerdict::Refused,
                 admitted: false,
             },
         ];

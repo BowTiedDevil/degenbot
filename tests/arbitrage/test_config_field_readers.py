@@ -71,7 +71,8 @@ def _declared_fields() -> list[str]:
                 for stmt in node.body
                 if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
             ]
-    raise AssertionError(f"class {ArbitrageConfig.__name__} not found in {_CONFIG_PATH}")
+    msg = f"class {ArbitrageConfig.__name__} not found in {_CONFIG_PATH}"
+    raise AssertionError(msg)
 
 
 def _reader_census(fields: Iterable[str]) -> dict[str, list[str]]:

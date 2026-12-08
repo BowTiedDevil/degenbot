@@ -23,7 +23,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from degenbot.db import db_upgrade_database
 from tests.helpers.aave_logs import (
@@ -42,6 +42,11 @@ from tests.helpers.aave_logs import (
     _u256,
     header_hash,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from pathlib import Path
+
 
 #: The operator reorg horizon the driver's allowed ceiling applies
 #: (`DEFAULT_REORG_HORIZON`). A fixture's `block_number` is its FINALIZED

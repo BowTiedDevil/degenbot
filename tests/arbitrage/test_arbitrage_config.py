@@ -50,11 +50,11 @@ def test_out_of_range_discovery_batch_size_refuses_at_the_load() -> None:
     re-raising the value to 1. A negative or non-numeric value is already
     refused by the key's own unsigned kind, also naming the key.
     """
-    with pytest.raises(ValueError, match="pathfinding.discovery_batch_size"):
+    with pytest.raises(ValueError, match=r"pathfinding\.discovery_batch_size"):
         probe.build_config(env={"DEGENBOT_DISCOVERY_BATCH_SIZE": "0"})
 
     for garbage in ("-1", "not-a-count"):
-        with pytest.raises(ValueError, match="pathfinding.discovery_batch_size"):
+        with pytest.raises(ValueError, match=r"pathfinding\.discovery_batch_size"):
             probe.build_config(env={"DEGENBOT_DISCOVERY_BATCH_SIZE": garbage})
 
     assert probe.build_config(env={"DEGENBOT_DISCOVERY_BATCH_SIZE": "1"}).discovery_batch_size == 1
@@ -356,7 +356,7 @@ class TestRunnerKnobResolution:
         """
         from tests.helpers.seam import resolve_hypothetical
 
-        with pytest.raises(ValueError, match="pathfinding.max_registered_paths") as excinfo:
+        with pytest.raises(ValueError, match=r"pathfinding\.max_registered_paths") as excinfo:
             resolve_hypothetical({"DEGENBOT_MAX_PATHS": "not-a-number"}, None)
 
         assert "not-a-number" in str(excinfo.value)

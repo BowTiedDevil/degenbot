@@ -359,7 +359,15 @@ def flush_console_log() -> None:
     barrier: emit, flush, then assert on whatever stream the writer resolved at
     emit time. Safe to call when the queue is empty, and safe to call
     repeatedly.
+
+    The first :meth:`_ConsolePipeline.start` is not redundant: ``stop()`` on a
+    listener that is already stopped is a no-op, so a barrier called on a
+    parked pipeline would skip the drain and leave the queued records to be
+    written by whoever arms the listener next — into a capture that is no
+    longer the one that produced them. Arming first makes the drain happen
+    inside the barrier in every arm state.
     """
+    _console_pipeline.start()
     _console_pipeline.stop()
     _console_pipeline.start()
 

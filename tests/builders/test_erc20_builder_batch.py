@@ -22,8 +22,8 @@ from degenbot.registry import TokenRegistry
 from tests.helpers.seam import AlloyProvider as RustAlloyProvider
 from tests.helpers.seam import Bot
 
-TOKEN_A = "0x00000000000000000000000000000000000000A1"
-TOKEN_B = "0x00000000000000000000000000000000000000B1"
+TOKEN_A = "0x00000000000000000000000000000000000000A1"  # ruff: ignore[hardcoded-password-string] -- an on-chain address constant, not a credential
+TOKEN_B = "0x00000000000000000000000000000000000000B1"  # ruff: ignore[hardcoded-password-string] -- an on-chain address constant, not a credential
 
 
 def _offline(code: dict[str, str], calls: dict[str, str]) -> RustAlloyProvider:

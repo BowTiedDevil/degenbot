@@ -48,7 +48,7 @@ def test_reserve_pair_view(v2_pool) -> None:
 
 
 def test_calculate_tokens_out(v2_pool) -> None:
-    out = v2_pool.calculate_tokens_out(True, 1_000_000)
+    out = v2_pool.calculate_tokens_out(True, 1_000_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out is not None
     assert out > 0

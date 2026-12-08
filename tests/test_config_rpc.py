@@ -48,6 +48,11 @@ if TYPE_CHECKING:
 _UNCONFIGURED_CHAIN = 988877
 
 
+def _refuse_unknown_op(kind: str) -> None:
+    """Refuse a probe op the fixture never declared, as the row the fixture compares."""
+    raise AssertionError("unknown probe op: " + kind)
+
+
 def _probe(tmp_path: Path, file_body: str, *ops: list[Any], **env_overrides: str) -> list[dict]:
     """Resolve ``ops`` in-process over a hypothetical environment.
 
@@ -92,7 +97,9 @@ def _probe(tmp_path: Path, file_body: str, *ops: list[Any], **env_overrides: str
     results: list[dict] = []
     for op in ops:
         kind = op[0]
-        try:
+        # The whole dispatch body is guarded so every refusal lands as a result
+        # row the parity fixture compares, not as a probe crash.
+        try:  # ruff: ignore[too-many-statements-in-try-clause] -- the dispatch body IS the guarded surface
             if kind == "node":
                 results.append(_node(op[1], op[2], op[3]))
             elif kind == "http":
@@ -119,7 +126,7 @@ def _probe(tmp_path: Path, file_body: str, *ops: list[Any], **env_overrides: str
                 resolved = resolve_hypothetical_database_path(env, None, op[1])
                 results.append({"path": resolved.path, "source": resolved.source})
             else:
-                raise AssertionError("unknown probe op: " + kind)
+                _refuse_unknown_op(kind)
         except BaseException as exc:  # ruff: ignore[blind-except] - the message is the assertion
             results.append({"error": type(exc).__name__ + ": " + str(exc)})
     return results
@@ -160,7 +167,7 @@ class TestFileLayer:
         body = _nodes_file(
             http={1: "http://file-http:8545"},
             ws={2: "ws://file-ws:8546"},
-            ipc={3: "/tmp/file.ipc"},
+            ipc={3: "/tmp/file.ipc"},  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
         )
 
         from_http, from_ws, from_ipc = _probe(
@@ -173,7 +180,7 @@ class TestFileLayer:
 
         assert from_http == {"uri": "http://file-http:8545"}
         assert from_ws == {"uri": "ws://file-ws:8546"}
-        assert from_ipc == {"uri": "/tmp/file.ipc"}
+        assert from_ipc == {"uri": "/tmp/file.ipc"}  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
 
     def test_degenbot_config_is_the_selected_file(self, tmp_path: Path) -> None:
         """``DEGENBOT_CONFIG`` names the file; the XDG home is not consulted.
@@ -281,13 +288,13 @@ class TestScopes:
 
         request, subscription = _probe(
             tmp_path,
-            _nodes_file(ipc={1: "/tmp/file.ipc"}),
+            _nodes_file(ipc={1: "/tmp/file.ipc"}),  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
             ["http", 1, None],
             ["ws", 1, None],
         )
 
-        assert request == {"uri": "/tmp/file.ipc"}
-        assert subscription == {"uri": "/tmp/file.ipc"}
+        assert request == {"uri": "/tmp/file.ipc"}  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
+        assert subscription == {"uri": "/tmp/file.ipc"}  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
 
 
 class TestNotConfigured:

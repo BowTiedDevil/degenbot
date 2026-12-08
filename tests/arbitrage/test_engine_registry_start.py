@@ -181,7 +181,7 @@ def test_start_stashes_snapshot_block_for_two_step_verify() -> None:
     assert registry._verify_snapshot_block == 18_000_050
 
 
-def test_start_stashes_None_blocks_when_no_snapshots() -> None:
+def test_start_stashes_none_blocks_when_no_snapshots() -> None:
     """With no DB seed (cold start), the shared ``BotState`` carries no snapshot
     block, so the snapshot block stash is None (T6 will guard on None ==
     verify not applicable for this pool). Step-2 pins its own block."""

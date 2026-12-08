@@ -348,7 +348,9 @@ class TestPerPoolUpdateBlock:
         with V3DatabaseSnapshot(chain_id=CHAIN, database_path=two_pool_database) as snapshot:
             assert snapshot.get_newest_block() == EXCHANGE_BLOCK
             assert snapshot.get_pools() == {FIRST_POOL_ADDRESS, SECOND_POOL_ADDRESS}
-            with pytest.raises(ValueError):
+            # The refused accessor's wording is the Rust seam's own; this case
+            # pins the refusal type.
+            with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
                 snapshot.get_all_liquidity_maps()
 
     def test_the_engine_pool_snapshot_is_the_map_and_its_own_block(
@@ -493,7 +495,9 @@ class TestObservation:
             EngineSnapshot(chain_id=CHAIN, database_path=str(tmp_path), rpc_url=node.url)
         assert node.tag_reads, "the observation was acquired before the open refused"
 
-        with pytest.raises(ValueError) as unreachable:
+        # The case pins that the refusal is NOT the open failure, so no single
+        # message pattern can express it.
+        with pytest.raises(ValueError) as unreachable:  # ruff: ignore[pytest-raises-too-broad]
             EngineSnapshot(
                 chain_id=CHAIN, database_path=str(tmp_path), rpc_url="http://127.0.0.1:1"
             )

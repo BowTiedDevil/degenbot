@@ -20,6 +20,9 @@
 //!   a `null` result means the tx mined before it could be fetched, which is
 //!   counted and dropped (never fatal). A reply with no `result` at all — a
 //!   JSON-RPC error — states no such thing and is counted as a parse reject.
+//! - the gas limit and the EIP-2718 `type` are REQUIRED: the frame vocabulary
+//!   carries no sound default for either, so a body that omits one is refused
+//!   and counted, never captured as the zero the wire did not send.
 //!
 //! Fee normalization: a post-London endpoint always prices via max-fee caps;
 //! a pre-1559 (legacy or access-list) tx's `gasPrice` is the effective fee,
@@ -379,10 +382,47 @@ fn hex_quantity(s: &str) -> Option<U256> {
     hex_u256(s)
 }
 
-/// A frame byte (the EIP-2718 type) under the same split: a value wider than
-/// its byte is a malformed frame, not legacy type 0.
-fn byte_field(shared: &PumpShared, v: &Json, key: &str, default: u8) -> Option<u8> {
-    let value = quantity_field(shared, v, key, u64::from(default), |x| hex_u64(Some(x)))?;
+/// One frame fee CAP under the capture pair's absent/present split, with the
+/// ABSENCE kept distinct from the refusal: `Ok(None)` is the omission a
+/// pre-1559 (legacy or access-list) transaction makes and that the `gasPrice`
+/// fallback prices, `Ok(Some(cap))` is a stated cap, and `Err(())` is a
+/// present spelling that does not read — a malformed frame, never the sibling
+/// fee's value wearing the cap's name.
+fn cap_field(v: &Json, key: &str) -> Result<Option<u128>, ()> {
+    let Some(present) = v.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    hex_u128(Some(present)).map(Some).ok_or(())
+}
+
+/// One frame quantity the wire MUST state. The frame vocabulary has no sound
+/// default for these — a gas limit the wire never sent is not zero gas, and a
+/// missing EIP-2718 type is not legacy 0 — so an ABSENT (or null) spelling is
+/// refused exactly as an unreadable one is, the direction the chain statement
+/// already takes. The capture loader's defaults for such keys therefore describe
+/// hand-authored lines only: a frame a feed emits always carries both, so a
+/// fabricated zero can never reach the replay corpus.
+fn required_quantity_field<T>(
+    shared: &PumpShared,
+    v: &Json,
+    key: &str,
+    read: impl FnOnce(&Json) -> Option<T>,
+) -> Option<T> {
+    let Some(present) = v.get(key).filter(|value| !value.is_null()) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    let Some(value) = read(present) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
+    Some(value)
+}
+
+/// A frame byte (the EIP-2718 type): the wire must state one, and a value wider
+/// than its byte is a malformed frame, not legacy type 0.
+fn required_byte_field(shared: &PumpShared, v: &Json, key: &str) -> Option<u8> {
+    let value = required_quantity_field(shared, v, key, |x| hex_u64(Some(x)))?;
     let Ok(byte) = u8::try_from(value) else {
         shared.count(Count::RejectedParse);
         return None;
@@ -480,9 +520,16 @@ fn parse_full_tx(
     };
     // Fee normalization: resource pricing collapses to the EIP-1559 caps.
     // 1559 -> direct; legacy/access-list -> the gas price IS the effective
-    // fee, so it fills both caps.
-    let max_fee = hex_u128(v.get("maxFeePerGas"));
-    let max_priority = hex_u128(v.get("maxPriorityFeePerGas"));
+    // fee, so it fills both caps. The fallback is for an ABSENT cap only: a cap
+    // the wire spelled and that does not read is a malformed frame, and reading
+    // it as absent replaced one field's spelling with another field's value.
+    let (Ok(max_fee), Ok(max_priority)) = (
+        cap_field(v, "maxFeePerGas"),
+        cap_field(v, "maxPriorityFeePerGas"),
+    ) else {
+        shared.count(Count::RejectedParse);
+        return None;
+    };
     let (max_fee, max_priority) = if let (Some(f), Some(p)) = (max_fee, max_priority) {
         (f, p)
     } else {
@@ -498,9 +545,9 @@ fn parse_full_tx(
     let value = quantity_field(shared, v, "value", U256::ZERO, |x| {
         x.as_str().and_then(hex_quantity)
     })?;
-    let gas = quantity_field(shared, v, "gas", 0_u64, |x| hex_u64(Some(x)))?;
+    let gas = required_quantity_field(shared, v, "gas", |x| hex_u64(Some(x)))?;
     let nonce = quantity_field(shared, v, "nonce", 0_u64, |x| hex_u64(Some(x)))?;
-    let tx_type = byte_field(shared, v, "type", 0)?;
+    let tx_type = required_byte_field(shared, v, "type")?;
     Some(PendingTx {
         chain_id,
         from,
@@ -517,6 +564,19 @@ fn parse_full_tx(
         received_unix_ms: unix_ms(),
         raw_signed_tx,
     })
+}
+
+/// The feed-parse probe for a DOWNSTREAM crate's tests (crate feature
+/// `test-utils`): one wire body through this feed's own arms, with the
+/// parse-reject count the arms spent. A library crate's `#[cfg(test)]` is
+/// invisible to its consumers, so this is the seam that lets the capture pair's
+/// cross-crate round trip drive the REAL feed parse instead of a copy of it.
+#[cfg(any(test, feature = "test-utils"))]
+#[must_use]
+pub fn probe_wire_parse(v: &Json, hash: B256, expected_chain_id: u64) -> (Option<PendingTx>, u64) {
+    let shared = PumpShared::new(degenbot_eventhub::detached_pending_ring(NonZeroUsize::MIN).0);
+    let tx = parse_full_tx(v, hash, expected_chain_id, &shared);
+    (tx, shared.counters().rejected_parse)
 }
 
 #[cfg(test)]
@@ -1024,6 +1084,120 @@ mod tests {
         .expect("a readable type");
         assert_eq!(ev.tx_type, 1);
         assert_eq!(readable.counters().rejected_parse, 0);
+    }
+
+    /// The legacy fee shape STAYS: a pre-1559 (legacy or access-list) body
+    /// states no cap at all, so `gasPrice` IS the effective fee and fills both.
+    /// A cap the wire DID spell and that does not read is a different fact, and
+    /// the paired arm folded it into that fallback — one field's spelling
+    /// replaced by another field's value, so a frame whose fee the wire spelled
+    /// unreadably was captured at a price it never stated.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_fee_cap_is_rejected_and_never_falls_back_to_gas_price() {
+        let hash = B256::repeat_byte(0xaa);
+
+        for cap in ["maxFeePerGas", "maxPriorityFeePerGas"] {
+            for bad in [
+                serde_json::json!(1234),
+                serde_json::json!(true),
+                serde_json::json!({}),
+                serde_json::json!(""),
+                serde_json::json!("0x"),
+                serde_json::json!("0xzz"),
+                serde_json::json!("0x0x1"),
+            ] {
+                let shared = shared();
+                // A readable `gasPrice` is present beside every bad cap: the
+                // legacy fallback must NOT stand in for the cap the wire spelled.
+                let obj = with_slot(body(None), cap, bad.clone());
+                let ev = parse_full_tx(&obj, hash, 1, &shared);
+                assert!(
+                    ev.is_none(),
+                    "{cap} {bad} is present but unreadable: rejected, never the gasPrice fallback"
+                );
+                assert_eq!(
+                    shared.counters().rejected_parse,
+                    1,
+                    "{cap} {bad} is a parse reject"
+                );
+            }
+        }
+
+        // The legacy shape stays: no cap key at all, and the null spelling of
+        // the same omission, both price from `gasPrice` — filling BOTH caps.
+        let mut nulled = body(None);
+        nulled["maxFeePerGas"] = Json::Null;
+        nulled["maxPriorityFeePerGas"] = Json::Null;
+        for obj in [body(None), nulled] {
+            let shared = shared();
+            let ev =
+                parse_full_tx(&obj, hash, 1, &shared).expect("a legacy body prices from gasPrice");
+            assert_eq!(
+                ev.max_fee_per_gas, 0x3b9a_ca00,
+                "gasPrice fills the max fee"
+            );
+            assert_eq!(
+                ev.max_priority_fee_per_gas, 0x3b9a_ca00,
+                "gasPrice fills the priority fee"
+            );
+            assert_eq!(shared.counters().rejected_parse, 0);
+        }
+
+        // A 1559 body states both caps, and they land verbatim.
+        let shared = shared();
+        let ev = parse_full_tx(
+            &with_slot(
+                with_slot(body(None), "maxFeePerGas", Json::from("0x5f5e100")),
+                "maxPriorityFeePerGas",
+                Json::from("0x1"),
+            ),
+            hash,
+            1,
+            &shared,
+        )
+        .expect("a 1559 body states its fees");
+        assert_eq!(ev.max_fee_per_gas, 100_000_000);
+        assert_eq!(ev.max_priority_fee_per_gas, 1);
+        assert_eq!(shared.counters().rejected_parse, 0);
+    }
+
+    /// The frame vocabulary has no sound default for a gas limit or an
+    /// EIP-2718 type: a gas limit the wire never stated is not zero gas, and a
+    /// missing type is not legacy 0. The feed therefore REFUSES such a frame —
+    /// the same direction the chain statement takes — instead of writing the
+    /// fabricated zero the loader then replays as a fact.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn an_absent_gas_limit_or_type_is_rejected_not_a_fabricated_zero() {
+        let hash = B256::repeat_byte(0xbb);
+
+        for slot in ["gas", "type"] {
+            for absent in [None, Some(Json::Null)] {
+                let shared = shared();
+                let obj = match absent.clone() {
+                    None => without_slot(body(None), slot),
+                    Some(value) => with_slot(body(None), slot, value),
+                };
+                let ev = parse_full_tx(&obj, hash, 1, &shared);
+                assert!(
+                    ev.is_none(),
+                    "{slot} {absent:?}: the wire states no value, so the feed states none either"
+                );
+                assert_eq!(
+                    shared.counters().rejected_parse,
+                    1,
+                    "{slot} {absent:?} is a parse reject"
+                );
+            }
+        }
+
+        // A stated gas limit and type land verbatim.
+        let shared = shared();
+        let ev = parse_full_tx(&body(None), hash, 1, &shared).expect("a stated gas limit and type");
+        assert_eq!(ev.gas, 0x3_3450);
+        assert_eq!(ev.tx_type, 2);
+        assert_eq!(shared.counters().rejected_parse, 0);
     }
 
     /// One connected client socket against a mock server that accepts and then

@@ -146,6 +146,7 @@ is a command; where the repair is an edit, it names the file and the rule.
 | Publication plan check | `just bump-version <version>` for a lockstep drift; repair the named cycle, or the withheld member's dependency shape, in the manifests |
 | Tool catalog | Add or repair the row in `rust/tools/README.md`, then re-run `just check-tool-catalog` |
 | Environment surface | Route the read through `degenbot-config` (the schema key, or a resolver), or add an enumerated, justified entry to `PYTHON_ALLOWLIST` in `scripts/env_surface.py`; for a `DEGENBOT_*` inventory finding, declare the key in `SCHEMA` or classify it in `schema_completeness.rs`'s documented sets |
+| Hex strip-then-decode | Read hex through `degenbot_core::hex_utils` (`strip_hex_prefix`, `decode_hex`, `parse_hex_body`, `parse_hex_digits`, `parse_hex_quantity`) instead of a hand-rolled strip in front of a tolerant decoder; a reader that must spell the shape gets a row, with its reason, in `scripts/hex-strip-decode-exceptions.txt` |
 | Parity ledger | Reconcile `docs/architecture/rust-settlement-bot-parity.md` with the boot oracle |
 | Executor release ratchet | `python3 scripts/executor_release_ratchet.py generate`, only while adding a release |
 | Retirement-tripwire ratchet | Delete the artifact, or label it with the D2 marker naming the present code it watches (a Markdown revival ban is outside the scan — review owns it) |
@@ -169,6 +170,7 @@ it survives by keeping its document true, or it is deleted (ADR-087).
 | Pools root surface | The tautological V2 reserve validator (`validate_v2_reserve` refused a value the type already bounds) left the surface in the change that retired it (census header) |
 | Pools and solve doors | The stale direction caught the solve census's own seven rows — no external reference named any of them any more, because the tree reaches the door items directly — so the census retired and the solve door now reports bypasses without one |
 | Tool catalog | **None recorded** — keeps `rust/tools/README.md` complete; 53 of the last 200 commits touch it |
+| Hex strip-then-decode | A test loader in `degenbot-submission` no census listed (`tests/builder_relay.rs`: a lowercase `0x` strip handed to `alloy::hex::decode`, which strips a second one), found on the gate's first run beside the eighteen census sites the same sweep closed (2026-12-08) |
 
 The three unrecorded rows are the repository's highest-churn bookkeeping, and
 the churn there is substance rather than ceremony: the last six commits touching
@@ -885,6 +887,57 @@ scanner (a name the typed schema cannot own, a read the cascade cannot reach, or
 tooling plumbing the cascade does not express); the key inventory is swept from
 the tree, and `schema_completeness.rs`'s documented artifact, bootstrap,
 driver-domain, harness, and retired sets reconcile it with `SCHEMA`.
+
+---
+
+## 9. The hex strip-then-decode family
+
+**Failure class.** A hex read that spends `degenbot_core::hex_utils`'s one prefix
+rule and then hands the residue to a decoder that strips a prefix of its own.
+`scripts/hex_strip_decode_gate.py` watches the two shapes that do it, over
+`rust/crates`.
+
+**Shape A — strip every repeat.** `text.trim_start_matches("0x")` removes every
+leading `0x`, so the malformed `0x0xdead` arrives at the parser as `dead`: the
+value the text never carried.
+
+**Shape B — strip once, then a tolerant decode.** `text.strip_prefix("0x")`
+followed by `hex::decode`, `B256::from_str`, `Address::from_str`,
+`U256::from_str`, `.parse::<B256>()`, `parse_checksummed`, or a family reader
+that owns a prefix rule of its own accepts two prefixes for the same reason: the
+level beneath strips one too. The scan covers the same statement — including the
+receiver-first spelling `decode(
+  fixture.strip_prefix("0x")…)` — and the
+variable a `let` binds the stripped body to. Comments are blanked before the
+scan, so the doc comments that explain the family never trip it.
+
+**Not this family.** A strip followed by a RADIX parse (`from_str_radix`,
+including ruint's `U256::from_str_radix`) is the strict shape: the radix loop
+refuses `x`, so a second prefix refuses without a helper. The family's own
+`decode_hex`, `parse_hex_body` and `parse_hex_digits` refuse a second prefix by
+construction. Nor is a strip whose result only builds a string key or answers a
+length, emptiness or equality test: nothing decodes.
+
+**Repair.** Read hex through the family — `strip_hex_prefix` (at most one
+`0x`/`0X`, a second refused), `decode_hex`, `parse_hex_body`, `parse_hex_digits`,
+`parse_hex_quantity` — never a hand-rolled strip in front of a tolerant decoder.
+A reader that must spell the shape (a recorded artifact it owns, a corpus gate
+that keeps its own digest) belongs in `scripts/hex-strip-decode-exceptions.txt`
+with its reason: the rows are data, one `path<TAB>needle<TAB>reason` per line,
+and a row no violation matches fails the run, so the list cannot rot into a
+blanket waiver. The live list is empty: every flagged site reads through the
+family.
+
+**Blind spots, stated.** The detector sees the spelled decoders, so a
+type-inferred `.parse()` with no turbofish is out of its reach; its population is
+`rust/crates`, so the `rust/tools` recorders and probes are their own sweep; and
+the statement window it reads is bounded (a few lines above the strip, and sixty
+lines of flow below it), which is why the exception row quotes the line rather
+than a range.
+
+`tests/test_hex_strip_decode_gate.py` holds the probes: the committed tree is
+clean, each shape reds on a planted source, the two shapes that are NOT this
+family stay green, a comment mention stays green, and a stale allowance fails.
 
 ---
 

@@ -52,18 +52,15 @@ def test_event_topic_swap():
     entry = _event(
         "Swap",
         [
-            t
-            for t in (
-                ("address", True, "a"),
-                ("address", True, "b"),
-                ("uint256", False, "c"),
-                ("uint256", False, "d"),
-                ("uint256", False, "e"),
-                ("uint256", False, "f"),
-                ("uint160", False, "g"),
-                ("uint128", False, "h"),
-                ("int24", False, "i"),
-            )
+            ("address", True, "a"),
+            ("address", True, "b"),
+            ("uint256", False, "c"),
+            ("uint256", False, "d"),
+            ("uint256", False, "e"),
+            ("uint256", False, "f"),
+            ("uint160", False, "g"),
+            ("uint128", False, "h"),
+            ("int24", False, "i"),
         ],
     )
     assert ffi_event_topic(entry).hex() == (
@@ -110,5 +107,6 @@ def test_event_topic_python_wrapper():
 
 
 def test_event_topic_rejects_non_event():
-    with pytest.raises(ValueError):
+    # The refusal wording is the Rust door's own; this case pins the type.
+    with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
         ffi_event_topic({"type": "function", "name": "foo", "inputs": []})

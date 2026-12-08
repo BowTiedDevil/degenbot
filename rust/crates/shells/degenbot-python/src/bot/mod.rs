@@ -2424,7 +2424,8 @@ impl PyBot {
     /// or a `dict` whose keys are the words) EXCEPT `str` and `bytes`: both are
     /// iterable — `bytes` is mathematically an `Iterable[int]` — but they are a
     /// byte string and text rather than a declaration of words, so they are
-    /// refused by name with `TypeError`.
+    /// refused by name with `TypeError`. The public type is
+    /// `Iterable[SupportsIndex] | None`.
     /// Sparse pools record them; Tracked pools ignore them (a complete bitmap
     /// has no miss to prevent).
     #[pyo3(signature = (address, token0, token1, fee, tick_spacing, factory, sqrt_price_x96, liquidity, tick, tick_data=None, update_block=0, coverage="sparse", tick_data_fetcher=None, tick_data_block=None, slot_layout=None, known_bitmap_words=None))]
@@ -2550,7 +2551,8 @@ impl PyBot {
     /// accepted shapes are the V3 argument's, `str` and `bytes` excluded: both
     /// are iterable (`bytes` is mathematically an `Iterable[int]`), yet they are
     /// a byte string and text, never a declaration of words, so they are
-    /// refused by name with `TypeError`.
+    /// refused by name with `TypeError`. The public type is
+    /// `Iterable[SupportsIndex] | None`.
     ///
     /// Raises:
     ///     `HighFeePoolRejectedError`: If `fee > 65535` (executor can't encode;

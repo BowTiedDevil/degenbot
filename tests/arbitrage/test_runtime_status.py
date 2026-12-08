@@ -21,7 +21,7 @@ first (the pytest-randomly/xdist ordering wobble the addendum names).
 from __future__ import annotations
 
 import os
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- the real CLI is the seam under test
 import sys
 from pathlib import Path
 
@@ -31,8 +31,8 @@ import pytest
 def _cgroup_v2_quota() -> float | None:
     """The tightest cgroup v2 cpu.max ratio on this process's path."""
     try:
-        cgroup_text = Path("/proc/self/cgroup").read_text()
-        mounts_text = Path("/proc/self/mounts").read_text()
+        cgroup_text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        mounts_text = Path("/proc/self/mounts").read_text(encoding="utf-8")
     except OSError:
         return None
     rel = next(
@@ -168,7 +168,7 @@ def test_runtime_status_reports_the_plan_budget_and_census(profile: str) -> None
         .replace("@QUOTA@", repr(_fractional_quota_cpus()))
     )
     # Process-level: the fleet boot and census are process-global.
-    proc = subprocess.run(
+    proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed literal argv; the process is the subject
         [sys.executable, "-c", child],
         capture_output=True,
         text=True,
@@ -196,7 +196,7 @@ assert s["census"] == [], s
 print("PRE-OK")
 """
     # Process-level: the pre-construction projection is process-global.
-    proc = subprocess.run(
+    proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed literal argv; the process is the subject
         [sys.executable, "-c", child],
         capture_output=True,
         text=True,
@@ -223,7 +223,7 @@ assert any(row["resource"] == "io_runtime_workers" for row in after), after
 print("BOOT-OK")
 """
     # Process-level: driver_boot installs process-global runtimes.
-    proc = subprocess.run(
+    proc = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed literal argv; the process is the subject
         [sys.executable, "-c", child],
         capture_output=True,
         text=True,

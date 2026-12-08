@@ -44,8 +44,8 @@ class TestAddressComparableEquality:
         a = _FakeOnChainEntity(addr, "A")
         assert a == to_bytes(addr)
 
-    def test_equal_to_bytes_of_address(self):
-        """An AddressComparable object is equal to its address as bytes."""
+    def test_equal_to_raw_bytes_of_address(self):
+        """An AddressComparable object is equal to the raw bytes of its address."""
         addr = "0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"
         a = _FakeOnChainEntity(addr, "A")
         assert a == bytes.fromhex(addr[2:])

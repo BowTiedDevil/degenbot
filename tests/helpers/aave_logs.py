@@ -901,7 +901,7 @@ def make_repay_log(
 # address liquidator, bool receiveAToken)` — topic0 hash matches the Rust
 # decoder's LIQUIDATION_CALL_TOPIC byte-exact. The 3 indexed params map to
 # topics[1..3] (collateralAsset, debtAsset, user); non-indexed data is
-# abi.encode(debtToCover, liquidatedCollateralAmount, liquidator, receiveAToken)
+# abi.encode(debtToCover, liquidatedCollateralAmount, liquidator, receiveAToken)  # ruff: ignore[commented-out-code] -- prose quoting the event payload, not disabled code
 # = 4 words = 128 bytes.
 LIQUIDATION_CALL_TOPIC = "0xe413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286"
 

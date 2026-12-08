@@ -82,7 +82,7 @@ def test_python_consumer_pool_builder_identity_state_matches_fixture() -> None:
         f"fee identity diverged (got {py_pool.concentrated_liquidity().fee}, want {_FEE})"
     )
     assert py_pool.concentrated_liquidity().tick_spacing == _TICK_SPACING, (
-        f"tick_spacing identity diverged (got {py_pool.concentrated_liquidity().tick_spacing}, want {_TICK_SPACING})"
+        f"tick_spacing identity diverged (got {py_pool.concentrated_liquidity().tick_spacing}, want {_TICK_SPACING})"  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
     )
     assert py_pool.get_token0().address.lower() == _TOKEN0, "token0 identity diverged"
     assert py_pool.get_token1().address.lower() == _TOKEN1, "token1 identity diverged"

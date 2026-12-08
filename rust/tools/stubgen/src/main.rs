@@ -9,6 +9,8 @@ use anyhow::{anyhow, bail, Context, Result};
 mod annotation_imports;
 mod config_projection;
 mod exception_manifest;
+mod param_annotations;
+mod stub_declarations;
 use exception_manifest::EXCEPTION_ISLANDS;
 use pyo3_introspection::model::Module;
 use pyo3_introspection::{introspect_cdylib, module_stub_files};
@@ -399,29 +401,50 @@ fn main() -> Result<()> {
     // produce byte-identical trees (the drift gate diffs the committed set).
     let mut paths: Vec<_> = stubs.iter().collect();
     paths.sort();
+    let mut emitted_modules = std::collections::BTreeSet::new();
+    let mut annotated: Vec<usize> = Vec::new();
     for (rel, content) in paths {
         let dest = out.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create dir {}", parent.display()))?;
         }
+        let module = stub_file_module(rel, &root_path);
+        emitted_modules.insert(module.clone());
         let projected = config_projection::apply(content)
             .map_err(|err| anyhow!("config projection splice failed: {err}"))?;
         let islands: Vec<exception_manifest::ExceptionIsland> = EXCEPTION_ISLANDS
             .iter()
-            .filter(|island| island.python_module == stub_file_module(rel, &root_path))
+            .filter(|island| island.python_module == module)
             .copied()
             .collect();
         let spliced = exception_manifest::splice(&projected, &islands)
             .map_err(|err| anyhow!("exception island splice failed: {err}"))?;
+        // A dict-shaped seam has no pyclass to introspect and a
+        // `Bound<'_, PyAny>` argument carries no contract in the model: the
+        // stub-only declarations and the parameter types are generator tables,
+        // never hand edits over generated output (ADR-066 D3).
+        let declared = stub_declarations::apply(&module, &spliced);
+        let (typed, hits) = param_annotations::apply(&mangle_keyword_params(&declared));
+        annotated.extend(hits);
         let stamped = format!(
             "{GENERATED_HEADER}{}",
-            append_dunder_all(&rewrite_orphan_setters(&annotation_imports::apply(
-                &mangle_keyword_params(&spliced)
-            )))
+            append_dunder_all(&rewrite_orphan_setters(&annotation_imports::apply(&typed)))
         );
         std::fs::write(&dest, &stamped).with_context(|| format!("write {}", dest.display()))?;
         eprintln!("wrote {} ({} bytes)", dest.display(), stamped.len());
+    }
+    // Table coverage, checked over the WHOLE tree: an entry that reached no
+    // emitted signature or module is a renamed or dropped seam. Failing here
+    // keeps a stale table from silently dropping the public type (ADR-087's
+    // loud boundary) instead of emitting a stub that says less than before.
+    let unmatched = param_annotations::unmatched(&annotated);
+    if !unmatched.is_empty() {
+        bail!("stubgen: parameter annotation entries matched no emitted signature: {unmatched:?}");
+    }
+    let missing = stub_declarations::missing(&emitted_modules);
+    if !missing.is_empty() {
+        bail!("stubgen: declared stub modules missing from the emitted tree: {missing:?}");
     }
     eprintln!("TOTAL: {} files", stubs.len());
     Ok(())

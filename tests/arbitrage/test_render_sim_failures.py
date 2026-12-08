@@ -25,7 +25,6 @@ import pytest
 from degenbot.diagnostics import FailureAction, failure_action
 from degenbot.exceptions.base import DegenbotValueError
 from degenbot.logging import logger as bot_logger
-from degenbot.runner import _render
 from degenbot.runner._render import (
     MergedOutcome,
     _render_sim_failures,

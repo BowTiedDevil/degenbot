@@ -569,7 +569,12 @@ impl PySessionConsumer {
     /// Each event is the engine stream's own Python shape: a block dict
     /// (`kind="block"` + the notification fields) or a result-batch dict
     /// (`kind="batch"` + `fresh`/`updated` six-tuples and `payloads`), so the
-    /// script a test replays is the surface the engine handed Python.
+    /// script a test replays is the surface the engine handed Python. The
+    /// public type of `events` is
+    /// `list[_ScriptedBlockEvent | _ScriptedBatchEvent]` — the stub-only
+    /// `TypedDict` pair the generator emits from its declaration table, since a
+    /// dict seam has no pyclass to introspect: the type states the keys this
+    /// seam reads, and no documented key is narrower or wider than the type.
     ///
     /// # Errors
     ///

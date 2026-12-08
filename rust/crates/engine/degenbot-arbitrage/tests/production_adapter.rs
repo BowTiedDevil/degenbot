@@ -668,10 +668,7 @@ fn the_canonical_fanout_simulates_a_foreign_deployment_through_its_own_adapter()
 fn a_foreign_deployment_keeps_its_own_priority_fee_and_net() {
     const FOREIGN_MIN_NET: u128 = 1_000_000_000_000_000;
     let deployment = foreign_deployment_with(ForeignAdapter::with_pricing(
-        FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: FOREIGN_FEE,
-        },
+        FeePolicy::Fixed(FOREIGN_FEE),
         U256::from(FOREIGN_MIN_NET),
     ));
 
@@ -717,13 +714,8 @@ fn a_foreign_deployment_keeps_its_own_priority_fee_and_net() {
 /// its gross-positive result stays visible as a diagnostic row.
 #[test]
 fn a_failed_foreign_assessment_is_never_gas_profitable() {
-    let deployment = foreign_deployment_with(ForeignAdapter::with_pricing(
-        FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 0,
-        },
-        U256::MAX,
-    ));
+    let deployment =
+        foreign_deployment_with(ForeignAdapter::with_pricing(FeePolicy::Fixed(0), U256::MAX));
 
     let outcome = run_fanout(&deployment);
     assert_eq!(outcome.exception_count, 0);

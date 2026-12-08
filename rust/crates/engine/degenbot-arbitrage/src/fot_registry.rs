@@ -573,8 +573,8 @@ mod tests {
         PoolDivergenceKey::V3(a)
     }
     fn v4_id(hex: &str) -> B256 {
-        let stripped = hex.strip_prefix("0x").unwrap_or(hex);
-        let bytes = alloy::hex::decode(stripped).expect("valid 0x hex");
+        let body = degenbot_core::hex_utils::strip_hex_prefix(hex).expect("valid 0x hex");
+        let bytes = alloy::hex::decode(body).expect("valid 0x hex");
         B256::from(<[u8; 32]>::try_from(bytes.as_slice()).expect("32 bytes"))
     }
 

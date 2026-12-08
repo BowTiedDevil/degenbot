@@ -38,8 +38,8 @@ from degenbot.exceptions import VerificationMismatchError, VerificationRpcError
 from degenbot.runner import BotRunner
 from degenbot.runner._relay_posture import RelayPosture
 from degenbot.runner._run_ritual import RunRitual
-from degenbot.runner.build_paths import ConstructionContext
 from degenbot.runner._session_phase import PhaseError, SessionPhase
+from degenbot.runner.build_paths import ConstructionContext
 from degenbot.runner.session import Session
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.fakes.bot import FakeBot, RecordingPyBot

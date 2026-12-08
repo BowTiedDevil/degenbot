@@ -71,9 +71,9 @@ fn signature_header_derives_from_operator_key() {
         .split_once(':')
         .unwrap_or_else(|| panic!("address:sig shape, got {header}"));
     assert_eq!(addr.to_lowercase(), OPERATOR_ADDRESS.to_lowercase());
-    let hex = sig
-        .strip_prefix("0x")
-        .unwrap_or_else(|| panic!("0x-prefixed signature, got {sig}"));
+    assert!(sig.starts_with("0x"), "0x-prefixed signature, got {sig}");
+    let hex = degenbot_core::hex_utils::strip_hex_prefix(sig)
+        .unwrap_or_else(|_| panic!("0x-prefixed signature, got {sig}"));
     let bytes = alloy::hex::decode(hex).unwrap();
     assert_eq!(bytes.len(), 65, "r||s||v is 65 bytes");
     assert!(

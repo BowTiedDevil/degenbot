@@ -16,13 +16,13 @@ import in the pytest session.
 
 from __future__ import annotations
 
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- the real CLI is the seam under test
 import sys
 from pathlib import Path
 
 
 def _run_probe(code: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed literal argv; the process is the subject
         [sys.executable, "-X", "utf8", "-c", code],
         capture_output=True,
         text=True,
@@ -94,5 +94,6 @@ print('STDERR_END')
 """
     )
     stderr = out.stdout.split("STDERR_START")[1].split("STDERR_END")[0]
-    assert "INFO" not in stderr and "DEBUG" not in stderr, f"console stderr noisy: {stderr!r}"
+    assert "INFO" not in stderr, f"console stderr noisy: {stderr!r}"
+    assert "DEBUG" not in stderr, f"console stderr noisy: {stderr!r}"
     assert " ERROR" not in stderr, f"console errored: {stderr!r}"

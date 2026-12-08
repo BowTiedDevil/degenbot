@@ -406,10 +406,7 @@ impl CmdExecutorSimAdapter {
     /// (`crate::simulator::price_gross`) — reached because this binding's
     /// deployment declares `FeeSizing::MarketAware` — never re-derived here.
     const fn pricing_floor() -> FeePolicy {
-        FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 0,
-        }
+        FeePolicy::Fixed(0)
     }
 }
 

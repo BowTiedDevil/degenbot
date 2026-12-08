@@ -84,8 +84,8 @@ fn load_hex(rel: &str) -> Vec<u8> {
     let raw = std::fs::read_to_string(repo_root().join(rel))
         .unwrap_or_else(|e| panic!("read {rel}: {e}"));
     let s: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
-    let s = s.strip_prefix("0x").unwrap_or(&s);
-    alloy::hex::decode(s).expect("hex decodes")
+    let body = degenbot_core::hex_utils::strip_hex_prefix(&s).expect("at most one 0x prefix");
+    alloy::hex::decode(body).expect("hex decodes")
 }
 
 /// ABI-encode the constructor's four role addresses.

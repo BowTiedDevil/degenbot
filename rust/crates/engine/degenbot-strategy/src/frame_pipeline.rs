@@ -650,6 +650,13 @@ pub async fn build_block_handle<'a>(
 /// | `received_unix_ms` | the loader's own stamp | drops the line | drops the line |
 /// | `raw_signed_tx` | `None` — the unsigned `MEVBlocker` source | drops the line — the guard over the feeds' zero-byte rule below | drops the line |
 ///
+/// The `gas` and `tx_type` defaults are the LOADER's own, for a hand-authored
+/// line from an era that omitted them: BOTH wired feeds (`degenbot_rpc`'s
+/// txpool and `MEVBlocker` backrun feeds) REFUSE a frame whose wire states no
+/// gas limit or no EIP-2718 type, by count, exactly as they refuse a frame with
+/// no chain statement. A captured frame therefore always states both, so a gas
+/// limit the wire never sent can no longer reach the replay corpus as a zero.
+///
 /// Quantities read as a JSON unsigned integer or a decimal / single-`0x` string;
 /// the byte fields (`data`, `raw_signed_tx`) and `hash` hold the workspace's
 /// one prefix rule ([`degenbot_core::hex_utils::strip_hex_prefix`]) and an even
@@ -2768,6 +2775,186 @@ mod tests {
                 "dropping `{key}` from the capture line must be observable"
             );
         }
+    }
+
+    /// The feeds' emitted domain and the capture loader's accepted domain are
+    /// ONE domain, proven end to end instead of by inspection: a wire body goes
+    /// through the REAL feed arm (`degenbot_rpc`'s txpool and `MEVBlocker`
+    /// parsers, reached through that crate's `test-utils` seam), then through
+    /// the capture writer, then back through the loader. Every field the wire
+    /// stated must arrive, and the frame a feed emitted must be the frame the
+    /// replay corpus reloads.
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        clippy::too_many_lines,
+        reason = "test assertions fail loudly, and the one test states every field of both feeds so a divergence names its fact"
+    )]
+    fn a_wire_frame_from_both_feeds_round_trips_through_the_capture_pair() {
+        /// The loader's stamp for an absent `received_unix_ms`, deliberately not
+        /// the captured one so a dropped key stays observable.
+        const LOADER_STAMP: u64 = 999_999;
+        const WIRE_HASH: &str =
+            "0x9e66dcbc05cf6731b6b43394f2e53769e3481e0b0d67d984b0cd969c181c155a";
+        const SENDER: &str = "0x5c603b8a137a40426e0ddfa981ec10c245af080e";
+        const TARGET: &str = "0x30b28ed8aa581fbc0191c3b532b0697773070e97";
+
+        let capture = |ev: &degenbot_eventhub::PendingTx| {
+            parse_frame_line(&frame_trace_payload(ev).to_string(), LOADER_STAMP)
+                .expect("a frame a feed emitted reloads from its own capture line")
+        };
+        let wire_hash = WIRE_HASH
+            .parse::<alloy::primitives::B256>()
+            .expect("a wire identity");
+
+        // The node's `eth_getTransactionByHash` body: the 1559 shape the txpool
+        // arm fetches, spelled the way the node spells it.
+        let txpool_wire = serde_json::json!({
+            "chainId": "0x1",
+            "from": SENDER,
+            "to": TARGET,
+            "value": "0x1a",
+            "input": "0xdeadbeef",
+            "gas": "0x33450",
+            "maxFeePerGas": "0x5f5e100",
+            "maxPriorityFeePerGas": "0x3b9aca00",
+            "nonce": "0x2a",
+            "type": "0x2",
+            "accessList": [{ "address": TARGET, "storageKeys": ["0x00"] }],
+            "raw": "0x02f872",
+        });
+        let (emitted, rejects) =
+            degenbot_rpc::txpool_feed::probe_wire_parse(&txpool_wire, wire_hash, 1);
+        assert_eq!(rejects, 0, "a fully stated body is no parse reject");
+        let emitted = emitted.expect("the txpool arm emits a frame for a fully stated body");
+        // What the wire STATED, one field at a time.
+        assert_eq!(emitted.chain_id, 1);
+        assert_eq!(
+            emitted.from,
+            SENDER
+                .parse::<alloy::primitives::Address>()
+                .expect("a sender")
+        );
+        assert_eq!(
+            emitted.to,
+            Some(
+                TARGET
+                    .parse::<alloy::primitives::Address>()
+                    .expect("a target")
+            )
+        );
+        assert_eq!(emitted.value, alloy::primitives::U256::from(0x1a));
+        assert_eq!(emitted.data.as_ref(), [0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(emitted.gas, 0x3_3450, "the gas limit the wire stated");
+        assert_eq!(emitted.max_fee_per_gas, 0x05f5_e100);
+        assert_eq!(emitted.max_priority_fee_per_gas, 0x3b9a_ca00);
+        assert_eq!(emitted.nonce, 0x2a);
+        assert_eq!(emitted.tx_type, 2);
+        assert_eq!(emitted.hash, wire_hash);
+        assert_eq!(emitted.access_list, txpool_wire["accessList"]);
+        assert_eq!(
+            emitted.raw_signed_tx,
+            Some(alloy::primitives::Bytes::from(vec![0x02, 0xf8, 0x72]))
+        );
+        assert_eq!(
+            capture(&emitted),
+            emitted,
+            "the capture pair carries the txpool frame whole"
+        );
+
+        // The legacy fee shape the txpool feed keeps: a body that states no cap
+        // at all prices from `gasPrice`, filling both — and that derivation
+        // survives the capture pair like the wire's own numbers do.
+        let mut legacy_wire = txpool_wire.clone();
+        let legacy = legacy_wire
+            .as_object_mut()
+            .expect("the wire body is one JSON object");
+        legacy.remove("maxFeePerGas");
+        legacy.remove("maxPriorityFeePerGas");
+        legacy.insert("gasPrice".into(), serde_json::json!("0x77359400"));
+        legacy.insert("type".into(), serde_json::json!("0x0"));
+        let (emitted, rejects) =
+            degenbot_rpc::txpool_feed::probe_wire_parse(&legacy_wire, wire_hash, 1);
+        assert_eq!(
+            rejects, 0,
+            "the legacy shape is a frame, not a parse reject"
+        );
+        let emitted = emitted.expect("a legacy body prices from gasPrice");
+        assert_eq!(emitted.max_fee_per_gas, 0x7735_9400);
+        assert_eq!(emitted.max_priority_fee_per_gas, 0x7735_9400);
+        assert_eq!(emitted.tx_type, 0);
+        assert_eq!(
+            capture(&emitted),
+            emitted,
+            "the derived fee pair round trips whole"
+        );
+
+        // The searcher stream's `mevblocker_partialPendingTransactions` result:
+        // unsigned (`raw` absent), `data`-spelled, with its own statement of
+        // every field.
+        let backrun_wire = serde_json::json!({
+            "chainId": "0x1",
+            "from": "0x4444444444444444444444444444444444444444",
+            "to": "0x5555555555555555555555555555555555555555",
+            "hash": WIRE_HASH,
+            "data": "0xc0ffee",
+            "value": "0x5",
+            "gas": "0x5208",
+            "maxFeePerGas": "0x77359400",
+            "maxPriorityFeePerGas": "0x1",
+            "nonce": "0x7",
+            "type": "0x2",
+            "accessList": [],
+        });
+        let (emitted, rejects) =
+            degenbot_rpc::backrun_feed::probe_wire_parse_event(&backrun_wire, 1);
+        assert_eq!(rejects, 0, "a fully stated result is no parse reject");
+        let emitted = emitted.expect("the backrun arm emits a frame for a fully stated result");
+        assert_eq!(emitted.chain_id, 1);
+        assert_eq!(emitted.value, alloy::primitives::U256::from(5));
+        assert_eq!(emitted.data.as_ref(), [0xc0, 0xff, 0xee]);
+        assert_eq!(emitted.gas, 0x5208, "the gas limit the wire stated");
+        assert_eq!(emitted.max_fee_per_gas, 0x7735_9400);
+        assert_eq!(emitted.max_priority_fee_per_gas, 1);
+        assert_eq!(emitted.nonce, 7);
+        assert_eq!(emitted.tx_type, 2);
+        assert_eq!(emitted.hash, wire_hash);
+        assert_eq!(emitted.access_list, serde_json::json!([]));
+        assert_eq!(
+            emitted.raw_signed_tx, None,
+            "the searcher stream is unsigned"
+        );
+        assert_eq!(
+            capture(&emitted),
+            emitted,
+            "the capture pair carries the searcher frame whole"
+        );
+
+        // The edge the loader's own `gas`/`tx_type` defaults must never see: a
+        // wire that states no gas limit is refused by BOTH feeds, so no capture
+        // line can carry the fabricated zero the defaults would otherwise mask.
+        let mut no_gas = txpool_wire.clone();
+        no_gas
+            .as_object_mut()
+            .expect("the wire body is one JSON object")
+            .remove("gas");
+        let (refused, rejects) = degenbot_rpc::txpool_feed::probe_wire_parse(&no_gas, wire_hash, 1);
+        assert!(
+            refused.is_none(),
+            "the txpool arm refuses a body with no gas limit"
+        );
+        assert_eq!(rejects, 1);
+        let mut no_gas = backrun_wire.clone();
+        no_gas
+            .as_object_mut()
+            .expect("the wire body is one JSON object")
+            .remove("gas");
+        let (refused, rejects) = degenbot_rpc::backrun_feed::probe_wire_parse_event(&no_gas, 1);
+        assert!(
+            refused.is_none(),
+            "the backrun arm refuses a result with no gas limit"
+        );
+        assert_eq!(rejects, 1);
     }
 
     /// The sim's target leg asks the frame's own question: a targetless frame is

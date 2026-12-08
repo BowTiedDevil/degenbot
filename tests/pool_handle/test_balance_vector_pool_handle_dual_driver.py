@@ -45,17 +45,17 @@ def test_curve_calculate_tokens_out_matches_recorded_constant(curve_pool) -> Non
     # is cross-checked against the independent Rust `simulate_curve_stableswap_swap`
     # and an independent pure-Python Vyper-port re-derivation — a non-circular
     # oracle (ADR-005 Tier-2 recorded-constant shape).
-    out = curve_pool.calculate_tokens_out(True, ONE)
+    out = curve_pool.calculate_tokens_out(True, ONE)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out is not None
     assert out == 934_112_765_606_210_873
     # Symmetry (equal balances → equal reverse swap)
-    out_rev = curve_pool.calculate_tokens_out(False, ONE)
+    out_rev = curve_pool.calculate_tokens_out(False, ONE)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out_rev == out
 
     # Monotonicity
-    out_bigger = curve_pool.calculate_tokens_out(True, 2 * ONE)
+    out_bigger = curve_pool.calculate_tokens_out(True, 2 * ONE)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out_bigger > out
 
@@ -69,9 +69,9 @@ def test_balancer_weighted_structure_and_identity(balancer_weighted_pool) -> Non
 
 def test_balancer_weighted_swap_matches_closed_form(balancer_weighted_pool) -> None:
     # Equal weights + zero fee → constant-product:
-    #   out = B_out * amount_in / (B_in + amount_in)
+    #   out = B_out * amount_in / (B_in + amount_in)  # ruff: ignore[commented-out-code] -- the closed-form derivation the fixture pins, not disabled code
     #   = 1_000_000 * 1_000 / 1_001_000 = 999 (integer floor)
-    out = balancer_weighted_pool.calculate_tokens_out(True, 1_000)
+    out = balancer_weighted_pool.calculate_tokens_out(True, 1_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out is not None
     assert out == 999
@@ -95,16 +95,16 @@ def test_balancer_stable_swap_matches_companion_oracle(balancer_stable_pool) -> 
     # pure-math leaf, independent marshalling) for the same fixture. Symmetry
     # (equal pools → equal reverse swaps) + monotonicity are the weaker-oracle
     # sanity checks (ADR-005 Tier 2 non-closed-form shape).
-    out = balancer_stable_pool.calculate_tokens_out(True, 1_000)
+    out = balancer_stable_pool.calculate_tokens_out(True, 1_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out is not None
     assert out == 989
     # Symmetry
-    out_rev = balancer_stable_pool.calculate_tokens_out(False, 1_000)
+    out_rev = balancer_stable_pool.calculate_tokens_out(False, 1_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out_rev == out
 
     # Monotonicity
-    out_bigger = balancer_stable_pool.calculate_tokens_out(True, 10_000)
+    out_bigger = balancer_stable_pool.calculate_tokens_out(True, 10_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out_bigger > out

@@ -18,6 +18,8 @@ pin the seam's public surface.
 
 from __future__ import annotations
 
+import pytest
+
 import degenbot.exceptions
 from degenbot.exceptions import VerificationMismatchError, VerificationRpcError
 
@@ -74,10 +76,9 @@ def test_both_exceptions_caught_by_runtime_error_handler() -> None:
         VerificationMismatchError,
         VerificationRpcError,
     ):
-        try:
+        with pytest.raises(RuntimeError) as raised:
             raise exc_type("boom")  # ruff: ignore[raw-string-in-exception]
-        except RuntimeError as exc:
-            assert isinstance(exc, exc_type)
+        assert isinstance(raised.value, exc_type)
 
 
 def test_rpc_transport_failure_message_is_not_a_mismatch() -> None:

@@ -2,7 +2,32 @@
 # recipe that promises "the fixture-corpus and lab features ride every lane"
 # derives its list from this definition, so a new gated corpus cannot be
 # silently skipped by one leg while riding another.
-gated_features := "degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-pools/telemetry,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-db/sql-ledger,degenbot-solver-lab/capture-fixtures,degenbot-solver-lab/cache-lab"
+#
+# The list is complete against the manifests, and what it does NOT carry is
+# named here with its reason (the audit that reconciles it is
+# `scripts/feature_lane_inventory.py`: run it with every workspace feature to
+# list the gated units, then with this ride's set to see the difference):
+#
+#   degenbot-simulation/evm2-jit     12 units (jit.rs, frame_replay_jit.rs,
+#                                    jit_spine.rs). Opt-in JIT lane: it needs the
+#                                    evm2-jit build toolchain and llvm-sys, which
+#                                    no CI runner provisions and which would put
+#                                    an LLVM link into every workspace test
+#                                    binary. Stayed out on purpose; the CI rust
+#                                    job states the same exclusion.
+#   degenbot-arbitrage/order-index   4 units (admission.rs). Rides its own
+#                                    configuration lane instead:
+#                                    `test-rust-policy-lane <package> order-index`
+#                                    (ci.yml matrix), which asserts the feature
+#                                    reached the resolved graph before running.
+#
+# Two more gates gate test code and need no entry because the workspace ride
+# already compiles them: a feature that is in its package's `default` set is on
+# in every build here (degenbot_rs auto-initialize/submission/aave-updater/rpc;
+# degenbot-order-index envelope, whose 8 envelope_invariant units run under
+# `just test-rust-nextest -p degenbot-order-index`). `degenbot-db/writer` is
+# reached through `sql-ledger`, which forwards to it.
+gated_features := "degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-pools/telemetry,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-db/sql-ledger,degenbot-solver-lab/capture-fixtures,degenbot-solver-lab/cache-lab,degenbot-rpc/cassette-artifacts"
 
 # Justfile for degenbot development
 # https://github.com/casey/just
@@ -1421,6 +1446,16 @@ check-rust-all-features:
 # builds it on purpose and every other lane skips it on purpose; a binary that
 # needs no feature is the `default` lane's target. With no argument the recipe
 # runs `default` and prints the menu; a leading `--` on a lane name is ignored.
+#
+# This lane table is OUT of ADR-084 D3's one-home rule, deliberately: that rule
+# governs TEST coverage (which gated tests a run executes) and its home is
+# `gated_features` at the top of this file. THIS table compiles (`cargo check
+# --all-targets`) one dev-tool lane at a time and executes nothing, so its truth
+# is each binary's own `required-features`, not the ride's list: a binary that
+# needs a feature is built here only when its lane names that feature, and every
+# other lane skips it on purpose. It is kept honest mechanically by that
+# per-binary declaration plus `cargo check --all-targets`, which is what caught
+# the boundary-21 `capture_rows` E0433 the tests could not reach.
 check-dev-tools *lanes:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -2197,18 +2232,26 @@ test-python-no-anvil-spawn-surface kw="" *args: dev
     exec bash scripts/no_anvil_run.sh {{ args }} "${files[@]}"
 
 
-# Repeat-run gate for the two ordering-sensitive suites
+# Repeat-run gate for the ordering-sensitive suites
 # (tests/arbitrage/test_arbitrage_session.py, tests/operator/test_operator_channel.py):
 # three consecutive runs under `-p no:cacheprovider`, failing on any failing
 # run. A single green pass can hide cross-run ordering or state coupling;
 # repetition is the detector.
+#
+# The feature-lane inventory suite is here for its pure-stdout contract: an
+# engine boot's async log record used to land in the file's capture
+# (tests/test_boot_log_scope.py pins the boot record scope, VTGI4B), and that
+# flake only appears when another suite's boot shares the process.
 test-flake-probe:
     #!/usr/bin/env bash
     set -euo pipefail
     for i in 1 2 3; do
         echo "▶ flake-probe run ${i}/3"
         timeout 600 {{ pytest_run }} -n0 -q --no-header -p no:cacheprovider \
-            tests/arbitrage/test_arbitrage_session.py tests/operator/test_operator_channel.py
+            tests/arbitrage/test_arbitrage_session.py \
+            tests/operator/test_operator_channel.py \
+            tests/test_boot_log_scope.py \
+            tests/test_feature_lane_inventory.py
     done
     echo "✓ flake-probe: 3/3 green"
 
@@ -2523,16 +2566,22 @@ lint-markdown:
 lint-markdown-check:
     npx --yes {{ markdownlint_cli }} "**/*.md" "!**/node_modules/**" "!**/.venv/**" "!tier3-oracle/lib/**" "!logs/**" "!.scratch/**" "!**/target/**"
 
-# Lint Python files. The package source and examples, the behavior suites that
-# drive the publication chain, and every script gate by *glob* -- a new gate
-# script or hook is linted the moment it lands, instead of waiting for someone
-# to add its name here. `pyproject.toml` scopes the library-shaped rules
-# (docstrings, complexity caps, annotations) away from `scripts/`, whose stdout
-# is its interface; correctness, security and bugbear rules apply there too.
-# `ty` covers the gate surface; the one-off recorders and math oracles join when
-# their pre-existing diagnostics are triaged.
+# Lint Python files. The population is four directories -- the package source,
+# examples, every script gate, and the whole test tree -- so a script, hook or
+# test helper is linted the moment it lands instead of waiting for someone to add
+# its name to a list here. The hand-maintained test-file list this replaced left
+# `tests/helpers/` and `tests/aerodrome/` outside every Python lint gate, and the
+# chain-1 synthetic-identity fixture was accepted there with no detector to
+# contradict it.
+# `pyproject.toml` declares the two rule policies the roles need: the
+# library-shaped rules (docstrings, complexity caps, annotations) step aside for
+# `scripts/`, whose stdout is its interface, and for `tests/*`, where the
+# test-idiomatic families are named with their reasons. Correctness, security and
+# bugbear rules stay on everywhere.
+# `ty` still covers the hand-picked gate surface only: the test tree's 1400+
+# pre-existing diagnostics are not triaged yet.
 lint-python:
-    {{ py_run }} ruff check --fix src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ruff check --fix src/ examples/ scripts/*.py scripts/hooks/*.py tests/
     # ty runs in the project environment (it resolves third-party imports and the
     # degenbot stubs from the venv), which is where its dev dependency installs it.
     {{ py_run }} ty check --fix --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
@@ -2569,7 +2618,7 @@ lint-tripwire-ratchet:
 # pre-push hook both run this form, so neither can green over a tree it silently
 # repaired. `lint-python` is the same detectors with the repairs applied.
 lint-python-check:
-    {{ py_run }} ruff check src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ruff check src/ examples/ scripts/*.py scripts/hooks/*.py tests/
     {{ py_run }} ty check --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
 
 # Dead-code detector (off the gate — output is a triage list). Each hit

@@ -51,6 +51,8 @@ def test_call_on_ambient_runtime_supplies_the_ambient_runtime(tmp_path: Any) -> 
             )
         )
     except ValueError as e:
-        assert "no ambient tokio runtime" not in str(e), f"got: {e}"
+        # The branch under test is EITHER a typed refusal OR a successful list,
+        # which pytest.raises cannot express without dropping the success arm.
+        assert "no ambient tokio runtime" not in str(e), f"got: {e}"  # ruff: ignore[pytest-assert-in-except]
     else:
         assert isinstance(result, list)

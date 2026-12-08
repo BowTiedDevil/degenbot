@@ -534,7 +534,10 @@ mod tests {
         // Assess — built-in sum-of-deltas + zero min threshold.
         assert_eq!(strat.assess_options, AssessOptions::default());
         // Fee — built-in fixed priority-fee floor.
-        assert!(strat.fee_policy.builtin_floor);
+        assert!(matches!(
+            strat.fee_policy,
+            degenbot_execution::FeePolicy::BuiltinFloor
+        ));
 
         // Built-in assess: gross = Σ deltas, net = gross − gas×fee.
         // gas_cost = 100_000 × (1e9 + 1e9) = 2e14; gross 3e15 clears it.

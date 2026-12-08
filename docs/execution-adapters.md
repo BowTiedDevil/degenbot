@@ -75,7 +75,9 @@ pricing decision.
   `fee_policy()`: `gross = Σ probe deltas` (or `rule:
   AssessRule::ReturnData` for the first 32-byte return word), then `net = gross
   − gas_used × (base_fee_next + priority_fee)`, `passed = net ≥ min_net_profit`.
-- **Fee** — `FeePolicy { builtin_floor, override_priority_fee }`. Not a
+- **Fee** — `FeePolicy`, an enum (`BuiltinFloor` default | `Fixed(u128)`): the
+  built-in fixed priority-fee floor, or a fee the policy resolved (through
+  `compute_priority_fee`) and carries as meaningful. Not a
   separate part: `net` is defined in terms of the pricing policy, so a custom
   `assess` reuses `ExecutionResult::price(..)` and keeps the same pricing
   arithmetic.

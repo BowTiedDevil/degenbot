@@ -57,9 +57,14 @@ def test_live_mixed_v4_paths_with_native_token_boundaries(
     # (DatabaseChainReader → resolve_http_rpc_uri), an independent read the
     # bot's explicit fork provider does not govern — so the fork's endpoints
     # must be the governed ones before any pathfinding call.
+    # One ordered list per chain: the WS twin leads so the request-scope read is
+    # unchanged, and the HTTP twin is restored beside it (the retired per-transport
+    # env families migrated onto one key, and the second spelling of that key used
+    # to drop the first endpoint silently).
     governed_holder({
-        f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.http_url,
-        f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.ws_url,
+        f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": (
+            f"{fork_mainnet_full.ws_url},{fork_mainnet_full.http_url}"
+        ),
     })
 
     native = bot_mainnet_full.get_native_token()

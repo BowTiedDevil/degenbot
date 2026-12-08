@@ -426,7 +426,7 @@ def test_empty_token_input_resolves_without_database_or_rpc(
     governed_holder({f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": "http://127.0.0.1:9"})
 
     assert (
-        _pathfinding._resolve_boundary_token_ids(  # ruff: ignore[private-member-access]
+        _pathfinding._resolve_boundary_token_ids(
             CHAIN_ID,
             [],
             pathlib.Path("/path/that/does/not/exist.db"),
@@ -462,7 +462,7 @@ def test_a_mixed_boundary_resolves_both_arms_from_one_catalog(
             catalogs.append(catalog)
             return catalog
 
-    ids = _pathfinding._resolve_boundary_token_ids(  # ruff: ignore[private-member-access]
+    ids = _pathfinding._resolve_boundary_token_ids(
         CHAIN_ID,
         [native, WETH_ADDRESS, WETH_ADDRESS.lower(), native],
         reserve_db,

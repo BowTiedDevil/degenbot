@@ -477,7 +477,7 @@ fn divergent_v3_state() -> V3State {
 fn call_reply(script: &Script, params: &Value) -> Option<Vec<u8>> {
     let to: Address = params.get(0)?.get("to")?.as_str()?.parse().ok()?;
     let data = call_calldata(params)?;
-    let raw = alloy::hex::decode(data.trim_start_matches("0x")).ok()?;
+    let raw = alloy::hex::decode(degenbot_core::hex_utils::strip_hex_prefix(data).ok()?).ok()?;
     if to == MULTICALL3_ADDRESS {
         // An empty aggregate3 return: the verifier's batch leg degrades to one
         // call per sub-call, exactly as it does on a chain without Multicall3.

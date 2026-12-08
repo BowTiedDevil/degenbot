@@ -73,7 +73,7 @@ def noop_coro():
 def quiet_report_coro():
     """The drain-adapter double: the typed report of a quiet consumer end."""
 
-    async def _report() -> dict:  # ruff: ignore[unused-async] -- a completed report double
+    async def _report() -> dict:
         return {"batches": 0, "end": "quiet-end"}
 
     return _report()

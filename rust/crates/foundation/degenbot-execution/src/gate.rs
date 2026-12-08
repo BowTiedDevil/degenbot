@@ -205,9 +205,11 @@ impl AssessOptions {
 ///
 /// `net = gross − gas×(base_fee_next + priority_fee)` is defined in terms of
 /// the pricing policy, so pricing cannot be ordered independently of Assess. The
-/// built-in policy is a FIXED priority-fee floor ([
-/// `PRIORITY_FEE_FLOOR_WEI`], with its derivation recorded beside it); a foreign
-/// searcher may replace it with a fixed absolute priority fee.
+/// policy names exactly one pricing decision — the built-in FIXED priority-fee
+/// floor ([`PRIORITY_FEE_FLOOR_WEI`], with its derivation recorded beside it) or a
+/// fixed absolute priority fee the caller states. The two are distinct variants,
+/// so a policy that names the floor carries no override for a caller to set and
+/// have silently discarded.
 ///
 /// There is no market-percentile pricing here. The TARGET_PROFIT_RATIO /
 /// age-decay market fee is the strategy's `compute_priority_fee` (ADR-019 D4),
@@ -216,22 +218,15 @@ impl AssessOptions {
 /// selected `FeeSizing::MarketAware` — the built-in `CmdExecutorBinding` opts
 /// its own deployment in (`cmd_executor.rs`), and a foreign deployment keeps
 /// its adapter's Fee. This value type neither calls it nor stands in for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FeePolicy {
-    /// Select the built-in fixed priority-fee floor when `true`.
-    pub builtin_floor: bool,
-    /// A fixed absolute priority-fee override (wei/gas), used when
-    /// `builtin_floor == false`.
-    pub override_priority_fee: u128,
-}
-
-impl Default for FeePolicy {
-    fn default() -> Self {
-        Self {
-            builtin_floor: true,
-            override_priority_fee: 0,
-        }
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeePolicy {
+    /// The built-in fixed priority-fee floor — the ONLY policy that selects it,
+    /// so the floor is never a fallback for a policy that meant something else.
+    #[default]
+    BuiltinFloor,
+    /// A fixed absolute priority fee (wei/gas) the caller states, replacing the
+    /// floor for that caller. The figure is the fee: no flag can discard it.
+    Fixed(u128),
 }
 
 /// Wei in one gwei (10^9) — the unit Ethereum quotations of base fees and
@@ -263,14 +258,13 @@ impl FeePolicy {
 
     /// Resolve the effective priority fee (wei/gas) this policy selects.
     ///
-    /// Exactly two inputs move the answer: whether the built-in floor is
-    /// selected, and the override's value.
+    /// The variant alone decides it: [`Self::BuiltinFloor`] reports the named
+    /// constant, [`Self::Fixed`] reports the stated figure.
     #[must_use]
     pub const fn priority_fee(&self) -> u128 {
-        if self.builtin_floor {
-            Self::builtin_priority_fee()
-        } else {
-            self.override_priority_fee
+        match *self {
+            Self::BuiltinFloor => Self::builtin_priority_fee(),
+            Self::Fixed(fee) => fee,
         }
     }
 }
@@ -429,26 +423,22 @@ mod tests {
             "the default policy prices against the named floor"
         );
         assert_eq!(
-            FeePolicy {
-                builtin_floor: false,
-                override_priority_fee: 42,
-            }
-            .priority_fee(),
+            FeePolicy::Fixed(42).priority_fee(),
             42,
-            "an absolute override replaces the floor rather than being ignored"
+            "a stated fee is the fee, not a value a flag can discard"
         );
     }
 
-    /// The selected fee is moved by exactly two things — whether the built-in
-    /// floor is selected, and the override's value. No market figure enters it,
-    /// because the policy holds no market input at all.
+    /// A policy names ONE pricing decision: the built-in floor, or a stated
+    /// absolute fee. The floor policy carries no second, silently-ignored
+    /// figure, so no caller can set an override the policy then discards.
     #[test]
-    fn what_moves_the_selected_priority_fee_is_the_floor_flag_and_the_override() {
+    fn a_policy_that_names_the_floor_carries_no_override_to_ignore() {
         let defaulted = FeePolicy::default();
-        assert!(defaulted.builtin_floor, "the default selects the floor");
         assert_eq!(
-            defaulted.override_priority_fee, 0,
-            "the default substitutes nothing"
+            defaulted,
+            FeePolicy::BuiltinFloor,
+            "the default names the built-in floor"
         );
         assert_eq!(
             defaulted.priority_fee(),
@@ -456,15 +446,16 @@ mod tests {
             "the floor is a constant: nothing about the block or the market moves it"
         );
 
-        let overridden = FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 7_000_000_000,
-        };
-        assert_eq!(
-            overridden.priority_fee(),
-            7_000_000_000,
-            "the override, not the floor, is what the policy then reports"
+        let stated = FeePolicy::Fixed(7_000_000_000);
+        assert_ne!(
+            stated, defaulted,
+            "a stated fee is a different policy, not a knob on the floor's"
         );
-        assert_ne!(overridden.priority_fee(), PRIORITY_FEE_FLOOR_WEI);
+        assert_eq!(
+            stated.priority_fee(),
+            7_000_000_000,
+            "the stated fee, not the floor, is what the policy reports"
+        );
+        assert_ne!(stated.priority_fee(), PRIORITY_FEE_FLOOR_WEI);
     }
 }

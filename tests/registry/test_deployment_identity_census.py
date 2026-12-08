@@ -31,11 +31,11 @@ def test_every_registration_carries_a_consistent_identity() -> None:
 
 def test_shared_pool_classes_are_deliberate_and_variant_tagged() -> None:
     kinds_by_class: dict[str, set[str]] = {}
-    for (_chain, _factory), (
+    for (
         pool_class,
         descriptor,
         _deployment,
-    ) in pool_type_registry.registrations.items():
+    ) in pool_type_registry.registrations.values():
         kinds_by_class.setdefault(pool_class.__name__, set()).add(descriptor.kind)
     # SushiSwap V3 shares UniswapV3Pool BY DESIGN (identical slot0/tick layout);
     # PancakeSwap V3 deviates and must never share the vanilla class.

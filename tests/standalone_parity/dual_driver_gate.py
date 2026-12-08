@@ -243,22 +243,22 @@ def _read_decision_stream(path: Path) -> list[dict]:
         )
         raise RuntimeError(msg)
     decisions: list[dict] = []
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line:
-            decisions.append(json.loads(line))
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped:
+            decisions.append(json.loads(stripped))
     return decisions
 
 
 def _run_driver(command: list[str], env: dict[str, str]) -> None:
     """Run one driver bounded by LIVE_TIMEOUT_ENV (dry-run loops until stopped)."""
     timeout = float(os.environ.get(LIVE_TIMEOUT_ENV, "180"))
-    try:
-        subprocess.run(command, env=env, check=False, timeout=timeout, capture_output=True)  # ruff: ignore[subprocess-without-shell-equals-true]
-    except subprocess.TimeoutExpired:
+    with contextlib.suppress(subprocess.TimeoutExpired):
         # A dry-run driver may keep pumping until stopped; the timeout is the
         # bounded end of the fork-window run.
-        pass
+        subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed literal argv; the process is the subject
+            command, env=env, check=False, timeout=timeout, capture_output=True
+        )
 
 
 def run_live(fork_rpc: str, fork_block: int) -> int:
@@ -291,7 +291,7 @@ def run_live(fork_rpc: str, fork_block: int) -> int:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    stream_base = os.environ.get(STREAM_ENV, "/tmp/parity-decisions")
+    stream_base = os.environ.get(STREAM_ENV, "/tmp/parity-decisions")  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
     python_stream = Path(f"{stream_base}.python.jsonl")
     rust_stream = Path(f"{stream_base}.rust.jsonl")
     for stream in (python_stream, rust_stream):
@@ -303,8 +303,10 @@ def run_live(fork_rpc: str, fork_block: int) -> int:
         # lock file beside the file.
         with fixture_db_copy() as fixture_db:
             runtime_env = {
-                "DEGENBOT_RPC_CHAINID_1": f"http://127.0.0.1:{port}",
-                "DEGENBOT_RPC_CHAINID_1": f"ws://127.0.0.1:{port}",
+                # One ordered list per chain: the WS twin leads (the driver's feed
+                # scope), and the HTTP twin rides beside it instead of being dropped
+                # by a second spelling of the same key.
+                "DEGENBOT_RPC_CHAINID_1": f"ws://127.0.0.1:{port},http://127.0.0.1:{port}",
                 "SMOKE_RPC_URL": f"ws://127.0.0.1:{port}",
                 "DEGENBOT_FIXTURE_DB": str(fixture_db),
                 "DEGENBOT_DISCOVERY_CHAIN_ID": str(DISCOVERY_CHAIN_ID),

@@ -36,7 +36,7 @@ import json
 import shutil
 import socket
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +65,11 @@ _TOKEN_DECIMALS = 8
 # `ping(uint256,bytes32)` on the seeded EventEmitter — a real, mined log the
 # subscribe handshake can observe (see `_ping_logs_during_subscribe`).
 _PING_SELECTOR = function_selector("ping(uint256,bytes32)")
+
+
+def _refuse_unknown_op(kind: str) -> None:
+    """Refuse a probe op the fixture never declared, as the row the fixture compares."""
+    raise AssertionError("unknown probe op: " + kind)
 
 
 def _resolve_from_operator_file(tmp_path: Path, body: str, *ops: list[Any]) -> list[dict]:
@@ -107,7 +112,9 @@ def _resolve_from_operator_file(tmp_path: Path, body: str, *ops: list[Any]) -> l
     results: list[dict] = []
     for op in ops:
         kind = op[0]
-        try:
+        # The whole dispatch body is guarded so every refusal lands as a result
+        # row the parity fixture compares, not as a probe crash.
+        try:  # ruff: ignore[too-many-statements-in-try-clause] -- the dispatch body IS the guarded surface
             if kind == "node":
                 results.append(_node(op[1], op[2]))
             elif kind == "request":
@@ -115,7 +122,7 @@ def _resolve_from_operator_file(tmp_path: Path, body: str, *ops: list[Any]) -> l
             elif kind == "subscription":
                 results.append({"uri": _node(op[1], "subscription")["uri"]})
             else:
-                raise AssertionError("unknown probe op: " + kind)
+                _refuse_unknown_op(kind)
         except BaseException as exc:  # ruff: ignore[blind-except] - the message is the assertion
             results.append({"error": type(exc).__name__ + ": " + str(exc)})
     return results
@@ -168,7 +175,7 @@ def _ping_calldata() -> bytes:
 
 
 @contextlib.contextmanager
-def _ping_logs_during_subscribe(fork: AnvilFork) -> Iterator[None]:
+def _ping_logs_during_subscribe(fork: AnvilFork) -> Generator[None]:
     """Emit a ``Ping`` log on a background thread while a subscribe runs.
 
     The pump's subscribe boundary is the block of the first *delivered* log,

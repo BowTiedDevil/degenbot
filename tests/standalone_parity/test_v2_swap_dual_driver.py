@@ -57,7 +57,7 @@ _EXPECTED_AMOUNT_OUT = 498_003_490_519_951
 
 # Canonical expected input, derived from the closed-form V2 `getAmountIn`:
 #   amount_in = 1 + (reserve_in * amount_out * fee_denom) //
-#                  ((reserve_out - amount_out) * gamma_numer)
+#                  ((reserve_out - amount_out) * gamma_numer)  # ruff: ignore[commented-out-code] -- the closed-form derivation the fixture pins
 # The target `amount_out` is `_EXPECTED_AMOUNT_OUT`; this round-trips back to
 # `_AMOUNT_IN`. Mirrors the Rust test's `EXPECTED_AMOUNT_IN`.
 _EXPECTED_AMOUNT_IN = 1_000_000_000

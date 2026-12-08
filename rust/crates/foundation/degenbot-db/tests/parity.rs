@@ -202,8 +202,12 @@ fn fetch_liquidity_map_v3_matches_python_oracle() {
 fn fetch_liquidity_map_v4_matches_python_oracle() {
     let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
-    let pool_hash =
-        B256::from_slice(&alloy::hex::decode(exp.v4_pool_hash.trim_start_matches("0x")).unwrap());
+    let pool_hash = B256::from_slice(
+        &alloy::hex::decode(
+            degenbot_core::hex_utils::strip_hex_prefix(&exp.v4_pool_hash).expect("one 0x prefix"),
+        )
+        .unwrap(),
+    );
     let map = db
         .fetch_liquidity_map_v4(parse_addr(&exp.v4_pool_manager), pool_hash)
         .unwrap()

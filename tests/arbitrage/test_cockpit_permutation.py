@@ -24,12 +24,12 @@ class _Context:
 
     chain_id = 1
 
-    class construction_route:
+    class construction_route:  # ruff: ignore[invalid-class-name] -- the class spells a construction-context attribute, not a type
         factories = ()
 
         generic = True
 
-    class bot:
+    class bot:  # ruff: ignore[invalid-class-name] -- the class spells the construction-context `bot` seam attribute (ADR-097), not a type
         """The native-token seam the configuration reads (ADR-097)."""
 
         @staticmethod
@@ -39,7 +39,7 @@ class _Context:
 
     def __init__(self) -> None:
 
-        import pathlib  # ruff:ignore[import-outside-top-level] -- a fixed fixture path
+        import pathlib
 
         self.database_path = pathlib.Path("/nonexistent/permutation.sqlite")
 

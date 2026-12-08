@@ -140,7 +140,8 @@ class TestActivationPrecedesRegistration:
 
     async def test_a_readiness_refusal_leaves_no_actors_resolved(self) -> None:
         def readiness() -> Any:
-            raise ValueError("no strategy facet is active: activate one")
+            msg = "no strategy facet is active: activate one"
+            raise ValueError(msg)
 
         def settlement_endpoints() -> list[str]:
             pytest.fail("a refused fleet consulted the settlement endpoints")
@@ -167,7 +168,8 @@ class TestActivationPrecedesRegistration:
         never registered configured, and the refused boot reports no posture."""
 
         def settlement_endpoints() -> list[str]:
-            raise ValueError('strategy "settlement" is active but its endpoint set is empty')
+            msg = 'strategy "settlement" is active but its endpoint set is empty'
+            raise ValueError(msg)
 
         session = _runner(
             lambda **kw: noop_coro(),

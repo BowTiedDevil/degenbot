@@ -32,7 +32,7 @@ def test_calculate_tokens_out(aerodrome_pool) -> None:
     # Aerodrome volatile swap math dispatches through the Rust solidly math
     # (`calc_exact_in_volatile`) — pure constant-product math, no decimals
     # needed.
-    out = aerodrome_pool.calculate_tokens_out(True, 1_000_000)
+    out = aerodrome_pool.calculate_tokens_out(True, 1_000_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 
     assert out is not None
     assert out > 0
@@ -60,18 +60,18 @@ def test_aerodrome_stable_swap_matches_recorded_constant(aerodrome_stable_pool) 
     # cross-checked against the independent Rust `simulate_swap` stable arm (same
     # leaf, independent marshalling) — the dual-driver pair
     # test_aerodrome_stable_swap_is_monotonic lives in pool_handle_aerodrome.rs.
-    out = aerodrome_stable_pool.calculate_tokens_out(True, 1_000_000_000_000_000_000)
+    out = aerodrome_stable_pool.calculate_tokens_out(True, 1_000_000_000_000_000_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
     assert out is not None
     assert out == 753_627_265_063_405_946
 
     # Symmetry: equal balances + equal decimals ⇒ identical output both ways.
-    out_rev = aerodrome_stable_pool.calculate_tokens_out(False, 1_000_000_000_000_000_000)
+    out_rev = aerodrome_stable_pool.calculate_tokens_out(False, 1_000_000_000_000_000_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
     assert out_rev == out, "symmetric direction on equal balances"
 
 
 def test_aerodrome_stable_swap_is_monotonic(aerodrome_stable_pool) -> None:
-    small = aerodrome_stable_pool.calculate_tokens_out(True, 1_000_000_000_000_000_000)
-    large = aerodrome_stable_pool.calculate_tokens_out(True, 2_000_000_000_000_000_000)
+    small = aerodrome_stable_pool.calculate_tokens_out(True, 1_000_000_000_000_000_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
+    large = aerodrome_stable_pool.calculate_tokens_out(True, 2_000_000_000_000_000_000)  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
     assert small is not None
     assert large is not None
     assert large > small, "output must increase with input"

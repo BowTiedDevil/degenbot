@@ -68,9 +68,11 @@ def test_boot_refuses_an_unresolvable_node_typed_and_without_retries(caplog) -> 
             "a connection failure is retryable by design, so the zero-retries "
             "contract cannot be observed here"
         )
-    with caplog.at_level(logging.WARNING, logger="degenbot.rpc"):
-        with pytest.raises(DegenbotValueError) as refusal:
-            Bot(chain_id=1, database=":memory:", node=node)
+    with (
+        caplog.at_level(logging.WARNING, logger="degenbot.rpc"),
+        pytest.raises(DegenbotValueError) as refusal,
+    ):
+        Bot(chain_id=1, database=":memory:", node=node)
     # The fail-fast classifier's own wording proves the refusal came from the
     # resolution verdict, not from an exhausted retry budget.
     assert "host does not resolve" in str(refusal.value)

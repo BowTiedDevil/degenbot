@@ -241,16 +241,16 @@ def _git_fixture(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "lib.rs").write_text("// nothing to see here\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)  # ruff: ignore[subprocess-without-shell-equals-true]
-    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)  # ruff: ignore[subprocess-without-shell-equals-true]  # ruff: ignore[start-process-with-partial-path] -- the binary resolves on PATH exactly as the recipes invoke it
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path] -- fixed literal argv, and the binary resolves on PATH exactly as the recipes invoke it
     _commit(repo, "probe fixture")
     return repo
 
 
 def _commit(repo: Path, message: str) -> None:
     """Commit `repo`'s index under a throwaway identity."""
-    subprocess.run(
-        [
+    subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- fixed literal argv; the process is the subject
+        [  # ruff: ignore[start-process-with-partial-path] -- the binary resolves on PATH exactly as the recipes invoke it
             "git",
             "-C",
             str(repo),
@@ -287,7 +287,7 @@ def test_the_scan_scope_is_the_index_not_the_working_tree(tmp_path: Path) -> Non
     untracked = _run_in_repo(repo)
     assert untracked.returncode == 0, untracked.stderr
 
-    subprocess.run(["git", "-C", str(repo), "add", str(violating)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", str(violating)], check=True)  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path] -- fixed literal argv, and the binary resolves on PATH exactly as the recipes invoke it
     staged = _run_in_repo(repo)
     assert staged.returncode == 1, staged.stderr
     assert "in_progress.rs" in staged.stderr, staged.stderr
@@ -308,7 +308,7 @@ def test_a_worktree_deletion_does_not_fail_the_gate(tmp_path: Path) -> None:
     """An indexed path deleted from the worktree is dropped, not handed to rg."""
     repo = _git_fixture(tmp_path)
     (repo / "src" / "survivor.rs").write_text("// nothing to see here\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path] -- fixed literal argv, and the binary resolves on PATH exactly as the recipes invoke it
     _commit(repo, "add a surviving file")
 
     (repo / "src" / "lib.rs").unlink()
@@ -318,7 +318,7 @@ def test_a_worktree_deletion_does_not_fail_the_gate(tmp_path: Path) -> None:
 
     violating = repo / "src" / "in_progress.rs"
     violating.write_text("// er" + f"go {_ID}\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", str(violating)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", str(violating)], check=True)  # ruff: ignore[subprocess-without-shell-equals-true, start-process-with-partial-path] -- fixed literal argv, and the binary resolves on PATH exactly as the recipes invoke it
 
     staged = _run_in_repo(repo)
     assert staged.returncode == 1, staged.stderr

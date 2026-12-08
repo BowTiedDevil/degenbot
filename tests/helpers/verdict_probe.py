@@ -43,7 +43,7 @@ from degenbot.runner.config import ArbitrageConfig, RpcCascadeOverrides
 from tests.helpers.seam import resolve_hypothetical
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -124,7 +124,7 @@ def run(
 
 
 @contextmanager
-def operator_file(body: str) -> Iterator[Path]:
+def operator_file(body: str) -> Generator[Path]:
     """A temporary operator file carrying ``body``, removed on exit.
 
     The file layer is the one layer a test cannot hand to

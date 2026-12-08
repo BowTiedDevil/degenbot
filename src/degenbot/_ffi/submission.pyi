@@ -307,8 +307,9 @@ class SubmitCandidate:
      * `execution_target`: hex string — the `to` of the encoded transaction
        (the deployment's target, not a session-global executor)
      * `access_list`: web3-shape list (optional; `None` to skip)
-     * `path_pools`: `set[str]` — or the same strings as a list/tuple — (V4
-       `pool_id_hex` / V2-V3 `pool_address`)
+     * `path_pools`: `set[str] | list[str] | tuple[str, ...] | None` — the
+       path's pool keys as any of those containers (V4 `pool_id_hex` / V2-V3
+       `pool_address`); `None` declares no keys
      * `value`: `int` wei (optional; the encoded transaction's native value,
        `0` — the built-in settlement call — when omitted)
     """
@@ -324,7 +325,7 @@ class SubmitCandidate:
         execute_calldata: bytes,
         execution_target: str,
         access_list: list | None = None,
-        path_pools: Any | None = None,
+        path_pools: set[str] | list[str] | tuple[str, ...] | None = None,
         value: Any | None = None,
     ) -> SubmitCandidate:
         """

@@ -71,11 +71,12 @@ def test_py_tx_signer_rejects_bad_key() -> None:
     import pytest
 
     zero_key = (0).to_bytes(32, "big")
-    with pytest.raises(ValueError):
+    # The refusal wording is the Rust signer door's own; these cases pin the type.
+    with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
         TxSigner(zero_key, 1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
         TxSigner("nothex", 1)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
         TxSigner("0xdeadbeef", 1)  # too short
 
 

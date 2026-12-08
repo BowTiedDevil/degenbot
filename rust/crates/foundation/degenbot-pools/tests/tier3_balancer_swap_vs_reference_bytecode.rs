@@ -77,7 +77,8 @@ fn load_creation_bytecode(file: &str, contract: &str) -> Vec<u8> {
     let hex_str = v["bytecode"]["object"]
         .as_str()
         .expect("artifact has bytecode.object (creation)");
-    hex::decode(hex_str.trim_start_matches("0x")).expect("hex creation bytecode")
+    hex::decode(degenbot_core::hex_utils::strip_hex_prefix(hex_str).expect("one 0x prefix"))
+        .expect("hex creation bytecode")
 }
 
 /// A 2-token weighted case, mirroring `BalancerWeightedPoolState` (`pow_version`=2).

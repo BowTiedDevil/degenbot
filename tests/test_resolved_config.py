@@ -90,7 +90,7 @@ def test_every_key_the_generated_reference_names_is_in_the_verdict() -> None:
 def test_a_key_the_reference_does_not_name_is_not_in_the_verdict() -> None:
     """The projection is closed: an undeclared name refuses, it does not default."""
     with pytest.raises(AttributeError):
-        resolved_config().values.database.not_a_key
+        _ = resolved_config().values.database.not_a_key
 
 
 def test_a_declared_value_keeps_the_kind_its_key_declared() -> None:
@@ -221,7 +221,7 @@ class TestHypotheticalResolution:
 
     def test_a_load_refusal_is_a_typed_error_not_a_process_exit(self) -> None:
         """The boot-refusal error survives as a typed refusal."""
-        with pytest.raises(ValueError, match="pathfinding.max_registered_paths") as excinfo:
+        with pytest.raises(ValueError, match=r"pathfinding\.max_registered_paths") as excinfo:
             resolve_hypothetical({"DEGENBOT_MAX_PATHS": "not-a-number"}, None)
         assert "not-a-number" in str(excinfo.value)
 
@@ -240,8 +240,8 @@ class TestHypotheticalResolution:
         assert chain.chain_id == 10
         assert chain.source == "env"
 
-        database = resolve_hypothetical_database_path({}, None, "/tmp/override.db")
-        assert database.path == "/tmp/override.db"
+        database = resolve_hypothetical_database_path({}, None, "/tmp/override.db")  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
+        assert database.path == "/tmp/override.db"  # ruff: ignore[hardcoded-temp-file] -- a scratch path the test owns and removes
         assert database.source == "cli"
 
 

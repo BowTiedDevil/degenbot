@@ -131,10 +131,7 @@ impl TargetAdapter {
     /// This adapter's own pricing policy: no market-percentile guess (the seam
     /// must not re-price an adapter-owned deployment).
     const fn fee_policy() -> FeePolicy {
-        FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 0,
-        }
+        FeePolicy::Fixed(0)
     }
 }
 

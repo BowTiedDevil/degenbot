@@ -33,13 +33,13 @@ import pytest
 
 from degenbot.dispatch import ExecutionProbeRequest, quote_execution_probe
 from degenbot.runner._dispatch import RelayFanOut
+from degenbot.runner._session_phase import SessionPhase
 from degenbot.runner._sim_submit import (
     ExecutorInputs,
     ProbeCapital,
     build_batch_executor,
     build_probe_executor,
 )
-from degenbot.runner._session_phase import SessionPhase
 from degenbot.runner.session import Session
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.helpers.seam import quote_execution_probe_py
@@ -125,6 +125,10 @@ class _FakeReport:
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, _FakeReport) and self.__dict__ == other.__dict__
+
+    # Field-equality is the only comparison the fixtures use; the stand-in is
+    # never a set member or a dict key, so it is explicitly unhashable.
+    __hash__ = None
 
     def __repr__(self) -> str:
         return f"_FakeReport({self.__dict__})"

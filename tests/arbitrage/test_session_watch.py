@@ -201,7 +201,7 @@ class TestWatchSetMatrix:
         slot — the plain ``await main_task`` tail the twins kept."""
         boom = RuntimeError("loud abort")
 
-        async def consumer() -> None:  # ruff: ignore[unused-async] -- a raising task double
+        async def consumer() -> None:
             raise boom
 
         task = asyncio.create_task(consumer())
@@ -257,7 +257,7 @@ class TestWatchSetMatrix:
         consumer = asyncio.create_task(_hanging_consumer())
         boom = ValueError("verification mismatch")
 
-        async def failing_registration() -> None:  # ruff: ignore[unused-async] -- a raising task double
+        async def failing_registration() -> None:
             raise boom
 
         registration = asyncio.create_task(failing_registration())
@@ -266,7 +266,7 @@ class TestWatchSetMatrix:
             # Deliberately does NOT cancel the consumer: if this verdict won,
             # the consumer would be left pending and the verdict would be
             # WatchdogTripped — the assertion below pins which branch ran.
-            async def _watchdog() -> None:  # ruff: ignore[unused-async] -- an instant task double
+            async def _watchdog() -> None:
                 return
 
             return _watchdog()
@@ -285,10 +285,10 @@ class TestWatchSetMatrix:
         boom = ValueError("consumer boom")
         reg_boom = ValueError("reg boom")
 
-        async def failing_consumer() -> None:  # ruff: ignore[unused-async] -- a raising task double
+        async def failing_consumer() -> None:
             raise boom
 
-        async def failing_registration() -> None:  # ruff: ignore[unused-async] -- a raising task double
+        async def failing_registration() -> None:
             raise reg_boom
 
         consumer = asyncio.create_task(failing_consumer())
@@ -308,7 +308,7 @@ class TestWatchSetMatrix:
         consumer = asyncio.create_task(_hanging_consumer())
         panic_message = "reg panic"
 
-        async def panicking_registration() -> None:  # ruff: ignore[unused-async] -- a panicking task double
+        async def panicking_registration() -> None:
             raise _RegistrationPanic(panic_message)
 
         registration = asyncio.create_task(panicking_registration())
@@ -485,7 +485,7 @@ class TestWatchSetRecord:
     """The typed watch-set record the GLOSSARY.md session watch owns."""
 
     async def test_members_drop_registration_once_it_completes(self) -> None:
-        async def _noop() -> None:  # ruff: ignore[unused-async] -- an instant task double
+        async def _noop() -> None:
             return None
 
         consumer = asyncio.create_task(_hanging_consumer())
@@ -513,7 +513,7 @@ class TestCancellationObservation:
         consumer = asyncio.create_task(_cancellation_absorbing_consumer())
         boom = ValueError("verification mismatch")
 
-        async def failing_registration() -> None:  # ruff: ignore[unused-async] -- a raising task double
+        async def failing_registration() -> None:
             raise boom
 
         registration = asyncio.create_task(failing_registration())

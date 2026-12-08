@@ -28,7 +28,7 @@ def test_the_engine_fixture_is_one_test_wide() -> None:
     there, which made the outcome depend on order. One engine per test is the
     contract this pins.
     """
-    marker = engine_fixture._fixture_function_marker  # ruff: ignore[private-member-access]
+    marker = engine_fixture._fixture_function_marker
     assert marker.scope == "function"
 
 

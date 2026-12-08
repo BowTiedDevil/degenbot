@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
 from functools import partial
 from typing import TYPE_CHECKING
@@ -272,7 +272,7 @@ def written_chunk(tmp_path: Path) -> Callable[..., AbstractContextManager[_Writt
     @contextlib.contextmanager
     def _write(
         *, logs: list[dict[str, object]], eth_call_responses: dict[str, str]
-    ) -> Iterator[_WrittenChunk]:
+    ) -> Generator[_WrittenChunk]:
         with (
             seeded_db(tmp_path, name="rust", with_price_oracle=True) as (rust_path, _rust_session),
             mock_rpc_server(
@@ -367,9 +367,9 @@ def test_verify_touched_positions_on_chain_catches_corrupted_balance(
 # │      aWETH emits: ERC20 Transfer SENDER→0x0 (the burn-side pair) +      │
 # │      Burn event (value, balanceIncrease=0, index).                   │
 # │                                                                        │
-# │ The bug: DB balance = supply_scaled − 2 × burn_scaled (over-debited) │
-# │   ≠ on-chain truth (supply_scaled − burn_scaled).                      │
-# │ The fix: DB balance = supply_scaled − burn_scaled == on-chain truth   │
+# │ The bug: DB balance = supply_scaled - 2 x burn_scaled (over-debited) │
+# │   ≠ on-chain truth (supply_scaled - burn_scaled).                      │
+# │ The fix: DB balance = supply_scaled - burn_scaled == on-chain truth   │
 # │   truth — the burn-side Transfer-to-0x0 is filtered out by            │
 # │   `is_part_of_burn` INSIDE `collect_collateral_events`.               │
 # ─┘
@@ -547,7 +547,7 @@ def test_liquidation_burn_side_pair_single_debit(
     """The bug: `collect_collateral_events` includes the burn-side pair
     ERC20 Transfer-to-0x0 in `op.scaled_events`; `dispatch_liquidation` applies
     both → the SENDER's balance is debited twice by the Burn delta → diverges
-    from on-chain truth (the ScaledBalanceOf = supply_scaled − burn_scaled).
+    from on-chain truth (the ScaledBalanceOf = supply_scaled - burn_scaled).
 
     The fix: `collect_collateral_events` calls `is_part_of_burn` to
     filter the paired ERC20 Transfer-to-0x0 out of `collateral_transfers` →

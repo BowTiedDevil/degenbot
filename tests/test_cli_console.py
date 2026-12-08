@@ -88,7 +88,7 @@ def _stale_rust_owned(tmp_path: Path) -> Path:
     db_upgrade_database(str(db_path))
     connection = sqlite3.connect(db_path)
     with connection:
-        connection.execute(f"UPDATE {_STAMP_TABLE} SET schema_version = 1")
+        connection.execute(f"UPDATE {_STAMP_TABLE} SET schema_version = 1")  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
     connection.close()
     return db_path
 
@@ -96,7 +96,7 @@ def _stale_rust_owned(tmp_path: Path) -> Path:
 def _stamp(db_path: Path) -> int:
     connection = sqlite3.connect(db_path)
     try:
-        return int(connection.execute(f"SELECT schema_version FROM {_STAMP_TABLE}").fetchone()[0])
+        return int(connection.execute(f"SELECT schema_version FROM {_STAMP_TABLE}").fetchone()[0])  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
     finally:
         connection.close()
 

@@ -25,7 +25,7 @@ from degenbot.provider.factory import ChainIdentityMismatchError, get_provider_f
 _UNCONFIGURED_CHAIN = 988877
 
 
-class _FakeAlloy:
+class _FakeAlloy:  # ruff: ignore[class-as-data-structure] -- the keyword-only `chain_id` is the seam's constructor spelling; a dataclass field cannot express it
     """Stand-in for the Rust AlloyProvider pyclass.
 
     It records the chain the factory bound the endpoint to (``bound_to``) —

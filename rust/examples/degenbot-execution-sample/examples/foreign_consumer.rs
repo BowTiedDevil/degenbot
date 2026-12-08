@@ -29,7 +29,10 @@ fn main() {
         "foreign strategy: executor={EXECUTOR} probes={} assess={:?} fee_builtin_floor={}",
         strat.probes.len(),
         strat.assess_options.rule,
-        strat.fee_policy.builtin_floor
+        matches!(
+            strat.fee_policy,
+            degenbot_execution::FeePolicy::BuiltinFloor
+        )
     );
 
     // A solved path's amounts, sealed into the typed SolveResult view.

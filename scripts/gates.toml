@@ -222,6 +222,28 @@ pass_filenames = false
 ci_job = "python"
 ci_probe = "tests/test_gate_registry.py::test_the_committed_registry_renders_the_committed_hook_lines"
 
+[[gate]]
+id = "hex-strip-decode"
+name = "Hex strip-then-decode family"
+stage = "pre-commit"
+entry = "scripts/hex_strip_decode_gate.py"
+scope = "tree"
+docs = "9. The hex strip-then-decode family"
+data = ["scripts/hex-strip-decode-exceptions.txt"]
+probe = [
+  "tests/test_hex_strip_decode_gate.py::test_the_committed_tree_is_clean",
+  "tests/test_hex_strip_decode_gate.py::test_a_planted_strip_then_decode_fails",
+  "tests/test_hex_strip_decode_gate.py::test_a_receiver_first_strip_then_decode_fails",
+  "tests/test_hex_strip_decode_gate.py::test_a_trim_start_matches_strip_fails",
+  "tests/test_hex_strip_decode_gate.py::test_a_strip_then_radix_parse_is_not_the_family",
+  "tests/test_hex_strip_decode_gate.py::test_a_comment_mentioning_the_pattern_does_not_trip",
+  "tests/test_hex_strip_decode_gate.py::test_a_stale_allowance_fails",
+]
+files = '\.rs$|^scripts/hex_strip_decode_gate\.py$|^scripts/hex-strip-decode-exceptions\.txt$'
+pass_filenames = false
+ci_job = "python"
+ci_probe = "tests/test_hex_strip_decode_gate.py::test_the_committed_tree_is_clean"
+
 # --- commit-msg --------------------------------------------------------------
 
 [[gate]]

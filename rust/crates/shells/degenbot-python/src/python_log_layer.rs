@@ -18,18 +18,47 @@
 //! The pump's tokio workers stay GIL-free for logging: a record costs a
 //! lock-free queue push.
 //!
+//! # Record scopes
+//!
+//! Queue delivery is asynchronous, and the write resolves `sys.stdout` when it
+//! happens — so a record pushed during a bounded region can be written after
+//! that region returned. When the region is a driver boot inside a test, the
+//! write then belongs to whatever test is capturing at that moment, and a
+//! pure-stdout contract sees a `WARN [driver_boot] ...` line it never emitted
+//! (VTGI4B: an engine boot's chain-binding warning prefixed the feature-lane
+//! inventory test's generated filter).
+//!
+//! [`log_scope`] is the cure: a bounded region runs as one record scope, and
+//! the bridge guarantees two things for the records it emits.
+//!
+//! 1. They are written inside the scope. Closing the scope forwards its queued
+//!    records and drains the Python console queue, so the write happens in the
+//!    stream that is current now, before the scope returns — never in a stream
+//!    installed later.
+//! 2. They cannot be written after it. The scope id is retired once that drain
+//!    completes, and a record whose scope is gone is dropped (counted in
+//!    `log_dropped_total`) instead of being written into a stream the scope
+//!    never owned.
+//!
+//! Scopes are per thread and nest by restoration: a record belongs to the
+//! innermost open scope on the thread that pushed it. Records pushed outside
+//! every scope (Python-side loggers, pump workers) take the plain drainer path.
+//!
 //! # Shutdown
 //!
 //! Call [`shutdown_log_drainer`] to stop the drainer thread and flush
 //! remaining records. The Python driver should call this before interpreter
 //! finalization (e.g. in `__aexit__` or via Python `atexit`).
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
+use parking_lot::RwLock;
 use pyo3::prelude::*;
 use tracing_subscriber::layer::{Context, Layer, Layered};
 use tracing_subscriber::registry::LookupSpan;
@@ -52,6 +81,10 @@ struct PythonLogRecord {
     level: String,
     /// The formatted log message.
     message: String,
+    /// The record scope that produced this record, when it was emitted inside
+    /// one. A scoped record is written only while its scope is open: see
+    /// [`log_scope`].
+    scope: Option<u64>,
 }
 
 /// Capacity of the bounded console queue: deep enough that a normal block's
@@ -67,6 +100,25 @@ struct PythonLogLayerState {
     dropped: AtomicU64,
     /// Set to `true` to signal the drainer thread to shut down.
     shutdown: AtomicBool,
+    /// Monotonic id source for record scopes.
+    next_scope: AtomicU64,
+    /// The record scopes still open in this process. A record whose scope is
+    /// gone is dropped instead of written: see [`log_scope`].
+    live_scopes: RwLock<BTreeSet<u64>>,
+}
+
+// The record scope the calling thread is inside, if any.
+//
+// Thread-local because a scope belongs to the thread that opened it: the boot
+// that opens one is the thread whose records it owns. A record pushed from a
+// thread outside every scope is unscoped and takes the plain drainer path.
+thread_local! {
+    static CURRENT_SCOPE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// The current thread's record scope id, if it is inside one.
+fn current_scope() -> Option<u64> {
+    CURRENT_SCOPE.try_with(Cell::get).ok().flatten()
 }
 
 /// Count a console drop in Prometheus (`degenbot.log_dropped_total{sink}`).
@@ -87,6 +139,111 @@ impl PythonLogLayerState {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             record_console_drop();
         }
+    }
+
+    /// Open a record scope: the returned id is live from now on.
+    fn open_scope(&self) -> u64 {
+        let id = self.next_scope.fetch_add(1, Ordering::Relaxed) + 1;
+        self.live_scopes.write().insert(id);
+        id
+    }
+
+    /// Whether `record` may still be written.
+    ///
+    /// An unscoped record always may. A scoped record may only while its scope
+    /// is open: once the scope closes its output context is gone, so a late
+    /// record would land in whatever stream is current then — the exact leak a
+    /// scope exists to prevent.
+    fn delivers(&self, record: &PythonLogRecord) -> bool {
+        match record.scope {
+            None => true,
+            Some(id) => self.live_scopes.read().contains(&id),
+        }
+    }
+
+    /// Deliver everything this scope produced, then retire it.
+    ///
+    /// The drain runs while the scope is still live (so its own records pass
+    /// [`Self::delivers`]) and ends at the Python console barrier, so the write
+    /// has happened in the stream that is current *now*. Only then is the id
+    /// retired: a record that surfaces afterwards is dropped by
+    /// [`Self::delivers`] rather than written into a stream the scope never
+    /// owned.
+    fn close_scope(&self, id: u64) {
+        let _ = Python::try_attach(|py| self.deliver_pending(py));
+        self.retire_scope(id);
+    }
+
+    /// Retire a scope id: from now on its records are dropped, never written.
+    ///
+    /// Separate from [`Self::close_scope`] because the ordering is the contract:
+    /// the drain runs first (while the scope is still live), and only then does
+    /// the id stop being delivered.
+    fn retire_scope(&self, id: u64) {
+        self.live_scopes.write().remove(&id);
+    }
+
+    /// Forward every queued record, then drain the Python console queue.
+    fn deliver_pending(&self, py: Python<'_>) {
+        if self.shutdown.load(Ordering::Acquire) {
+            // A closing scope must not re-open the Python pipeline at
+            // interpreter shutdown: the console writer's own teardown owns it.
+            return;
+        }
+        let mut batch = Vec::new();
+        while let Some(record) = self.queue.pop() {
+            batch.push(record);
+        }
+        forward_records(self, py, &batch);
+        drain_python_console(py);
+    }
+}
+
+/// Run `body` as one record scope and close the scope before returning.
+///
+/// Every record the calling thread emits while `body` runs is scoped to it.
+/// Closing forwards the scope's queued records and drains the Python console
+/// queue, so the write happens in the stream that is current now — the window
+/// the scope owns — instead of whenever the drainer's next flush lands. Without
+/// that, a boot's record surfaces tens of milliseconds after the boot (and,
+/// under GIL starvation, after the boot's test) and is written into whatever
+/// capture is current then: a `WARN [driver_boot] chain binding unverified`
+/// line from an earlier test's engine boot prefixed
+/// `test_feature_lane_inventory.py`'s pure-stdout contract (VTGI4B).
+///
+/// The caller must already hold the GIL: closing forwards records to Python
+/// `logging` and runs the console barrier. Every driver boot that opens a scope
+/// does so inside a `PyO3` call. A process with no bridge installed
+/// (`init_logging_subscriber` never ran, e.g. a bare `degenbot._ffi` import)
+/// runs `body` unwrapped.
+pub fn log_scope<T>(body: impl FnOnce() -> T) -> T {
+    let Some(state) = GLOBAL_LAYER_STATE.get() else {
+        return body();
+    };
+    let id = state.open_scope();
+    let previous = current_scope();
+    let _ = CURRENT_SCOPE.try_with(|current| current.set(Some(id)));
+    let _guard = ScopeGuard {
+        state,
+        id,
+        previous,
+    };
+    body()
+}
+
+/// Restores the thread's previous scope and closes `id` on drop — including an
+/// unwind — so a panicking scope cannot leave its records unscopeable and its
+/// id live forever.
+struct ScopeGuard<'a> {
+    state: &'a PythonLogLayerState,
+    id: u64,
+    previous: Option<u64>,
+}
+
+impl Drop for ScopeGuard<'_> {
+    fn drop(&mut self) {
+        let _ = CURRENT_SCOPE.try_with(|current| current.set(self.previous));
+        self.state.close_scope(self.id);
     }
 }
 
@@ -114,6 +271,8 @@ impl PythonLogLayer {
             queue: ArrayQueue::new(CONSOLE_QUEUE_CAPACITY),
             dropped: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            next_scope: AtomicU64::new(0),
+            live_scopes: RwLock::new(BTreeSet::new()),
         });
         let drainer_state = Arc::clone(&state);
         // self-register the drainer thread.
@@ -187,6 +346,7 @@ where
             logger_name,
             level,
             message,
+            scope: current_scope(),
         };
 
         // Bounded push (ADR-043 §6): the drainer batches + forwards as fast
@@ -397,14 +557,14 @@ fn drainer_loop(state: Arc<PythonLogLayerState>) {
             !batch.is_empty() && (batch.len() >= BATCH_SIZE || elapsed >= FLUSH_INTERVAL);
 
         if should_flush {
-            flush_batch_to_python(&batch);
+            flush_batch_to_python(&state, &batch);
             batch.clear();
             last_flush = Instant::now();
         }
 
         if state.shutdown.load(Ordering::Acquire) {
             if !batch.is_empty() {
-                flush_batch_to_python(&batch);
+                flush_batch_to_python(&state, &batch);
                 batch.clear();
             }
             // One final drain of any records pushed between the pop loop
@@ -413,7 +573,7 @@ fn drainer_loop(state: Arc<PythonLogLayerState>) {
                 batch.push(record);
             }
             if !batch.is_empty() {
-                flush_batch_to_python(&batch);
+                flush_batch_to_python(&state, &batch);
             }
             break;
         }
@@ -434,37 +594,86 @@ fn drainer_loop(state: Arc<PythonLogLayerState>) {
 /// thread-state for this thread". Dropping the tail batch when the interpreter
 /// is shutting down is the correct trade at process exit (pyo3 documents
 /// `try_attach` for exactly this case).
-fn flush_batch_to_python(records: &[PythonLogRecord]) {
+fn flush_batch_to_python(state: &PythonLogLayerState, records: &[PythonLogRecord]) {
     let _ = Python::try_attach(|py| {
-        let Ok(logging_mod) = py.import("logging") else {
-            return; // Python logging not available — drop batch.
+        forward_records(state, py, records);
+    });
+}
+
+/// Forward one batch to Python `logging`, dropping records whose scope closed.
+///
+/// Runs with the GIL held. A record whose record scope has closed belongs to a
+/// boot (or other bounded region) whose output context is gone, so it is
+/// dropped and counted rather than written into whatever stream is current now.
+fn forward_records(state: &PythonLogLayerState, py: Python<'_>, records: &[PythonLogRecord]) {
+    let Ok(logging_mod) = py.import("logging") else {
+        return; // Python logging not available — drop batch.
+    };
+
+    let level_error = logging_mod.getattr("ERROR").ok();
+    let level_warn = logging_mod.getattr("WARN").ok();
+    let level_info = logging_mod.getattr("INFO").ok();
+    let level_debug = logging_mod.getattr("DEBUG").ok();
+
+    let mut dropped = 0_u64;
+    for record in records {
+        if !state.delivers(record) {
+            dropped += 1;
+            continue;
+        }
+
+        let py_level = match record.level.as_str() {
+            "ERROR" => level_error.as_ref(),
+            "WARN" => level_warn.as_ref(),
+            "DEBUG" | "TRACE" => level_debug.as_ref(),
+            _ => level_info.as_ref(), // INFO or fallback
         };
 
-        let level_error = logging_mod.getattr("ERROR").ok();
-        let level_warn = logging_mod.getattr("WARN").ok();
-        let level_info = logging_mod.getattr("INFO").ok();
-        let level_debug = logging_mod.getattr("DEBUG").ok();
+        let Some(py_level) = py_level else {
+            continue; // Can't determine level — skip.
+        };
 
-        for record in records {
-            let py_level = match record.level.as_str() {
-                "ERROR" => level_error.as_ref(),
-                "WARN" => level_warn.as_ref(),
-                "DEBUG" | "TRACE" => level_debug.as_ref(),
-                _ => level_info.as_ref(), // INFO or fallback
-            };
+        let Ok(logger) = logging_mod.call_method1("getLogger", (record.logger_name.as_str(),))
+        else {
+            continue;
+        };
 
-            let Some(py_level) = py_level else {
-                continue; // Can't determine level — skip.
-            };
+        let _ = logger.call_method1("log", (py_level, record.message.as_str()));
+    }
 
-            let Ok(logger) = logging_mod.call_method1("getLogger", (record.logger_name.as_str(),))
-            else {
-                continue;
-            };
-
-            let _ = logger.call_method1("log", (py_level, record.message.as_str()));
+    if dropped > 0 {
+        state.dropped.fetch_add(dropped, Ordering::Relaxed);
+        for _ in 0..dropped {
+            record_console_drop();
         }
-    });
+    }
+}
+
+/// Drain the Python console pipeline (`degenbot.logging.flush_console_log`).
+///
+/// The bridge's queue is not the last hop: forwarding a record hands it to the
+/// module's `QueueHandler`, and the listener thread resolves the stream and
+/// writes it. A record scope therefore closes only after that write, so the
+/// console barrier belongs to the scope rather than to a caller's courtesy.
+///
+/// The module is looked up in `sys.modules`, never imported: importing it here
+/// would run the package's import-time logging configuration as a side effect of
+/// closing a scope. A process that never imported it has no console pipeline to
+/// drain, and the bridge's own `logging` hand-off is the whole path.
+fn drain_python_console(py: Python<'_>) {
+    let Ok(sys_module) = py.import("sys") else {
+        return;
+    };
+    let Ok(modules) = sys_module.getattr("modules") else {
+        return;
+    };
+    let Ok(module) = modules.call_method1("get", ("degenbot.logging",)) else {
+        return;
+    };
+    if module.is_none() {
+        return;
+    }
+    let _ = module.call_method0("flush_console_log");
 }
 
 /// `PyO3` function: signal the drainer thread to shut down and flush
@@ -875,20 +1084,68 @@ mod tests {
     /// (a silent ceiling is not acceptable).
     #[test]
     fn bounded_console_queue_counts_drops() {
-        let state = PythonLogLayerState {
-            queue: ArrayQueue::new(2),
-            dropped: AtomicU64::new(0),
-            shutdown: AtomicBool::new(false),
-        };
+        let state = test_state(2);
         for i in 0..3 {
             state.push(PythonLogRecord {
                 logger_name: "degenbot.test".to_string(),
                 level: "INFO".to_string(),
                 message: format!("record {i}"),
+                scope: None,
             });
         }
         assert_eq!(state.dropped.load(Ordering::Relaxed), 1);
         assert_eq!(state.queue.len(), 2);
+    }
+
+    /// A layer state with no drainer thread: scope bookkeeping and the delivery
+    /// predicate are plain state, so a unit test owns them directly.
+    fn test_state(queue_len: usize) -> PythonLogLayerState {
+        PythonLogLayerState {
+            queue: ArrayQueue::new(queue_len),
+            dropped: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            next_scope: AtomicU64::new(0),
+            live_scopes: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    fn scope_record(scope: Option<u64>) -> PythonLogRecord {
+        PythonLogRecord {
+            logger_name: "degenbot_strategy.backrun_driver.driver_boot".to_string(),
+            level: "WARN".to_string(),
+            message: "chain binding unverified this boot".to_string(),
+            scope,
+        }
+    }
+
+    /// A record scope is live from open until retired, and a record pushed
+    /// under a retired scope is not delivered — the drop that keeps a finished
+    /// boot's line out of a capture installed after it (VTGI4B).
+    #[test]
+    fn a_retired_scope_refuses_its_records_and_leaves_unscoped_records_alone() {
+        let state = test_state(4);
+        let boot = state.open_scope();
+        let survivor = state.open_scope();
+
+        assert!(
+            state.delivers(&scope_record(Some(boot))),
+            "a record from an open scope must be written"
+        );
+        assert!(
+            state.delivers(&scope_record(None)),
+            "an unscoped record must be written"
+        );
+
+        state.retire_scope(boot);
+
+        assert!(
+            !state.delivers(&scope_record(Some(boot))),
+            "a record from a retired scope must be dropped, never written into a later stream"
+        );
+        assert!(
+            state.delivers(&scope_record(Some(survivor))),
+            "retiring one scope must not refuse another scope's records"
+        );
     }
     /// The "`OTel`" layer composes onto the base logging
     /// registry (`EnvFilter` + fmt + the Python slot) and receives spans

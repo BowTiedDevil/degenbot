@@ -17,7 +17,7 @@ is what triggers the fleet budget check.
 from __future__ import annotations
 
 import os
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- the real CLI is the seam under test
 import sys
 from pathlib import Path
 

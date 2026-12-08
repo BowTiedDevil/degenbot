@@ -466,7 +466,7 @@ class TestExecutorPolicyParity:
                 actual = getattr(policy, knob)
                 if actual != recorded:
                     failures.append(
-                        f"environment {environment['id']}: {knob}={actual} != oracle {path}={recorded}"
+                        f"environment {environment['id']}: {knob}={actual} != oracle {path}={recorded}"  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
                     )
         assert not failures, "executor policy diverged from the Rust oracle:\n" + "\n".join(
             failures

@@ -15,9 +15,9 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from tests.helpers import seam
 
 import degenbot.aave as aave
+from tests.helpers import seam
 
 _UNROUTABLE_RPC = "http://127.0.0.1:1"
 

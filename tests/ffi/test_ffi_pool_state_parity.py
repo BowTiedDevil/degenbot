@@ -667,9 +667,11 @@ def test_dispatched_events_land_the_recomputed_bookkeeping(ops: list[_Op]) -> No
             amount = min(op.amount, cap)
             if amount == 0:
                 continue
-            op = replace(op, amount=amount)
-        _dispatch(bot, op, block_number)
-        _apply_to_oracle(expected, op, block_number)
+            clamped_op = replace(op, amount=amount)
+        else:
+            clamped_op = op
+        _dispatch(bot, clamped_op, block_number)
+        _apply_to_oracle(expected, clamped_op, block_number)
         _assert_handle_views(handle, expected, coverage=PoolTickCoverage.Sparse)
         _assert_companion_views(companion, expected)
         _assert_price_matches_tick_math(handle)

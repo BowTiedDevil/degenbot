@@ -124,23 +124,20 @@ pub fn finalize_fees_py(
 /// `selector`, and — through [`decode_hex_one_prefix_b256`] — the 32-byte words
 /// both doors name (a storage key, a failure frame's `pool_id`).
 ///
-/// The rule is the decoders' OWN rule, applied before a decoder can be
-/// tolerant: `trim_start_matches("0x")` strips EVERY repeat and so reads the
-/// malformed `0x0xab` as the valid `ab`, and the alloy decoders strip one
-/// `0x`/`0X` themselves — so a manual strip in front of one accepts two prefixes,
-/// and a door that pre-validates `0x` alone disagrees with the parser beneath it
-/// about case. Here the body is bare hex digits of even length before the
-/// decode runs, so a second prefix cannot be trimmed into validity, and the two
-/// spellings accepted are the two the decoders strip.
+/// The prefix rule is the family's own (`degenbot_core::hex_utils::strip_hex_prefix`),
+/// applied before a decoder can be tolerant: it strips AT MOST one `0x`/`0X` and
+/// refuses text carrying a second, where `trim_start_matches("0x")` strips EVERY
+/// repeat (reading the malformed `0x0xab` as the valid `ab`) and a bare
+/// `strip_prefix` in front of an alloy decoder accepts two prefixes because that
+/// decoder strips one of its own. Here the body is bare hex digits of even
+/// length before the decode runs, so the decoder beneath has nothing to trim.
 ///
 /// # Errors
 ///
 /// The raw spelling, when its body is not even-length bare hex digits.
 pub(crate) fn decode_hex_one_prefix(raw: &str) -> Result<alloy::primitives::Bytes, String> {
-    let body = raw
-        .strip_prefix("0x")
-        .or_else(|| raw.strip_prefix("0X"))
-        .unwrap_or(raw);
+    let body = degenbot_core::hex_utils::strip_hex_prefix(raw)
+        .map_err(|_| format!("`{raw}` is not a hex string with at most one 0x prefix"))?;
     if !body.len().is_multiple_of(2) || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "`{raw}` is not a hex string with at most one 0x prefix"

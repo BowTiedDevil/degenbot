@@ -107,7 +107,7 @@ OUTCOME_LINE = (
     "amount exceeds balance=20 PoolNotInitialized=4"
 )
 
-MEMO_LINE = "INFO [sim] storage memo stats (block retired) {block_number=26382751, memo.hits=2888, memo.misses=391}"
+MEMO_LINE = "INFO [sim] storage memo stats (block retired) {block_number=26382751, memo.hits=2888, memo.misses=391}"  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
 
 # The attributed shapes: the same rows with the additive `fanout` tail, plus the
 # per-head row. Every candidate row of ONE fan-out names that fan-out's id (41).
@@ -285,7 +285,7 @@ def test_relevance_coverage_counts_the_pre_simulation_addresses_the_reads_carrie
         '"gas":0,"reads":["0xaa|"],"relevance":[]}'
     )
     assert no_relevance is not None
-    assert analysis.relevance_coverage(no_relevance) == 1.0
+    assert analysis.relevance_coverage(no_relevance) == pytest.approx(1.0)
 
 
 def test_a_trace_row_without_a_schema_version_is_refused_with_both_remedies(
@@ -403,7 +403,8 @@ def _write_capture(
 ) -> Path:
     path.write_text(
         "\n".join([*(heads or []), *(prefetches or []), *(labs or []), *selections, *traces, ""])
-        + "\n"
+        + "\n",
+        encoding="utf-8",
     )
     return path
 

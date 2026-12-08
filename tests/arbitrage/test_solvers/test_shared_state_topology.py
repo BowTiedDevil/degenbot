@@ -42,7 +42,7 @@ FACTORY = "0x" + "ff" * 20
 
 # ─── V3 topology round-trip fixtures ────────────────────────────────────
 # A V3 pool whose sqrt_price ~ 1 USDC per WETH-wei-fractal priced at ~2000.
-# Tick −76020 corresponds to ~2000 USDC per WETH on a 0.3% (fee=3000) V3 pool.
+# Tick -76020 corresponds to ~2000 USDC per WETH on a 0.3% (fee=3000) V3 pool.
 V3_POOL_A = "0x" + "33" * 20
 V3_POOL_B = "0x" + "44" * 20
 V3_FEE = 3000

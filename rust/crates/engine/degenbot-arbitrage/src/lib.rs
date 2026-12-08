@@ -278,7 +278,7 @@ pub use selection::{
     AllTargetsDeclined, PreparedEncoding, SelectedCandidates, TargetDecline, TargetSelection,
 };
 pub use simulator::{
-    compose_transaction, compute_priority_fee, execute_gas_limit, fits_int128,
+    compose_transaction, compute_priority_fee, execute_gas_limit, fits_int128, market_fee_policy,
     simulate_in_process_with_db, simulate_path_on_evm, simulate_path_on_evm_in_span,
     simulate_path_on_evm_prepared, FailBuckets, NoProfitShape, RevertingFrame, SimFailure,
     SimResult, SimulatePath, AGE_DECAY_CONSTANT, CAPITAL_PLAN_REFUSED_BUCKET, EXECUTE_GAS_ENV,

@@ -17,8 +17,8 @@ import pytest
 
 from degenbot.runner import ActivationGateRefused, BotRunner
 from degenbot.runner._relay_posture import RelayPosture, RelayPostureRefused
-from degenbot.runner.config import ArbitrageConfig
 from degenbot.runner._session_phase import SessionPhase
+from degenbot.runner.config import ArbitrageConfig
 from tests.helpers import verdict_probe as probe
 from tests.helpers.boot_actors import boot_runner
 

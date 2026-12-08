@@ -373,8 +373,10 @@ impl ChainStub {
             serde_json::from_str(req.params().expect("a member carries params").get())
                 .expect("member params are JSON");
         match params.get(2) {
-            Some(Value::String(tag)) => Ok(u64::from_str_radix(tag.trim_start_matches("0x"), 16)
-                .expect("the block tag is hex")),
+            Some(Value::String(tag)) => Ok(degenbot_core::hex_utils::parse_hex_digits::<u64>(
+                tag.strip_prefix("0x").unwrap_or(tag),
+            )
+            .expect("the block tag is a hex quantity")),
             Some(identifier) => {
                 if identifier.get("requireCanonical").and_then(Value::as_bool) != Some(true) {
                     return Err(rpc_failure("a pinned read requires a canonical block"));
@@ -416,8 +418,11 @@ impl ChainStub {
         if self.lineage_unreadable.load(Ordering::Relaxed) {
             return rpc_failure("the node refuses this header");
         }
-        let number = u64::from_str_radix(first_param(req).trim_start_matches("0x"), 16)
-            .expect("the block number is a hex quantity");
+        let tag = first_param(req);
+        let number = degenbot_core::hex_utils::parse_hex_digits::<u64>(
+            tag.strip_prefix("0x").unwrap_or(&tag),
+        )
+        .expect("the block number is a hex quantity");
         match self.lineage.lock().unwrap().get(&number) {
             Some((hash, parent_hash)) => ResponsePayload::Success(
                 to_raw_value(&serde_json::json!({

@@ -258,7 +258,7 @@ def seed_liquidity_positions(
             )
 
         connection.executemany(
-            f"INSERT INTO {table} ({id_column}, tick, liquidity_net, liquidity_gross) "
+            f"INSERT INTO {table} ({id_column}, tick, liquidity_net, liquidity_gross) "  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
             "VALUES (?, ?, ?, ?)",
             [(pool_id, tick, str(net), str(gross)) for tick, net, gross in rows],
         )
@@ -267,7 +267,7 @@ def seed_liquidity_positions(
             block, log_index = stamp
 
             connection.execute(
-                f"UPDATE {subclass} SET liquidity_update_block = ?, "
+                f"UPDATE {subclass} SET liquidity_update_block = ?, "  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
                 f"liquidity_update_log_index = ? WHERE {subclass_column} = ?",
                 (block, log_index, pool_id),
             )

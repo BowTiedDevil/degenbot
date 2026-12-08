@@ -227,8 +227,8 @@ V4_HOOK = "0x00000000000000000000000000000000000000f0"
 
 #: Two V2 hops whose amounts mirror the shipped sample's recorded corpus.
 TWO_HOP_HOPS = [
-    _v2_hop(POOL_A, WETH, USDC, 30, True),
-    _v2_hop(POOL_B, USDC, WETH, 30, False),
+    _v2_hop(POOL_A, WETH, USDC, 30, True),  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
+    _v2_hop(POOL_B, USDC, WETH, 30, False),  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 ]
 TWO_HOP_AMOUNTS: dict[str, Any] = {
     "optimal_input": 10**18,
@@ -245,9 +245,9 @@ TWO_HOP_CALLDATA = abi_encode_call(
 
 #: One V2/V3/V4 path: the heterogeneous shape a real solver hands the encoder.
 MIXED_HOPS = [
-    _v2_hop(POOL_A, WETH, USDC, 30, True),
-    _v3_hop(POOL_B, USDC, WETH, 500, False),
-    _v4_hop(V4_POOL_ID, WETH, USDC, 3000, 60, V4_HOOK, True),
+    _v2_hop(POOL_A, WETH, USDC, 30, True),  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
+    _v3_hop(POOL_B, USDC, WETH, 500, False),  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
+    _v4_hop(V4_POOL_ID, WETH, USDC, 3000, 60, V4_HOOK, True),  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
 ]
 MIXED_AMOUNTS: dict[str, Any] = {
     "optimal_input": 10**18,
@@ -308,7 +308,7 @@ class TestConstruction:
         # the transaction data it was constructed with, and the declaration is
         # reached only through the behaviour it guards.
         with pytest.raises(AttributeError):
-            adapter.interface
+            _ = adapter.interface
 
         # The declared adapter's encode is unchanged: the case's golden is the
         # callable's own payload, built without the case machinery.
@@ -610,7 +610,7 @@ class TestValidationCases:
         ("case", "message"),
         [
             pytest.param(
-                _case(hops=[{**_v2_hop(POOL_A, WETH, USDC, 30, True), "family": "v5"}]),
+                _case(hops=[{**_v2_hop(POOL_A, WETH, USDC, 30, True), "family": "v5"}]),  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
                 "names no pool family",
                 id="unknown-family",
             ),
@@ -661,7 +661,7 @@ class TestValidationCases:
             ),
             pytest.param(
                 _case(
-                    hops=[{**_v2_hop(POOL_A, WETH, USDC, 30, True), "token_0": WETH}],
+                    hops=[{**_v2_hop(POOL_A, WETH, USDC, 30, True), "token_0": WETH}],  # ruff: ignore[boolean-positional-value-in-call] -- the positional bool is the API argument under test
                 ),
                 "must declare exactly",
                 id="misspelled-hop-field",

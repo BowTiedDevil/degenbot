@@ -415,8 +415,10 @@ impl StubChain {
     /// height in its place.
     fn pinned_height(&self, identifier: Option<&Value>) -> Result<u64, String> {
         match identifier {
-            Some(Value::String(tag)) => u64::from_str_radix(tag.trim_start_matches("0x"), 16)
-                .map_err(|error| format!("member block {tag}: {error}")),
+            Some(Value::String(tag)) => degenbot_core::hex_utils::parse_hex_digits::<u64>(
+                tag.strip_prefix("0x").unwrap_or(tag),
+            )
+            .map_err(|error| format!("member block {tag}: {error}")),
             Some(identifier) => {
                 if identifier.get("requireCanonical").and_then(Value::as_bool) != Some(true) {
                     return Err(format!(

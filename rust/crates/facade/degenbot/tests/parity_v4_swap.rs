@@ -93,9 +93,9 @@ struct V4Expected {
 
 /// Parse a 32-byte pool_id from its `0x`-prefixed hex string (64 hex chars).
 fn parse_pool_id(hex: &str) -> [u8; 32] {
-    let stripped = hex.strip_prefix("0x").unwrap_or(hex);
-    let bytes = alloy::hex::decode(stripped)
-        .unwrap_or_else(|e| panic!("parse pool_id_hex {stripped}: {e}"));
+    let body = degenbot_core::hex_utils::strip_hex_prefix(hex).expect("one 0x prefix");
+    let bytes =
+        alloy::hex::decode(body).unwrap_or_else(|e| panic!("parse pool_id_hex {body}: {e}"));
     assert_eq!(
         bytes.len(),
         32,

@@ -461,10 +461,7 @@ fn reverted_observation_declines_with_a_zero_gross() {
 /// loss below gas cost is a FAIL with zero net, not a zero-profit pass.
 #[test]
 fn assessment_prices_the_observation_gas_and_fee_policy() {
-    let fee = FeePolicy {
-        builtin_floor: false,
-        override_priority_fee: 2_000_000_000,
-    };
+    let fee = FeePolicy::Fixed(2_000_000_000);
     let options = AssessOptions::default();
     let gross = 1_000_000_000_000_000u128;
     let observation =

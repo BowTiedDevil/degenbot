@@ -37,7 +37,7 @@
 
 use alloy::primitives::{address, Address, Bytes, U256};
 use degenbot_arbitrage::{
-    compute_priority_fee, BlockPriorityFees, CmdExecutorBinding, MIN_PROFIT_NET,
+    market_fee_policy, BlockPriorityFees, CmdExecutorBinding, MIN_PROFIT_NET,
 };
 use degenbot_execution::{
     AssessError, AssessOptions, AssessRule, ExecutionAdapter, ExecutionObservation,
@@ -70,10 +70,7 @@ fn binding() -> CmdExecutorBinding {
 /// The operator's market-aware priority fee is applied once above the seam by
 /// the settlement strategy.
 const fn pricing_floor() -> FeePolicy {
-    FeePolicy {
-        builtin_floor: false,
-        override_priority_fee: 0,
-    }
+    FeePolicy::Fixed(0)
 }
 
 fn block_priority_fees() -> BlockPriorityFees {
@@ -211,9 +208,10 @@ fn legacy_assess(case: Case) -> ExecutionResult {
 }
 
 /// The strategy's market-aware re-pricing, applied once above the seam — the
-/// same primitives `degenbot_arbitrage::simulator::price_gross` composes.
+/// SAME composition `degenbot_arbitrage::simulator::price_gross` uses: the
+/// block's market data selects the policy, and the policy selects the fee.
 fn market_priced(result: &ExecutionResult, observation: &ExecutionObservation) -> ExecutionResult {
-    let priority_fee = compute_priority_fee(
+    let fee_policy = market_fee_policy(
         result.gross_profit,
         observation.gas_used,
         observation.base_fee_next,
@@ -226,11 +224,99 @@ fn market_priced(result: &ExecutionResult, observation: &ExecutionObservation) -
         result.deltas.clone(),
         observation,
         U256::from(MIN_PROFIT_NET),
-        &FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: priority_fee,
-        },
+        &fee_policy,
     )
+}
+
+/// Pins: the market-aware priority fee is a POLICY the block's market data
+/// selects, and every input the policy names moves the fee it selects.
+///
+/// - **Fee history** decides whether there is a market at all: with no
+///   percentile the policy is the named built-in floor (`FeePolicy::BuiltinFloor`),
+///   never a figure fabricated from the profit target.
+/// - **Gross** raises the bid (a bigger margin supports a bigger fee).
+/// - **Age** lowers it (an older solve is worth less).
+/// - The **percentiles** bound it (`p10 + 1` floor, `p50 + 1` ceiling).
+#[test]
+fn gross_age_and_fee_history_move_the_market_aware_fee() {
+    let history = |p10: u64, p50: u64| BlockPriorityFees {
+        block: CURRENT_BLOCK,
+        p10: U256::from(p10),
+        p50: U256::from(p50),
+    };
+    let fee = |gross: u64, solve_block: u64, fees: Option<&BlockPriorityFees>| {
+        market_fee_policy(
+            U256::from(gross),
+            GAS_USED,
+            BASE_FEE_NEXT,
+            solve_block,
+            CURRENT_BLOCK,
+            fees,
+        )
+        .priority_fee()
+    };
+
+    // No percentile in the block = no market bound to clamp against, so the
+    // margin's own age-decayed target is the fee, stated as an absolute policy.
+    // gross=1e15, gas=180_000, base=1 gwei, age 0 →
+    //   int((1e15/1.25 - 180_000*1e9) / 180_000) = 3_444_444_444 wei/gas.
+    let no_market = market_fee_policy(
+        U256::from(1_000_000_000_000_000u64),
+        GAS_USED,
+        BASE_FEE_NEXT,
+        SOLVE_BLOCK,
+        CURRENT_BLOCK,
+        None,
+    );
+    assert_eq!(
+        no_market,
+        FeePolicy::Fixed(3_444_444_444),
+        "without percentiles the policy states the target, not a fabricated bound and not the floor"
+    );
+    assert_ne!(
+        no_market.priority_fee(),
+        FeePolicy::builtin_priority_fee(),
+        "the margin's target is what a market-less block bids"
+    );
+
+    // Nothing priced = nothing to bid: the policy names its own floor.
+    assert_eq!(
+        market_fee_policy(
+            U256::from(1_000_000_000_000_000u64),
+            0,
+            BASE_FEE_NEXT,
+            SOLVE_BLOCK,
+            CURRENT_BLOCK,
+            None,
+        ),
+        FeePolicy::BuiltinFloor,
+        "zero gas prices no fee, so the named floor is the whole policy"
+    );
+
+    // A market that can pay: p10 = 0.5 gwei, p50 = 40 gwei — a generous ceiling
+    // so the target, not the clamp, is what the fee history moves.
+    let roomy = history(500_000_000, 40_000_000_000);
+    assert_eq!(
+        fee(2_000_000_000_000_000, SOLVE_BLOCK, Some(&roomy))
+            > fee(200_000_000_000_000, SOLVE_BLOCK, Some(&roomy)),
+        true,
+        "a bigger gross supports a bigger bid"
+    );
+
+    // Age decay: the same gross, one solve eight blocks old.
+    assert!(
+        fee(2_000_000_000_000_000, CURRENT_BLOCK - 8, Some(&roomy))
+            < fee(2_000_000_000_000_000, CURRENT_BLOCK, Some(&roomy)),
+        "an older solve is worth less, so it bids less"
+    );
+
+    // Market bounds move it: the same gross and age, a lower p50 clamps lower.
+    let quiet = history(500_000_000, 600_000_000);
+    assert!(
+        fee(2_000_000_000_000_000, SOLVE_BLOCK, Some(&quiet))
+            < fee(2_000_000_000_000_000, SOLVE_BLOCK, Some(&roomy)),
+        "the market's percentile ceiling is what the fee is clamped to"
+    );
 }
 
 fn u(x: u64) -> U256 {

@@ -33,25 +33,22 @@ fault; a pool on the broken-pool set is a genuine spec refusal.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
 import degenbot.bot._bot as bot_module
 import degenbot.exceptions
 from degenbot.bot import Bot
-from degenbot.types.pool_type import PoolFamily, PoolTypeDescriptor
 from degenbot.crypto import function_selector
 from degenbot.exceptions import (
     DegenbotValueError,
-    PoolBuildDecodeError,
-    PoolBuildRpcError,
     PoolRegistrationError,
     SpecViolationError,
 )
 from degenbot.provider import OfflineProvider
+from degenbot.types.pool_type import PoolFamily, PoolTypeDescriptor
 from tests.helpers.seam import (
     BuildFailureKind,
     PoolBuildDecodeError,

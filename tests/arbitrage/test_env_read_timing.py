@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 import pathlib
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- the real CLI is the seam under test
 import sys
 from pathlib import Path
 
@@ -138,11 +138,11 @@ class _Context:
 
     chain_id = 1
 
-    class construction_route:
+    class construction_route:  # ruff: ignore[invalid-class-name] -- the class spells a construction-context attribute, not a type
         factories = ()
         generic = True
 
-    class bot:
+    class bot:  # ruff: ignore[invalid-class-name] -- the class spells the construction-context `bot` seam attribute (ADR-097), not a type
         """The native-token seam the configuration reads (ADR-097)."""
 
         @staticmethod

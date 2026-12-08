@@ -104,7 +104,7 @@ class TestTypedSubmitRecord:
     def test_missing_keys_raise(self, raw: dict[str, Any]) -> None:
         with pytest.raises(
             DegenbotValueError,
-            match="Unrecognized submit record|Candidate identity is missing",
+            match=r"Unrecognized submit record|Candidate identity is missing",
         ):
             typed_submit_record(raw)
 
@@ -128,7 +128,7 @@ class TestDispatchAndSubmitWrapper:
         ]
 
         def fake_py(**_kwargs: object) -> Any:
-            async def _inner() -> list[dict[str, Any]]:  # ruff:ignore[unused-async]  (an awaitable, not a coroutine consumer)
+            async def _inner() -> list[dict[str, Any]]:
                 return list(raw_records)
 
             return _inner()

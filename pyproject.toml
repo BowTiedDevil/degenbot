@@ -159,6 +159,12 @@ allow-star-arg-any = true
 "tests/test_tool_catalog_check.py" = [
     "line-too-long",  # the fixture README template's table rows are data, wrapped by the table shape
 ]
+# The whole `tests/` tree rides the lint population (`just lint-python-check`
+# passes the directory, not a file list). This block is the single home for the
+# rules a test's role changes the meaning of, keyed by directory so a helper added
+# tomorrow is covered without an edit here. Everything not listed stays on --
+# pyflakes, bugbear, isort, pyupgrade, pytest-style and bandit's non-driver rules
+# catch defects in the suite exactly as they do in the library.
 "tests/*" = [
     "ANN",      # type annotations for tests are low priority
     "ARG",
@@ -170,6 +176,18 @@ allow-star-arg-any = true
     "private-member-access",   # tests may need to access private attributes to test implementation
     "print",     # print
     "module-import-not-at-top-of-file",
+    # A test imports the heavy or FFI-backed module inside the case that measures
+    # or bores into it; the import-cost gates pin the package's cheap top level.
+    "import-outside-top-level",
+    # Moving a collected import behind TYPE_CHECKING changes what pytest imports
+    # and what a fixture resolves at runtime.
+    "typing-only-standard-library-import",
+    "typing-only-first-party-import",
+    # pytest's asyncio plugin runs an async fixture or test whose own body awaits
+    # nothing; the async keyword is the plugin's contract.
+    "unused-async",
+    # tests/ subdirectories are pytest roots, not packages.
+    "implicit-namespace-package",
 ]
 "src/degenbot/logging.py" = [
     "no-self-use",  # `logging.Formatter.format(self, record)` is the protocol-signature override; the body legitimately ignores `self`

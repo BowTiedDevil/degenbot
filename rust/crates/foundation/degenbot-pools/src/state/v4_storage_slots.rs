@@ -298,7 +298,7 @@ mod tests {
         B256::from_str(hex).expect("valid 0x-prefixed hex B256")
     }
     fn u256(hex: &str) -> U256 {
-        U256::from_str_radix(hex.trim_start_matches("0x"), 16).expect("valid hex U256")
+        degenbot_core::hex_utils::parse_hex_quantity::<U256>(hex).expect("valid hex U256")
     }
 
     /// `v4_pool_state_base_slot(pinned poolId) == pinned mainnet S_state`,

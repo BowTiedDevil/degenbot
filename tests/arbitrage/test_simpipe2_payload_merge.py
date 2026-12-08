@@ -450,9 +450,10 @@ class TestPayloadListSlotsAreStated:
             submission_door(accepted)
 
         for refused in (f"0x0x{body}", f"0X0X{body}", f"0x{body[2:]}"):
-            with pytest.raises(ValueError):
+            # The refusal wording is the Rust door's own; these cases pin the type.
+            with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
                 payload_door(refused)
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
                 submission_door(refused)
 
     def test_the_submission_door_refuses_a_non_list_access_list(

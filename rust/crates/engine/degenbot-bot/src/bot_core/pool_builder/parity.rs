@@ -18,10 +18,7 @@
 use alloy::primitives::Address;
 use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::BotState;
-use degenbot_uniswap::deployments::{
-    identity_standing as table_identity_standing, AddressMismatch, AddressRefusal,
-    IdentityDerivation, Reproduced, Unverifiable,
-};
+use degenbot_uniswap::deployments::{AddressMismatch, AddressRefusal, Unverifiable};
 
 pub use degenbot_uniswap::deployments::IdentityStanding;
 
@@ -57,22 +54,6 @@ pub enum IdentityDivergence {
     },
 }
 
-/// One guard outcome turned into the parity verdict: the standing the table
-/// granted (VERIFIED for a reproduced derivation, ASSUMED where the table
-/// carries an assumed derivation for this door's family, and nowhere else), or
-/// the refusal itself.
-///
-/// This module holds NO admission policy and mints no standing: the table
-/// answers the question with [`table_identity_standing`] and this is the one
-/// translation to the parity vocabulary, so "admitted but only assumed" crosses
-/// as a named standing.
-fn standing_or_refusal(
-    guard: Result<Reproduced, AddressRefusal>,
-    derivation: IdentityDerivation,
-) -> Result<IdentityStanding, IdentityDivergence> {
-    table_identity_standing(guard, derivation).map_err(IdentityDivergence::from_refusal)
-}
-
 impl IdentityDivergence {
     /// The one translation from a deployment-table refusal to the parity
     /// verdict the register path and the build path both consume.
@@ -90,9 +71,12 @@ impl IdentityDivergence {
 // The register path (`Bot::register_v2/v3/aerodrome_pool`) and the build path
 // (`builder::build_v2/v3/aerodrome_v2`) both recompute a pool's `CREATE2` /
 // EIP-1167 identity against the shipped deployment row and refuse a
-// divergence. The recompute itself lives in the deployment tables; these
-// wrappers are the ONE verdict both entries consume (ADR-077 D3), so an
-// identity mismatch has one shape whichever door reached it.
+// divergence. The recompute itself lives in the deployment tables, and the
+// standing crosses from the table's own guard — this module holds NO admission
+// policy and mints no standing. These wrappers are the ONE verdict both entries
+// consume (ADR-077 D3): the ONE translation of a guard's refusal into the
+// parity vocabulary, so an identity mismatch has one shape whichever door
+// reached it.
 
 /// Recompute the V2 `CREATE2` address and refuse a divergence.
 ///
@@ -102,10 +86,10 @@ impl IdentityDivergence {
 /// the recomputed one. A `(chain_id, factory)` whose resolution answers an
 /// unverified init-hash provenance (no shipped row, or a row with no
 /// address-derived identity) has nothing to check the declared address against:
-/// the deployment table's `identity_standing` decides whether the
-/// declaration is ADMITTED as an assumed identity (the documented mainnet
-/// default on the chains it is truthful on, and the offline placeholder) or
-/// refused. An EIP-1167 clone row is checked by its own guard
+/// the guard itself answers ASSUMED where the declaration is admitted as an
+/// assumed identity (the documented mainnet default on the chains it is
+/// truthful on, and the offline placeholder) and the refusal everywhere else.
+/// An EIP-1167 clone row is checked by its own guard
 /// (`verify_aerodrome_*_pool_address`), not this one.
 pub fn verify_v2_create2(
     chain_id: u64,
@@ -114,12 +98,10 @@ pub fn verify_v2_create2(
     token0: Address,
     token1: Address,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    standing_or_refusal(
-        degenbot_uniswap::deployments::verify_v2_pool_address(
-            chain_id, factory, address, token0, token1,
-        ),
-        IdentityDerivation::V2InitHash,
+    degenbot_uniswap::deployments::verify_v2_pool_address(
+        chain_id, factory, address, token0, token1,
     )
+    .map_err(IdentityDivergence::from_refusal)
 }
 
 /// Recompute the V3 `CREATE2` address (the salt includes the fee) and refuse
@@ -139,12 +121,10 @@ pub fn verify_v3_create2(
     token1: Address,
     fee: u32,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    standing_or_refusal(
-        degenbot_uniswap::deployments::verify_v3_pool_address(
-            chain_id, factory, address, token0, token1, fee,
-        ),
-        IdentityDerivation::V3InitHash,
+    degenbot_uniswap::deployments::verify_v3_pool_address(
+        chain_id, factory, address, token0, token1, fee,
     )
+    .map_err(IdentityDivergence::from_refusal)
 }
 
 /// Recompute the Aerodrome V2 EIP-1167 address (deployer + implementation +
@@ -169,12 +149,10 @@ pub fn verify_aerodrome_v2_create2(
     token1: Address,
     stable: bool,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    standing_or_refusal(
-        degenbot_uniswap::deployments::verify_aerodrome_v2_pool_address(
-            chain_id, factory, address, token0, token1, stable,
-        ),
-        IdentityDerivation::AerodromeV2Clone,
+    degenbot_uniswap::deployments::verify_aerodrome_v2_pool_address(
+        chain_id, factory, address, token0, token1, stable,
     )
+    .map_err(IdentityDivergence::from_refusal)
 }
 
 /// Recompute the V3 EIP-1167 clone address (the `implementation_address` +
@@ -197,17 +175,15 @@ pub fn verify_aerodrome_v3_create2(
     token1: Address,
     tick_spacing: i32,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    standing_or_refusal(
-        degenbot_uniswap::deployments::verify_aerodrome_v3_pool_address(
-            chain_id,
-            factory,
-            address,
-            token0,
-            token1,
-            tick_spacing,
-        ),
-        IdentityDerivation::AerodromeV3Clone,
+    degenbot_uniswap::deployments::verify_aerodrome_v3_pool_address(
+        chain_id,
+        factory,
+        address,
+        token0,
+        token1,
+        tick_spacing,
     )
+    .map_err(IdentityDivergence::from_refusal)
 }
 
 /// The V3 identity check that picks the derivation the row itself names: a

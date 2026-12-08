@@ -31,14 +31,14 @@ import pytest
 
 from degenbot.runner import BotRunner
 from degenbot.runner._consume import consume_result_batches
-from degenbot.runner._sim_submit import build_executor_for, build_session_consumer
-from degenbot.runner.build_paths import build_paths
-from degenbot.runner.config import ArbitrageConfig
 from degenbot.runner._session_construction import (
     InjectedActors,
     ResolvedSessionActors,
     SessionConstructionGate,
 )
+from degenbot.runner._sim_submit import build_executor_for, build_session_consumer
+from degenbot.runner.build_paths import build_paths
+from degenbot.runner.config import ArbitrageConfig
 from degenbot.strategy import settlement_broadcast_endpoints, validate_strategy_readiness
 from tests.fakes.bot import FakeBot
 from tests.fakes.engine import FakeEngineRegistry

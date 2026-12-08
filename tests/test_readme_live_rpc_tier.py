@@ -9,7 +9,7 @@ hiccup would otherwise fail `just test` before any Rust or Python test reported.
 
 from __future__ import annotations
 
-import subprocess
+import subprocess  # ruff: ignore[suspicious-subprocess-import] -- the real CLI is the seam under test
 import sys
 from pathlib import Path
 

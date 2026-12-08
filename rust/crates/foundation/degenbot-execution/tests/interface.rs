@@ -675,10 +675,7 @@ fn the_wrapper_forwards_every_assessment_half_unchanged() {
             rule: AssessRule::ReturnData,
             min_net_profit: U256::from(1_000u64),
         },
-        fee: FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 7_777,
-        },
+        fee: FeePolicy::Fixed(7_777),
     };
     let validated = ValidatedAdapter::new(inner, declared_interface_for(EXECUTOR))
         .expect("the declarations agree");
@@ -695,13 +692,7 @@ fn the_wrapper_forwards_every_assessment_half_unchanged() {
             min_net_profit: U256::from(1_000u64),
         }
     );
-    assert_eq!(
-        validated.fee_policy(),
-        FeePolicy {
-            builtin_floor: false,
-            override_priority_fee: 7_777,
-        }
-    );
+    assert_eq!(validated.fee_policy(), FeePolicy::Fixed(7_777));
 
     let observation = ExecutionObservation::new(
         TransactionRequest::call(EXECUTOR, sample_calldata()),
@@ -728,7 +719,7 @@ fn the_wrapper_forwards_every_assessment_half_unchanged() {
     // only thing the wrapper owns.
     let inner = validated.into_inner();
     assert_eq!(inner.probe_spec()[0].label(), "WETH");
-    assert_eq!(inner.fee_policy().override_priority_fee, 7_777);
+    assert_eq!(inner.fee_policy(), FeePolicy::Fixed(7_777));
 }
 
 /// An adapter that overrides the sealed-view projection, so a wrapper that

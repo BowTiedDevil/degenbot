@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import inspect
 
-from tests.helpers.seam import REGISTRATION_SURFACE as ffi
+from tests.helpers.seam import REGISTRATION_SURFACE as FFI
 
 #: The submodules created by ``add_*_module`` in the PyO3 binding crate.
 _SUBMODULES = (
@@ -41,10 +41,10 @@ def _iter_exported_classes() -> list[tuple[str, str, type]]:
     the root module + each registered submodule."""
     seen: set[int] = set()
     out: list[tuple[str, str, type]] = []
-    sources: list[tuple[str, object]] = [("degenbot._ffi", ffi)]
+    sources: list[tuple[str, object]] = [("degenbot._ffi", FFI)]
     for sub in _SUBMODULES:
         full = f"degenbot._ffi.{sub}"
-        mod = getattr(ffi, sub, None)
+        mod = getattr(FFI, sub, None)
         if inspect.ismodule(mod):
             sources.append((full, mod))
     for source_path, mod in sources:
@@ -111,7 +111,7 @@ def test_db_row_types_report_the_db_submodule() -> None:
     disambiguates them from the same-named Python shells in
     ``uniswap.{v3,v4}_snapshot`` and ``aave.analysis.orchestrator``
     (ADR-013 amendment; ADR-032 fork)."""
-    db = ffi.db
+    db = FFI.db
     expected = (
         "LiquidityPoolRow",
         "ExchangeRow",

@@ -260,10 +260,8 @@ fn inspector_dual_driver_parity_cafebabe_revert() {
     let provider = mock_no_rpc_provider();
     // Decode the executor runtime bytecode from the fixture hex.
     let runtime_bytecode = alloy::primitives::hex::decode(
-        fx.fixture
-            .runtime_bytecode_hex
-            .strip_prefix("0x")
-            .unwrap_or(&fx.fixture.runtime_bytecode_hex),
+        degenbot_core::hex_utils::strip_hex_prefix(&fx.fixture.runtime_bytecode_hex)
+            .expect("fixture runtime_bytecode_hex carries at most one 0x prefix"),
     )
     .expect("fixture runtime_bytecode_hex decodes");
     let deployment = CmdExecutorBinding::new(

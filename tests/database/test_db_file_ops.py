@@ -5,9 +5,9 @@ from __future__ import annotations
 import fcntl
 import filecmp
 import pathlib
-from typing import TYPE_CHECKING
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -47,13 +47,13 @@ def _journal_mode(db_path: pathlib.Path) -> str:
 def _rust_stamp(db_path: pathlib.Path) -> int:
     with sqlite_connection(db_path) as connection:
         return int(
-            connection.execute(f"SELECT schema_version FROM {RUST_STAMP_TABLE}").fetchone()[0]
+            connection.execute(f"SELECT schema_version FROM {RUST_STAMP_TABLE}").fetchone()[0]  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
         )
 
 
 def _roll_stamp_back(db_path: pathlib.Path, version: int) -> None:
     with sqlite_connection(db_path) as connection:
-        connection.execute(f"UPDATE {RUST_STAMP_TABLE} SET schema_version = ?", (version,))
+        connection.execute(f"UPDATE {RUST_STAMP_TABLE} SET schema_version = ?", (version,))  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
 
 
 @pytest.fixture

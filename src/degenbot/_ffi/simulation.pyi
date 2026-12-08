@@ -8,7 +8,7 @@ dispatch/probe pyfunctions. The parent module registers the
 submodule itself and its `sys.modules` entry.
 """
 
-from typing import Any, Final, SupportsIndex, final
+from typing import Any, Final, Literal, SupportsIndex, TypedDict, final, type_check_only
 
 from _typeshed import Incomplete, SupportsGetItem
 from typing_extensions import disjoint_base
@@ -654,7 +654,10 @@ class SessionConsumer:
         """
     @staticmethod
     def scripted(
-        executor: BatchExecutor, events: list, *, allow_quiet_end: bool = True
+        executor: BatchExecutor,
+        events: list[_ScriptedBlockEvent | _ScriptedBatchEvent],
+        *,
+        allow_quiet_end: bool = True,
     ) -> SessionConsumer:
         """
         Build the consumer over a scripted event sequence (the shared oracle).
@@ -662,7 +665,12 @@ class SessionConsumer:
         Each event is the engine stream's own Python shape: a block dict
         (`kind="block"` + the notification fields) or a result-batch dict
         (`kind="batch"` + `fresh`/`updated` six-tuples and `payloads`), so the
-        script a test replays is the surface the engine handed Python.
+        script a test replays is the surface the engine handed Python. The
+        public type of `events` is
+        `list[_ScriptedBlockEvent | _ScriptedBatchEvent]` — the stub-only
+        `TypedDict` pair the generator emits from its declaration table, since a
+        dict seam has no pyclass to introspect: the type states the keys this
+        seam reads, and no documented key is narrower or wider than the type.
 
         # Errors
 
@@ -1346,6 +1354,76 @@ def simulate_in_process_success_probe(path_id: SupportsIndex) -> dict:
     """
 
 def __getattr__(name: str) -> Incomplete: ...
+
+@type_check_only
+class _ScriptedBlockEventRequired(TypedDict):
+    """The scripted block notification's required fields."""
+
+    kind: Literal["block"]
+    number: int
+    timestamp: int
+    gas_used: int
+    gas_limit: int
+
+@type_check_only
+class _ScriptedBlockEvent(_ScriptedBlockEventRequired, total=False):
+    """A block notification replayed from the engine stream."""
+
+    base_fee_per_gas: int | None
+
+@type_check_only
+class _ScriptedBatchEventRequired(TypedDict):
+    """The scripted result-batch notification's required fields."""
+
+    kind: Literal["batch"]
+    solve_block: int
+
+@type_check_only
+class _ScriptedBatchEvent(_ScriptedBatchEventRequired, total=False):
+    """A result-batch notification replayed from the engine stream.
+
+    `fresh`/`updated` rows are the engine's six-tuples
+    `(path_id, optimal_input, profit, hop_outputs, consumed_inputs,
+    state_nonces)`; `payloads` maps a path id to the result-channel payload
+    dict the seam's own parser reads.
+    """
+
+    timestamp: int | None
+    base_fee_per_gas: int | None
+    gas_used: int | None
+    gas_limit: int | None
+    fresh: (
+        list[
+            tuple[
+                int,
+                int,
+                int,
+                list[int] | tuple[int, ...],
+                list[int] | tuple[int, ...],
+                list[int] | tuple[int, ...],
+            ]
+        ]
+        | None
+    )
+    updated: (
+        list[
+            tuple[
+                int,
+                int,
+                int,
+                list[int] | tuple[int, ...],
+                list[int] | tuple[int, ...],
+                list[int] | tuple[int, ...],
+            ]
+        ]
+        | None
+    )
+    expired: list[int] | None
+    removed: list[int] | None
+    payloads: dict[int, dict[str, Any]] | None
+    chain_id: int | None
+    solve_block_hash: str | bytes | None
+    solve_block_parent_hash: str | bytes | None
 
 __all__ = [
     "AssemblyVerdict",
