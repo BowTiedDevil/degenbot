@@ -457,8 +457,8 @@ fn reverted_observation_declines_with_a_zero_gross() {
 
 /// Pins: the fee half prices every assessment from the observation
 /// (`net = gross - gas * (base_fee_next + priority_fee)`), a policy override
-/// replaces the market default, and a loss below gas cost is a FAIL with zero
-/// net, not a zero-profit pass.
+/// replaces the built-in fixed priority-fee floor (`FeePolicy::default`), and a
+/// loss below gas cost is a FAIL with zero net, not a zero-profit pass.
 #[test]
 fn assessment_prices_the_observation_gas_and_fee_policy() {
     let fee = FeePolicy {

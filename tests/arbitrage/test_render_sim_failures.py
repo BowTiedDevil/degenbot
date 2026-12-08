@@ -212,32 +212,14 @@ def test_overflow_emits_summary_trailing_line(caplog: pytest.LogCaptureFixture) 
 def test_reverting_frame_surfaces_deep_attribution(caplog: pytest.LogCaptureFixture) -> None:
     # The inspector-captured reverting frame: the CONTRACT
     # that reverted (not the top-level bubble), its call depth, selector, + the
-    # classify_revert label. Plus the swaps captured before the revert.
+    # classify_revert label. Plus the swaps captured before the revert. The
+    # record is the FACTORY's full shape, so the frame carries all eight keys
+    # (including the outcome half) and the capture is the recorded swap row.
     failures = [
-        {
-            "candidate": {"path_id": 1, "deployment_id": 1},
-            "bucket": "unknown:0xcafebabe",
-            "fail_index": 3,
-            "revert_data": "0xcafebabe",
-            "reverting_frame": {
-                "depth": 2,
-                "target": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "selector": "0xdeadbeef",
-                "revert_data": "0xcafebabe",
-                "label": "unknown:0xcafebabe",
-            },
-            "captured_swaps": [
-                {
-                    "family": "v2",
-                    "emitter": "0x" + "bb" * 20,
-                    "amount0": -1000,
-                    "amount1": 990,
-                    "sqrt_price_x96": 0,
-                    "liquidity": 0,
-                    "tick": 0,
-                }
-            ],
-        }
+        failure_record(
+            candidate={"path_id": 1, "deployment_id": 1},
+            reverting_frame=reverting_frame(),
+        )
     ]
     with caplog.at_level("INFO", logger="degenbot"):
         _render(_outcome(failures))
@@ -474,15 +456,23 @@ def test_the_fixture_dump_shows_an_empty_swap_set_as_the_no_op_shape(
 def test_a_record_without_solver_figures_renders_unset_not_zero(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A record that genuinely carries no figures renders ``unset`` — a
-    missing value must not masquerade as a measured ``0x0``."""
+    """A record that carries no solver figure renders ``unset`` — a missing
+    value must not masquerade as a measured ``0x0``.
+
+    The record's shape is whole (the serializer sets every key), so the absent
+    figures arrive as ``None``. The empty swap set beside them is the other
+    half of the rule: an explicit ``[]`` IS a measurement and renders ``0``.
+    """
     failures = [
-        {
-            "candidate": {"path_id": 1, "deployment_id": 1},
-            "bucket": "rpc-failed",
-            "fail_index": None,
-            "revert_data": "0x",
-        }
+        failure_record(
+            candidate={"path_id": 1, "deployment_id": 1},
+            bucket="rpc-failed",
+            fail_index=None,
+            revert_data="0x",
+            optimal_input=None,
+            hop_outputs=None,
+            captured_swaps=[],
+        )
     ]
     with pytest.raises(SystemExit), caplog.at_level("ERROR", logger="degenbot"):
         _render(_outcome(failures), armed=True, action=FailureAction.EXIT)
@@ -490,7 +480,73 @@ def test_a_record_without_solver_figures_renders_unset_not_zero(
     line = next(m for m in _fixture_lines(caplog) if "path=1 " in m)
     assert "optimal_input=unset" in line
     assert "hop_outputs=unset" in line
-    assert "swaps=0" in line
+    assert "swaps=0" in line, "an explicit empty capture is a MEASURED zero"
+
+
+def test_a_partial_record_renders_its_absent_capture_as_unset(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The readers never fabricate a figure for a key the record does not carry.
+
+    The serializer sets every key, so a record WITHOUT ``captured_swaps`` /
+    ``call_trace`` / ``reverted_swaps`` is a PARTIAL one. The renderers state
+    the absence (``swaps=unset``, ``frames=unset``, ``n=unset``) instead of
+    reporting a measured ``0`` — the header line's ``swaps=0`` for a missing
+    capture was the fabrication this pins.
+    """
+    partial = {
+        "candidate": {"path_id": 1, "deployment_id": 1},
+        "bucket": "rpc-failed",
+        "fail_index": None,
+        "revert_data": "0x",
+    }
+    with pytest.raises(SystemExit), caplog.at_level("DEBUG", logger="degenbot"):
+        _render(_outcome([partial]), armed=True, action=FailureAction.EXIT)
+
+    line = next(m for m in _fixture_lines(caplog) if "path=1 " in m)
+    assert "swaps=unset" in line
+    assert "revert=0x…" in line
+    rendered = [r.message for r in caplog.records]
+    assert "[sim-trace] path=1 frames=unset" in rendered
+    assert "[sim-revswaps] path=1 n=unset" in rendered
+    assert not any("[sim-logfull]" in m for m in rendered), (
+        "an absent hook count renders no log-full line (its presence gate)"
+    )
+
+
+def test_the_capture_diagnostics_distinguish_empty_from_absent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An explicit empty capture renders ``0``; an absent one renders ``unset``.
+
+    Both halves over one pair of records, so a renderer that collapsed them (the
+    ``or []`` that reported ``0`` frames for a capture never asked) fails here
+    whichever way it collapses.
+    """
+    measured = failure_record(
+        candidate={"path_id": 1, "deployment_id": 1},
+        call_trace=[],
+        reverted_swaps=[],
+        log_hook_firings=0,
+    )
+    absent = failure_record(
+        candidate={"path_id": 2, "deployment_id": 1},
+        call_trace=None,
+        reverted_swaps=None,
+        log_hook_firings=None,
+    )
+    with caplog.at_level("DEBUG", logger="degenbot"):
+        _render(_outcome([measured, absent]))
+
+    rendered = [r.message for r in caplog.records]
+    assert "[sim-trace] path=1 frames=0" in rendered
+    assert "[sim-revswaps] path=1 n=0" in rendered
+    assert any(
+        m.startswith("[sim-logfull] path=1 log_full=0 captured=1 reverted=0") for m in rendered
+    ), "a stated hook count of 0 renders the log-full line"
+    assert "[sim-trace] path=2 frames=unset" in rendered
+    assert "[sim-revswaps] path=2 n=unset" in rendered
+    assert not any(m.startswith("[sim-logfull] path=2") for m in rendered)
 
 
 # ── Tripwire bucket-fatal semantics (fail hard + loud, no default mask) ──

@@ -37,7 +37,7 @@ import pytest
 
 from degenbot.arbitrage.engine_registry import EngineRegistry
 from tests.helpers.erc20_factory import make_erc20
-from tests.helpers.seam import ArbitrageEngine, Bot, merge_payload_results_py
+from tests.helpers.seam import ArbitrageEngine, Bot, TxParams, merge_payload_results_py
 from tests.helpers.sim_records import inline_sim_payload
 from tests.helpers.v2_pool_factory import make_v2_pool
 from tests.helpers.v4_pool_factory import make_v4_pool
@@ -306,6 +306,177 @@ class TestPayloadFailureFactsAreStated:
         out = merge_payload_results_py([explicit], engine, EXECUTOR)
         assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
         assert out.failures == []
+
+
+# ── every list slot at the door is PRESENCE, and an actual list ──────────
+
+#: The three non-list spellings every list slot refuses: a dict, a string and
+#: empty bytes all iterate to nothing, so a door that accepts any iterable
+#: reads malformed input as a measured-empty sequence.
+_NON_LISTS = ({}, "", b"")
+
+
+class TestPayloadListSlotsAreStated:
+    """A list-valued payload slot is presence, and it is a list.
+
+    ``{}``, ``''`` and ``b''`` iterate to nothing, so an iterable-accepting
+    door turns malformed input into measured-empty evidence: an empty capture
+    reads as "the sim saw no swap", an empty access list as "the sim warmed
+    nothing", an empty trace as "the capture classified no frame". The empty
+    LIST stays the real answer wherever the producer states one.
+    """
+
+    def test_a_non_list_capture_is_refused(self, mixed_engine_and_paths) -> None:
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        for not_a_list in _NON_LISTS:
+            payload = inline_sim_payload(v2_pid)
+            payload["captured_swaps"] = not_a_list
+            with pytest.raises(ValueError, match="must be a list"):
+                merge_payload_results_py([payload], engine, EXECUTOR)
+
+        # Control: the empty LIST is the real "no swap captured" answer.
+        payload = inline_sim_payload(v2_pid)
+        out = merge_payload_results_py([payload], engine, EXECUTOR)
+        assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
+
+    def test_a_payload_without_its_access_list_slot_is_refused(
+        self, mixed_engine_and_paths
+    ) -> None:
+        """An absent slot would submit calldata stripped of the warm slots the
+        simulation priced; an explicit null is the sim saying it warmed none."""
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        lost = inline_sim_payload(v2_pid)
+        del lost["access_list"]
+        with pytest.raises(ValueError, match="missing 'access_list'"):
+            merge_payload_results_py([lost], engine, EXECUTOR)
+
+        explicit = inline_sim_payload(v2_pid)
+        explicit["access_list"] = None
+        out = merge_payload_results_py([explicit], engine, EXECUTOR)
+        assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
+
+    def test_a_non_list_access_list_is_refused(self, mixed_engine_and_paths) -> None:
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        for not_a_list in _NON_LISTS:
+            payload = inline_sim_payload(v2_pid)
+            payload["access_list"] = not_a_list
+            with pytest.raises(ValueError, match="must be a list"):
+                merge_payload_results_py([payload], engine, EXECUTOR)
+
+        payload = inline_sim_payload(v2_pid)
+        payload["access_list"] = []
+        out = merge_payload_results_py([payload], engine, EXECUTOR)
+        assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
+
+    def test_an_access_list_row_states_its_storage_keys(self, mixed_engine_and_paths) -> None:
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+
+        def with_row(**row: Any) -> dict[str, Any]:
+            payload = inline_sim_payload(v2_pid)
+            payload["access_list"] = [row]
+            return payload
+
+        row_missing = {"address": EXECUTOR}
+        with pytest.raises(ValueError, match="missing 'storageKeys'"):
+            merge_payload_results_py([with_row(**row_missing)], engine, EXECUTOR)
+
+        with pytest.raises(ValueError, match="is null"):
+            merge_payload_results_py(
+                [with_row(address=EXECUTOR, storageKeys=None)], engine, EXECUTOR
+            )
+
+        for not_a_list in _NON_LISTS:
+            with pytest.raises(ValueError, match="storageKeys"):
+                merge_payload_results_py(
+                    [with_row(address=EXECUTOR, storageKeys=not_a_list)],
+                    engine,
+                    EXECUTOR,
+                )
+
+        # Control: an address-only item states the empty list and parses.
+        out = merge_payload_results_py(
+            [with_row(address=EXECUTOR, storageKeys=[])], engine, EXECUTOR
+        )
+        assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
+
+    def test_a_non_list_capture_diagnostic_is_refused(self, mixed_engine_and_paths) -> None:
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        for field in ("reverted_swaps", "call_trace"):
+            for not_a_list in _NON_LISTS:
+                payload = inline_sim_payload(
+                    v2_pid,
+                    failure={"bucket": "no-profit", "revert_data": "0x", field: not_a_list},
+                )
+                with pytest.raises(ValueError, match=field):
+                    merge_payload_results_py([payload], engine, EXECUTOR)
+
+        # Absence stays absence: the seam capture classifies no frames.
+        out = merge_payload_results_py(
+            [inline_sim_payload(v2_pid, failure={"bucket": "no-profit", "revert_data": "0x"})],
+            engine,
+            EXECUTOR,
+        )
+        assert out.failures[0]["reverted_swaps"] is None
+        assert out.failures[0]["call_trace"] is None
+
+    def test_the_two_access_list_doors_share_one_hex_rule(self, mixed_engine_and_paths) -> None:
+        """The payload door and the submission door apply ONE hex rule.
+
+        Both decode a storage key through the same function, so a spelling one
+        refuses is never silently re-spelled by the other: the ``0X`` case
+        spelling and a bare body are the same key, while ``0x0x…`` (which
+        `trim_start_matches` used to trim into validity) and a short word are
+        refused by both.
+        """
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        body = "00" * 31 + "ab"
+
+        def payload_door(key: str) -> None:
+            payload = inline_sim_payload(v2_pid)
+            payload["access_list"] = [{"address": EXECUTOR, "storageKeys": [key]}]
+            merge_payload_results_py([payload], engine, EXECUTOR)
+
+        def submission_door(key: str) -> None:
+            TxParams(
+                to=EXECUTOR,
+                data=b"\x01",
+                gas_limit=100_000,
+                nonce=0,
+                access_list=[{"address": EXECUTOR, "storageKeys": [key]}],
+            )
+
+        for accepted in (f"0x{body}", body, f"0X{body}"):
+            payload_door(accepted)
+            submission_door(accepted)
+
+        for refused in (f"0x0x{body}", f"0X0X{body}", f"0x{body[2:]}"):
+            with pytest.raises(ValueError):
+                payload_door(refused)
+            with pytest.raises(ValueError):
+                submission_door(refused)
+
+    def test_the_submission_door_refuses_a_non_list_access_list(
+        self, mixed_engine_and_paths
+    ) -> None:
+        """The typed signature is the refusal: a dict/str/bytes is not a list.
+
+        ``{}`` iterates to nothing and would read as "no warm slots" if the
+        argument were typed as any iterable.
+        """
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        payload = inline_sim_payload(v2_pid)
+        payload["access_list"] = []
+        merge_payload_results_py([payload], engine, EXECUTOR)  # control: the real empty
+
+        for not_a_list in _NON_LISTS:
+            with pytest.raises(TypeError):
+                TxParams(
+                    to=EXECUTOR,
+                    data=b"\x01",
+                    gas_limit=100_000,
+                    nonce=0,
+                    access_list=not_a_list,
+                )
 
 
 # ── the identity contract at the merge boundary ─────────────────────────

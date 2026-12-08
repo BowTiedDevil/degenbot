@@ -1286,10 +1286,9 @@ mod tests {
             let payload = match req.method() {
                 "eth_chainId" => ok_answer(&Value::String(format!("0x{:x}", self.chain))),
                 "eth_getBlockByNumber" => {
-                    let number = params
-                        .get(0)
-                        .and_then(Value::as_str)
-                        .and_then(|raw| u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok());
+                    let number = params.get(0).and_then(Value::as_str).and_then(|raw| {
+                        u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).ok()
+                    });
                     match number.and_then(|number| self.headers.get(&number)) {
                         Some(header) => ok_answer(header),
                         None => ok_answer(&Value::Null),

@@ -43,6 +43,12 @@ _SIM_FAIL_RENDER_CAP = 25
 # including None).
 _UNSET: Any = object()
 
+# The ABSENT spelling: what a figure the record does not carry renders as. A
+# missing key and an explicit `None` are one fact (`dict.get` cannot tell them
+# apart, and neither may a renderer), so both render `unset` — while an explicit
+# empty list, empty string, or zero is a MEASURED value and renders as itself.
+_UNSET_TEXT = "unset"
+
 # The hop ``family`` string → the FFI PoolKind taxonomy (the V2/V3/V4 axis —
 # NOT the PoolFamily invariant axis). Hop dicts are core-produced, so this is
 # the INTERNAL family tag spelling (`v2`/`v3`/...), minted from the core's
@@ -524,7 +530,7 @@ def _hex_amount(value: object) -> str:
         The ``0x<hex>`` amount, or ``unset`` when the record has no value.
 
     """
-    return f"0x{value:x}" if isinstance(value, int) else "unset"
+    return f"0x{value:x}" if isinstance(value, int) else _UNSET_TEXT
 
 
 def _hex_amounts(values: object) -> str:
@@ -535,8 +541,65 @@ def _hex_amounts(values: object) -> str:
 
     """
     if not isinstance(values, (list, tuple)):
-        return "unset"
+        return _UNSET_TEXT
     return "[" + ", ".join(f"0x{int(v):x}" for v in values) + "]"
+
+
+def _stated(value: object) -> object:
+    """State a record's figure, or its absence as ``unset``.
+
+    Returns:
+        `value`, or :data:`_UNSET_TEXT` when the record carries no figure.
+
+    """
+    return _UNSET_TEXT if value is None else value
+
+
+def _stated_list(value: object) -> object:
+    """State a record's list, or its absence as ``unset``.
+
+    Returns:
+        `value` when it is a list or tuple, else :data:`_UNSET_TEXT` — a
+        non-list is not a measured list, so it renders absence rather than an
+        empty one.
+
+    """
+    return value if isinstance(value, (list, tuple)) else _UNSET_TEXT
+
+
+def _stated_count(value: object) -> object:
+    """Count a present list's rows, else state the absence.
+
+    Returns:
+        The count, or :data:`_UNSET_TEXT` when the record carries no list.
+
+    """
+    return len(value) if isinstance(value, (list, tuple)) else _UNSET_TEXT
+
+
+def _rows(value: object) -> list[Any] | tuple[Any, ...]:
+    """Read a record's rows, iterating nothing when it carries none.
+
+    Iteration is not a measurement: the count rendered beside it states the
+    absence, so an absent capture iterates nothing instead of a silent empty.
+
+    Returns:
+        The record's list, or an empty tuple when it carries none.
+
+    """
+    return value if isinstance(value, (list, tuple)) else ()
+
+
+def _revert_prefix(value: object) -> str:
+    """Render the leading bytes of a revert-data hex string, or `unset`.
+
+    Returns:
+        The first ten characters of a present hex string followed by an
+        ellipsis, or :data:`_UNSET_TEXT` when the record carries no revert
+        data.
+
+    """
+    return f"{value[:10]}…" if isinstance(value, str) else _UNSET_TEXT
 
 
 def _candidate_of(rec: Any) -> CandidateId:
@@ -567,7 +630,7 @@ def _dump_failure_fixture(
     """Dump the full hop detail for a failing candidate — the sim-failure trap."""
     path_id = candidate_id_from_mapping(rec["candidate"]).path_id
 
-    captured = rec.get("captured_swaps") or []
+    captured = rec.get("captured_swaps")
 
     hop_outputs = rec.get("hop_outputs")
 
@@ -575,11 +638,11 @@ def _dump_failure_fixture(
 
     bot_logger.error(
         f"[sim-fixture] path={path_id} block={current_block} "
-        f"bucket={rec.get('bucket')} fail_index={rec.get('fail_index')} "
+        f"bucket={_stated(rec.get('bucket'))} fail_index={_stated(rec.get('fail_index'))} "
         f"optimal_input={_hex_amount(optimal_input)} "
         f"hop_outputs={_hex_amounts(hop_outputs)} "
-        f"swaps={len(captured)} "
-        f"revert={rec.get('revert_data', '')[:10]}…",
+        f"swaps={_stated_count(captured)} "
+        f"revert={_revert_prefix(rec.get('revert_data'))}",
     )
 
     if path_info is None:
@@ -587,14 +650,15 @@ def _dump_failure_fixture(
 
         return
 
-    hops = path_info.get("hops", [])
+    hops = path_info.get("hops")
 
     bot_logger.error(
-        f"[sim-fixture] path_type={path_info.get('path_type')} hops={len(hops)} "
+        f"[sim-fixture] path_type={_stated(path_info.get('path_type'))} "
+        f"hops={_stated_count(hops)} "
         f"hop_outputs={_hex_amounts(hop_outputs)}",
     )
 
-    for i, h in enumerate(hops):
+    for i, h in enumerate(_rows(hops)):
         hf = hop_fields(h, default="?")
 
         if isinstance(hf.family, PoolKind) and hf.family in {PoolKind.V2, PoolKind.V3}:
@@ -611,7 +675,7 @@ def _dump_failure_fixture(
                 f"tick_spacing={hf.tick_spacing} zfo={hf.zfo}",
             )
 
-    for j, s in enumerate(captured):
+    for j, s in enumerate(_rows(captured)):
         bot_logger.error(
             f"[sim-fixture] captured[{j}] family={s.get('family')} "
             f"emitter={s.get('emitter')} amount0={s.get('amount0')} "
@@ -682,13 +746,14 @@ def _render_one_failure(
     path_type = path_info["path_type"] if path_info is not None else "?"
     hops = _hop_token_summary(path_info["hops"]) if path_info is not None else "(path_info missing)"
     rf = rec.get("reverting_frame")
-    swaps = rec.get("captured_swaps") or []
+    swaps = rec.get("captured_swaps")
     if rf is not None:
         revert_line = (
             f"revert@depth={rf['depth']} target={rf['target']} "
-            f"sel={rf['selector']} label={rf['label']} kind={rf.get('outcome_kind')} "
-            f"gas={rf.get('gas_used')} "
-            f"swaps_before={len(swaps)} revert={rf['revert_data']}"
+            f"sel={rf['selector']} label={rf['label']} "
+            f"kind={_stated(rf.get('outcome_kind'))} "
+            f"gas={_stated(rf.get('gas_used'))} "
+            f"swaps_before={_stated_count(swaps)} revert={rf['revert_data']}"
         )
     else:
         revert_line = f"fail_idx={fail_idx} revert={revert_hex}"
@@ -710,19 +775,27 @@ def _render_one_failure(
 
 
 def _render_failure_debug(rec: dict[str, Any], path_id: int) -> None:
-    """Render the per-failure debug detail lines (trace, log counts, swaps)."""
-    ct = rec.get("call_trace") or []
-    if ct:
+    """Render the per-failure debug detail lines (trace, log counts, swaps).
+
+    Every line states the figure it read: an absent `call_trace` /
+    `reverted_swaps` renders `unset` and an explicit empty one renders `0`, so
+    "the capture collected nothing" never reads as "the capture was never asked".
+    The `[sim-logfull]` line stays gated on `log_hook_firings` being present —
+    that gate IS the presence discriminator, not a default.
+    """
+    ct = rec.get("call_trace")
+    if isinstance(ct, (list, tuple)) and ct:
         # 2026-08-22 audit: per-failure detail rides at debug; the [sim-fail]
         # bucket summary above is the operator-grade line.
         bot_logger.debug(f"[sim-trace] path={path_id} frames={';'.join(str(x) for x in ct)}")
+    else:
+        bot_logger.debug(f"[sim-trace] path={path_id} frames={_stated_count(ct)}")
 
     if rec.get("log_hook_firings") is not None:
-        n_swap = len(rec.get("captured_swaps") or [])
-        n_rev = len(rec.get("reverted_swaps") or [])
         bot_logger.debug(
             f"[sim-logfull] path={path_id} log_full={rec.get('log_hook_firings')} "
-            f"captured={n_swap} reverted={n_rev} "
+            f"captured={_stated_count(rec.get('captured_swaps'))} "
+            f"reverted={_stated_count(rec.get('reverted_swaps'))} "
             "(dropped if log_full>captured+reverted)"
         )
 
@@ -730,15 +803,19 @@ def _render_failure_debug(rec: dict[str, Any], path_id: int) -> None:
 
 
 def _render_reverted_swaps(rec: dict[str, Any], path_id: int) -> None:
-    """Render the debug line naming swaps reverted within the simulation."""
-    rs = rec.get("reverted_swaps") or []
-    if not rs:
-        return
+    """Render the debug line counting (and naming) swaps reverted in the sim.
+
+    The line always renders: `n=unset` states that the capture never classified
+    reverted swaps, `n=0` that it classified and found none — silence used to
+    mean both at once.
+    """
+    rs = rec.get("reverted_swaps")
     brief = ";".join(
         f"{s.get('family')}:{str(s.get('emitter'))[0:10]}:a0={s.get('amount0')}:a1={s.get('amount1')}"
-        for s in rs
+        for s in _rows(rs)
     )
-    bot_logger.debug(f"[sim-revswaps] path={path_id} n={len(rs)} {brief}")
+    line = f"[sim-revswaps] path={path_id} n={_stated_count(rs)}"
+    bot_logger.debug(f"{line} {brief}" if brief else line)
 
 
 def _enforce_sim_failure_policy(  # ruff:ignore[too-many-arguments]
@@ -879,7 +956,10 @@ def format_sim_diag_line(
 
     and the i-th captured swap's output amount is the SolverCalc / Encoding /
 
-    Unknown verdict's basis. Never raises — a malformed
+    Unknown verdict's basis. Every figure STATES its measurement: a key the
+    record does not carry (or carries as ``None``) renders ``"unset"``, while an
+    explicit empty list renders ``[]`` — "the solver reported nothing" is never
+    spelled as "the solver reported zero". Never raises — a malformed
 
     failure emits a best-effort line with the fields it has, so emission never
 
@@ -900,10 +980,10 @@ def format_sim_diag_line(
         "solve_block": window.solve_block,
         "block": window.block,
         "age": window.age,
-        "revert_info": failure.get("bucket", "") or "",
-        "optimal_input": failure.get("optimal_input"),
-        "hop_outputs": failure.get("hop_outputs", []),
-        "captured_swaps": failure.get("captured_swaps", []),
+        "revert_info": _stated(failure.get("bucket")),
+        "optimal_input": _stated(failure.get("optimal_input")),
+        "hop_outputs": _stated_list(failure.get("hop_outputs")),
+        "captured_swaps": _stated_list(failure.get("captured_swaps")),
     }
 
     return "[sim-diag] " + json.dumps(payload, default=str, separators=(",", ":"))

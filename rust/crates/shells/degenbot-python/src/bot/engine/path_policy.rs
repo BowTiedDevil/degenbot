@@ -308,8 +308,7 @@ fn hop_token(value: &Bound<'_, PyAny>, index: usize, field: &str) -> PyResult<Ad
 
 /// A V4 pool id's 32 bytes, from its hex spelling.
 fn parse_pool_id_hex(text: &str, index: usize) -> PyResult<[u8; 32]> {
-    let digits = text.strip_prefix("0x").unwrap_or(text);
-    let bytes = alloy::hex::decode(digits).map_err(|_| {
+    let bytes = alloy::hex::decode(text).map_err(|_| {
         PyValueError::new_err(format!(
             "PathCompositionView: hop {index}.v4_pool_id `{text}` is not hex"
         ))
@@ -382,4 +381,50 @@ fn refusal_dict<'py>(py: Python<'py>, refusal: &PolicyRefusal) -> PyResult<Bound
         }
     }
     Ok(dict)
+}
+
+#[cfg(all(test, feature = "auto-initialize"))]
+mod tests {
+    //! The path-composition door's own parse rule: a V4 pool id is bytes32 hex
+    //! carrying at most ONE `0x` prefix.
+
+    #![expect(clippy::expect_used)]
+
+    use super::*;
+
+    /// A V4 pool id as BARE hex — what one `0x` prefix, or none, must decode to.
+    const POOL_ID_BODY: &str = "4f88f7c99022eace4740c6898f59ce6a2e798a1e64ce54589720b7153eb224a7";
+
+    /// A one-hop V4 composition in the dict shape a Python driver supplies.
+    fn view_for(pool_id_hex: &str) -> PyResult<PathCompositionView> {
+        Python::attach(|py| {
+            let hop = PyDict::new(py);
+            hop.set_item("pool_id", 7u64)?;
+            hop.set_item("family", "v4")?;
+            hop.set_item("v4_pool_id", pool_id_hex)?;
+            hop.set_item("zero_for_one", true)?;
+            hop.set_item("token0", "0x0000000000000000000000000000000000000011")?;
+            hop.set_item("token1", "0x0000000000000000000000000000000000000022")?;
+            let hops = PyList::new(py, [hop])?;
+            PyPathCompositionView::from_hops(hops.as_any()).map(|view| view.view)
+        })
+    }
+
+    /// One prefix, EXACTLY: `alloy::hex::decode` already tolerates one, so a
+    /// manual `strip_prefix("0x")` in front of it read the malformed `0x0x…` as
+    /// the valid id it trims into — a pool identity the driver never spelled.
+    #[test]
+    fn the_v4_pool_id_door_accepts_exactly_one_prefix() {
+        let prefixed = view_for(&format!("0x{POOL_ID_BODY}")).expect("one prefix decodes");
+        let bare = view_for(POOL_ID_BODY).expect("no prefix decodes");
+        assert_eq!(
+            bare.hops.first().expect("one hop").identity,
+            prefixed.hops.first().expect("one hop").identity,
+            "both accepted spellings name one pool"
+        );
+
+        let err = view_for(&format!("0x0x{POOL_ID_BODY}"))
+            .expect_err("a second prefix is malformed, not an id to trim");
+        assert!(err.to_string().contains("is not hex"), "{err}");
+    }
 }

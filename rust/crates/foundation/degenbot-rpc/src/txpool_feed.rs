@@ -264,11 +264,7 @@ impl FeedSession for TxpoolWire {
         };
         match result {
             Json::String(hash_str) => {
-                let Ok(hash) = hash_str
-                    .strip_prefix("0x")
-                    .unwrap_or(hash_str)
-                    .parse::<B256>()
-                else {
+                let Ok(hash) = hash_str.parse::<B256>() else {
                     shared.count(Count::RejectedParse);
                     return FrameVerdict::Continue;
                 };
@@ -288,10 +284,10 @@ impl FeedSession for TxpoolWire {
             }
             // A node delivering full bodies straight on the sub: parse it.
             Json::Object(_) => {
-                let Some(hash) = result.get("hash").and_then(|h| {
-                    h.as_str()
-                        .and_then(|s| s.strip_prefix("0x").unwrap_or(s).parse::<B256>().ok())
-                }) else {
+                let Some(hash) = result
+                    .get("hash")
+                    .and_then(|h| h.as_str().and_then(|s| s.parse::<B256>().ok()))
+                else {
                     shared.count(Count::RejectedParse);
                     return FrameVerdict::Continue;
                 };
@@ -324,12 +320,12 @@ fn parse_full_tx(
         .get("input")
         .or_else(|| v.get("data"))
         .and_then(Json::as_str)
-        .and_then(|raw| alloy::hex::decode(raw.trim_start_matches("0x")).ok())
+        .and_then(|raw| alloy::hex::decode(raw).ok())
         .map_or_default(Bytes::from);
     let raw = v
         .get("raw")
         .and_then(Json::as_str)
-        .and_then(|x| alloy::hex::decode(x.trim_start_matches("0x")).ok())
+        .and_then(|x| alloy::hex::decode(x).ok())
         .map(Bytes::from);
     // Fee normalization: resource pricing collapses to the EIP-1559 caps.
     // 1559 -> direct; legacy/access-list -> the gas price IS the effective

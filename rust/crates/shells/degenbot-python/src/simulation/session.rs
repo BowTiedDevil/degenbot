@@ -409,6 +409,7 @@ impl PySessionConsumer {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions fail loudly")]
 mod tests {
     use super::*;
 
@@ -422,6 +423,108 @@ mod tests {
             .map(|percentile| f64::from(u32::try_from(*percentile).unwrap_or(u32::MAX)))
             .collect();
         assert_eq!(PySessionConsumer::core_percentiles(), expected);
+    }
+
+    /// The three non-list spellings every list slot refuses: a dict, a string
+    /// and empty bytes all iterate to nothing, so a door that accepts any
+    /// iterable reads malformed input as a measured-empty sequence.
+    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
+        [
+            PyDict::new(py).into_any(),
+            pyo3::types::PyString::new(py, "").into_any(),
+            pyo3::types::PyBytes::new(py, &[]).into_any(),
+        ]
+    }
+
+    /// One engine six-tuple row, with `hop_outputs` and `state_nonces` spelled
+    /// by the caller so a test can hand an inner slot a non-sequence shape.
+    fn solve_row<'py>(
+        py: Python<'py>,
+        hop_outputs: &Bound<'py, PyAny>,
+        state_nonces: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let consumed = PyList::new(py, [1u128])?;
+        PyTuple::new(
+            py,
+            [
+                7u64.into_pyobject(py)?.into_any(),
+                1u128.into_pyobject(py)?.into_any(),
+                2u128.into_pyobject(py)?.into_any(),
+                hop_outputs.clone(),
+                consumed.into_any(),
+                state_nonces.clone(),
+            ],
+        )
+        .map(Bound::into_any)
+    }
+
+    /// The batch's row containers are LISTS: a dict, a string and empty bytes
+    /// all iterate to nothing, so an arbitrary iterable read malformed input as
+    /// a batch that measured no rows. An absent key, an explicit null, and a
+    /// real empty list all state "no rows"; a non-list states nothing.
+    #[test]
+    fn the_scripted_batch_row_containers_refuse_non_list_shapes() {
+        Python::attach(|py| {
+            let batch = PyDict::new(py);
+            for not_a_list in not_lists(py) {
+                batch.set_item("fresh", &not_a_list).expect("set");
+                let err = rows_from_py(&batch, "fresh").expect_err("refused");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+
+                batch.set_item("expired", &not_a_list).expect("set");
+                let err = id_list(&batch, "expired").expect_err("refused");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+            }
+            batch.del_item("fresh").expect("drop");
+            batch.del_item("expired").expect("drop");
+            assert!(rows_from_py(&batch, "fresh").expect("absent").is_empty());
+            assert!(id_list(&batch, "expired").expect("absent").is_empty());
+            batch.set_item("fresh", py.None()).expect("null");
+            assert!(rows_from_py(&batch, "fresh").expect("null").is_empty());
+            batch.set_item("fresh", PyList::empty(py)).expect("empty");
+            assert!(rows_from_py(&batch, "fresh").expect("empty").is_empty());
+        });
+    }
+
+    /// A row's per-hop lists are SEQUENCES of amounts: the engine renders them
+    /// as lists and a script that spells them as tuples means the same ordered
+    /// amounts, but a dict, a string and empty bytes iterate to nothing — a hop
+    /// list the sim never produced — so those are refused.
+    #[test]
+    fn the_scripted_row_amount_lists_refuse_non_sequence_shapes() {
+        Python::attach(|py| {
+            let batch = PyDict::new(py);
+            let amounts = PyList::new(py, [1u128]).expect("list");
+            let nonces = PyList::new(py, [0u64]).expect("list");
+            let row = solve_row(py, &amounts, &nonces).expect("row");
+            let rows = PyList::new(py, [&row]).expect("list");
+            batch.set_item("fresh", &rows).expect("set");
+            let parsed = rows_from_py(&batch, "fresh").expect("a list of rows parses");
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].1.hop_outputs.len(), 1);
+
+            // A tuple spells the same ordered amounts.
+            let tuple = PyTuple::new(py, [1u128]).expect("tuple");
+            let tuple_nonces = PyTuple::new(py, [0u64]).expect("tuple");
+            let row = solve_row(py, &tuple, &tuple_nonces).expect("row");
+            let rows = PyList::new(py, [&row]).expect("list");
+            batch.set_item("fresh", &rows).expect("set");
+            assert_eq!(rows_from_py(&batch, "fresh").expect("tuples").len(), 1);
+
+            for not_a_sequence in not_lists(py) {
+                let row = solve_row(py, &not_a_sequence, &nonces).expect("row");
+                let rows = PyList::new(py, [&row]).expect("list");
+                batch.set_item("fresh", &rows).expect("set");
+                let err = rows_from_py(&batch, "fresh").expect_err("refused");
+                assert!(err.to_string().contains("list or tuple"), "{err}");
+
+                let row = solve_row(py, &amounts, &not_a_sequence).expect("row");
+                let rows = PyList::new(py, [&row]).expect("list");
+                batch.set_item("fresh", &rows).expect("set");
+                let err = rows_from_py(&batch, "fresh").expect_err("refused");
+                assert!(err.to_string().contains("list or tuple"), "{err}");
+            }
+        });
     }
 }
 
@@ -774,6 +877,11 @@ fn session_event_from_py(event: &Bound<'_, PyAny>) -> PyResult<SessionEvent> {
 
 /// The engine's six-tuple solve rows: `(path_id, optimal_input, profit,
 /// hop_outputs, consumed_inputs, state_nonces)`.
+///
+/// The row container is a list and each per-hop list is a list or a tuple. An
+/// absent key and an explicit null state "no rows"; any other shape is refused
+/// rather than iterated, because an iterable that yields nothing is malformed
+/// input, not a batch that measured no rows.
 fn rows_from_py(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(u64, SolvePathResult)>> {
     let Some(rows) = dict.get_item(key)? else {
         return Ok(Vec::new());
@@ -781,9 +889,13 @@ fn rows_from_py(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(u64, Solve
     if rows.is_none() {
         return Ok(Vec::new());
     }
-    rows.try_iter()?
+    let rows = rows.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{key} must be a list of six-tuples (a dict, a string, and bytes iterate to nothing)"
+        ))
+    })?;
+    rows.iter()
         .map(|row| {
-            let row = row?;
             let tuple = row
                 .cast::<PyTuple>()
                 .map_err(|_| PyValueError::new_err(format!("{key} rows must be tuples")))?;
@@ -793,11 +905,10 @@ fn rows_from_py(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(u64, Solve
                      consumed_inputs, state_nonces)"
                 )));
             }
-            let listed = |index: usize| -> PyResult<Vec<alloy::primitives::U256>> {
-                tuple
-                    .get_item(index)?
-                    .try_iter()?
-                    .map(|value| Ok(alloy::primitives::U256::from(value?.extract::<u128>()?)))
+            let listed = |index: usize, field: &str| -> PyResult<Vec<alloy::primitives::U256>> {
+                row_sequence(&tuple.get_item(index)?, key, field)?
+                    .into_iter()
+                    .map(|value| Ok(alloy::primitives::U256::from(value.extract::<u128>()?)))
                     .collect()
             };
             Ok((
@@ -807,12 +918,11 @@ fn rows_from_py(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(u64, Solve
                         tuple.get_item(1)?.extract::<u128>()?,
                     ),
                     profit: alloy::primitives::U256::from(tuple.get_item(2)?.extract::<u128>()?),
-                    hop_outputs: listed(3)?,
-                    consumed_inputs: listed(4)?,
-                    state_nonces: tuple
-                        .get_item(5)?
-                        .try_iter()?
-                        .map(|value| value?.extract::<u64>())
+                    hop_outputs: listed(3, "hop_outputs")?,
+                    consumed_inputs: listed(4, "consumed_inputs")?,
+                    state_nonces: row_sequence(&tuple.get_item(5)?, key, "state_nonces")?
+                        .into_iter()
+                        .map(|value| value.extract::<u64>())
                         .collect::<PyResult<Vec<u64>>>()?,
                     ..Default::default()
                 },
@@ -821,7 +931,8 @@ fn rows_from_py(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<(u64, Solve
         .collect()
 }
 
-/// A path-id list field (`expired` / `removed`).
+/// A path-id list field (`expired` / `removed`): a list, or the stated
+/// "no ids" answers (an absent key, an explicit null).
 fn id_list(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<u64>> {
     let Some(ids) = dict.get_item(key)? else {
         return Ok(Vec::new());
@@ -829,7 +940,36 @@ fn id_list(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<u64>> {
     if ids.is_none() {
         return Ok(Vec::new());
     }
-    ids.try_iter()?.map(|id| id?.extract::<u64>()).collect()
+    let ids = ids.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(format!(
+            "{key} must be a list of path ids (a dict, a string, and bytes iterate to nothing)"
+        ))
+    })?;
+    ids.iter().map(|id| id.extract::<u64>()).collect()
+}
+
+/// The Python sequence behind one row's per-hop list, one value per hop.
+///
+/// The engine renders `hop_outputs`, `consumed_inputs`, and `state_nonces` as
+/// lists, and a script that spells them as tuples means the same ordered
+/// amounts. A dict, a string, and bytes are not that sequence: they iterate to
+/// nothing, so accepting an arbitrary iterable would read malformed input as a
+/// hop list the sim never produced.
+fn row_sequence<'py>(
+    value: &Bound<'py, PyAny>,
+    key: &str,
+    field: &str,
+) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    if let Ok(list) = value.cast::<PyList>() {
+        return Ok(list.iter().collect());
+    }
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        return Ok(tuple.iter().collect());
+    }
+    Err(PyValueError::new_err(format!(
+        "{key} row {field} must be a list or tuple of amounts (a dict, a string, and bytes \
+         iterate to nothing)"
+    )))
 }
 
 /// A required `u64` event field.

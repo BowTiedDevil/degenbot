@@ -68,7 +68,7 @@ use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::{PoolLookup, PoolRegistration};
 use degenbot_uniswap::deployments::IdentityStanding;
 use degenbot_uniswap::dex_identity::DexVariant;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PySet, PyTuple};
 use pyo3::Bound;
 
 /// The construction database half a boot opens (ADR-070 D7: the open lives in
@@ -3424,10 +3424,17 @@ impl PyBot {
     }
 }
 
-/// Extract checked tick-bitmap WORD positions from a Python iterable (a
+/// Extract checked tick-bitmap WORD positions from a Python collection (a
 /// `list`/`set`/`tuple` of word ints, or a `dict` whose keys are the words) —
-/// the shape `register_v3_pool`'s `known_bitmap_words` argument accepts. `None`
-/// (or `None` passed as the value) means "no words checked at registration".
+/// the shapes `register_v3_pool`'s `known_bitmap_words` argument documents.
+/// `None` (or `None` passed as the value) means "no words checked at
+/// registration", which a missing declaration and an empty collection both
+/// state.
+///
+/// A string and bytes are NOT that declaration: a string iterates to
+/// characters and bytes and empty bytes to nothing, so reading them would seed
+/// no checked word — the caller's lookup of an empty word silently forgotten,
+/// and the word re-fetched.
 fn extract_checked_bitmap_words(
     words: Option<&Bound<'_, PyAny>>,
     door: &str,
@@ -3435,19 +3442,32 @@ fn extract_checked_bitmap_words(
     let Some(words) = words.filter(|w| !w.is_none()) else {
         return Ok(Vec::new());
     };
-    let mut out: Vec<i32> = Vec::new();
-    for item in words.try_iter().map_err(|_| {
+    let not_a_collection = || {
         pyo3::exceptions::PyTypeError::new_err(format!(
-            "{door}: known_bitmap_words must be an iterable of word ints"
+            "{door}: known_bitmap_words must be a list, set, tuple, or dict of word ints"
         ))
-    })? {
-        out.push(item?.extract::<i32>().map_err(|_| {
-            pyo3::exceptions::PyTypeError::new_err(format!(
-                "{door}: known_bitmap_words entries must be ints"
-            ))
-        })?);
-    }
-    Ok(out)
+    };
+    let items: Vec<Bound<'_, PyAny>> = if let Ok(list) = words.cast::<PyList>() {
+        list.iter().collect()
+    } else if let Ok(set) = words.cast::<PySet>() {
+        set.iter().collect()
+    } else if let Ok(tuple) = words.cast::<PyTuple>() {
+        tuple.iter().collect()
+    } else if let Ok(dict) = words.cast::<PyDict>() {
+        dict.keys().iter().collect()
+    } else {
+        return Err(not_a_collection());
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            item.extract::<i32>().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err(format!(
+                    "{door}: known_bitmap_words entries must be ints"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Decode one stored Curve strategy byte into its typed axis.
@@ -5421,6 +5441,59 @@ mod tests {
                 message.contains("alloy provider"),
                 "the refusal names what the driver must supply: {message}"
             );
+        });
+    }
+
+    /// The checked bitmap words are the caller's DECLARATION of the words it
+    /// looked up and found empty: a list, a set and a tuple all state them, and
+    /// so does the documented dict whose keys are the words. A string and bytes
+    /// are not that declaration — a string iterates to characters and bytes and
+    /// empty bytes to nothing — so they are refused rather than seeding no
+    /// checked word and reading as "nothing was looked up".
+    #[test]
+    fn the_checked_bitmap_words_refuse_shape_spellings() {
+        Python::attach(|py| {
+            let list = PyList::new(py, [1i32, -1]).expect("list");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(list.as_any()), "door").expect("a list"),
+                vec![1, -1]
+            );
+
+            let set = pyo3::types::PySet::new(py, [2i32]).expect("set");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(set.as_any()), "door").expect("a set"),
+                vec![2]
+            );
+
+            let tuple = pyo3::types::PyTuple::new(py, [3i32]).expect("tuple");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(tuple.as_any()), "door").expect("a tuple"),
+                vec![3]
+            );
+
+            let dict = PyDict::new(py);
+            dict.set_item(4i32, true).expect("the documented key shape");
+            assert_eq!(
+                extract_checked_bitmap_words(Some(dict.as_any()), "door")
+                    .expect("the documented dict of keys"),
+                vec![4]
+            );
+
+            for not_a_collection in [
+                pyo3::types::PyString::new(py, "").into_any(),
+                pyo3::types::PyBytes::new(py, &[]).into_any(),
+            ] {
+                let err = extract_checked_bitmap_words(Some(&not_a_collection), "door")
+                    .expect_err("refused");
+                assert!(
+                    err.to_string().contains("list, set, tuple, or dict"),
+                    "the refusal names the shapes: {err}"
+                );
+            }
+
+            assert!(extract_checked_bitmap_words(None, "door")
+                .expect("an omitted declaration means no words checked")
+                .is_empty());
         });
     }
 }

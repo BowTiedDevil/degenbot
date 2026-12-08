@@ -166,21 +166,10 @@ impl degenbot_pools::BalancerRateProvider for PyBalancerRateProvider {
                     .call_method1(py, "get_rates", (py_none,))
                     .map_err(|_| RateProviderError::FetchFailed),
             }?;
-            let bound = result.bind(py);
-            // Accept any iterable of ints; the length check is the caller's
-            // responsibility (it knows the token count).
-            let rates: Vec<alloy::primitives::U256> = bound
-                .try_iter()
-                .map_err(|_| RateProviderError::FetchFailed)?
-                .map(|item| {
-                    let v: u128 = item
-                        .map_err(|_| RateProviderError::FetchFailed)?
-                        .extract()
-                        .map_err(|_| RateProviderError::FetchFailed)?;
-                    Ok(alloy::primitives::U256::from(v))
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(rates)
+            // The length check stays the caller's (it knows the token count);
+            // the SHAPE is this door's, because an iterable that yields nothing
+            // reads downstream as a pool with no tokens.
+            per_token_ints(result.bind(py), || RateProviderError::FetchFailed)
         })
     }
 }
@@ -373,7 +362,8 @@ impl PyCurveDataProvider {
         })
     }
 
-    /// Call a `(&self, block_number) -> iterable[int]` Python method → `Vec<U256>`.
+    /// Call a `(&self, block_number) -> list[int] | tuple[int, ...]` Python method
+    /// → `Vec<U256>`.
     fn read_u256_vec(
         &self,
         method: &str,
@@ -385,19 +375,7 @@ impl PyCurveDataProvider {
                 .callback
                 .call_method1(py, method, (block_number,))
                 .map_err(|_| CurveDataProviderError::FetchFailed)?;
-            let bound = result.bind(py);
-            let rates: Vec<alloy::primitives::U256> = bound
-                .try_iter()
-                .map_err(|_| CurveDataProviderError::FetchFailed)?
-                .map(|item| {
-                    let v: u128 = item
-                        .map_err(|_| CurveDataProviderError::FetchFailed)?
-                        .extract()
-                        .map_err(|_| CurveDataProviderError::FetchFailed)?;
-                    Ok(alloy::primitives::U256::from(v))
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(rates)
+            per_token_ints(result.bind(py), || CurveDataProviderError::FetchFailed)
         })
     }
 }
@@ -421,6 +399,32 @@ fn curve_no_liquidity_error(py: Python<'_>, message: &str) -> PyErr {
         }
         Err(err) => err,
     }
+}
+
+/// The per-token integers a Python provider returns, from a LIST or TUPLE.
+///
+/// The provider traits name ordered per-token vectors (rates, lending rates,
+/// price scales). A list and a tuple both spell one; a dict, a string, and bytes
+/// iterate to nothing, so reading them would report a zero-length return — a
+/// pool with no tokens — for a fetch the provider never completed.
+fn per_token_ints<E>(
+    value: &Bound<'_, PyAny>,
+    refuse: impl Fn() -> E,
+) -> Result<Vec<alloy::primitives::U256>, E> {
+    let items: Vec<Bound<'_, PyAny>> = if let Ok(list) = value.cast::<PyList>() {
+        list.iter().collect()
+    } else if let Ok(tuple) = value.cast::<pyo3::types::PyTuple>() {
+        tuple.iter().collect()
+    } else {
+        return Err(refuse());
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let v: u128 = item.extract().map_err(|_| refuse())?;
+            Ok(alloy::primitives::U256::from(v))
+        })
+        .collect::<Result<Vec<_>, _>>()
 }
 
 /// A thin Python handle to a pool registered in `BotState`.
@@ -3068,6 +3072,77 @@ mod tests {
                 .expect_err("a V2 handle carries no 32-byte pool ID");
             assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
             assert_eq!(err.to_string(), "ValueError: pool is not a v4 pool");
+        });
+    }
+
+    /// A Python provider object with the one method the seam calls, returning
+    /// `body` (a Python expression: the shape under test).
+    fn provider_with(py: Python<'_>, method: &str, body: &str) -> pyo3::Py<pyo3::PyAny> {
+        let source = std::ffi::CString::new(format!(
+            "type('P', (), {{'{method}': lambda self, block: {body}}})()"
+        ))
+        .expect("no NUL in the source");
+        py.eval(&source, None, None)
+            .expect("a provider object")
+            .unbind()
+    }
+
+    /// The Balancer rate provider's return is a SEQUENCE of per-token rates: the
+    /// provider's contract names a tuple, a list spells the same ordered rates,
+    /// and a dict, a string or empty bytes iterate to nothing — a return that
+    /// named no rate at all, which the length check downstream can only report
+    /// as a token-count mismatch.
+    #[test]
+    fn the_balancer_rate_provider_refuses_non_sequence_returns() {
+        Python::attach(|py| {
+            let rates = |body: &str| {
+                make_balancer_rate_provider(provider_with(py, "get_rates", body)).get_rates(None)
+            };
+
+            assert_eq!(rates("[1, 2]").expect("a list of rates").len(), 2);
+            assert_eq!(
+                rates("(1, 2)")
+                    .expect("the tuple the provider's contract names")
+                    .len(),
+                2
+            );
+
+            for body in ["{}", "''", "b''"] {
+                let error = rates(body)
+                    .expect_err("a non-sequence return is refused, not read as no rates");
+                assert!(matches!(
+                    error,
+                    degenbot_pools::RateProviderError::FetchFailed
+                ));
+            }
+        });
+    }
+
+    /// The Curve data provider's list reads name `iterable[int]`, and the Python
+    /// providers return lists or tuples: a dict, a string or empty bytes iterate
+    /// to nothing and would read as a coin list of zero length rather than a
+    /// return the provider never made.
+    #[test]
+    fn the_curve_data_provider_refuses_non_sequence_returns() {
+        Python::attach(|py| {
+            let read = |body: &str| {
+                PyCurveDataProvider {
+                    callback: provider_with(py, "lending_rates", body),
+                }
+                .read_u256_vec("lending_rates", 1)
+            };
+
+            assert_eq!(read("[1, 2]").expect("a list").len(), 2);
+            assert_eq!(read("(1, 2)").expect("a tuple").len(), 2);
+
+            for body in ["{}", "''", "b''"] {
+                let error =
+                    read(body).expect_err("a non-sequence return is refused, not read as no coins");
+                assert!(matches!(
+                    error,
+                    degenbot_pools::CurveDataProviderError::FetchFailed
+                ));
+            }
         });
     }
 }

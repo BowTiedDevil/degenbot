@@ -353,7 +353,7 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
     let data = match v.get("data") {
         None | Some(Json::Null) => Bytes::new(),
         Some(x) => {
-            let Some(b) = alloy::hex::decode(x.as_str()?.strip_prefix("0x")?).ok() else {
+            let Some(b) = alloy::hex::decode(x.as_str()?).ok() else {
                 shared.count(Count::RejectedParse);
                 return None;
             };

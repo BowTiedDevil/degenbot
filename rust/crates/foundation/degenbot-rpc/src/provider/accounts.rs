@@ -989,7 +989,7 @@ mod storage_batch_tests {
     /// The stub transport's answer for a slot: the slot's own value plus one,
     /// so distinct slots answer distinctly and a misordered batch is visible.
     fn answer_for(slot: &str) -> String {
-        let parsed = U256::from_str_radix(slot.trim_start_matches("0x"), 16)
+        let parsed = U256::from_str_radix(slot.strip_prefix("0x").unwrap_or(slot), 16)
             .expect("the stub's answer derives from the requested slot");
         format!("0x{:064x}", parsed + U256::ONE)
     }
@@ -1043,7 +1043,7 @@ mod storage_batch_tests {
             let slot = params[1]
                 .as_str()
                 .expect("the member's second param is the slot");
-            let slot_value = U256::from_str_radix(slot.trim_start_matches("0x"), 16)
+            let slot_value = U256::from_str_radix(slot.strip_prefix("0x").unwrap_or(slot), 16)
                 .expect("the requested slot parses");
             if self.refused_slot == Some(slot_value) {
                 return Response {
@@ -1439,7 +1439,8 @@ mod block_id_read_tests {
                     .get(1)
                     .and_then(Value::as_str)
                     .expect("the slot is the second param");
-                let slot = U256::from_str_radix(slot.trim_start_matches("0x"), 16).unwrap();
+                let slot =
+                    U256::from_str_radix(slot.strip_prefix("0x").unwrap_or(slot), 16).unwrap();
                 json!(format!("{:#066x}", slot * U256::from(10)))
             }
             other => panic!("a read transport must not issue {other}"),

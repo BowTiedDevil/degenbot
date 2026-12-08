@@ -444,7 +444,7 @@ fn block_number(req: &SerializedRequest) -> Option<u64> {
     let number = value.get(0)?;
     number
         .as_str()
-        .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
+        .and_then(|text| u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok())
         .or_else(|| number.as_u64())
 }
 

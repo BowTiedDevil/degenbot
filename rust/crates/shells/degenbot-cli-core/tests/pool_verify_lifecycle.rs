@@ -219,7 +219,7 @@ fn seed_v4_pool(db_path: &Path) -> (String, String) {
     let manager = Address::repeat_byte(0x44);
     db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, exchange.id)
         .unwrap();
-    let pool_hash = format!("0x{}", B256::from([0xAB; 32]));
+    let pool_hash = B256::from([0xAB; 32]).to_string();
     db.upsert_v4_pools(
         CHAIN,
         &manager.to_checksum(None),
@@ -373,4 +373,66 @@ fn pool_verify_without_a_verified_pool_never_builds_a_provider() {
         "a run that verifies nothing never builds a provider"
     );
     assert_eq!(stub.chain_id_reads(), 0, "no dial without work");
+}
+
+/// The `--pool` door's V4 spelling: `B256::from_str` tolerates exactly ONE
+/// `0x` prefix, so a manual strip in front of it accepted the malformed
+/// `0x0x…` and keyed the verify call on an id the operator never spelled. The
+/// one-prefix spelling must resolve the stored pool; the doubled prefix must be
+/// refused as an invalid address, before any dial.
+#[test]
+fn pool_verify_v4_pool_id_accepts_exactly_one_prefix() {
+    let _guard = BUILD_COUNTER.lock().unwrap();
+    let stub = StubNode::spawn(CHAIN as u64);
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("degenbot.db");
+    let (pool_hash, manager) = seed_v4_pool(&db);
+    let ctx = ctx_for(&stub.url, &db);
+    // A second prefix is refused as an ADDRESS, before the row lookup and
+    // before any transport build.
+    let _ = reset_verify_provider_build_count();
+    let doubled = format!("0x{pool_hash}");
+    let outcome = run(
+        &verify_command(
+            &stub.url,
+            doubled.clone(),
+            PoolFamily::V4,
+            Some(manager.clone()),
+        ),
+        &ctx,
+        &NoPrompt,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(
+        matches!(
+            outcome.error(),
+            Some(degenbot_cli_core::CliError::InvalidAddress(_))
+        ),
+        "a doubled prefix is an invalid address, not a pool to look up: {doubled} -> {:?}",
+        outcome.error()
+    );
+    assert_eq!(
+        verify_provider_build_count(),
+        0,
+        "the malformed spelling is refused before the node is dialed"
+    );
+    assert_eq!(stub.chain_id_reads(), 0);
+
+    // The one-prefix spelling names the stored pool and verifies green.
+    let _ = reset_verify_provider_build_count();
+    let outcome = run(
+        &verify_command(&stub.url, pool_hash.clone(), PoolFamily::V4, Some(manager)),
+        &ctx,
+        &NoPrompt,
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{pool_hash}: {outcome:?}"
+    );
+    assert_eq!(
+        verify_provider_build_count(),
+        1,
+        "one provider build per verify run"
+    );
 }

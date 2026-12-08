@@ -1457,8 +1457,11 @@ mod tests {
                 zero_capital: None,
                 // The capture diagnostics a seam-capture record carries: an
                 // inspector counted hook firings and traced frames, and swaps
-                // never reverted — so each figure is STATED, not absent. The
-                // round-trip assertion below pins them across the inverse pair.
+                // never reverted — so each figure is STATED, not absent.
+                // `the_payload_row_and_the_simulated_path_are_inverse` drives
+                // this whole record through both directions, so a projection
+                // that dropped one fails there rather than only in the
+                // forward-only assertion below.
                 log_hook_firings: Some(7),
                 reverted_swaps: Some(Vec::new()),
                 call_trace: Some(vec!["1,no-profit,0x01020304,success,21000".to_string()]),
@@ -1581,12 +1584,16 @@ mod tests {
     /// pair is pinned inverse — a field added to either shape fails here rather
     /// than crossing one way only.
     ///
-    /// Both attributed failure shapes are exercised: a frame-carrying revert and
-    /// a deficit-carrying refusal. A fixture with both fields absent would
-    /// round-trip green with either mapping dropped.
+    /// Three failure shapes are exercised: the seam-capture record (a hook
+    /// count, an explicitly EMPTY reverted set, and a traced frame list — each
+    /// STATED, so the three capture diagnostics are pinned by a presence that a
+    /// `None` would hide), a frame-carrying revert, and a deficit-carrying
+    /// refusal. A fixture whose fields are all absent round-trips green with
+    /// either mapping dropped.
     #[test]
     fn the_payload_row_and_the_simulated_path_are_inverse() {
         for sim in [
+            inline_sim_result(),
             inline_sim_result_with_frame(),
             inline_sim_result_with_deficit(),
         ] {

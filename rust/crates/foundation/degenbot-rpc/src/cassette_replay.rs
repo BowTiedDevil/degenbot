@@ -372,7 +372,7 @@ fn recorded_quantity(value: &Value) -> Option<u64> {
         Value::String(text) => text
             .parse()
             .ok()
-            .or_else(|| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()),
+            .or_else(|| u64::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()),
         Value::Number(number) => number.as_u64(),
         _ => None,
     }

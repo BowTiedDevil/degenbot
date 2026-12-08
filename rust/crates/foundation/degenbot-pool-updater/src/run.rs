@@ -901,12 +901,9 @@ pub(crate) fn verify_precomputed_maps(
                     ),
                 })
             })?;
-        let pool_id =
-            B256::from_str(pool_hash.strip_prefix("0x").unwrap_or(pool_hash)).map_err(|e| {
-                ProviderError::DecodingError {
-                    message: format!("v4 verify: bad pool_hash {pool_hash:?}: {e}"),
-                }
-            })?;
+        let pool_id = B256::from_str(pool_hash).map_err(|e| ProviderError::DecodingError {
+            message: format!("v4 verify: bad pool_hash {pool_hash:?}: {e}"),
+        })?;
         gate_liquidity_map_on_chain(
             rt,
             provider,
@@ -1684,7 +1681,9 @@ mod tests {
                 let from_block = filter
                     .get("fromBlock")
                     .and_then(serde_json::Value::as_str)
-                    .and_then(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+                    .and_then(|hex| {
+                        u64::from_str_radix(hex.strip_prefix("0x").unwrap_or(hex), 16).ok()
+                    })
                     .unwrap_or_default();
                 served.lock().unwrap().push((scoped, from_block));
                 on_logs(scoped, from_block);

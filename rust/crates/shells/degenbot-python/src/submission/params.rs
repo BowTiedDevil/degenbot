@@ -119,19 +119,28 @@ pub fn finalize_fees_py(
 
 /// Decode one hex string carrying at most ONE `0x` prefix.
 ///
-/// The ONE decode both money-path doors apply: this seam's access-list storage
-/// keys and the payload seam's hex fields (`revert_data` + the failure frame's
-/// `selector`/`revert_data`). `trim_start_matches("0x")` strips EVERY repeat, so
-/// it reads the malformed `0x0xab` as the valid `ab`; the alloy decoders also
-/// tolerate one prefix, so a manual strip in front of one accepts two. The body
-/// must be bare hex digits of even length before the decode runs, so neither
-/// spelling can be trimmed into validity.
+/// The ONE decode every money-path door applies: this seam's access-list
+/// storage keys, the payload seam's `revert_data` bytes and failure-frame
+/// `selector`, and — through [`decode_hex_one_prefix_b256`] — the 32-byte words
+/// both doors name (a storage key, a failure frame's `pool_id`).
+///
+/// The rule is the decoders' OWN rule, applied before a decoder can be
+/// tolerant: `trim_start_matches("0x")` strips EVERY repeat and so reads the
+/// malformed `0x0xab` as the valid `ab`, and the alloy decoders strip one
+/// `0x`/`0X` themselves — so a manual strip in front of one accepts two prefixes,
+/// and a door that pre-validates `0x` alone disagrees with the parser beneath it
+/// about case. Here the body is bare hex digits of even length before the
+/// decode runs, so a second prefix cannot be trimmed into validity, and the two
+/// spellings accepted are the two the decoders strip.
 ///
 /// # Errors
 ///
 /// The raw spelling, when its body is not even-length bare hex digits.
 pub(crate) fn decode_hex_one_prefix(raw: &str) -> Result<alloy::primitives::Bytes, String> {
-    let body = raw.strip_prefix("0x").unwrap_or(raw);
+    let body = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
     if !body.len().is_multiple_of(2) || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "`{raw}` is not a hex string with at most one 0x prefix"
@@ -140,6 +149,33 @@ pub(crate) fn decode_hex_one_prefix(raw: &str) -> Result<alloy::primitives::Byte
     alloy::primitives::hex::decode(body)
         .map(alloy::primitives::Bytes::from)
         .map_err(|e| e.to_string())
+}
+
+/// [`decode_hex_one_prefix`] parameterized to the 32-byte word the access-list
+/// and failure-frame keys carry.
+///
+/// The byte rule is the one above (at most one prefix, bare hex digits); the
+/// width is this function's only addition, and `field` is how the caller names
+/// the record the word belongs to — a storage key and a failure frame's
+/// `pool_id` are the same bytes32 named by different records. A shorter
+/// spelling (a 20-byte pool address, say) is REFUSED with the width it decoded
+/// to rather than padded or truncated into a word the caller never named.
+///
+/// # Errors
+///
+/// The raw spelling, when it is not one of the 32-byte round trips above.
+pub(crate) fn decode_hex_one_prefix_b256(
+    raw: &str,
+    field: &str,
+) -> Result<alloy::primitives::B256, String> {
+    let bytes = decode_hex_one_prefix(raw)?;
+    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_ref()) else {
+        return Err(format!(
+            "{field} `{raw}` decodes to {} bytes, not the 32 the field names",
+            bytes.len()
+        ));
+    };
+    Ok(alloy::primitives::B256::from(arr))
 }
 
 /// Parse a web3-shape access list (list of ``{"address", "storageKeys"}``
@@ -155,33 +191,51 @@ pub(crate) fn parse_access_list(
     use alloy::eips::eip2930::{AccessList, AccessListItem};
     let mut items = Vec::with_capacity(list.len());
     for entry in list.iter() {
-        let entry = entry.cast::<pyo3::types::PyDict>()?;
-        let address_str = entry
+        let entry = entry.cast::<pyo3::types::PyDict>().map_err(|_| {
+            PyValueError::new_err("access list entries must be {address, storageKeys} dicts")
+        })?;
+        // A str/bytes spelling is refused here rather than stringified: the
+        // web3 shape this door documents carries a hex string, and `str(obj)`
+        // would turn any other object into a spelling nothing produced.
+        let address_str: String = entry
             .get_item("address")?
             .ok_or_else(|| PyValueError::new_err("access list entry missing 'address'"))?
-            .to_string();
+            .extract()
+            .map_err(|_| {
+                PyValueError::new_err("access list entry 'address' must be a hex string")
+            })?;
         let address = crate::address_utils::parse_address(&address_str)
             .map_err(|e| PyValueError::new_err(format!("Invalid access list address: {e}")))?;
+        // `storageKeys` is PRESENCE, not a default: the shape
+        // `create_access_list` returns states it on every entry, and an
+        // address-only item states `[]`. An absent or null field would sign an
+        // access list whose slots the caller never stated.
         let storage_keys = match entry.get_item("storageKeys")? {
-            None => Vec::new(),
-            Some(sk) => {
-                let sk_list = sk.cast::<PyList>()?;
+            None => {
+                return Err(PyValueError::new_err(
+                    "access list entry missing 'storageKeys' (an address-only item states [])",
+                ));
+            }
+            Some(keys) if keys.is_none() => {
+                return Err(PyValueError::new_err(
+                    "access list entry 'storageKeys' is null (an address-only item states [])",
+                ));
+            }
+            Some(keys) => {
+                let sk_list = keys.cast_into::<PyList>().map_err(|_| {
+                    PyValueError::new_err(
+                        "access list entry 'storageKeys' must be a list of hex strings",
+                    )
+                })?;
                 sk_list
                     .iter()
                     .map(|k| {
-                        let s = k.to_string();
-                        let bytes = decode_hex_one_prefix(&s).map_err(|e| {
-                            PyValueError::new_err(format!("Invalid storage key '{s}': {e}"))
+                        let s: String = k.extract().map_err(|_| {
+                            PyValueError::new_err("access list storage key must be a hex string")
                         })?;
-                        if bytes.len() != 32 {
-                            return Err(PyValueError::new_err(format!(
-                                "Invalid storage key '{s}': expected 32 bytes, got {}",
-                                bytes.len()
-                            )));
-                        }
-                        let mut arr = [0u8; 32];
-                        arr.copy_from_slice(&bytes);
-                        Ok(alloy::primitives::B256::from(arr))
+                        decode_hex_one_prefix_b256(&s, "storage key").map_err(|e| {
+                            PyValueError::new_err(format!("Invalid storage key '{s}': {e}"))
+                        })
                     })
                     .collect::<PyResult<Vec<_>>>()?
             }
@@ -217,6 +271,88 @@ mod tests {
         })
     }
 
+    /// The three non-list spellings every list slot refuses: a dict, a string
+    /// and empty bytes all iterate to nothing, so a door that accepts any
+    /// iterable reads malformed input as a measured-empty sequence.
+    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
+        [
+            PyDict::new(py).into_any(),
+            pyo3::types::PyString::new(py, "").into_any(),
+            pyo3::types::PyBytes::new(py, &[]).into_any(),
+        ]
+    }
+
+    /// An entry's `storageKeys` is PRESENCE and a LIST: the web3 shape states it
+    /// on every entry and an address-only item states `[]`, so an absent field, a
+    /// null, or a non-list is malformed input rather than an item that warms no
+    /// slot.
+    #[test]
+    fn the_access_list_door_requires_storage_keys() {
+        Python::attach(|py| {
+            let row = PyDict::new(py);
+            row.set_item("address", ADDRESS).expect("set");
+            let list = PyList::new(py, [&row]).expect("list");
+            let err = parse_access_list(&list).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'storageKeys'"),
+                "the refusal names the absent field: {err}"
+            );
+
+            row.set_item("storageKeys", py.None()).expect("null");
+            let err = parse_access_list(&list).expect_err("refused");
+            assert!(err.to_string().contains("is null"), "{err}");
+
+            for not_a_list in not_lists(py) {
+                row.set_item("storageKeys", &not_a_list)
+                    .expect("set the shape");
+                let err = parse_access_list(&list).expect_err("refused");
+                assert!(
+                    err.to_string().contains("must be a list"),
+                    "the refusal names the shape: {err}"
+                );
+            }
+
+            row.set_item("storageKeys", PyList::empty(py))
+                .expect("the address-only item");
+            let parsed = parse_access_list(&list).expect("an address-only item parses");
+            assert!(parsed.0[0].storage_keys.is_empty());
+        });
+    }
+
+    /// An entry is a `{address, storageKeys}` dict: a non-dict spelling is
+    /// refused with the door's own ValueError rather than a downcast error
+    /// dressed as a type mismatch, and a dict that is not an entry is refused by
+    /// the field it never stated — never stringified into one.
+    #[test]
+    fn the_access_list_door_refuses_a_non_dict_entry() {
+        Python::attach(|py| {
+            let empty_entry = PyDict::new(py);
+            let list = PyList::new(py, [&empty_entry]).expect("list");
+            let err = parse_access_list(&list).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'address'"),
+                "a dict that is not an entry names its missing field: {err}"
+            );
+
+            for not_a_row in [
+                pyo3::types::PyString::new(py, "").into_any(),
+                pyo3::types::PyBytes::new(py, &[]).into_any(),
+            ] {
+                let list = PyList::new(py, [&not_a_row]).expect("list");
+                let err = parse_access_list(&list).expect_err("refused");
+                assert!(
+                    err.to_string()
+                        .contains("must be {address, storageKeys} dicts"),
+                    "the refusal names the row shape: {err}"
+                );
+                assert!(
+                    err.is_instance_of::<PyValueError>(py),
+                    "the refusal is the door's ValueError: {err}"
+                );
+            }
+        });
+    }
+
     /// One prefix, EXACTLY: the access list this seam signs carries the slot the
     /// caller spelled, or the batch is refused. `trim_start_matches("0x")`
     /// strips every repeat, so a `0x0x…` storage key decoded as though it were
@@ -233,17 +369,36 @@ mod tests {
             )
             .expect("32 bytes"),
         );
-        for accepted in [format!("0x{KEY_BODY}"), KEY_BODY.to_string()] {
+        // The accepted spellings are the ones the alloy decoders strip
+        // themselves — one prefix, either case — so the door's rule and the
+        // parser beneath it cannot disagree about case.
+        for accepted in [
+            format!("0x{KEY_BODY}"),
+            KEY_BODY.to_string(),
+            format!("0X{KEY_BODY}"),
+            format!("0x{}", KEY_BODY.to_uppercase()),
+        ] {
             let list = decode_one_key(&accepted).expect("one prefix or none decodes");
             assert_eq!(list.0[0].storage_keys, vec![expected], "{accepted}");
         }
 
+        for refused in [
+            format!("0x0x{KEY_BODY}"),
+            format!("0X0X{KEY_BODY}"),
+            format!("0x{}", &KEY_BODY[2..]),
+            format!("0x{}", &KEY_BODY[1..]),
+            "0xzz".to_string(),
+        ] {
+            let err = decode_one_key(&refused)
+                .expect_err("a second prefix, a short word and a non-hex body are malformed");
+            assert!(
+                err.to_string().contains("Invalid storage key"),
+                "the refusal names the key: {refused}: {err}"
+            );
+        }
+
         let err = decode_one_key(&format!("0x0x{KEY_BODY}"))
             .expect_err("a second prefix is malformed, not a key to trim");
-        assert!(
-            err.to_string().contains("Invalid storage key"),
-            "the refusal names the key: {err}"
-        );
         Python::attach(|py| {
             assert!(
                 err.is_instance_of::<PyValueError>(py),

@@ -332,9 +332,16 @@ pub fn classify_pool_kinds<'py>(
 
 /// Validate and copy a Python per-depth filter of typed [`PoolKind`] sets.
 ///
+/// The filter is a LIST of per-depth collections (a `set`/`list`/`tuple` of
+/// `PoolKind`, or `None` for a depth that allows every family). A dict, a
+/// string, and bytes are none of those at either level: they iterate to nothing,
+/// so reading them would state "no filter" (outer) or "this depth allows
+/// nothing" (inner) — a search pruned by a shape the caller never wrote.
+///
 /// # Errors
 ///
-/// Returns `PyValueError` when any declared type has no known pool family.
+/// Returns `PyValueError` when any declared type has no known pool family, or
+/// when either level is not one of the declared shapes.
 #[pyfunction]
 pub fn convert_pool_type_filter(
     py: Python<'_>,
@@ -346,16 +353,35 @@ pub fn convert_pool_type_filter(
     if value.is_none() {
         return Ok(None);
     }
-    let mut out = Vec::new();
-    for depth in value.try_iter()? {
-        let depth = depth?;
+    let depths = value.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(
+            "`pool_type_per_depth` must be a list of per-depth pool-kind sets (a dict, a \
+             string, and bytes iterate to nothing)",
+        )
+    })?;
+    let mut out = Vec::with_capacity(depths.len());
+    for (index, depth) in depths.iter().enumerate() {
         if depth.is_none() {
             out.push(None);
             continue;
         }
-        let mut allowed = HashSet::new();
-        for pool_kind in depth.try_iter()? {
-            allowed.insert(classify_pool_kind(py, &pool_kind?)?);
+        let kinds: Vec<Bound<'_, PyAny>> = if let Ok(set) = depth.cast::<PySet>() {
+            set.iter().collect()
+        } else if let Ok(frozen) = depth.cast::<pyo3::types::PyFrozenSet>() {
+            frozen.iter().collect()
+        } else if let Ok(list) = depth.cast::<PyList>() {
+            list.iter().collect()
+        } else if let Ok(tuple) = depth.cast::<pyo3::types::PyTuple>() {
+            tuple.iter().collect()
+        } else {
+            return Err(PyValueError::new_err(format!(
+                "`pool_type_per_depth[{index}]` must be a set, list, or tuple of pool kinds \
+                 (a dict, a string, and bytes iterate to nothing)"
+            )));
+        };
+        let mut allowed = HashSet::with_capacity(kinds.len());
+        for pool_kind in kinds {
+            allowed.insert(classify_pool_kind(py, &pool_kind)?);
         }
         out.push(Some(allowed));
     }
@@ -1263,6 +1289,7 @@ impl PathBatchIterator {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "test assertions fail loudly")]
 mod tests {
     use super::*;
     use degenbot_pathfinding::graph::PathGraph;
@@ -1287,5 +1314,53 @@ mod tests {
             cancel.load(Ordering::Acquire),
             "dropping the iterator must set the cancel flag"
         );
+    }
+
+    /// The per-depth filter is a LIST of per-depth pool-kind collections. A
+    /// dict, a string and empty bytes iterate to nothing at either level, so an
+    /// arbitrary iterable read malformed input as "no filter at all" (outer) or
+    /// as "this depth allows nothing" (inner) — a search pruned by a shape the
+    /// caller never stated.
+    #[test]
+    fn the_per_depth_filter_refuses_non_list_shapes() {
+        Python::attach(|py| {
+            let v2 = pyo3::types::PySet::new(py, [PoolKind::V2]).expect("set");
+            let depths = PyList::new(py, [&v2]).expect("list");
+            let parsed = convert_pool_type_filter(py, Some(depths.into_any()))
+                .expect("a per-depth set parses");
+            assert_eq!(
+                parsed,
+                Some(vec![Some(std::iter::once(PoolKind::V2).collect())])
+            );
+
+            let none = PyList::new(py, [py.None()]).expect("list");
+            assert_eq!(
+                convert_pool_type_filter(py, Some(none.into_any())).expect("an unrestricted depth"),
+                Some(vec![None])
+            );
+
+            for not_a_list in [
+                pyo3::types::PyDict::new(py).into_any(),
+                pyo3::types::PyString::new(py, "").into_any(),
+                pyo3::types::PyBytes::new(py, &[]).into_any(),
+            ] {
+                let err = convert_pool_type_filter(py, Some(not_a_list))
+                    .expect_err("the outer level is a list");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+            }
+
+            for not_a_collection in [
+                pyo3::types::PyDict::new(py).into_any(),
+                pyo3::types::PyString::new(py, "").into_any(),
+                pyo3::types::PyBytes::new(py, &[]).into_any(),
+            ] {
+                let depths = PyList::new(py, [&not_a_collection]).expect("list");
+                let err = convert_pool_type_filter(py, Some(depths.into_any()))
+                    .expect_err("a depth names a collection of kinds");
+                assert!(err.to_string().contains("must be a set"), "{err}");
+            }
+
+            assert_eq!(convert_pool_type_filter(py, None).expect("absent"), None);
+        });
     }
 }

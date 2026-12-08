@@ -765,8 +765,8 @@ fn resolve_verify_target(
             let manager: Address = manager
                 .parse()
                 .map_err(|_| CliError::InvalidAddress(manager.to_string()))?;
-            let pool_id = B256::from_str(pool.strip_prefix("0x").unwrap_or(pool))
-                .map_err(|_| CliError::InvalidAddress(pool.to_string()))?;
+            let pool_id =
+                B256::from_str(pool).map_err(|_| CliError::InvalidAddress(pool.to_string()))?;
             let computed = database
                 .verification(|tx| tx.v4_verification_state(pool, chain_id))?
                 .ok_or_else(|| {

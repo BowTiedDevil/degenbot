@@ -4958,9 +4958,16 @@ def convert_pool_type_filter(pool_type_per_depth: Any | None) -> list[set[PoolKi
     """
     Validate and copy a Python per-depth filter of typed [`PoolKind`] sets.
 
+    The filter is a LIST of per-depth collections (a `set`/`list`/`tuple` of
+    `PoolKind`, or `None` for a depth that allows every family). A dict, a
+    string, and bytes are none of those at either level: they iterate to nothing,
+    so reading them would state "no filter" (outer) or "this depth allows
+    nothing" (inner) — a search pruned by a shape the caller never wrote.
+
     # Errors
 
-    Returns `PyValueError` when any declared type has no known pool family.
+    Returns `PyValueError` when any declared type has no known pool family, or
+    when either level is not one of the declared shapes.
     """
 
 def create2_address(deployer_address: str, salt: str, init_code_hash: str) -> str:

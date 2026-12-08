@@ -478,12 +478,11 @@ pub fn verify_inherited_map(ctx: &InheritedMapCtx<'_>) -> Result<Vec<PoolMapDive
 /// The V4 verifier target a `pool_hash` names: the managed pool's `PoolId` at
 /// its `PoolManager`.
 fn v4_target(pool_hash: &str, manager: Address) -> Result<LiquidityMapTarget, RunError> {
-    let pool_id =
-        B256::from_str(pool_hash.strip_prefix("0x").unwrap_or(pool_hash)).map_err(|e| {
-            RunError::Provider(ProviderError::DecodingError {
-                message: format!("v4 verify: bad pool_hash {pool_hash:?}: {e}"),
-            })
-        })?;
+    let pool_id = B256::from_str(pool_hash).map_err(|e| {
+        RunError::Provider(ProviderError::DecodingError {
+            message: format!("v4 verify: bad pool_hash {pool_hash:?}: {e}"),
+        })
+    })?;
     Ok(LiquidityMapTarget::V4 {
         pool_manager: manager,
         pool_id,
@@ -617,5 +616,21 @@ mod tests {
         .unwrap();
         assert!(map.ticks.is_empty());
         assert!(map.bitmaps.is_empty());
+    }
+
+    /// One prefix, EXACTLY: `B256::from_str` already tolerates one, so a manual
+    /// `strip_prefix("0x")` in front of it accepted the malformed `0x0x…` — a
+    /// pool identity the caller never spelled, keyed into the verify call.
+    #[test]
+    fn v4_target_accepts_exactly_one_prefix() {
+        const BODY: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+        let manager = Address::repeat_byte(0x44);
+        let prefixed = v4_target(&format!("0x{BODY}"), manager).unwrap();
+        let bare = v4_target(BODY, manager).unwrap();
+        assert_eq!(bare, prefixed, "both accepted spellings name one pool");
+        assert!(
+            v4_target(&format!("0x0x{BODY}"), manager).is_err(),
+            "a second prefix is malformed, not an id to trim"
+        );
     }
 }

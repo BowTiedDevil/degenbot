@@ -15,7 +15,7 @@
 use crate::conversion::alloy::{extract_python_i256, extract_python_u256};
 use crate::prelude::*;
 use crate::simulation::render::path_info_to_py_dict;
-use crate::submission::params::decode_hex_one_prefix;
+use crate::submission::params::{decode_hex_one_prefix, decode_hex_one_prefix_b256};
 use degenbot_arbitrage::CapturedSwap;
 use degenbot_batch_executor::assembly::{merge_payload_results, AssemblyError, PayloadArm};
 use degenbot_batch_executor::record::FailureDetail;
@@ -234,6 +234,12 @@ fn required_u64(entry: &Bound<'_, PyDict>, key: &str) -> PyResult<u64> {
 /// serializer emitted (the EIP-2930 JSON shape) are parsed back into the
 /// alloy `AccessList` so the crate join stamps the row exactly like the FFI
 /// batch survivor.
+///
+/// Every list-valued slot is PRESENCE: a missing key, or any non-list object
+/// (`{}`, `''`, `b''` all iterate to nothing), is refused rather than read as
+/// "no rows" — an empty sequence the sim never measured reads downstream as
+/// measured-empty evidence. An explicit `None` and an empty `[]` stay distinct
+/// answers: the record states there are no rows, or states there are none.
 pub(crate) fn payload_row_from_dict(entry: &Bound<'_, PyDict>) -> PyResult<PayloadRow> {
     let candidate_id = required_candidate_id(entry, "candidate")?;
     let gross_obj = entry
@@ -254,10 +260,7 @@ pub(crate) fn payload_row_from_dict(entry: &Bound<'_, PyDict>) -> PyResult<Paylo
         .map_err(|_| PyValueError::new_err("payload field 'execute_calldata' must be bytes"))?
         .as_bytes();
 
-    let access_list = match entry.get_item("access_list")? {
-        Some(v) if !v.is_none() => Some(parse_payload_access_list(&v)?),
-        _ => None,
-    };
+    let access_list = payload_access_list_slot(entry)?;
 
     let failure = payload_failure_slot(entry)?;
 
@@ -296,8 +299,13 @@ fn captured_swaps_from_payload(entry: &Bound<'_, PyDict>) -> PyResult<Vec<Captur
             "payload field 'captured_swaps' is null (the inline sim's capture; null is not an empty capture)",
         ));
     }
-    rows.try_iter()?
-        .map(|row| captured_swap_from_dict(&row?))
+    let rows = rows.cast_into::<PyList>().map_err(|_| {
+        PyValueError::new_err(
+            "payload field 'captured_swaps' must be a list of swap dicts (an iterable that yields nothing is not an empty capture)",
+        )
+    })?;
+    rows.iter()
+        .map(|row| captured_swap_from_dict(&row))
         .collect()
 }
 
@@ -359,47 +367,87 @@ fn captured_swap_from_dict(row: &Bound<'_, PyAny>) -> PyResult<CapturedSwap> {
     })
 }
 
+/// The payload's `access_list` slot: an EXPLICIT null is a row whose sim
+/// produced no warm slots, a list is the EIP-2930 rows that sim produced.
+///
+/// The slot is PRESENCE for the same reason `failure` is: the inline sim's
+/// record always states it, so a row that lost the key would submit calldata
+/// stripped of the warm slots the simulation priced — silently, on the money
+/// path — while reading as "this sim warmed nothing".
+fn payload_access_list_slot(
+    entry: &Bound<'_, PyDict>,
+) -> PyResult<Option<alloy::rpc::types::AccessList>> {
+    // The family's dispatch row at this site (the central-matcher census
+    // counts it, ADR-073 D2): absent, explicit null, or the rows.
+    match entry.get_item("access_list")? {
+        None => Err(PyValueError::new_err(
+            "payload dict missing 'access_list' (an explicit null states the sim warmed nothing; an absent key is not that)",
+        )),
+        Some(v) if v.is_none() => Ok(None),
+        Some(v) => Ok(Some(parse_payload_access_list(&v)?)),
+    }
+}
+
 /// Parse the payload's access-list rows (the EIP-2930 JSON shape
 /// `result_channel` emits: [{`address`, `storageKeys`: ["0x…32-byte hex", …]}, …])
 /// into the alloy `AccessList`.
 ///
 /// The storage keys decode through the submission seam's
-/// [`decode_hex_one_prefix`] — the same rule, and now the same function, the
-/// payload's own hex fields and `parse_access_list`'s storage keys apply, so
-/// the two doors cannot disagree about a `0x0x…` spelling.
+/// [`decode_hex_one_prefix_b256`] — the same rule as the payload's own hex
+/// fields and `parse_access_list`'s storage keys, because it is the same
+/// function: one prefix in at most one case spelling, then a 32-byte word. The
+/// two doors cannot disagree about `0x0x…` or `0X…` because neither owns a
+/// rule of its own.
+///
+/// The rows are a LIST and each row states `storageKeys` (`[]` for an
+/// address-only item): an iterable that yields nothing, or an entry that never
+/// said which slots it warms, is malformed input rather than an empty access
+/// list.
 fn parse_payload_access_list(v: &Bound<'_, PyAny>) -> PyResult<alloy::rpc::types::AccessList> {
-    let entries = v
-        .try_iter()?
-        .map(|row_any| {
-            let row_ob = row_any?;
+    let rows = v.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(
+            "payload field 'access_list' must be a list of {address, storageKeys} dicts",
+        )
+    })?;
+    let entries = rows
+        .iter()
+        .map(|row_ob| {
             let row = row_ob
                 .cast::<PyDict>()
                 .map_err(|_| PyValueError::new_err("access-list row must be a dict"))?;
             let addr_str: String = row
                 .get_item("address")?
                 .ok_or_else(|| PyValueError::new_err("access-list row missing 'address'"))?
-                .extract()?;
+                .extract()
+                .map_err(|_| PyValueError::new_err("access-list 'address' must be a hex string"))?;
             let address: alloy::primitives::Address =
                 degenbot_core::address_utils::parse_address(&addr_str)
                     .map_err(|e| PyValueError::new_err(format!("bad access-list address: {e}")))?;
-            let mut storage_keys: Vec<alloy::primitives::FixedBytes<32>> = Vec::new();
-            if let Some(keys) = row.get_item("storageKeys")? {
-                if !keys.is_none() {
-                    for key in keys.try_iter()? {
-                        let key = key.map_err(|_| {
-                            PyValueError::new_err("storageKeys must be a list of hex strings")
-                        })?;
-                        let hex: String = key.extract().map_err(|_| {
-                            PyValueError::new_err("storage key must be a hex string")
-                        })?;
-                        let bytes = alloy::primitives::hex::decode(&hex)
-                            .map_err(|e| PyValueError::new_err(format!("bad storage key: {e}")))?;
-                        let fb = alloy::primitives::FixedBytes::<32>::try_from(bytes.as_slice())
-                            .map_err(|_| PyValueError::new_err("storage key must be 32 bytes"))?;
-                        storage_keys.push(fb);
-                    }
-                }
+            let keys = row.get_item("storageKeys")?.ok_or_else(|| {
+                PyValueError::new_err(
+                    "access-list row missing 'storageKeys' (an address-only item states [])",
+                )
+            })?;
+            if keys.is_none() {
+                return Err(PyValueError::new_err(
+                    "access-list row 'storageKeys' is null (an address-only item states [])",
+                ));
             }
+            let keys = keys.cast_into::<PyList>().map_err(|_| {
+                PyValueError::new_err(
+                    "access-list row 'storageKeys' must be a list of 32-byte hex strings",
+                )
+            })?;
+            let storage_keys = keys
+                .iter()
+                .map(|key| {
+                    let hex: String = key
+                        .extract()
+                        .map_err(|_| PyValueError::new_err("storage key must be a hex string"))?;
+                    decode_hex_one_prefix_b256(&hex, "storage key")
+                        .map_err(|e| PyValueError::new_err(format!("bad storage key: {e}")))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
             Ok::<_, PyErr>(alloy::rpc::types::AccessListItem {
                 address,
                 storage_keys,
@@ -489,25 +537,40 @@ fn payload_failure_from_dict(failure: &Bound<'_, PyDict>) -> PyResult<PayloadFai
         _ => None,
     };
     let reverted_swaps = match failure.get_item("reverted_swaps")? {
-        Some(v) if !v.is_none() => Some(
-            v.try_iter()?
-                .map(|row| captured_swap_from_dict(&row?))
-                .collect::<PyResult<Vec<_>>>()?,
-        ),
+        Some(v) if !v.is_none() => {
+            let rows = v.cast::<PyList>().map_err(|_| {
+                PyValueError::new_err(
+                    "payload field 'reverted_swaps' must be a list of swap dicts or null",
+                )
+            })?;
+            Some(
+                rows.iter()
+                    .map(|row| captured_swap_from_dict(&row))
+                    .collect::<PyResult<Vec<_>>>()?,
+            )
+        }
         _ => None,
     };
     let call_trace = match failure.get_item("call_trace")? {
-        Some(v) if !v.is_none() => Some(
-            v.try_iter()?
-                .map(|line| {
-                    line?.extract::<String>().map_err(|_| {
-                        PyValueError::new_err(
-                            "payload field 'call_trace' must be a list of strings or null",
-                        )
+        Some(v) if !v.is_none() => {
+            let lines = v.cast::<PyList>().map_err(|_| {
+                PyValueError::new_err(
+                    "payload field 'call_trace' must be a list of strings or null",
+                )
+            })?;
+            Some(
+                lines
+                    .iter()
+                    .map(|line| {
+                        line.extract::<String>().map_err(|_| {
+                            PyValueError::new_err(
+                                "payload field 'call_trace' must be a list of strings or null",
+                            )
+                        })
                     })
-                })
-                .collect::<PyResult<Vec<_>>>()?,
-        ),
+                    .collect::<PyResult<Vec<_>>>()?,
+            )
+        }
         _ => None,
     };
     Ok(PayloadFailure {
@@ -612,20 +675,35 @@ fn reverting_frame_from_dict(
     let selector: [u8; 4] = selector_bytes.as_ref().try_into().map_err(|_| {
         PyValueError::new_err("payload failure frame 'selector' must be exactly 4 bytes")
     })?;
+    // The 8-key frame's `pool_id` is the same bytes32 the storage-key doors
+    // name, so it decodes through the same width-parameterized function — one
+    // byte rule and one case rule for every hex field on this seam, instead of
+    // `B256::from_str`'s own tolerance beside it. Presence, like every other
+    // frame key: the renderer writes it on all 8-key frames, and an absent key
+    // would read as "this frame names no pool" without the frame saying so.
     let pool_id = match frame.get_item("pool_id")? {
-        Some(v) if !v.is_none() => {
+        None => {
+            return Err(PyValueError::new_err(
+                "payload failure frame missing 'pool_id' (an explicit null states the call names no V4 pool)",
+            ));
+        }
+        Some(v) if v.is_none() => None,
+        Some(v) => {
             let raw: String = v.extract().map_err(|_| {
                 PyValueError::new_err(
                     "payload failure frame 'pool_id' must be a hex string or null",
                 )
             })?;
-            Some(raw.parse().map_err(|e| {
-                PyValueError::new_err(format!(
-                    "payload failure frame 'pool_id' is not a 32-byte hex word: {e}"
-                ))
-            })?)
+            Some(
+                decode_hex_one_prefix_b256(&raw, "payload failure frame 'pool_id'").map_err(
+                    |e| {
+                        PyValueError::new_err(format!(
+                            "payload failure frame 'pool_id' is not a 32-byte hex word: {e}"
+                        ))
+                    },
+                )?,
+            )
         }
-        _ => None,
     };
     let label: String = frame
         .get_item("label")?
@@ -1093,6 +1171,304 @@ mod tests {
                 .expect("raw bytes");
             let parsed = payload_failure_from_dict(&failure).expect("bytes parse");
             assert_eq!(parsed.revert_data.as_ref(), &[0xca, 0xfe]);
+        });
+    }
+
+    /// 32 bytes of storage key as bare hex — the body every accepted spelling
+    /// decodes to, and the key a second prefix must not be trimmed into.
+    const KEY_BODY: &str = "00000000000000000000000000000000000000000000000000000000000000ab";
+
+    /// The three non-list spellings every list slot refuses: a dict, a string
+    /// and empty bytes all iterate to nothing, so a door that accepts any
+    /// iterable reads malformed input as a measured-empty sequence.
+    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
+        [
+            PyDict::new(py).into_any(),
+            pyo3::types::PyString::new(py, "").into_any(),
+            pyo3::types::PyBytes::new(py, &[]).into_any(),
+        ]
+    }
+
+    /// The word `KEY_BODY` decodes to.
+    fn key_word() -> alloy::primitives::B256 {
+        let body = alloy::primitives::hex::decode(KEY_BODY).expect("32 bytes of hex");
+        alloy::primitives::B256::from(<[u8; 32]>::try_from(body.as_slice()).expect("32 bytes"))
+    }
+
+    /// One web3-shape access-list row naming `key`.
+    fn access_row<'py>(py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyDict>> {
+        let row = PyDict::new(py);
+        row.set_item("address", TARGET)?;
+        row.set_item("storageKeys", PyList::new(py, [key])?)?;
+        Ok(row)
+    }
+
+    /// Set `entry`'s `access_list` to the single row naming `key`.
+    fn with_access_key(py: Python<'_>, entry: &Bound<'_, PyDict>, key: &str) -> PyResult<()> {
+        entry.set_item("access_list", PyList::new(py, [access_row(py, key)?])?)
+    }
+
+    /// The payload's `access_list` slot is PRESENCE, like its `failure` slot: an
+    /// explicit null is "this sim warmed nothing", a list is the rows it warmed,
+    /// and an absent key is neither — a row that lost the slot would submit
+    /// calldata stripped of the warm slots the simulation priced, silently, on
+    /// the money path.
+    #[test]
+    fn the_dict_door_requires_the_payload_access_list_slot() {
+        Python::attach(|py| {
+            let entry = payload_dict(py).expect("dict builds");
+            entry.del_item("access_list").expect("remove the slot");
+            let err = payload_row_from_dict(&entry).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'access_list'"),
+                "the refusal names the absent slot: {err}"
+            );
+
+            entry
+                .set_item("access_list", py.None())
+                .expect("explicit null");
+            let row = payload_row_from_dict(&entry).expect("an explicit null is no warm slots");
+            assert!(row.access_list.is_none());
+
+            entry
+                .set_item("access_list", PyList::empty(py))
+                .expect("the measured-empty rows");
+            let row = payload_row_from_dict(&entry).expect("an empty list is the real answer");
+            assert!(row.access_list.expect("Some(empty) not None").0.is_empty());
+        });
+    }
+
+    /// An access list is a LIST: `{}`, `''` and `b''` iterate to nothing, so a
+    /// door that accepts any iterable reads malformed input as a measured-empty
+    /// access list instead of refusing it.
+    #[test]
+    fn the_dict_door_refuses_a_non_list_access_list() {
+        Python::attach(|py| {
+            let entry = payload_dict(py).expect("dict builds");
+            for not_a_list in not_lists(py) {
+                entry
+                    .set_item("access_list", &not_a_list)
+                    .expect("set the shape");
+                let err = payload_row_from_dict(&entry).expect_err("refused");
+                assert!(
+                    err.to_string().contains("must be a list"),
+                    "the refusal names the shape: {err}"
+                );
+            }
+        });
+    }
+
+    /// An access-list row states its `storageKeys` (`[]` for an address-only
+    /// item) and states them as a list: an absent field, a null, or a non-list
+    /// is malformed input, never an item that warms no slot.
+    #[test]
+    fn the_dict_door_requires_the_access_list_row_storage_keys() {
+        Python::attach(|py| {
+            let entry = payload_dict(py).expect("dict builds");
+            let row = PyDict::new(py);
+            row.set_item("address", TARGET).expect("set");
+            entry
+                .set_item("access_list", PyList::new(py, [row]).expect("list"))
+                .expect("set");
+            let err = payload_row_from_dict(&entry).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'storageKeys'"),
+                "the refusal names the absent field: {err}"
+            );
+
+            for not_a_list in not_lists(py) {
+                entry
+                    .set_item("access_list", PyList::new(py, [&not_a_list]).expect("list"))
+                    .expect("set the row");
+                // The row is not a dict now: refused as a row before its keys.
+                assert!(payload_row_from_dict(&entry).is_err());
+
+                let row = PyDict::new(py);
+                row.set_item("address", TARGET).expect("set");
+                row.set_item("storageKeys", &not_a_list)
+                    .expect("set the keys");
+                entry
+                    .set_item("access_list", PyList::new(py, [row]).expect("list"))
+                    .expect("set");
+                let err = payload_row_from_dict(&entry).expect_err("refused");
+                assert!(
+                    err.to_string().contains("storageKeys"),
+                    "the refusal names the field: {err}"
+                );
+            }
+
+            let row = PyDict::new(py);
+            row.set_item("address", TARGET).expect("set");
+            row.set_item("storageKeys", py.None()).expect("null");
+            entry
+                .set_item("access_list", PyList::new(py, [row]).expect("list"))
+                .expect("set");
+            let err = payload_row_from_dict(&entry).expect_err("refused");
+            assert!(err.to_string().contains("is null"), "{err}");
+
+            let row = PyDict::new(py);
+            row.set_item("address", TARGET).expect("set");
+            row.set_item("storageKeys", PyList::empty(py))
+                .expect("empty");
+            entry
+                .set_item("access_list", PyList::new(py, [row]).expect("list"))
+                .expect("set");
+            let parsed = payload_row_from_dict(&entry).expect("an address-only item parses");
+            let list = parsed.access_list.expect("Some");
+            assert!(list.0[0].storage_keys.is_empty());
+        });
+    }
+
+    /// ONE hex rule, both access-list doors: the payload's parser and the
+    /// submission seam's `parse_access_list` accept and refuse the SAME
+    /// spellings, because the rule is one shared function. Before this pin the
+    /// payload door decoded with the tolerant alloy decoder while the
+    /// submission door pre-validated `0x`, so the two disagreed about the
+    /// `0X` case spelling the doc claimed they shared a rule for.
+    #[test]
+    fn both_access_list_doors_apply_one_hex_rule() {
+        Python::attach(|py| {
+            let entry = payload_dict(py).expect("dict builds");
+            let cases = [
+                (format!("0x{KEY_BODY}"), true),
+                (KEY_BODY.to_string(), true),
+                (format!("0X{KEY_BODY}"), true),
+                (format!("0x{}", KEY_BODY.to_uppercase()), true),
+                (format!("0x0x{KEY_BODY}"), false),
+                (format!("0X0X{KEY_BODY}"), false),
+                (format!("0x{}", &KEY_BODY[2..]), false),
+                (format!("0x{}", &KEY_BODY[1..]), false),
+                ("0xzz".to_string(), false),
+            ];
+            for (spelling, expected) in cases {
+                with_access_key(py, &entry, &spelling).expect("set the key");
+                let payload_arm = payload_row_from_dict(&entry);
+                let submission_rows =
+                    PyList::new(py, [access_row(py, &spelling).expect("row")]).expect("list");
+                let submission_arm = crate::submission::params::parse_access_list(&submission_rows);
+
+                assert_eq!(
+                    payload_arm.is_ok(),
+                    expected,
+                    "payload door on `{spelling}`: {payload_arm:?}"
+                );
+                assert_eq!(
+                    submission_arm.is_ok(),
+                    expected,
+                    "submission door on `{spelling}`: {submission_arm:?}"
+                );
+                if let (Ok(row), Ok(list)) = (&payload_arm, &submission_arm) {
+                    let parsed = row.access_list.as_ref().expect("Some");
+                    assert_eq!(
+                        parsed.0[0].storage_keys, list.0[0].storage_keys,
+                        "both doors decode `{spelling}` to the same slot"
+                    );
+                    assert_eq!(parsed.0[0].storage_keys, vec![key_word()], "{spelling}");
+                }
+            }
+        });
+    }
+
+    /// The capture is a list for the same reason: `{}`, `''` and `b''` are
+    /// malformed input, not an empty capture.
+    #[test]
+    fn the_dict_door_refuses_a_non_list_capture() {
+        Python::attach(|py| {
+            let entry = payload_dict(py).expect("dict builds");
+            for not_a_list in not_lists(py) {
+                entry
+                    .set_item("captured_swaps", &not_a_list)
+                    .expect("set the shape");
+                let err = payload_row_from_dict(&entry).expect_err("refused");
+                assert!(
+                    err.to_string().contains("must be a list"),
+                    "the refusal names the shape: {err}"
+                );
+            }
+
+            entry
+                .set_item("captured_swaps", PyList::empty(py))
+                .expect("the measured-empty capture");
+            let row = payload_row_from_dict(&entry).expect("an empty list is the real answer");
+            assert!(row.captured_swaps.is_empty());
+        });
+    }
+
+    /// The capture diagnostics are optional as VALUES (the seam capture
+    /// classifies no frames, so absence is the answer) but never as SHAPES: a
+    /// non-list is malformed input, not a capture that saw nothing.
+    #[test]
+    fn the_dict_door_refuses_non_list_capture_diagnostics() {
+        Python::attach(|py| {
+            for key in ["reverted_swaps", "call_trace"] {
+                for not_a_list in not_lists(py) {
+                    let failure = failure_dict(py).expect("dict builds");
+                    failure.set_item(key, &not_a_list).expect("set the shape");
+                    let err = payload_failure_from_dict(&failure).expect_err("refused");
+                    assert!(
+                        err.to_string().contains(key),
+                        "the refusal names `{key}`: {err}"
+                    );
+                }
+            }
+
+            let failure = failure_dict(py).expect("dict builds");
+            let parsed = payload_failure_from_dict(&failure).expect("absence parses");
+            assert!(parsed.reverted_swaps.is_none());
+            assert!(parsed.call_trace.is_none());
+        });
+    }
+
+    /// The 8-key frame's `pool_id` is the same bytes32 the storage-key doors
+    /// name: presence (an absent key would read as "names no pool" without the
+    /// frame saying so), explicit null for "this call names no V4 pool", and the
+    /// shared one-prefix/32-byte rule rather than `B256::from_str`'s own.
+    #[test]
+    fn the_dict_door_requires_the_frame_pool_id_through_the_shared_decode() {
+        Python::attach(|py| {
+            let frame = frame_dict(py).expect("dict builds");
+            frame.del_item("pool_id").expect("remove the key");
+            let failure = frame_failure(py, frame).expect("failure builds");
+            let err = payload_failure_from_dict(&failure).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'pool_id'"),
+                "the refusal names the absent key: {err}"
+            );
+
+            let frame = frame_dict(py).expect("dict builds");
+            frame.set_item("pool_id", py.None()).expect("null");
+            let failure = frame_failure(py, frame).expect("failure builds");
+            let parsed = payload_failure_from_dict(&failure).expect("null parses");
+            assert!(parsed.reverting_frame.expect("frame").pool_id.is_none());
+
+            for accepted in [format!("0x{KEY_BODY}"), format!("0X{KEY_BODY}")] {
+                let frame = frame_dict(py).expect("dict builds");
+                frame.set_item("pool_id", accepted.as_str()).expect("set");
+                let failure = frame_failure(py, frame).expect("failure builds");
+                let parsed = payload_failure_from_dict(&failure).expect("the word parses");
+                assert_eq!(
+                    parsed.reverting_frame.expect("frame").pool_id,
+                    Some(key_word()),
+                    "{accepted}"
+                );
+            }
+
+            let refusals = [
+                format!("0x0x{KEY_BODY}"),
+                format!("0x{}", "11".repeat(20)),
+                format!("0x{}", &KEY_BODY[2..]),
+                "0xzz".to_string(),
+            ];
+            for refused in refusals {
+                let frame = frame_dict(py).expect("dict builds");
+                frame.set_item("pool_id", refused.as_str()).expect("set");
+                let failure = frame_failure(py, frame).expect("failure builds");
+                let err = payload_failure_from_dict(&failure).expect_err("refused");
+                assert!(
+                    err.to_string().contains("not a 32-byte hex word"),
+                    "the refusal names the field: {refused}: {err}"
+                );
+            }
         });
     }
 }

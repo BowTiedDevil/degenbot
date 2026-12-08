@@ -1098,7 +1098,7 @@ fn hop_state_nonce(core: &BotState, hop: &HopInfo) -> Option<u64> {
         HopInfo::V2(h) => core.pool_id_by_address(&h.pool_address),
         HopInfo::V3(h) => core.pool_id_by_address(&h.pool_address),
         HopInfo::V4(h) => {
-            let bytes = alloy::hex::decode(h.pool_id_hex.trim_start_matches("0x")).ok()?;
+            let bytes = alloy::hex::decode(&h.pool_id_hex).ok()?;
             let pid: [u8; 32] = bytes.try_into().ok()?;
             core.pool_id_by_key(h.pool_manager_address, &pid)
         }

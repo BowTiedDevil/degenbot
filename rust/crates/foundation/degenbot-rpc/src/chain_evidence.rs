@@ -1168,10 +1168,9 @@ mod tests {
             "eth_chainId" => success(json!(format!("0x{:x}", state.chain.unwrap_or(1)))),
             "eth_blockNumber" => success(json!("0x64")),
             "eth_getBlockByNumber" => {
-                let number = params
-                    .get(0)
-                    .and_then(Value::as_str)
-                    .and_then(|raw| u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok());
+                let number = params.get(0).and_then(Value::as_str).and_then(|raw| {
+                    u64::from_str_radix(raw.strip_prefix("0x").unwrap_or(raw), 16).ok()
+                });
                 match number.and_then(|number| state.headers.get(&number)) {
                     Some(header) => success(header.clone()),
                     None => success(Value::Null),

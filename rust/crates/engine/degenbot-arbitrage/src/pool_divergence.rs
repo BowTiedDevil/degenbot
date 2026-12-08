@@ -98,14 +98,14 @@ pub fn hop_pool_key(hop: &HopInfo) -> Option<PoolDivergenceKey> {
     }
 }
 
-/// Parse a V4 `poolId` bytes32 from its `0x`-prefixed hex string. Returns
-/// `None` for a malformed hex (not 64 hex chars / not a 32-byte value) —
-/// the caller treats `None` as "skip the hop" (never flags a pool it can't
-/// identify). Mirrors `parity_v4_swap.rs::parse_pool_id` (the standalone
-/// dual-driver test) so the two parse the same way.
+/// Parse a V4 `poolId` bytes32 from its hex spelling. The raw spelling is the
+/// decoder's input, so exactly ONE `0x` prefix is tolerated — a manual strip
+/// in front of the decoder would have accepted the malformed `0x0x…` as the
+/// id it trims into. Returns `None` for a malformed hex (not 64 hex chars /
+/// not a 32-byte value) — the caller treats `None` as "skip the hop" (never
+/// flags a pool it can't identify).
 fn parse_v4_pool_id(hex: &str) -> Option<B256> {
-    let stripped = hex.strip_prefix("0x").unwrap_or(hex);
-    let bytes = alloy::hex::decode(stripped).ok()?;
+    let bytes = alloy::hex::decode(hex).ok()?;
     <[u8; 32]>::try_from(bytes.as_slice()).ok().map(B256::from)
 }
 
@@ -389,9 +389,26 @@ mod tests {
 
     #[test]
     fn hop_pool_key_v4_malformed_hex_returns_none() {
-        // A malformed pool_id_hex (missing 0x prefix / wrong length) → None
-        // (the skip treats None as "skip the hop", never flags it).
+        // A malformed pool_id_hex (non-hex characters / short of 32 bytes) →
+        // None (the skip treats None as "skip the hop", never flags it).
         assert_eq!(hop_pool_key(&v4_hop("not-a-hex")), None);
+        assert_eq!(hop_pool_key(&v4_hop("0xabcd")), None);
+    }
+
+    /// One prefix, EXACTLY: `alloy::hex::decode` already tolerates one, so a
+    /// manual strip in front of it read the malformed `0x0x…` as the id it
+    /// trims into — flagging divergence against a pool nobody named.
+    #[test]
+    fn hop_pool_key_v4_tolerates_exactly_one_prefix() {
+        let body = "abcd000000000000000000000000000000000000000000000000000000000001";
+        let prefixed = hop_pool_key(&v4_hop(&format!("0x{body}"))).expect("one prefix");
+        let bare = hop_pool_key(&v4_hop(body)).expect("no prefix");
+        assert_eq!(bare, prefixed, "both accepted spellings name one pool");
+        assert_eq!(
+            hop_pool_key(&v4_hop(&format!("0x0x{body}"))),
+            None,
+            "a second prefix is malformed, not an id to trim"
+        );
     }
 
     // =====================================================================

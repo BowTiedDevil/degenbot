@@ -9,7 +9,8 @@
 //! a 2-hop V2 path against `CacheDB<EmptyDB>`), driven through the **Rust
 //! consumer** path (`simulate_in_process_with_db` directly), produces the
 //! **same** reverting-frame + captured-swaps + bucket output recorded in the
-//! shared fixture JSON.
+//! shared fixture JSON — and the same failure RECORD SHAPE: all twelve failure
+//! keys and all eight reverting-frame keys, compared key by key.
 //!
 //! The matching Python side lives at
 //! `tests/standalone_parity/test_inspector_dual_driver.py` — it drives the
@@ -113,8 +114,16 @@ struct ExpectedFailure {
     revert_data: String,
     reverting_frame: Option<ExpectedRevertingFrame>,
     captured_swaps: Vec<serde_json::Value>,
+    /// The capture diagnostics and the typed capital refusal — a key on EVERY
+    /// failure record the serializer emits, `null` when the run produced none
+    /// (the runner renders that `unset`). Serde accepts a MISSING `Option` key
+    /// as `None`, so presence is enforced by the key-set assertion below.
+    log_hook_firings: Option<u64>,
+    reverted_swaps: Option<Vec<serde_json::Value>>,
+    call_trace: Option<Vec<String>>,
     optimal_input: u128,
     hop_outputs: Vec<u128>,
+    zero_capital: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,11 +141,62 @@ struct ExpectedRevertingFrame {
     gas_used: u64,
 }
 
+/// The failure record's twelve keys — the shape EVERY record carries
+/// (`sim_failure_to_dict` sets each on every arm), so a fixture that omits one
+/// states a narrower contract rather than a shorter run. `path_id` is the
+/// fixture's flattened spelling of the serializer's `candidate` (path +
+/// deployment).
+const FAILURE_RECORD_KEYS: [&str; 12] = [
+    "path_id",
+    "bucket",
+    "fail_index",
+    "revert_data",
+    "reverting_frame",
+    "captured_swaps",
+    "log_hook_firings",
+    "reverted_swaps",
+    "call_trace",
+    "optimal_input",
+    "hop_outputs",
+    "zero_capital",
+];
+
+/// The eight keys a present reverting frame carries.
+const REVERTING_FRAME_KEYS: [&str; 8] = [
+    "depth",
+    "target",
+    "selector",
+    "revert_data",
+    "pool_id",
+    "label",
+    "outcome_kind",
+    "gas_used",
+];
+
+fn fixture_text() -> String {
+    std::fs::read_to_string(FIXTURE_PATH)
+        .unwrap_or_else(|e| panic!("parity_inspector: failed to read fixture {FIXTURE_PATH}: {e}"))
+}
+
 fn load_fixture() -> Fixture {
-    let raw = std::fs::read_to_string(FIXTURE_PATH)
-        .unwrap_or_else(|e| panic!("parity_inspector: failed to read fixture {FIXTURE_PATH}: {e}"));
-    serde_json::from_str(&raw)
+    serde_json::from_str(&fixture_text())
         .unwrap_or_else(|e| panic!("parity_inspector: failed to parse fixture JSON: {e}"))
+}
+
+fn load_fixture_value() -> serde_json::Value {
+    serde_json::from_str(&fixture_text())
+        .unwrap_or_else(|e| panic!("parity_inspector: failed to parse fixture JSON: {e}"))
+}
+
+/// Assert `object` carries exactly `expected`'s keys.
+fn assert_key_set(
+    object: &serde_json::Map<String, serde_json::Value>,
+    expected: &[&str],
+    what: &str,
+) {
+    let actual: std::collections::BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    let expected: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
+    assert_eq!(actual, expected, "{what} carries the recorded key shape");
 }
 
 fn mock_no_rpc_provider() -> AlloyProvider {
@@ -269,6 +329,24 @@ fn inspector_dual_driver_parity_cafebabe_revert() {
     );
     let f = &failures[0];
     let ef = &fx.expected.failures[0];
+
+    // ── the recorded SHAPE, before its values ──
+    // Serde accepts a missing `Option` field as `None`, so a dropped key would
+    // narrow the field-by-field comparison below without failing it. The
+    // fixture must state all twelve failure keys and all eight frame keys.
+    let raw = load_fixture_value();
+    let raw_failure = raw["expected"]["failures"][0]
+        .as_object()
+        .expect("the recorded failure is an object");
+    assert_key_set(raw_failure, &FAILURE_RECORD_KEYS, "the recorded failure");
+    let raw_frame = raw_failure["reverting_frame"]
+        .as_object()
+        .expect("the recorded reverting frame is an object");
+    assert_key_set(
+        raw_frame,
+        &REVERTING_FRAME_KEYS,
+        "the recorded reverting frame",
+    );
     assert_eq!(f.candidate_id.path_id(), ef.path_id, "path_id round-trips");
     assert_eq!(f.bucket, ef.bucket, "bucket label matches");
     assert_eq!(
@@ -357,5 +435,29 @@ fn inspector_dual_driver_parity_cafebabe_revert() {
         f.hop_outputs.as_deref(),
         Some(ef.hop_outputs.as_slice()),
         "hop_outputs match"
+    );
+
+    // The four remaining failure keys: the capture diagnostics
+    // (`log_hook_firings` / `reverted_swaps` / `call_trace`) and the typed
+    // capital refusal (`zero_capital`). ABSENCE is the recorded value for this
+    // run — the cafebabe stub never reaches a swap and the production capital
+    // installs no deficit — so a record that fabricated a measured `0`/`[]`
+    // where the run captured nothing fails, and so does one that dropped the
+    // key from the shape.
+    assert_eq!(
+        f.log_hook_firings.map(|n| n as u64),
+        ef.log_hook_firings,
+        "log_hook_firings matches (absent, never a fabricated 0)"
+    );
+    assert_eq!(
+        f.reverted_swaps.as_ref().map(Vec::len),
+        ef.reverted_swaps.as_ref().map(Vec::len),
+        "reverted_swaps matches (absent vs present-but-empty)"
+    );
+    assert_eq!(f.call_trace, ef.call_trace, "call_trace matches");
+    assert_eq!(
+        f.zero_capital.is_some(),
+        ef.zero_capital.is_some(),
+        "zero_capital presence matches"
     );
 }

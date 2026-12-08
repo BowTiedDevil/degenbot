@@ -427,12 +427,12 @@ fn parse_probes(probes: Option<&Bound<'_, PyAny>>) -> PyResult<ProbeSpecs> {
     if probes.is_none() {
         return Ok(Vec::new());
     }
-    let mut specs = Vec::new();
-    for entry in probes.try_iter()? {
-        let entry = entry?;
-        specs.push(parse_probe(&entry)?);
-    }
-    Ok(specs)
+    let probes = probes.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(
+            "`probes` must be a list of probe dicts (a dict, a string, and bytes iterate to nothing)",
+        )
+    })?;
+    probes.iter().map(|entry| parse_probe(&entry)).collect()
 }
 
 /// Parse one probe declaration dict into its neutral core form.
@@ -869,15 +869,22 @@ fn parse_interface(
         .map_err(|error| declaration_refusal(&error))?;
 
     if let Some(selectors) = optional_item(dict, "selectors")? {
-        let mut signatures = Vec::new();
-        let items = selectors.try_iter().map_err(|_| {
-            PyValueError::new_err("`interface` `selectors` must be a list of signature strings")
+        let items = selectors.cast::<PyList>().map_err(|_| {
+            PyValueError::new_err(
+                "`interface` `selectors` must be a list of signature strings (an empty \
+                 allow-list refuses every selector, so it is never inferred from a shape)",
+            )
         })?;
-        for signature in items {
-            signatures.push(signature?.extract::<String>().map_err(|_| {
-                PyValueError::new_err("`interface` `selectors` must be a list of signature strings")
-            })?);
-        }
+        let signatures = items
+            .iter()
+            .map(|signature| {
+                signature.extract::<String>().map_err(|_| {
+                    PyValueError::new_err(
+                        "`interface` `selectors` must be a list of signature strings",
+                    )
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         interface = interface
             .with_selectors(signatures)
             .map_err(|error| declaration_refusal(&error))?;
@@ -964,14 +971,16 @@ fn parse_value_policy(policy: &Bound<'_, PyAny>) -> PyResult<ValuePolicy> {
 /// `ValueError` naming the case and the offending field for any malformed
 /// document.
 fn validation_cases(cases: &Bound<'_, PyAny>) -> PyResult<Vec<ValidationCase>> {
-    let mut parsed = Vec::new();
-    let entries = cases
-        .try_iter()
-        .map_err(|_| PyValueError::new_err("`cases` must be a list of case documents"))?;
-    for entry in entries {
-        parsed.push(validation_case(&entry?)?);
-    }
-    Ok(parsed)
+    let entries = cases.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(
+            "`cases` must be a list of case documents (a dict, a string, and bytes iterate to \
+             nothing)",
+        )
+    })?;
+    entries
+        .iter()
+        .map(|entry| validation_case(&entry))
+        .collect()
 }
 
 /// Turn one Python case document into a checked [`ValidationCase`].
@@ -1003,14 +1012,17 @@ fn validation_case(entry: &Bound<'_, PyAny>) -> PyResult<ValidationCase> {
 /// `ValueError` for a hop that is not a dict, an unknown family tag, a missing or
 /// unknown per-family field, or an unparseable address.
 fn case_hops(hops: &Bound<'_, PyAny>, case: &str) -> PyResult<Vec<HopInfo>> {
-    let mut parsed = Vec::new();
-    let entries = hops.try_iter().map_err(|_| {
-        PyValueError::new_err(format!("case `{case}` `hops` must be a list of hop dicts"))
+    let entries = hops.cast::<PyList>().map_err(|_| {
+        PyValueError::new_err(format!(
+            "case `{case}` `hops` must be a list of hop dicts (a dict, a string, and bytes \
+             iterate to nothing)"
+        ))
     })?;
-    for (index, hop) in entries.enumerate() {
-        parsed.push(case_hop(&hop?, case, index)?);
-    }
-    Ok(parsed)
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, hop)| case_hop(&hop, case, index))
+        .collect()
 }
 
 /// One case hop: the full per-family `HopInfo` shape, never the solver's report
@@ -1143,14 +1155,17 @@ fn case_amount(amount: &Bound<'_, PyAny>, case: &str, field: &str) -> PyResult<u
 ///
 /// `ValueError` naming the case and the indexed field for any non-integer entry.
 fn case_amount_list(amounts: &Bound<'_, PyAny>, case: &str, field: &str) -> PyResult<Vec<u128>> {
-    let mut parsed = Vec::new();
-    let entries = amounts.try_iter().map_err(|_| {
-        PyValueError::new_err(format!("case `{case}` amount `{field}` must be a list"))
+    let entries = sequence_items(amounts).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "case `{case}` amount `{field}` must be a list or tuple of integers (a dict, a \
+             string, and bytes iterate to nothing)"
+        ))
     })?;
-    for (index, amount) in entries.enumerate() {
-        parsed.push(case_amount(&amount?, case, &format!("{field}[{index}]"))?);
-    }
-    Ok(parsed)
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, amount)| case_amount(amount, case, &format!("{field}[{index}]")))
+        .collect()
 }
 
 /// The case's expectation: the transaction it must produce, or the decline it
@@ -1271,16 +1286,12 @@ fn coerce_arguments(
     types: &[DynSolType],
     case: &str,
 ) -> PyResult<Vec<DynSolValue>> {
-    let refuse = || {
+    let values = sequence_items(arguments).ok_or_else(|| {
         PyValueError::new_err(format!(
-            "case `{case}` `expect.arguments` must be a list of values"
+            "case `{case}` `expect.arguments` must be a list or tuple of values, one per \
+             parameter (a dict is read one key per parameter)"
         ))
-    };
-    let values = arguments
-        .try_iter()
-        .map_err(|_| refuse())?
-        .collect::<PyResult<Vec<_>>>()
-        .map_err(|_| refuse())?;
+    })?;
     if values.len() != types.len() {
         return Err(PyValueError::new_err(format!(
             "case `{case}` `expect.arguments` declares {} values for the {} parameters of \
@@ -1414,17 +1425,32 @@ fn python_to_dyn_sol_value(
     Ok(coerced)
 }
 
+/// The elements of a Python LIST or TUPLE, or `None` for any other shape.
+///
+/// A list and a tuple both spell an ordered sequence — the shapes a caller
+/// writes for an array and for a fixed tuple — while a dict, a string, and
+/// bytes are neither: they iterate to nothing (or to characters), so iterating
+/// them would read malformed input as an empty sequence the caller never passed.
+fn sequence_items<'py>(value: &Bound<'py, PyAny>) -> Option<Vec<Bound<'py, PyAny>>> {
+    if let Ok(list) = value.cast::<PyList>() {
+        return Some(list.iter().collect());
+    }
+    value
+        .cast::<pyo3::types::PyTuple>()
+        .ok()
+        .map(|tuple| tuple.iter().collect())
+}
+
 /// The Python sequence behind one ABI array or tuple, as one value per element.
 fn sequence<'py>(
     value: &Bound<'py, PyAny>,
     refuse: &impl Fn(String) -> String,
 ) -> Result<Vec<Bound<'py, PyAny>>, String> {
-    let items = value
-        .try_iter()
-        .map_err(|error| refuse(error.to_string()))?;
-    items
-        .collect::<PyResult<Vec<_>>>()
-        .map_err(|error| refuse(error.to_string()))
+    sequence_items(value).ok_or_else(|| {
+        refuse(
+            "expects a list or tuple (a dict, a string, and bytes iterate to nothing)".to_string(),
+        )
+    })
 }
 
 /// Coerce every element of one Python sequence against the same inner type.
@@ -1951,6 +1977,165 @@ mod tests {
                 .extract()
                 .unwrap();
             assert_eq!(descs.len(), 2);
+        });
+    }
+
+    /// The three non-list spellings every list slot refuses: a dict, a string
+    /// and empty bytes all iterate to nothing, so a door that accepts any
+    /// iterable reads malformed input as a measured-empty sequence.
+    fn not_lists(py: Python<'_>) -> [Bound<'_, PyAny>; 3] {
+        [
+            PyDict::new(py).into_any(),
+            pyo3::types::PyString::new(py, "").into_any(),
+            pyo3::types::PyBytes::new(py, &[]).into_any(),
+        ]
+    }
+
+    /// One-function ABI JSON: a declaration needs a callable surface before the
+    /// selector allow-list means anything.
+    const ONE_FUNCTION_ABI: &str = r#"[{"type":"function","name":"f","inputs":[],"outputs":[],"stateMutability":"nonpayable"}]"#;
+
+    /// The declared probe list is a LIST: `{}`, `''`, and `b''` iterate to
+    /// nothing, so an arbitrary iterable read a malformed declaration as "no
+    /// probes declared" — every pre/post measurement silently absent.
+    #[test]
+    fn the_declared_probe_list_refuses_non_list_shapes() {
+        Python::attach(|py| {
+            for not_a_list in not_lists(py) {
+                let err = parse_probes(Some(&not_a_list)).expect_err("refused");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+            }
+            let empty = PyList::empty(py).into_any();
+            assert!(parse_probes(Some(&empty)).expect("empty").is_empty());
+            assert!(parse_probes(None).expect("absent").is_empty());
+        });
+    }
+
+    /// `interface.selectors` is a LIST of signature strings. An empty allow
+    /// list is not "no narrowing" but "every selector refused", so a shape
+    /// that iterates to nothing would silently make the binding unusable — it
+    /// is refused instead.
+    #[test]
+    fn the_declared_selectors_refuse_non_list_shapes() {
+        Python::attach(|py| {
+            let declaration = PyDict::new(py);
+            declaration.set_item("abi", ONE_FUNCTION_ABI).expect("abi");
+            let probes = ProbeSpecs::default();
+            for not_a_list in not_lists(py) {
+                declaration
+                    .set_item("selectors", &not_a_list)
+                    .expect("selectors");
+                let err = parse_interface(Some(declaration.as_any()), EXECUTOR, &probes)
+                    .expect_err("refused");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+            }
+            declaration
+                .set_item("selectors", PyList::new(py, ["f()"]).expect("list"))
+                .expect("selectors");
+            parse_interface(Some(declaration.as_any()), EXECUTOR, &probes)
+                .expect("a declared signature is allowed");
+        });
+    }
+
+    /// The case list, a case's hops, and a case's amount lists are LISTS (an
+    /// amount list also takes the tuple a solver result spells): a dict, a
+    /// string and empty bytes iterate to nothing and would read as cases that
+    /// validated nothing, hops a case does not walk, or amounts a solver never
+    /// measured.
+    #[test]
+    fn the_case_documents_refuse_non_list_shapes() {
+        Python::attach(|py| {
+            for not_a_list in not_lists(py) {
+                let err = validation_cases(&not_a_list).expect_err("refused");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+
+                let err = case_hops(&not_a_list, "case").expect_err("refused");
+                assert!(err.to_string().contains("must be a list"), "{err}");
+
+                let err =
+                    case_amount_list(&not_a_list, "case", "hop_outputs").expect_err("refused");
+                assert!(err.to_string().contains("list or tuple"), "{err}");
+            }
+
+            // Each door accepts its list, and the amount list also takes a
+            // tuple: the refusals above are the shape's, not the content's.
+            let empty_entry = PyDict::new(py);
+            let cases = PyList::new(py, [&empty_entry]).expect("list");
+            let err = validation_cases(cases.as_any()).expect_err("the case is incomplete");
+            assert!(
+                err.to_string().contains("missing") || err.to_string().contains("needs"),
+                "{err}"
+            );
+
+            let not_a_hop = pyo3::types::PyString::new(py, "");
+            let hops = PyList::new(py, [&not_a_hop]).expect("list");
+            let err = case_hops(hops.as_any(), "case").expect_err("a non-dict hop is refused");
+            assert!(err.to_string().contains("must be a dict"), "{err}");
+
+            let amounts = PyList::new(py, [1u128]).expect("list");
+            assert_eq!(
+                case_amount_list(amounts.as_any(), "case", "hop_outputs").expect("amounts"),
+                vec![1]
+            );
+            let amounts = pyo3::types::PyTuple::new(py, [1u128]).expect("tuple");
+            assert_eq!(
+                case_amount_list(amounts.as_any(), "case", "hop_outputs")
+                    .expect("a tuple spells the same"),
+                vec![1]
+            );
+        });
+    }
+
+    /// `expect.arguments` is a LIST of one value per declared parameter: a dict
+    /// is read one KEY per parameter, so a one-key dict passes a one-parameter
+    /// arity check and coerces its key into the argument the caller never
+    /// passed. The shape is refused before the arity can agree by accident.
+    #[test]
+    fn the_expected_arguments_refuse_non_list_shapes() {
+        Python::attach(|py| {
+            let types = parameter_types("f(uint256)", "case").expect("the signature resolves");
+            let list = PyList::new(py, [1u128]).expect("list");
+            coerce_arguments(list.as_any(), "f(uint256)", &types, "case").expect("one argument");
+            let tuple = pyo3::types::PyTuple::new(py, [1u128]).expect("tuple");
+            coerce_arguments(tuple.as_any(), "f(uint256)", &types, "case")
+                .expect("a tuple spells the same values");
+
+            for not_a_list in not_lists(py) {
+                let err = coerce_arguments(&not_a_list, "f(uint256)", &types, "case")
+                    .expect_err("refused");
+                assert!(err.to_string().contains("list or tuple"), "{err}");
+            }
+
+            // The key of this dict coerces to `uint256` and its arity matches
+            // the signature, so only the shape refusal can stop it.
+            let one_key = PyDict::new(py);
+            one_key.set_item("5", 0u8).expect("set");
+            let err = coerce_arguments(one_key.as_any(), "f(uint256)", &types, "case")
+                .expect_err("refused");
+            assert!(err.to_string().contains("list or tuple"), "{err}");
+        });
+    }
+
+    /// An ABI array or tuple argument is a Python SEQUENCE: a list and a tuple
+    /// both spell one, while a dict, a string and empty bytes iterate to nothing
+    /// and would decode as an empty array the caller never passed (which the
+    /// type match then accepts).
+    #[test]
+    fn the_abi_array_argument_refuses_non_sequence_shapes() {
+        Python::attach(|py| {
+            let uint = DynSolType::Uint(256);
+            let dynamic = DynSolType::Array(Box::new(uint.clone()));
+            let fixed = DynSolType::FixedArray(Box::new(uint), 1);
+
+            let list = PyList::new(py, [1u128]).expect("list");
+            python_to_dyn_sol_value(list.as_any(), &dynamic).expect("a list spells an array");
+            let tuple = pyo3::types::PyTuple::new(py, [1u128]).expect("tuple");
+            python_to_dyn_sol_value(tuple.as_any(), &fixed).expect("a tuple spells a fixed array");
+
+            for not_a_sequence in not_lists(py) {
+                let err = python_to_dyn_sol_value(&not_a_sequence, &dynamic).expect_err("refused");
+                assert!(err.contains("list or tuple"), "{err}");
+            }
         });
     }
 }

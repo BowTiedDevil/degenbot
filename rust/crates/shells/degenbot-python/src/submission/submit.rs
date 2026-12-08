@@ -37,7 +37,7 @@ use degenbot_submission::{
     SubmitCandidate, SubmitOutcome, SubmitRecord,
 };
 use pyo3::exceptions::PyValueError;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PySet, PyTuple};
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -63,7 +63,8 @@ use alloy::rpc::types::AccessList as AlloyAccessList;
 ///  * `execution_target`: hex string — the `to` of the encoded transaction
 ///    (the deployment's target, not a session-global executor)
 ///  * `access_list`: web3-shape list (optional; `None` to skip)
-///  * `path_pools`: `set[str]` (V4 `pool_id_hex` / V2-V3 `pool_address`)
+///  * `path_pools`: `set[str]` — or the same strings as a list/tuple — (V4
+///    `pool_id_hex` / V2-V3 `pool_address`)
 ///  * `value`: `int` wei (optional; the encoded transaction's native value,
 ///    `0` — the built-in settlement call — when omitted)
 #[pyclass(name = "SubmitCandidate", module = "degenbot._ffi.submission")]
@@ -114,13 +115,7 @@ impl PySubmitCandidate {
             access_list.map(|lst| parse_access_list(&lst)).transpose()?;
 
         let path_pools: HashSet<PoolKey> = match path_pools {
-            Some(p) => p
-                .try_iter()?
-                .map(|item| {
-                    let s: String = item?.extract()?;
-                    Ok::<_, PyErr>(PoolKey::from(s))
-                })
-                .collect::<PyResult<_>>()?,
+            Some(p) => path_pool_keys(&p)?,
             None => HashSet::new(),
         };
 
@@ -186,6 +181,41 @@ impl PySubmitCandidate {
             .map(|k| k.as_str().to_string())
             .collect()
     }
+}
+
+/// The mutual-exclusion pool keys one candidate's path blocks.
+///
+/// The dispatch join derives a SET, and a list or tuple states the same string
+/// set. A dict, a string, and bytes are none of those: they iterate to nothing,
+/// so accepting an arbitrary iterable would read malformed input as a path that
+/// blocked no pool — the empty set a parity read then compares as agreement.
+///
+/// # Errors
+///
+/// `ValueError` when the collection or one of its entries is not a pool-key
+/// string.
+fn path_pool_keys(path_pools: &Bound<'_, PyAny>) -> PyResult<HashSet<PoolKey>> {
+    let items: Vec<Bound<'_, PyAny>> = if let Ok(set) = path_pools.cast::<PySet>() {
+        set.iter().collect()
+    } else if let Ok(list) = path_pools.cast::<PyList>() {
+        list.iter().collect()
+    } else if let Ok(tuple) = path_pools.cast::<PyTuple>() {
+        tuple.iter().collect()
+    } else {
+        return Err(PyValueError::new_err(
+            "path_pools must be a set or a list/tuple of pool-key strings (a dict, a string, \
+             and bytes iterate to nothing)",
+        ));
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let spelling: String = item.extract().map_err(|_| {
+                PyValueError::new_err("path_pools entries must be pool-key strings")
+            })?;
+            Ok(PoolKey::from(spelling))
+        })
+        .collect()
 }
 
 /// The local `ReceiptProbe` impl — polls `Provider::get_transaction_receipt`.
@@ -449,5 +479,75 @@ pub(crate) fn skip_reason_to_py(reason: &SkipReason) -> (&'static str, Option<St
         SkipReason::InjectCode => ("inject_code", None),
         SkipReason::BroadcastFailed(detail) => ("broadcast_failed", Some(detail.clone())),
         SkipReason::NonceContended => ("nonce_contended", None),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::simulation::identity::PyCandidateId;
+
+    const TARGET: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// The three non-collection spellings a pool-key collection must refuse: a
+    /// dict, a string and empty bytes all iterate to nothing, so an arbitrary
+    /// iterable read malformed input as a path that blocked no pool — the
+    /// mutual-exclusion set a parity read would then compare as empty.
+    #[test]
+    fn the_path_pool_collection_refuses_non_collection_shapes() {
+        Python::attach(|py| {
+            let candidate = |path_pools: Option<&Bound<'_, PyAny>>| -> PyResult<PySubmitCandidate> {
+                let candidate_id = PyCandidateId::wrap(degenbot_execution::CandidateId::new(
+                    1,
+                    degenbot_execution::DeploymentId::new(1),
+                ));
+                let one = 1u64.into_pyobject(py).unwrap().into_any();
+                PySubmitCandidate::new(
+                    py,
+                    &candidate_id,
+                    &one,
+                    &one,
+                    0,
+                    0,
+                    0,
+                    &PyBytes::new(py, &[]),
+                    TARGET,
+                    None,
+                    path_pools.cloned(),
+                    None,
+                )
+            };
+
+            for not_a_collection in [
+                PyDict::new(py).into_any(),
+                pyo3::types::PyString::new(py, "").into_any(),
+                PyBytes::new(py, &[]).into_any(),
+            ] {
+                let err = candidate(Some(&not_a_collection)).err().expect("refused");
+                assert!(
+                    err.to_string().contains("set or a list"),
+                    "the refusal names the shapes: {err}"
+                );
+            }
+
+            // The derived shape (a set), a list, and a tuple all state the
+            // same pool keys; an explicit empty one states there are none.
+            let key = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            for spelled in [
+                pyo3::types::PySet::new(py, [key]).unwrap().into_any(),
+                PyList::new(py, [key]).unwrap().into_any(),
+                pyo3::types::PyTuple::new(py, [key]).unwrap().into_any(),
+            ] {
+                let built = candidate(Some(&spelled)).expect("the pool keys parse");
+                assert_eq!(built.inner.path_pools.len(), 1);
+            }
+
+            let built = candidate(None).expect("an omitted collection means none");
+            assert!(built.inner.path_pools.is_empty());
+            let empty = pyo3::types::PySet::empty(py).unwrap().into_any();
+            let built = candidate(Some(&empty)).expect("an empty set states none");
+            assert!(built.inner.path_pools.is_empty());
+        });
     }
 }
