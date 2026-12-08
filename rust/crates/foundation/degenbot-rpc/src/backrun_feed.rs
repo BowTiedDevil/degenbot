@@ -287,6 +287,14 @@ impl FeedSession for BackrunWire {
     ) -> impl Future<Output = FrameVerdict> + Send {
         let expected_chain_id = self.expected_chain_id;
         async move {
+            // A non-null `error` is a failure, never data: the searcher stream
+            // can answer a notice with an `error` AND still carry a
+            // `params.result`, and reading that result publishes a transaction
+            // the stream never delivered. First, so no arm reads past it.
+            if v.get("error").is_some_and(|error| !error.is_null()) {
+                shared.count(Count::RejectedParse);
+                return FrameVerdict::Continue;
+            }
             let is_sub_notif = v.get("method").and_then(Json::as_str) == Some("eth_subscription");
             let sub_matches = sub_id
                 .zip(v.pointer("/params/subscription").and_then(Json::as_str))
@@ -499,12 +507,13 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
 
 #[cfg(test)]
 mod tests {
-    use super::parse_event;
-    use crate::feed_pump::PumpShared;
+    use super::{parse_event, BackrunWire};
+    use crate::feed_pump::{FeedSession as _, FrameVerdict, PumpShared, WsStream};
     use alloy::primitives::{Bytes, U256};
     use degenbot_eventhub::detached_pending_ring;
     use serde_json::Value as Json;
     use std::num::NonZeroUsize;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     /// One `mevblocker_partialPendingTransactions` result in the searcher
     /// stream's own shape (unsigned: no v/r/s, and no `raw`).
@@ -948,5 +957,91 @@ mod tests {
         assert!(ev.is_none(), "another chain is not this feed's frame");
         assert_eq!(foreign.counters().rejected_parse, 0);
         assert_eq!(foreign.counters().rejected_chain_id, 1);
+    }
+
+    /// One connected client socket against a mock server that accepts and then
+    /// holds the connection open: the backrun wire writes nothing, so a live
+    /// socket is all `handle_frame` needs to be driven directly.
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    async fn mock_socket() -> WsStream {
+        use futures_util::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a mock server");
+        let addr = listener.local_addr().expect("the bound address");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            }
+        });
+        let url = format!("ws://127.0.0.1:{}", addr.port());
+        let request = url.as_str().into_client_request().expect("a ws request");
+        tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect to the mock server")
+            .0
+    }
+
+    /// A non-null `error` is a failure, never data: the searcher stream can
+    /// answer a notice with an `error` AND still carry a `params.result`, and
+    /// reading that result would publish a transaction the stream never
+    /// delivered. The error case refuses the frame, and a null (or absent)
+    /// `error` leaves the notice a normal delivery.
+    #[tokio::test]
+    async fn an_error_frame_is_refused_before_any_result_is_read() {
+        let refused = shared();
+        let mut ws = mock_socket().await;
+        let mut wire = BackrunWire::new(1);
+
+        let verdict = wire
+            .handle_frame(
+                &mut ws,
+                &refused,
+                Some("0x1"),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "eth_subscription",
+                    "error": { "code": -32000, "message": "upstream timeout" },
+                    "params": { "subscription": "0x1", "result": result() },
+                }),
+            )
+            .await;
+        assert_eq!(verdict, FrameVerdict::Continue);
+        assert_eq!(
+            refused.counters().accepted,
+            0,
+            "an error notice's result is not a pending tx"
+        );
+        assert_eq!(
+            refused.counters().rejected_parse,
+            1,
+            "the error notice is refused exactly once"
+        );
+
+        // The null and absent spellings are the ordinary delivery.
+        for error in [None, Some(Json::Null)] {
+            let mut frame = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "eth_subscription",
+                "params": { "subscription": "0x1", "result": result() },
+            });
+            if let Some(error) = error {
+                frame["error"] = error;
+            }
+            let accepted = shared();
+            let verdict = wire
+                .handle_frame(&mut ws, &accepted, Some("0x1"), frame)
+                .await;
+            assert_eq!(verdict, FrameVerdict::Continue);
+            assert_eq!(
+                accepted.counters().accepted,
+                1,
+                "a notice with no error carries its tx"
+            );
+            assert_eq!(accepted.counters().rejected_parse, 0);
+        }
     }
 }

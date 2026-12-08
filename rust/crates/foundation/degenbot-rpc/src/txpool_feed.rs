@@ -202,6 +202,32 @@ impl TxpoolWire {
             next_fetch_id: FETCH_ID_BASE,
         }
     }
+
+    /// Whether this frame is a JSON-RPC error, which the wire REFUSES before any
+    /// arm reads its `result`: an upstream can echo a partial body alongside the
+    /// `error`, and reading that result publishes a transaction — or spends the
+    /// mine-miss counter — on a lookup that failed. A failed fetch retires its id
+    /// here too, so no reply can match a request the node already refused.
+    fn refuse_error_frame(&mut self, shared: &PumpShared, v: &Json) -> bool {
+        if v.get("error").is_none_or(Json::is_null) {
+            return false;
+        }
+        if let Some(id) = v.get("id").and_then(Json::as_u64) {
+            self.fetches.remove(&id);
+        }
+        op_warn!(
+            domain = rpc,
+            error = ?v
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Json::as_str),
+            result_present = v.get("result").is_some(),
+            "{}: error frame refused",
+            Self::LABEL
+        );
+        shared.count(Count::RejectedParse);
+        true
+    }
 }
 
 impl FeedSession for TxpoolWire {
@@ -215,6 +241,10 @@ impl FeedSession for TxpoolWire {
         sub_id: Option<&str>,
         v: Json,
     ) -> FrameVerdict {
+        // The error refusal is the FIRST classification: no arm may read past it.
+        if self.refuse_error_frame(shared, &v) {
+            return FrameVerdict::Continue;
+        }
         // By-hash fetch response: the tx object (or null = mined first).
         if v.get("method").is_none() {
             let resolved = v
@@ -1079,6 +1109,86 @@ mod tests {
             shared.counters().rejected_parse,
             1,
             "the error reply is counted exactly once"
+        );
+    }
+
+    /// A JSON-RPC error reply is a failure, never data. A reply that carries a
+    /// non-null `error` ALONGSIDE a `result` (an upstream echoing a partial
+    /// body) must be refused before the result is read: reading it would
+    /// publish a transaction the node never delivered, and on a by-hash reply
+    /// would spend the mine-miss counter on a failed lookup.
+    #[tokio::test]
+    async fn an_error_frame_is_refused_before_any_result_is_read() {
+        let shared = shared();
+        let mut ws = mock_socket().await;
+        let mut wire = TxpoolWire::new(1);
+
+        // A by-hash reply carrying both members.
+        let id = wire.next_fetch_id;
+        wire.next_fetch_id += 1;
+        wire.fetches.insert(id, B256::repeat_byte(0xc3));
+        let verdict = wire
+            .handle_frame(
+                &mut ws,
+                &shared,
+                Some("0x1"),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "upstream timeout" },
+                    "result": body(Some("0x02f872")),
+                }),
+            )
+            .await;
+        assert_eq!(verdict, FrameVerdict::Continue);
+        assert_eq!(
+            shared.counters().accepted,
+            0,
+            "an error reply's result is not a pending tx"
+        );
+        assert_eq!(
+            shared.counters().rejected_parse,
+            1,
+            "the error reply is refused exactly once"
+        );
+        assert_eq!(
+            shared.counters().mine_misses,
+            0,
+            "a failed fetch states nothing about mining"
+        );
+
+        // The same member on a subscription notice: the error refuses the
+        // frame before its `params.result` hash is fetched.
+        let verdict = wire
+            .handle_frame(
+                &mut ws,
+                &shared,
+                Some("0x1"),
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "eth_subscription",
+                    "error": { "code": -32000, "message": "upstream timeout" },
+                    "params": {
+                        "subscription": "0x1",
+                        "result": "0x3333333333333333333333333333333333333333333333333333333333333333",
+                    },
+                }),
+            )
+            .await;
+        assert_eq!(verdict, FrameVerdict::Continue);
+        assert_eq!(
+            shared.counters().accepted,
+            0,
+            "an error notice delivers no transaction"
+        );
+        assert_eq!(
+            shared.counters().rejected_parse,
+            2,
+            "the error notice is refused exactly once more"
+        );
+        assert!(
+            wire.fetches.is_empty(),
+            "a refused notice never issues a by-hash fetch"
         );
     }
 }

@@ -265,10 +265,20 @@ fn hex_bytes(raw: &str) -> Result<Vec<u8>, JournalError> {
 }
 
 /// Parse a `0x`-prefixed (or bare) hex `U256` under that same rule.
+///
+/// An empty body is REFUSED: `ruint`'s `from_str_radix("", 16)` answers ZERO, so
+/// without this guard a `value: ""` or `value: "0x"` line would decode as the
+/// quantity zero the writer never persisted — a fabricated wire value. A real
+/// zero is spelled `"0x0"`, which the radix parse reads as the value it is.
 fn parse_u256(raw: &str) -> Result<U256, JournalError> {
     let hex = raw.trim();
     let body = degenbot_core::hex_utils::strip_hex_prefix(hex)
         .map_err(|e| JournalError::Field(e.to_string()))?;
+    if body.is_empty() {
+        return Err(JournalError::Field(format!(
+            "{hex:?} carries no hex digits: an empty body is not the quantity zero"
+        )));
+    }
     U256::from_str_radix(body, 16).map_err(|e| JournalError::Field(e.to_string()))
 }
 
@@ -1151,6 +1161,35 @@ mod tests {
         let decoded = fields.decode().expect("the writer's own spellings decode");
         assert_eq!(decoded.data.as_ref(), [0xab, 0xcd].as_slice());
         assert_eq!(decoded.value, U256::from(123u64));
+    }
+
+    /// `ruint`'s `from_str_radix("", 16)` answers ZERO, so a `value` field whose
+    /// body is empty would decode as the quantity zero the line never carried —
+    /// a fabricated wire value. Every empty spelling is a corrupt-line input.
+    #[test]
+    #[expect(clippy::panic, reason = "a fixture that lost its wire fails loudly")]
+    fn an_empty_value_body_is_a_corrupt_line_not_the_quantity_zero() {
+        let original = event(2, 13, 1_700_000_000_000);
+        let record = ParkRecord::new(&original, 10, now_ms());
+        let ParkWire::Complete { fields } = &record.wire else {
+            panic!("a freshly parked frame keeps its whole wire");
+        };
+
+        for spelling in ["", "0x", "0X", " 0x "] {
+            let mut emptied = (**fields).clone();
+            emptied.value = spelling.to_string();
+            assert!(
+                emptied.decode().is_err(),
+                "{spelling:?} carries no hex digits, so it is not a quantity"
+            );
+        }
+
+        // The writer's own spelling still decodes, zero included: a REAL zero
+        // is a value the wire carried.
+        let mut zeroed = (**fields).clone();
+        zeroed.value = "0x0".to_string();
+        let decoded = zeroed.decode().expect("an explicit zero is a value");
+        assert_eq!(decoded.value, U256::ZERO);
     }
 
     #[test]
