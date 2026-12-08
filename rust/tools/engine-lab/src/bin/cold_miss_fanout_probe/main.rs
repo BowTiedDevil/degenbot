@@ -60,6 +60,53 @@
 //! `COLD_MISS_LATENCY_US` overrides the modeled per-round-trip latency;
 //! `COLD_MISS_FRAMES` sets N (default 8).
 
+/// The probe's storage-slot door: strip ONE LOWERCASE `0x`, then read the BODY
+/// as hex, through the family's no-prefix, no-trim body reader
+/// ([`degenbot_core::hex_utils::parse_hex_digits`]).
+///
+/// Baseline parity, not hardening: the baseline's `trim_start_matches("0x")`
+/// could not read an uppercase `0X` at radix 16, and `"0x0X10"` still failed
+/// after its strip, so both refused before this boundary too. Hardening BEYOND
+/// baseline is exactly one input: the REPEATED lowercase `"0x0x10"`, which the
+/// baseline stripped into `"10"` and read as 16 — this door refuses it under the
+/// family's strict one-prefix rule (the boundary's charter).
+/// An empty, digit-free or PADDED body still panics instead of fabricating
+/// slot 0: ruint reads "" as zero in every radix and this door never trimmed.
+fn slot_word(slot: &str) -> U256 {
+    degenbot_core::hex_utils::parse_hex_digits::<U256>(slot.strip_prefix("0x").unwrap_or(slot))
+        .expect("the slot is a hex quantity")
+}
+
+#[cfg(test)]
+mod slot_door_tests {
+    use super::slot_word;
+
+    /// The empty-body family at the probe's slot door: "" (the empty string), `"  "`, `"0x"`
+    /// and `"0X"` refuse instead of fabricating slot 0.
+    #[test]
+    fn the_slot_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X"] {
+            let result = std::panic::catch_unwind(|| slot_word(text));
+            assert!(result.is_err(), "{text:?} must refuse an empty body");
+        }
+    }
+
+    #[test]
+    fn the_slot_door_reads_prefixed_and_bare_hex() {
+        assert_eq!(slot_word("0x10"), alloy::primitives::U256::from(16u64));
+        assert_eq!(slot_word("10"), alloy::primitives::U256::from(16u64));
+        // `"0X10"` and `"0x0X10"` are BASELINE-PARITY refusals (the baseline
+        // could not read an uppercase prefix at radix 16). Only the repeated
+        // lowercase `"0x0x10"` changed: the baseline's `trim_start_matches("0x")`
+        // stripped it into `"10"` and read 16; the family's strict one-prefix
+        // rule refuses it — deliberate hardening beyond baseline.
+        for text in ["0X10", "0x0x10", "0x0X10", "0x1 ", "0x 1", " 0x1", "1 "] {
+            let result = std::panic::catch_unwind(|| slot_word(text));
+            assert!(result.is_err(), "{text:?} must refuse the slot");
+        }
+    }
+}
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -274,8 +321,10 @@ impl tower::Service<alloy::rpc::json_rpc::RequestPacket> for StorageTransport {
                 let address = address
                     .parse::<Address>()
                     .expect("the node decodes the address it was asked for");
-                let slot = U256::from_str_radix(slot.trim_start_matches("0x"), 16)
-                    .expect("the slot is a hex quantity");
+                // One strict hex read (degenbot_core::hex_utils): an empty
+                // or whitespace-only body refuses — ruint reads "" as zero —
+                // and a doubled prefix is not one the node spelled.
+                let slot = slot_word(slot);
                 let value = transport.snapshot.slot(address, slot);
                 let result = serde_json::Value::String(format!("0x{value:064x}"));
                 Response {

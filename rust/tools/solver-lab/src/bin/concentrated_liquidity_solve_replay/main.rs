@@ -51,7 +51,9 @@ use degenbot_solver_lab::concentrated_liquidity_rows::parse_concentrated_liquidi
 use degenbot_solver_lab::golden_regen::{apply_golden_refreshes, GoldenRefresh};
 use serde_json::Value;
 
+/// The CLI's flag projection: one boolean per switch, read once at startup.
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools)] // a CLI flag projection, not a state machine
 struct ReplayOptions {
     capture: Option<String>,
     regen_golden: bool,
@@ -523,6 +525,7 @@ fn main() {
 }
 
 #[cfg(test)]
+#[expect(clippy::panic)] // the assertion helper turns a parse failure into a named test failure
 mod tests {
     use super::replay_options;
 

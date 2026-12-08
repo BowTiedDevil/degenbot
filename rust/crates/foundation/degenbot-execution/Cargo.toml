@@ -26,4 +26,5 @@ thiserror = { version = "^2.0" }
 # this crate's own; the built-in `cmd_executor` implementation depends on this
 # seam, never the reverse.
 # `SolvePathResult` (amounts) — the solve-result view's amount side (ADR-025 D4).
+degenbot-core.workspace = true
 degenbot-pools.workspace = true

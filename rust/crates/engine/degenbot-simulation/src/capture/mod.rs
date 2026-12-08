@@ -256,17 +256,27 @@ impl ScratchChain {
                 )
             }
         };
-        let Ok(slot_digits) = degenbot_core::hex_utils::strip_hex_prefix(slot_text) else {
-            return failure_payload(
-                -32602,
-                &format!("eth_getStorageAt slot {slot_text:?} carries more than one 0x prefix"),
-            );
-        };
-        let Ok(slot) = U256::from_str_radix(slot_digits, 16) else {
-            return failure_payload(
-                -32602,
-                &format!("eth_getStorageAt slot {slot_text:?} is not a hex quantity"),
-            );
+        // One strict hex BODY read (degenbot_core::hex_utils::parse_hex_body) over
+        // the RAW slot text: the reader owns the one-prefix rule AND the digit
+        // body, so an empty or digit-free body refuses (ruint reads "" as zero —
+        // the zero word the request never spelled), a body that is not digits
+        // refuses too, and a PADDED spelling refuses because this door never
+        // trimmed. Handing it a pre-stripped body would decide the prefix
+        // question here and leave the reader reading whatever was left.
+        let slot = match degenbot_core::hex_utils::parse_hex_body::<U256>(slot_text) {
+            Ok(slot) => slot,
+            Err(degenbot_core::hex_utils::HexError::InvalidHex(_)) => {
+                return failure_payload(
+                    -32602,
+                    &format!("eth_getStorageAt slot {slot_text:?} carries more than one 0x prefix"),
+                )
+            }
+            Err(_) => {
+                return failure_payload(
+                    -32602,
+                    &format!("eth_getStorageAt slot {slot_text:?} is not a hex quantity"),
+                )
+            }
         };
         let head = self.0.lock().head;
         let block = match items.get(2) {
@@ -901,11 +911,12 @@ fn parse_block_tag(tag: &Value) -> Result<u64, String> {
         return Ok(0);
     }
     if s.starts_with("0x") || s.starts_with("0X") {
-        // One prefix rule, either case; the workspace's rule refuses a second.
-        let hex = degenbot_core::hex_utils::strip_hex_prefix(s)
-            .map_err(|e| format!("block tag {s:?}: {e}"))?;
-        let digits = if hex.is_empty() { "0" } else { hex };
-        return u64::from_str_radix(digits, 16).map_err(|e| format!("block tag {s:?}: {e}"));
+        // One prefix rule, either case, over the text VERBATIM — the baseline
+        // stripped the prefix and parsed the body without trimming, so a padded
+        // tag refuses. The workspace's rule refuses a second prefix, and a
+        // digit-free body refuses: it is not the block the wire spelled.
+        return degenbot_core::hex_utils::parse_hex_body::<u64>(s)
+            .map_err(|e| format!("block tag {s:?}: {e}"));
     }
     s.parse::<u64>()
         .map_err(|e| format!("block tag {s:?}: {e}"))
@@ -1426,8 +1437,29 @@ mod tests {
             0
         );
         assert!(parse_block_tag(&Value::String("0xzz".into())).is_err());
+        // The baseline stripped the prefix and parsed the BODY, never trimming:
+        // a padded tag refused and must again (the slot door's sibling).
+        for tag in ["0x1 ", " 0x1", "0x 1"] {
+            assert!(
+                parse_block_tag(&Value::String(tag.into())).is_err(),
+                "block tag {tag:?} must refuse a padded body"
+            );
+        }
         assert!(parse_block_tag(&Value::String("pending".into())).is_err());
         assert!(parse_block_tag(&Value::Number(16.into())).is_err());
+    }
+
+    /// The empty-body family at the block-tag door: `"0x"` (and the other
+    /// empty spellings) refuse instead of resolving to block 0 — the coerce
+    /// `if hex.is_empty() { "0" }` used to read the bare prefix as block 0.
+    #[test]
+    fn the_block_tag_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_block_tag(&Value::String(text.into())).is_err(),
+                "block tag {text:?} must refuse an empty body"
+            );
+        }
     }
 
     /// A hash-pinned (EIP-1898) id resolves to the height whose capture hash it
@@ -1581,6 +1613,32 @@ mod tests {
             storage_at(driver.chain(), proxy, slot, &pin(1001)).is_none(),
             "a block the capture never served is refused"
         );
+    }
+
+    /// The same refusal at the eth_getStorageAt slot door: "" (the empty string), `"  "`,
+    /// `"0x"` and `"0X"` fail the request instead of answering the zero word
+    /// the request never spelled — read through the served surface.
+    #[test]
+    fn the_storage_slot_door_refuses_empty_bodies_in_every_spelling() {
+        let driver = ScratchDriver::new(1, 1000, 1_700_000_000);
+        let chain = driver.chain();
+        let account = Address::from([0x5a; 20]);
+        // The door never trimmed the wire text: a padded slot refused before the
+        // strict reader landed and must refuse again, so the comment above about
+        // reading the RAW slot is true of padding too.
+        for slot in ["", "  ", "0x", "0X", " 0x0 ", " 0 "] {
+            let request = alloy::rpc::json_rpc::Request::new(
+                "eth_getStorageAt",
+                alloy::rpc::json_rpc::Id::Number(1),
+                serde_json::json!([format!("{account}"), slot]),
+            );
+            let served =
+                chain.serve_eth_get_storage_at(&SerializedRequest::try_from(request).unwrap());
+            assert!(
+                matches!(served, ResponsePayload::Failure(_)),
+                "slot {slot:?} must refuse an empty body"
+            );
+        }
     }
 
     /// The height a ceiling tag answers, read through the served surface.

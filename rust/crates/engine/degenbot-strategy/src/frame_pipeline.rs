@@ -681,16 +681,15 @@ fn quantity(value: &serde_json::Value) -> Option<U256> {
         serde_json::Value::Number(n) => n.as_u64().map(U256::from),
         serde_json::Value::String(s) => {
             // One prefix rule: `0x`/`0X` spells hex, and a second prefix is a
-            // quantity in NO radix.
-            let (body, radix) = if s.starts_with("0x") || s.starts_with("0X") {
-                (degenbot_core::hex_utils::strip_hex_prefix(s).ok()?, 16)
+            // quantity in NO radix. Both arms read through the family's one
+            // home, and the capture field is read verbatim (no trim): a
+            // digit-free body — `""`, `"0x"`, `"_"` — refuses, because ruint
+            // answers zero for it and a replayed zero gas price, value or nonce
+            // is a different frame.
+            if s.starts_with("0x") || s.starts_with("0X") {
+                degenbot_core::hex_utils::parse_hex_body::<U256>(s).ok()
             } else {
-                (s.as_str(), 10)
-            };
-            if body.is_empty() {
-                None
-            } else {
-                U256::from_str_radix(body, radix).ok()
+                degenbot_core::hex_utils::parse_decimal_body::<U256>(s).ok()
             }
         }
         _ => None,
@@ -2232,6 +2231,33 @@ mod tests {
     use crate::backrun::ObserveReason;
     use crate::backrun_strategy::net_bid;
     use degenbot_simulation::sim::frame_replay::ReplayFrameError;
+
+    /// The digit-free family at the capture quantity door: the empty check above
+    /// the parse catches `""` and `"0x"`, but ruint also SKIPS `_` separators and
+    /// answers its initial zero — so a capture spelling `"_"` or `"0x_"` must
+    /// refuse instead of replaying a gas price, value or nonce of zero.
+    #[test]
+    fn the_capture_quantity_door_refuses_digit_free_bodies_in_every_spelling() {
+        for text in ["", "0x", "0X", "_", "__", "0x_", "0x__"] {
+            assert!(
+                super::quantity(&serde_json::Value::String(text.to_string())).is_none(),
+                "capture quantity {text:?} must refuse a digit-free body"
+            );
+        }
+        // The pinned readable cases: both radix spellings the door accepts.
+        assert_eq!(
+            super::quantity(&serde_json::Value::String("0x10".to_string())),
+            Some(U256::from(16u8))
+        );
+        assert_eq!(
+            super::quantity(&serde_json::Value::String("10".to_string())),
+            Some(U256::from(10u8))
+        );
+        assert_eq!(
+            super::quantity(&serde_json::Value::String("0x0".to_string())),
+            Some(U256::ZERO)
+        );
+    }
 
     /// An observed frame carries the reason and nothing else: the arm has no bid
     /// payload to leave half-filled, so an observer can never be mistaken for a

@@ -594,9 +594,13 @@ pub(super) fn decode_predecessor(
         .ok_or("missing data")?;
     let data = alloy::hex::decode(hex_body(data_hex).ok_or("unparseable data")?)
         .map_err(|_| "unparseable data")?;
+    // One strict hex BODY read (degenbot_core::hex_utils::parse_hex_body) over the
+    // raw wire value: an empty or digit-free body refuses — ruint reads "" as
+    // zero, which would hydrate a replayed predecessor with a value the node
+    // never sent — and a padded spelling refuses because this door never
+    // trimmed.
     let value_wei = get_str("value")
-        .and_then(hex_body)
-        .and_then(|body| U256::from_str_radix(body, 16).ok())
+        .and_then(|raw| degenbot_core::hex_utils::parse_hex_body::<U256>(raw).ok())
         .ok_or("unparseable value")?;
     let gas = u64::from_str_radix(
         hex_body(get_str("gas").ok_or("missing gas")?).ok_or("unparseable gas")?,

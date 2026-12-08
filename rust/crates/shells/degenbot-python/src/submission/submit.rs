@@ -455,6 +455,22 @@ pub fn fetch_fee_history_py<'py>(
     })
 }
 
+/// A U256 text at the submission boundary under the boundary's own dispatch: a
+/// LOWERCASE `0x` prefix selects hex, otherwise the text is decimal (an
+/// uppercase `0X` prefix was never the hex arm and still refuses). Both arms
+/// read the text VERBATIM through the family's no-trim body readers, so a
+/// padded spelling refuses exactly as it did before, and a digit-free body
+/// refuses rather than fabricating zero.
+fn u256_text(text: &str) -> PyResult<U256> {
+    if text.starts_with("0x") {
+        degenbot_core::hex_utils::parse_hex_body::<U256>(text)
+            .map_err(|e| PyValueError::new_err(format!("Invalid hex U256: {e}")))
+    } else {
+        degenbot_core::hex_utils::parse_decimal_body::<U256>(text)
+            .map_err(|e| PyValueError::new_err(format!("Invalid decimal U256: {e}")))
+    }
+}
+
 /// Map `U256` from a Python int (decimal or `hex` string).
 fn int_to_u256(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<U256> {
     // Direct int extraction (the common path — Python passes a plain int).
@@ -462,13 +478,7 @@ fn int_to_u256(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<U256> {
         return Ok(U256::from(n));
     }
     // Large wei values exceed u128 — parse via the int's decimal string repr.
-    let s = obj.str()?.to_str()?.to_owned();
-    if let Some(hex) = s.strip_prefix("0x") {
-        return U256::from_str_radix(hex, 16)
-            .map_err(|e| PyValueError::new_err(format!("Invalid hex U256: {e}")));
-    }
-    U256::from_str_radix(&s, 10)
-        .map_err(|e| PyValueError::new_err(format!("Invalid decimal U256: {e}")))
+    u256_text(obj.str()?.to_str()?)
 }
 
 /// Map `SkipReason` to a Python-friendly `(reason_str, Option<detail>)`.
@@ -549,5 +559,36 @@ mod tests {
             let built = candidate(Some(&empty)).expect("an empty set states none");
             assert!(built.inner.path_pools.is_empty());
         });
+    }
+
+    /// The empty-body family at the submission u256 door: "" (the empty string), `"  "`,
+    /// `"0x"` and `"0X"` refuse instead of fabricating zero — ruint reads ""
+    /// as zero in every radix and `FromStr` delegates.
+    #[test]
+    fn the_u256_text_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                u256_text(text).is_err(),
+                "{text:?} must refuse an empty body"
+            );
+        }
+        assert_eq!(u256_text("0xff").unwrap(), U256::from(255u64));
+
+        // The baseline dispatch is a LOWERCASE `0x` prefix selecting hex, else
+        // decimal, over the text VERBATIM (it never trimmed): a padded spelling
+        // refuses and an uppercase `0X` prefix falls to the decimal arm.
+        for text in [" 1 ", "1 ", " 0x1 ", "0x1 "] {
+            assert!(
+                u256_text(text).is_err(),
+                "{text:?} must refuse a padded body"
+            );
+        }
+        assert!(
+            u256_text("0X1").is_err(),
+            "an uppercase prefix was never the hex arm"
+        );
+        assert_eq!(u256_text("0x10").unwrap(), U256::from(16u64));
+        assert_eq!(u256_text("10").unwrap(), U256::from(10u64));
+        assert_eq!(u256_text("255").unwrap(), U256::from(255u64));
     }
 }

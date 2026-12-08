@@ -23,6 +23,23 @@ use degenbot_executor::{
 use crate::address_utils::{parse_address, to_checksum_address_str};
 use crate::conversion::alloy::u256_to_py;
 
+/// A U256 text at the executor's Python boundary under the boundary's own
+/// dispatch: the text is TRIMMED (both baseline arms trimmed) and then a
+/// LOWERCASE `0x` prefix selects hex, otherwise the text is decimal — an
+/// uppercase `0X` was never the hex arm and falls to the decimal read's
+/// refusal. The family's no-trim body readers own the digits and the
+/// digit-free rule (`""`, `"_"`, `"0x"` refuse rather than fabricating zero).
+fn parse_u256_text(text: &str) -> PyResult<U256> {
+    let text = text.trim();
+    if text.starts_with("0x") {
+        degenbot_core::hex_utils::parse_hex_digits::<U256>(text.strip_prefix("0x").unwrap_or(text))
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    } else {
+        degenbot_core::hex_utils::parse_decimal_body::<U256>(text)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+}
+
 /// Extract a `U256` from a Python int-like object (`int`, `float`, `str`).
 fn extract_u256(obj: &Bound<'_, PyAny>) -> PyResult<U256> {
     if let Ok(i) = obj.extract::<i128>() {
@@ -31,22 +48,14 @@ fn extract_u256(obj: &Bound<'_, PyAny>) -> PyResult<U256> {
         }
         return U256::try_from(i).map_err(|e| PyValueError::new_err(e.to_string()));
     }
-    // Fallback: PyInt → BigInt path via from_str_radix.
+    // Fallback: PyInt → BigInt path via its decimal string repr.
     if obj.is_instance_of::<PyInt>() {
         let rendered = obj.str()?;
-        let text = rendered.to_str()?.trim();
-        if let Some(hex) = text.strip_prefix("0x") {
-            return U256::from_str_radix(hex, 16).map_err(|e| PyValueError::new_err(e.to_string()));
-        }
-        return U256::from_str_radix(text, 10).map_err(|e| PyValueError::new_err(e.to_string()));
+        return parse_u256_text(rendered.to_str()?);
     }
     // String: try hex (0x…) then decimal.
     if let Ok(raw) = obj.extract::<String>() {
-        let text = raw.trim();
-        if let Some(hex) = text.strip_prefix("0x") {
-            return U256::from_str_radix(hex, 16).map_err(|e| PyValueError::new_err(e.to_string()));
-        }
-        return U256::from_str_radix(text, 10).map_err(|e| PyValueError::new_err(e.to_string()));
+        return parse_u256_text(&raw);
     }
     Err(PyTypeError::new_err("expected int/str for U256"))
 }
@@ -185,4 +194,48 @@ fn config_err_to_py(err: ConfigError) -> PyErr {
 pub mod executor {
     #[pymodule_export]
     use super::{compute_simulation_warmup_slots, mapping_slot, nested_mapping_slot, pack_config};
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod u256_text_tests {
+    use super::parse_u256_text;
+
+    /// The empty-body family at the executor's u256 text door: "" (the empty string), `"  "`,
+    /// `"0x"` and `"0X"` refuse instead of fabricating zero.
+    #[test]
+    fn the_u256_text_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_u256_text(text).is_err(),
+                "{text:?} must refuse an empty body"
+            );
+        }
+        assert_eq!(
+            parse_u256_text("0xff").unwrap(),
+            alloy::primitives::U256::from(255u64)
+        );
+        assert_eq!(
+            parse_u256_text("255").unwrap(),
+            alloy::primitives::U256::from(255u64)
+        );
+
+        // The baseline dispatch trimmed and then stripped a LOWERCASE `0x` only:
+        // an uppercase prefix fell to the radix-10 arm and refused.
+        for text in ["0X12", "0Xff", "0x0x12"] {
+            assert!(
+                parse_u256_text(text).is_err(),
+                "{text:?} must refuse a non-lowercase prefix"
+            );
+        }
+        // Both baseline arms trimmed, so a padded spelling reads.
+        assert_eq!(
+            parse_u256_text(" 12 ").unwrap(),
+            alloy::primitives::U256::from(12u64)
+        );
+        assert_eq!(
+            parse_u256_text(" 0x10 ").unwrap(),
+            alloy::primitives::U256::from(16u64)
+        );
+    }
 }

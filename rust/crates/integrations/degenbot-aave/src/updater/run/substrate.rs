@@ -113,7 +113,12 @@ const FRESH_POSITION_STATE: PositionState = (U256::ZERO, None);
 /// Parse a decimal-`VARCHAR` `U256` value (the substrate's
 /// `parse_decimal_u256` shape — same error text).
 fn parse_decimal_u256(s: &str) -> Result<U256, DbError> {
-    U256::from_str_radix(s, 10).map_err(|e| DbError::Decode(format!("bad decimal U256 {s:?}: {e}")))
+    // One strict decimal BODY read (degenbot_core::hex_utils::parse_decimal_body):
+    // the substrate cell is read VERBATIM — the baseline `U256::from_str_radix(s,
+    // 10)` never trimmed, so a padded cell still refuses — and a digit-free body
+    // refuses, which ruint answered as zero.
+    degenbot_core::hex_utils::parse_decimal_body::<U256>(s)
+        .map_err(|e| DbError::Decode(format!("bad decimal U256 {s:?}: {e}")))
 }
 
 /// The three asset-lookup address kinds (the substrate lookup fns'
@@ -1616,4 +1621,34 @@ pub(crate) fn candidate_addresses(logs: &[&alloy::rpc::types::Log]) -> (Vec<Stri
     users.sort();
     assets.sort();
     (users, assets)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::parse_decimal_u256;
+
+    /// The empty-body family at the substrate's decimal door: "" (the empty string), `"  "`,
+    /// `"0x"` and `"0X"` refuse instead of fabricating zero.
+    #[test]
+    fn the_substrate_decimal_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_decimal_u256(text).is_err(),
+                "decimal cell {text:?} must refuse an empty body"
+            );
+        }
+        assert_eq!(
+            parse_decimal_u256("77").unwrap(),
+            alloy::primitives::U256::from(77u64)
+        );
+        // The baseline was `U256::from_str_radix(s, 10)`, which never trimmed:
+        // a padded cell refused and must again.
+        for text in [" 77 ", " 77", "77 ", "\t77"] {
+            assert!(
+                parse_decimal_u256(text).is_err(),
+                "decimal cell {text:?} must refuse a padded body"
+            );
+        }
+    }
 }

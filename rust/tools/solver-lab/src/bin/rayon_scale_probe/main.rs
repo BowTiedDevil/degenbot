@@ -103,8 +103,18 @@ impl Row {
     }
 }
 
+/// Parse one captured `u256` field in ruint's `FromStr` domain — the reader
+/// this door has always gone through (`s.trim().parse::<U256>()`): a
+/// `0x`/`0X` prefix selects hex, `0o`/`0O` octal, `0b`/`0B` binary, and
+/// anything else is DECIMAL. The door's historical outer trim stays.
+///
+/// # Errors
+///
+/// Returns the strict reader's message when `s` is not a number of that domain.
+/// A digit-free body refuses — ruint reads `""` as zero in every radix and skips
+/// `_` separators.
 fn u256(s: &str) -> Result<U256, String> {
-    s.trim().parse::<U256>().map_err(|e| e.to_string())
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(s.trim()).map_err(|e| e.to_string())
 }
 
 fn str_field(v: &Value, k: &str) -> Result<String, String> {
@@ -150,6 +160,49 @@ fn range(v: &Value) -> Result<IntV3TickRangeHop, String> {
     })
 }
 
+/// One golden field, read in ruint's `FromStr` domain (0x hex, 0o octal,
+/// 0b binary, else decimal) and NEVER trimmed — the old bare
+/// `s.parse::<U256>()` this door had, so a padded field still refuses. The row
+/// helper [`u256`] keeps its own historical trim; these fields never had one.
+///
+/// # Errors
+///
+/// Returns the strict reader's message when `text` is not a number of that
+/// domain.
+fn golden_u256(text: &str) -> Result<U256, String> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text).map_err(|e| e.to_string())
+}
+
+/// A PRESENT golden's profit: `hop_outputs.last - optimal_input`.
+///
+/// Both fields read through [`golden_u256`]. ruint reads an empty body as zero,
+/// so an unreadable field would otherwise pin a zero-profit golden — the one
+/// golden every solve passes — and a missing field would quietly drop the
+/// path's golden check while the path still measures.
+///
+/// # Errors
+///
+/// Names the golden field the document does not carry, or returns the reader's
+/// own message (an empty body included).
+fn golden_profit(golden: &Value) -> Result<u128, String> {
+    let optimal_text = golden
+        .get("optimal_input")
+        .and_then(Value::as_str)
+        .ok_or("golden optimal_input")?;
+    let output_text = golden
+        .get("hop_outputs")
+        .and_then(Value::as_array)
+        .and_then(|outputs| outputs.last())
+        .and_then(Value::as_str)
+        .ok_or("golden hop_outputs")?;
+    let optimal = golden_u256(optimal_text)?;
+    let output = golden_u256(output_text)?;
+    let profit = output
+        .checked_sub(optimal)
+        .ok_or("golden hop_outputs under optimal_input")?;
+    u128::try_from(profit).map_err(|e| e.to_string())
+}
+
 /// Reconstruct the production resolved path (V3 hops) from one capture line.
 fn reconstruct(doc: &Value) -> Result<(u64, Arc<ResolvedMixedPath>, Option<u128>), String> {
     let pid = doc.get("path_id").and_then(Value::as_u64).unwrap_or(0);
@@ -172,19 +225,10 @@ fn reconstruct(doc: &Value) -> Result<(u64, Arc<ResolvedMixedPath>, Option<u128>
             ),
         });
     }
-    let golden = doc.get("golden").filter(|g| !g.is_null()).and_then(|g| {
-        let opt = g
-            .get("optimal_input")?
-            .as_str()
-            .and_then(|s| s.parse::<U256>().ok())?;
-        let out = g
-            .get("hop_outputs")?
-            .as_array()?
-            .last()?
-            .as_str()
-            .and_then(|s| s.parse::<U256>().ok())?;
-        u128::try_from(out.checked_sub(opt)?).ok()
-    });
+    let golden = match doc.get("golden") {
+        None | Some(Value::Null) => None,
+        Some(golden) => Some(golden_profit(golden)?),
+    };
     Ok((
         pid,
         Arc::new(ResolvedMixedPath {
@@ -600,5 +644,145 @@ loaded {} paths",
     println!("kind,label,threads,items,wall_us,sum_item_us,efficiency,item_med_us,item_p95_us");
     for r in &rows {
         r.print();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{golden_profit, reconstruct, u256};
+    use alloy::primitives::U256;
+
+    /// The empty-body family at the capture row door: ruint reads `""` as zero
+    /// in every radix and its `FromStr` delegates, so a row field with no
+    /// digits refuses instead of measuring path zero.
+    #[test]
+    fn the_row_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X ", "1 2"] {
+            assert!(
+                u256(text).is_err(),
+                "capture field {text:?} must refuse an empty or non-digit body"
+            );
+        }
+        // The pinned readable case.
+        assert_eq!(u256("123").unwrap(), U256::from(123u64));
+        // The domain is the old `s.trim().parse::<U256>()` one — ruint's
+        // `FromStr` (0x hex, 0o octal, 0b binary, else DECIMAL) around that
+        // door's historical outer trim.
+        for (text, expected) in [
+            ("0x10", 16u64),
+            ("0o10", 8),
+            ("0b10", 2),
+            ("10", 10),
+            (" 10 ", 10),
+        ] {
+            assert_eq!(u256(text).unwrap(), U256::from(expected), "{text:?}");
+        }
+    }
+
+    /// The same refusal at the golden door: a PRESENT golden's fields read
+    /// through the strict reader, so an empty `optimal_input` or `hop_outputs`
+    /// refuses instead of pinning a zero-profit golden.
+    #[test]
+    fn the_golden_door_refuses_empty_bodies_in_every_spelling() {
+        for golden in [
+            serde_json::json!({ "optimal_input": "", "hop_outputs": ["100"] }),
+            serde_json::json!({ "optimal_input": "  ", "hop_outputs": ["100"] }),
+            serde_json::json!({ "optimal_input": "0x", "hop_outputs": ["100"] }),
+            serde_json::json!({ "optimal_input": "1", "hop_outputs": [""] }),
+            serde_json::json!({ "optimal_input": "1", "hop_outputs": ["  "] }),
+        ] {
+            assert!(
+                golden_profit(&golden).is_err(),
+                "a present golden {golden} must refuse an empty field"
+            );
+        }
+        // The pinned readable case: the last hop output minus the input.
+        let golden = serde_json::json!({ "optimal_input": "40", "hop_outputs": ["100", "140"] });
+        assert_eq!(golden_profit(&golden).unwrap(), 100u128);
+
+        // The golden fields are read in ruint's `FromStr` domain — the old bare
+        // `s.parse::<U256>()`, which this door never trimmed — so the prefix
+        // spellings read and a PADDED field refuses.
+        for (input, output) in [("0x10", "0x14"), ("0o10", "0o14"), ("0b10", "0b100")] {
+            let golden = serde_json::json!({ "optimal_input": input, "hop_outputs": [output] });
+            assert!(
+                golden_profit(&golden).is_ok(),
+                "golden {input:?} must read in the FromStr domain"
+            );
+        }
+        for padded in [" 40 ", "40 ", " 0x28 "] {
+            let golden = serde_json::json!({ "optimal_input": padded, "hop_outputs": ["140"] });
+            assert!(
+                golden_profit(&golden).is_err(),
+                "padded golden input {padded:?} must refuse"
+            );
+        }
+    }
+
+    /// The golden CALLER policy at the reconstruct door — the row's outcome in
+    /// `main`: a readable golden rides the path (the solve then compares it), a
+    /// row with NO golden still measures, and a PRESENT-but-unreadable golden
+    /// makes `reconstruct` Err — which is `main`'s `eprintln!("path …: skip")`
+    /// arm, so the row is DROPPED. It is never measured without its golden: the
+    /// baseline's silent "measure anyway" is the silent-skip shape this boundary
+    /// retires, and the loud skip is the charter behavior.
+    #[test]
+    fn the_reconstruct_door_drops_a_path_with_a_present_malformed_golden() {
+        // One hop with a real V3 range: prices around 1.0, two word boundaries.
+        fn row(golden: Option<serde_json::Value>) -> serde_json::Value {
+            let mut doc = serde_json::json!({
+                "path_id": 7,
+                "hops": [[{
+                    "liquidity": "1000000",
+                    "sqrt_price_x96": "79228162514264337593543950336",
+                    "sqrt_price_lower_x96": "75000000000000000000000000000",
+                    "sqrt_price_upper_x96": "80000000000000000000000000000",
+                    "gamma_numer": 1,
+                    "fee_denom": 10000,
+                    "zero_for_one": true,
+                    "word_boundary_prices": [
+                        "78000000000000000000000000000",
+                        "79000000000000000000000000000"
+                    ]
+                }]]
+            });
+            if let Some(golden) = golden {
+                doc["golden"] = golden;
+            }
+            doc
+        }
+
+        // A readable golden reconstructs and carries its profit to the solve.
+        let (pid, _path, golden) = reconstruct(&row(Some(serde_json::json!({
+            "optimal_input": "40",
+            "hop_outputs": ["100", "140"]
+        }))))
+        .expect("a readable golden reconstructs");
+        assert_eq!(pid, 7);
+        assert_eq!(golden, Some(100u128));
+
+        // A row that never carried a golden still measures (absent and null are
+        // the same omission — not a malformed golden).
+        assert_eq!(reconstruct(&row(None)).unwrap().2, None);
+        assert_eq!(
+            reconstruct(&row(Some(serde_json::Value::Null))).unwrap().2,
+            None
+        );
+
+        // A present-but-unreadable golden is the reconstruct refusal: main logs
+        // the skip and drops the row instead of measuring it ungated.
+        for golden in [
+            serde_json::json!({ "optimal_input": " 40 ", "hop_outputs": ["140"] }),
+            serde_json::json!({ "optimal_input": "nonsense", "hop_outputs": ["140"] }),
+            serde_json::json!({ "optimal_input": "0x0x1", "hop_outputs": ["140"] }),
+            serde_json::json!({ "optimal_input": "40", "hop_outputs": [" 140 "] }),
+        ] {
+            let err = reconstruct(&row(Some(golden.clone())))
+                .expect_err("a present malformed golden must drop the path");
+            assert!(
+                !err.is_empty(),
+                "the skip reason for {golden} must name the unreadable field"
+            );
+        }
     }
 }

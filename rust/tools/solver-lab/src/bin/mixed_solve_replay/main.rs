@@ -137,6 +137,83 @@ fn pct(sorted: &[u128], p: f64) -> u128 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// One path's golden gate verdict.
+///
+/// A capture's `golden` is the two-sided assertion the replay exists to check.
+/// An ABSENT golden (`null`) leaves the run reporting timing only. A PRESENT
+/// golden must carry a readable profit: `u256` refuses the empty body ruint
+/// reads as zero, and a malformed golden folded into that zero becomes a
+/// zero-profit assertion every live solve passes — a green gate over a broken
+/// fixture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GoldenVerdict {
+    /// The capture carries no golden; `solved` is whether the live solve found
+    /// a solution at all.
+    NoGolden { solved: bool },
+    /// The golden matched the live profit inside the two-sided tolerance.
+    Matched,
+    /// The golden blocks the run, carrying the reason the row prints.
+    Failed(String),
+}
+
+impl GoldenVerdict {
+    /// The status column this row prints.
+    fn status(&self) -> String {
+        match self {
+            Self::NoGolden { solved: false } => "ok(no-profit)".to_string(),
+            Self::NoGolden { solved: true } => "ok(no-golden)".to_string(),
+            Self::Matched => "ok".to_string(),
+            Self::Failed(reason) => reason.clone(),
+        }
+    }
+}
+
+/// A present golden's profit assertion.
+///
+/// # Errors
+///
+/// Returns the reason when the golden carries no `profit` string, or when the
+/// string does not read in `capture_rows::u256`'s domain — ruint's `FromStr`
+/// (`0x`/`0X` hex, `0o`/`0O` octal, `0b`/`0B` binary, else decimal), around that
+/// door's historical outer trim. An empty body is included: ruint would read it
+/// as zero.
+fn golden_profit(golden: &Value) -> Result<U256, String> {
+    let text = golden
+        .get("profit")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "golden carries no profit string".to_string())?;
+    u256(text).map_err(|e| format!("golden profit {text:?}: {e}"))
+}
+
+/// Score one path's live profit against its capture's golden.
+fn golden_verdict(golden: &Value, r_profit: Option<U256>, divergent_reps: bool) -> GoldenVerdict {
+    if golden.is_null() {
+        return GoldenVerdict::NoGolden {
+            solved: r_profit.is_some(),
+        };
+    }
+    let g_profit = match golden_profit(golden) {
+        Ok(profit) => profit,
+        Err(problem) => return GoldenVerdict::Failed(format!("FAIL {problem}")),
+    };
+    let r_profit = r_profit.unwrap_or(U256::ZERO);
+    let delta_wei: i128 = if r_profit >= g_profit {
+        (r_profit - g_profit).try_into().unwrap_or(i128::MAX)
+    } else {
+        -((g_profit - r_profit).try_into().unwrap_or(i128::MAX))
+    };
+    if delta_wei < -(PROFIT_EPS as i128) {
+        let neg = -delta_wei;
+        GoldenVerdict::Failed(format!("FAIL under {neg}"))
+    } else if delta_wei > OVER_SHOOT_TOLERANCE_WEI as i128 {
+        GoldenVerdict::Failed(format!("FAIL over +{delta_wei}"))
+    } else if divergent_reps {
+        GoldenVerdict::Failed("FAIL nondeterministic".to_string())
+    } else {
+        GoldenVerdict::Matched
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = capture_arg(&args, "heavy_mixed_solve_captures.jsonl");
@@ -268,44 +345,22 @@ fn main() {
 
         // Two-sided golden gate (only when the live solve found profit).
         let golden = doc.get("golden").cloned().unwrap_or(Value::Null);
-        let status = if golden.is_null() {
-            n_golden_null += 1;
+        let verdict = golden_verdict(
+            &golden,
+            last_result.as_ref().map(|solution| solution.profit),
+            divergent_reps,
+        );
+        match &verdict {
             // No golden to assert — but still report timing + walk stats, the
             // primary goal for non-profitable heavy paths like path 7042.
-            if last_result.is_none() {
-                "ok(no-profit)"
-            } else {
-                "ok(no-golden)"
-            }
-            .to_string()
-        } else {
-            let g_profit = u256(golden.get("profit").and_then(Value::as_str).unwrap_or("0"))
-                .unwrap_or(U256::ZERO);
-            let r_profit = last_result
-                .as_ref()
-                .map_or(U256::ZERO, |solution| solution.profit);
-            let delta_wei: i128 = if r_profit >= g_profit {
-                (r_profit - g_profit).try_into().unwrap_or(i128::MAX)
-            } else {
-                -((g_profit - r_profit).try_into().unwrap_or(i128::MAX))
-            };
-            if delta_wei < -(PROFIT_EPS as i128) {
+            GoldenVerdict::NoGolden { .. } => n_golden_null += 1,
+            GoldenVerdict::Matched => n_golden_ok += 1,
+            GoldenVerdict::Failed(_) => {
                 n_divergent += 1;
                 fail = true;
-                let neg = -delta_wei;
-                format!("FAIL under {neg}")
-            } else if delta_wei > OVER_SHOOT_TOLERANCE_WEI as i128 {
-                n_divergent += 1;
-                fail = true;
-                format!("FAIL over +{delta_wei}")
-            } else if divergent_reps {
-                fail = true;
-                "FAIL nondeterministic".to_string()
-            } else {
-                n_golden_ok += 1;
-                "ok".to_string()
             }
-        };
+        }
+        let status = verdict.status();
 
         n_paths += 1;
         println!(
@@ -321,5 +376,68 @@ fn main() {
     );
     if fail {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{golden_verdict, GoldenVerdict};
+    use alloy::primitives::U256;
+    use serde_json::Value;
+
+    /// A golden that IS present must carry a readable profit. `""`, `"  "`,
+    /// `"0x"`, a non-digit body, a null and a missing field are each reported
+    /// as a failure: ruint reads the empty body as zero, and a silent
+    /// zero-profit assertion is one every live solve passes.
+    #[test]
+    fn a_present_golden_with_an_unreadable_profit_fails_the_run() {
+        for doc in [
+            serde_json::json!({ "profit": "" }),
+            serde_json::json!({ "profit": "  " }),
+            serde_json::json!({ "profit": "0x" }),
+            serde_json::json!({ "profit": "12 34" }),
+            serde_json::json!({ "profit": null }),
+            serde_json::json!({}),
+        ] {
+            let verdict = golden_verdict(&doc, Some(U256::from(1u8)), false);
+            assert!(
+                matches!(verdict, GoldenVerdict::Failed(_)),
+                "a present golden {doc} must fail the run, got {verdict:?}"
+            );
+            assert!(
+                verdict.status().starts_with("FAIL"),
+                "the row must print a failure, got {}",
+                verdict.status()
+            );
+        }
+
+        // The pinned readable case still scores both ways: an exact match
+        // passes, an under-shoot past the epsilon fails.
+        let doc = serde_json::json!({ "profit": "1000" });
+        assert_eq!(
+            golden_verdict(&doc, Some(U256::from(1000u64)), false),
+            GoldenVerdict::Matched
+        );
+        assert_eq!(GoldenVerdict::Matched.status(), "ok");
+
+        let golden = serde_json::json!({ "profit": "1000000" });
+        assert!(
+            matches!(
+                golden_verdict(&golden, Some(U256::from(1u8)), false),
+                GoldenVerdict::Failed(_)
+            ),
+            "a live profit under the golden past the epsilon fails"
+        );
+    }
+
+    /// An absent golden keeps the two timing-only arms.
+    #[test]
+    fn an_absent_golden_reports_timing_only() {
+        let null = Value::Null;
+        assert_eq!(golden_verdict(&null, None, false).status(), "ok(no-profit)");
+        assert_eq!(
+            golden_verdict(&null, Some(U256::from(5u8)), false).status(),
+            "ok(no-golden)"
+        );
     }
 }

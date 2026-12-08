@@ -126,8 +126,15 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// A decimal `U256` field of one effect body.
+///
+/// `None` is the caller's refusal: ruint's `from_str_radix("", 10)` answers
+/// `Ok(ZERO)`, so the empty-body rule lives in the strict reader
+/// (`degenbot_core::hex_utils`) rather than in this door — an empty or
+/// whitespace-only body is refused, never decoded as the amount zero the body
+/// never carried.
 fn parse_u256(text: &str) -> Option<U256> {
-    U256::from_str_radix(text, 10).ok()
+    degenbot_core::hex_utils::parse_decimal_body::<U256>(text).ok()
 }
 
 fn encoding_error(encoding: &str) -> ProjectionError {

@@ -932,6 +932,30 @@ fn predecessor_hydration_failure_routes_transient_through_the_fold() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The empty-body family at the predecessor value door: `"value": ""` (and
+/// the other empty spellings) refuse instead of hydrating a replayed
+/// predecessor as value 0 — ruint reads "" as zero in every radix.
+#[test]
+fn the_predecessor_value_door_refuses_empty_bodies_in_every_spelling() {
+    // The door never trimmed the wire text, so a padded spelling refuses too —
+    // it did before the strict reader landed and must again.
+    for value in ["", "  ", "0x", "0X", " 0x0 ", " 0 "] {
+        let frame = serde_json::json!({
+            "to": "0x0000000000000000000000000000000000000001",
+            "value": value,
+            "input": "0x",
+            "gas": "0x5208",
+            "maxFeePerGas": "0x1",
+            "maxPriorityFeePerGas": "0x1",
+            "nonce": "0xa",
+        });
+        assert!(
+            decode_predecessor(Address::ZERO, 10, &frame).is_err(),
+            "value {value:?} must refuse an empty body"
+        );
+    }
+}
+
 /// A type-0 (legacy) predecessor envelope carries `gasPrice` instead of the
 /// EIP-1559 fee pair; the decode accepts it for both fee fields.
 #[test]

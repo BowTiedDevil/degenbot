@@ -26,6 +26,7 @@ workspace = true
 # simulation engine, the command grammar, and the neutral opportunity
 # descriptors the encoding consumes are all direct edges rather than arrivals
 # through a re-export.
+degenbot-core.workspace = true
 degenbot-simulation.workspace = true
 degenbot-executor.workspace = true
 degenbot-execution.workspace = true

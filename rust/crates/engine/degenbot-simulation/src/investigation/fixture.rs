@@ -35,7 +35,12 @@ impl<'de> Deserialize<'de> for Amount {
         }
         let u = match Raw::deserialize(d)? {
             Raw::Num(n) => U256::from(n),
-            Raw::Str(s) => s.parse::<U256>().map_err(serde::de::Error::custom)?,
+            // The strict reader (`degenbot_core::hex_utils`) keeps the spellings
+            // this door always read (a `0x`/`0X` prefix selects hex, otherwise
+            // decimal) and refuses the empty body ruint reads as zero: `""`
+            // would otherwise load as the amount zero the fixture never carried.
+            Raw::Str(s) => degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(&s)
+                .map_err(serde::de::Error::custom)?,
         };
         Ok(Amount(u))
     }
@@ -44,6 +49,47 @@ impl<'de> Deserialize<'de> for Amount {
 impl std::fmt::Display for Amount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::Amount;
+    use alloy::primitives::U256;
+
+    /// The empty-body family at the fixture amount door: ruint's `FromStr`
+    /// strips the prefix and reads `""` as zero, so an amount field with no
+    /// digits refuses to deserialize instead of loading as a zero amount.
+    #[test]
+    fn the_fixture_amount_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "\t", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                serde_json::from_value::<Amount>(serde_json::json!(text)).is_err(),
+                "amount {text:?} must refuse an empty body"
+            );
+        }
+        // The pinned readable cases: the decimal string the schema documents,
+        // and a JSON number.
+        let parsed: Amount = serde_json::from_value(serde_json::json!("123")).unwrap();
+        assert_eq!(parsed.0, U256::from(123u64));
+        let parsed: Amount = serde_json::from_value(serde_json::json!(42)).unwrap();
+        assert_eq!(parsed.0, U256::from(42u64));
+
+        // The domain is the old bare `s.parse::<U256>()` one — ruint's `FromStr`
+        // (0x hex, 0o octal, 0b binary, else DECIMAL) with NO outer trim: a padded
+        // spelling refused then and refuses now.
+        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
+            let parsed: Amount =
+                serde_json::from_value(serde_json::json!(text)).expect("a readable amount");
+            assert_eq!(parsed.0, U256::from(expected), "{text:?}");
+        }
+        for text in [" 10", "10 ", " 0x10 "] {
+            assert!(
+                serde_json::from_value::<Amount>(serde_json::json!(text)).is_err(),
+                "amount {text:?} must refuse a padded body"
+            );
+        }
     }
 }
 

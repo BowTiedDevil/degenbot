@@ -29,7 +29,8 @@
 //! Every EVM big-int column is stored as a `VARCHAR(78)` decimal string
 //! (mirrors Python's `IntMappedToString` `TypeDecorator`) and decoded to
 //! [`alloy::primitives::U256`] at the row boundary via
-//! `U256::from_str_radix(s, 10)` (see [`rows::decode`]). Zero schema change
+//! the strict decimal read `degenbot_core::hex_utils::parse_decimal_quantity`
+//! (see [`rows::decode`]). Zero schema change
 //! vs. the Alembic head; the round-trip is lossless across the full 32-byte
 //! EVM range.
 //!

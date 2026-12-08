@@ -216,55 +216,66 @@ impl AbiValue {
 }
 
 pub(crate) fn parse_uint256_with_hex_prefix(s: &str) -> Result<U256, ParseIntError> {
-    let s = s.trim();
-    s.strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .map_or_else(
-            || U256::from_str_radix(s, 10).map_err(|_| ParseIntError::InvalidDecimal),
-            |hex_str| U256::from_str_radix(hex_str, 16).map_err(|_| ParseIntError::InvalidHex),
-        )
+    // One strict read (degenbot_core::hex_utils): a 0x/0X prefix selects
+    // radix 16 under the one-prefix rule, otherwise radix 10, and an empty or
+    // whitespace-only body refuses — ruint reads "" as zero in every radix.
+    degenbot_core::hex_utils::parse_hex_or_decimal(s).map_err(|_| {
+        if s.trim_start().starts_with("0x") || s.trim_start().starts_with("0X") {
+            ParseIntError::InvalidHex
+        } else {
+            ParseIntError::InvalidDecimal
+        }
+    })
 }
 
-/// Parse an int256 value from a string, handling hex prefix.
+/// Parse an int256 body from a string: an optional sign immediately followed by
+/// digits, in ruint's `FromStr` domain (`0x` hex, `0o` octal, `0b` binary, else
+/// decimal).
 ///
-/// Handles the tricky boundary cases around `I256::MAX` (2^255 - 1) and `I256::MIN` (-2^255).
-/// For positive hex values, any value >= 2^255 is rejected as out of range.
+/// The post-sign body reads through the family's ONE home for that domain
+/// (`degenbot_core::hex_utils::parse_prefixed_quantity`) — no second hand-rolled
+/// prefix dispatch lives here — which also refuses the digit-free bodies ruint
+/// answered as zero. The sign and the `I256` range checks stay this door's: a
+/// positive magnitude above `I256::MAX` (2^255 - 1) and a negative one below
+/// `I256::MIN` (-2^255) are refused, and `-2^255` is the one magnitude whose
+/// negation the two's complement holds.
 pub(crate) fn parse_int256_with_hex_prefix(s: &str) -> Result<I256, ParseIntError> {
     let s = s.trim();
+    let (negative, body) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+
+    // Parsed AS GIVEN: the sign must be followed immediately by digits, so a
+    // re-trim here would read "- 1" as -1.
+    let abs = degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(body).map_err(|_| {
+        if body.starts_with("0x") || body.starts_with("0X") {
+            ParseIntError::InvalidHex
+        } else {
+            ParseIntError::InvalidDecimal
+        }
+    })?;
 
     let max_positive = (U256::from(1u8) << 255) - U256::from(1u8);
-
-    if let Some(abs_str) = s.strip_prefix('-') {
-        if let Some(hex_str) = abs_str
-            .strip_prefix("0x")
-            .or_else(|| abs_str.strip_prefix("0X"))
-        {
-            let abs_val =
-                U256::from_str_radix(hex_str, 16).map_err(|_| ParseIntError::InvalidHex)?;
-
-            let min_abs = U256::from(1u8) << 255;
-            if abs_val == min_abs {
-                return Ok(I256::MIN);
-            }
-
-            if abs_val > max_positive + U256::from(1u8) {
-                return Err(ParseIntError::InvalidHex);
-            }
-
-            Ok(I256::from_raw(abs_val).wrapping_neg())
+    let out_of_range = || {
+        if body.starts_with("0x") || body.starts_with("0X") {
+            ParseIntError::InvalidHex
         } else {
-            I256::from_str(s).map_err(|_| ParseIntError::InvalidDecimal)
+            ParseIntError::InvalidDecimal
         }
-    } else if let Some(hex_str) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        let uval = U256::from_str_radix(hex_str, 16).map_err(|_| ParseIntError::InvalidHex)?;
-
-        if uval > max_positive {
-            return Err(ParseIntError::InvalidHex);
+    };
+    if negative {
+        let min_abs = U256::from(1u8) << 255;
+        if abs > min_abs {
+            return Err(out_of_range());
         }
-
-        Ok(I256::from_raw(uval))
+        Ok(I256::from_raw(abs).wrapping_neg())
     } else {
-        I256::from_str(s).map_err(|_| ParseIntError::InvalidDecimal)
+        if abs > max_positive {
+            return Err(out_of_range());
+        }
+        Ok(I256::from_raw(abs))
     }
 }
 
@@ -772,6 +783,129 @@ mod proptests {
             };
             let result = parse_int256_with_hex_prefix(s).unwrap();
             assert_eq!(result, I256::ZERO);
+        }
+    }
+
+    /// The empty-body family at the uint256 door: ruint reads "", "  ", "0x"
+    /// and "0X" as zero in every radix, so every spelling refuses instead of
+    /// fabricating Uint(0).
+    #[test]
+    fn empty_uint256_arg_refuses_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_uint256_with_hex_prefix(text).is_err(),
+                "uint256 {text:?} must refuse an empty body"
+            );
+            assert!(
+                AbiValue::from_str_arg(&AbiType::Uint(BitWidth::BITS_256), text).is_err(),
+                "from_str_arg uint256 {text:?} must refuse an empty body"
+            );
+        }
+        // The readable neighbors still parse.
+        assert_eq!(
+            parse_uint256_with_hex_prefix("0xff").unwrap(),
+            U256::from(255u64)
+        );
+        assert_eq!(
+            parse_uint256_with_hex_prefix("255").unwrap(),
+            U256::from(255u64)
+        );
+    }
+
+    /// The empty-body family at the int256 door's DECIMAL arms: `I256::from_str`
+    /// strips the sign and hands the digit body to ruint's `FromStr`, which
+    /// reads "" as zero in every radix — so `""`, `"  "` and `"-"` (a sign
+    /// with no digits) refuse instead of fabricating `Int(0)`.
+    #[test]
+    fn empty_int256_decimal_refuses_in_every_spelling() {
+        for text in ["", "  ", "\t\n", "-", "+", "-  ", "-\t"] {
+            assert!(
+                parse_int256_with_hex_prefix(text).is_err(),
+                "int256 {text:?} must refuse an empty body"
+            );
+            assert!(
+                AbiValue::from_str_arg(&AbiType::Int(BitWidth::BITS_256), text).is_err(),
+                "from_str_arg int256 {text:?} must refuse an empty body"
+            );
+        }
+        // The readable neighbors still parse, sign included.
+        assert_eq!(
+            parse_int256_with_hex_prefix("255").unwrap(),
+            I256::try_from(255i64).unwrap()
+        );
+        assert_eq!(
+            parse_int256_with_hex_prefix("-255").unwrap(),
+            I256::try_from(-255i64).unwrap()
+        );
+        assert_eq!(
+            parse_int256_with_hex_prefix("+255").unwrap(),
+            I256::try_from(255i64).unwrap()
+        );
+    }
+
+    /// The int256 door's domain is the one `I256::from_str` had: an optional
+    /// sign immediately followed by digits, with ruint's prefix dispatch
+    /// (`0x` hex, `0o` octal, `0b` binary, otherwise decimal). The strict
+    /// rewrite NARROWED it (`"0b1"`, `"0o7"`, `"+0x1"` refused) and WIDENED it
+    /// elsewhere (`"- 1"`, `"+ 1"` parsed, because the sign-stripped body was
+    /// re-trimmed by the reader).
+    #[test]
+    fn the_int256_door_keeps_its_sign_and_prefix_domain() {
+        let signed = |value: i64| I256::try_from(value).expect("an i64 fits an I256");
+        for (text, expected) in [
+            ("0x1", signed(1)),
+            ("+0x1", signed(1)),
+            ("0b1", signed(1)),
+            ("-0b1", signed(-1)),
+            ("0o7", signed(7)),
+            ("+0o7", signed(7)),
+            ("-0o7", signed(-7)),
+            ("-0x1", signed(-1)),
+            ("1_0", signed(10)),
+            ("-1_0", signed(-10)),
+        ] {
+            assert_eq!(
+                parse_int256_with_hex_prefix(text).expect("a readable body parses"),
+                expected,
+                "{text:?}"
+            );
+        }
+
+        // A sign that is not immediately followed by digits is not a number: the
+        // post-sign body is parsed as given, never re-trimmed.
+        for text in ["- 1", "+ 1", "-_", "+_", "- 0x1", "+ 0x1"] {
+            assert!(
+                parse_int256_with_hex_prefix(text).is_err(),
+                "{text:?} must refuse a sign that is not followed by digits"
+            );
+        }
+
+        // The boundary spellings of the decimal arm.
+        assert_eq!(
+            parse_int256_with_hex_prefix(
+                "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+            )
+            .expect("I256::MIN"),
+            I256::MIN
+        );
+        assert_eq!(
+            parse_int256_with_hex_prefix(
+                "57896044618658097711785492504343953926634992332820282019728792003956564819967"
+            )
+            .expect("I256::MAX"),
+            I256::MAX
+        );
+    }
+
+    /// The same refusal at the int256 door's hex arms: "-0x" and "0x" with no
+    /// digits must not fabricate I256 zero.
+    #[test]
+    fn empty_int256_hex_refuses_in_every_spelling() {
+        for text in ["-0x", "-0X", "-0x  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_int256_with_hex_prefix(text).is_err(),
+                "int256 {text:?} must refuse an empty body"
+            );
         }
     }
 }

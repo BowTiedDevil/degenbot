@@ -1,3 +1,9 @@
+# One home for the workspace-lane gated feature ride (ADR-084 D3): every
+# recipe that promises "the fixture-corpus and lab features ride every lane"
+# derives its list from this definition, so a new gated corpus cannot be
+# silently skipped by one leg while riding another.
+gated_features := "degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-pools/telemetry,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-db/sql-ledger,degenbot-solver-lab/capture-fixtures,degenbot-solver-lab/cache-lab"
+
 # Justfile for degenbot development
 # https://github.com/casey/just
 
@@ -220,7 +226,7 @@ test-rust-dev: check-toolchain test-standalone
     # corpus.
     # Cargo shares process-global signal and tracing state across test workers;
     # nextest supplies the process isolation these tests require by default.
-    cargo test --locked --manifest-path rust/Cargo.toml --workspace --features degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness -- --test-threads=1
+    cargo test --locked --manifest-path rust/Cargo.toml --workspace --features {{ gated_features }} -- --test-threads=1
 
 # Reproduce CI's test-binary build exactly (ci.yml sets these two globally):
 # a crate-private fn's LAYOUT can depend on profile flags -- the ADR-071 D3
@@ -356,7 +362,7 @@ test-rust-nextest *args: check-toolchain
     # silently skipped behind required-features. Every entry is tagged with its
     # owning package, the text before the first `/` (the same prefix cargo
     # binds a feature spec to).
-    fixed_features="degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-db/sql-ledger"
+    fixed_features="{{ gated_features }}"
     packages=""
     pending_package=""
     for arg in "$@"; do
@@ -417,7 +423,7 @@ test-rust-nextest *args: check-toolchain
 test-rust-feature-lanes *args: check-toolchain
     #!/usr/bin/env bash
     set -euo pipefail
-    lane_features="degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-bot/otel,degenbot_rs/otel,degenbot-arbitrage/otel-replay,degenbot/soak"
+    lane_features="{{ gated_features }},degenbot-bot/otel,degenbot_rs/otel,degenbot-arbitrage/otel-replay,degenbot/soak"
     python3 scripts/feature_lane_inventory.py --features "$lane_features" check
     lane_filter="$(python3 scripts/feature_lane_inventory.py --features "$lane_features" filter)"
     python_libdir="$({{ py_run }} python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
@@ -1351,9 +1357,9 @@ lint-rust-check: check-toolchain check-publication-plan check-tool-catalog
     set -euo pipefail
     tier="$(scripts/toolchain_tier.sh)"
     if [ "$tier" = "strict" ]; then
-        cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features degenbot-simulation/test-harness,degenbot-pools/cache-lab -- --deny warnings
+        cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features {{ gated_features }} -- --deny warnings
     else
-        cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features degenbot-simulation/test-harness,degenbot-pools/cache-lab
+        cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features {{ gated_features }}
     fi
 
 # Default Rust lint lane: a CI-identical, non-mutating alias of

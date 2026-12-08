@@ -4,7 +4,9 @@
 //! Every EVM integer column is stored as a `VARCHAR(78)` decimal string (mirrors
 //! Python's `IntMappedToString` `TypeDecorator`); these helpers parse to
 //! [`alloy::primitives::U256`] at the row-decode boundary via
-//! `U256::from_str_radix(s, 10)` (and re-encode via `u256.to_string()`). Zero
+//! the strict decimal read (`degenbot_core::hex_utils::parse_decimal_quantity`,
+//! which refuses an empty body ruint would read as zero) (and re-encode via
+//! `u256.to_string()`). Zero
 //! schema change vs. the Alembic-head DBs — the round-trip is lossless across
 //! the full 32-byte EVM range (`U256::MAX` = 78 decimal digits).
 
@@ -14,7 +16,10 @@ use crate::error::DbError;
 
 /// Decode a non-null `VARCHAR(78)` column value to [`U256`].
 pub(crate) fn decode_u256(s: &str) -> Result<U256, DbError> {
-    U256::from_str_radix(s.trim(), 10)
+    // One strict decimal read (degenbot_core::hex_utils): an empty or
+    // whitespace-only body refuses — ruint reads "" as zero — and a 0x prefix
+    // is not a decimal spelling.
+    degenbot_core::hex_utils::parse_decimal_quantity::<U256>(s)
         .map_err(|e| DbError::Decode(format!("u256 parse of {s:?}: {e}")))
 }
 
@@ -99,6 +104,19 @@ mod tests {
     fn rejects_malformed() {
         assert!(decode_u256("not-a-number").is_err());
         assert!(decode_u256("-1").is_err()); // negatives aren't valid U256 strings
+    }
+
+    /// The empty-body family at the row-decode door: "" (the empty string), `"  "`, `"0x"` and
+    /// `"0X"` refuse instead of fabricating zero — ruint reads "" as zero in
+    /// every radix and its `FromStr` delegates.
+    #[test]
+    fn the_row_decode_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                decode_u256(text).is_err(),
+                "u256 cell {text:?} must refuse an empty body"
+            );
+        }
     }
 
     #[test]

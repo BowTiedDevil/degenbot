@@ -323,8 +323,55 @@ fn parse_pool_id_hex(text: &str, index: usize) -> PyResult<[u8; 32]> {
 /// A Python integer as the core's 256-bit value.
 fn u256_from_python(value: &Bound<'_, PyAny>) -> PyResult<U256> {
     let text = value.str()?.to_string();
-    text.parse::<U256>()
+    u256_python_text(&text)
+}
+
+/// The int's string repr as a `U256`, read in ruint's `FromStr` domain — the
+/// old bare `text.parse::<U256>()`: a `0x`/`0X` prefix selects hex, `0o`/`0O`
+/// octal, `0b`/`0B` binary, and anything else is DECIMAL, over the text
+/// VERBATIM (no trim). A digit-free body refuses — ruint reads "" as zero and
+/// skips `_` separators.
+fn u256_python_text(text: &str) -> PyResult<U256> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
         .map_err(|_| PyValueError::new_err(format!("`{text}` is not a 256-bit value")))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod u256_text_tests {
+    use super::u256_python_text;
+
+    /// The empty-body family at the path-composition u256 door: "" (the empty string), `"  "`,
+    /// `"0x"` and `"0X"` refuse instead of fabricating zero.
+    #[test]
+    fn the_u256_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                u256_python_text(text).is_err(),
+                "{text:?} must refuse an empty body"
+            );
+        }
+        assert_eq!(
+            u256_python_text("12345").unwrap(),
+            alloy::primitives::U256::from(12_345u64)
+        );
+
+        // The domain is the old bare `text.parse::<U256>()` one — ruint's
+        // `FromStr` (0x hex, 0o octal, 0b binary, else DECIMAL) with NO trim.
+        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
+            assert_eq!(
+                u256_python_text(text).unwrap(),
+                alloy::primitives::U256::from(expected),
+                "{text:?}"
+            );
+        }
+        for text in [" 1 ", "1 ", " 1"] {
+            assert!(
+                u256_python_text(text).is_err(),
+                "{text:?} must refuse a padded body"
+            );
+        }
+    }
 }
 
 /// The core's typed refusal, rendered as the dict the Python exception family

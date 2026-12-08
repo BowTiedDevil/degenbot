@@ -35,14 +35,20 @@ _REPO_ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO_ROOT / "scripts" / "feature_lane_inventory.py"
 _FIXTURES = _REPO_ROOT / "tests" / "fixtures" / "feature_lane"
 
-# The lane's feature set: the canonical fixed features the nextest lane carries
-# plus the observability family this lane adds. The justfile recipe and ci.yml
-# pass the same list.
+# The lane's feature set: the justfile's `gated_features` list plus the
+# observability family this lane adds. The justfile recipe passes the same list,
+# and ci.yml DELEGATES to that recipe rather than copying it; the remaining hand
+# lists are the justfile's own check-dev-tools lane table and CI576E's wiring
+# audit.
 LANE_FEATURES = (
     "degenbot-pools/capture-fixtures,"
     "degenbot-pools/cache-lab,"
+    "degenbot-pools/telemetry,"
     "degenbot-bot/executor-ab-probe,"
     "degenbot-simulation/test-harness,"
+    "degenbot-db/sql-ledger,"
+    "degenbot-solver-lab/capture-fixtures,"
+    "degenbot-solver-lab/cache-lab,"
     "degenbot-bot/otel,"
     "degenbot_rs/otel,"
     "degenbot-arbitrage/otel-replay,"

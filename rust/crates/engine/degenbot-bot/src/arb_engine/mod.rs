@@ -200,6 +200,7 @@ pub use solve_cycle::{ClampReport, ClampStatus};
 // zstd-backed `capture-fixtures`) stays out of the default test build (ADR-084
 // D3). The test lanes enable the feature explicitly.
 #[cfg(all(test, feature = "executor-ab-probe"))]
+#[expect(clippy::expect_used)]
 mod executor_ab_probe;
 #[cfg(test)]
 mod test_harness;

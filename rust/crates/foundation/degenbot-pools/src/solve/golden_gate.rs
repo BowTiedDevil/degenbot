@@ -147,20 +147,27 @@ impl GateVerdict {
 ///
 /// # Panics
 ///
-/// Panics when a present golden is malformed (a missing field, a
-/// non-decimal string, or a non-array `hop_outputs`): fixture corruption is
-/// unrecoverable for a correctness gate.
+/// Panics when a present golden is malformed (a missing field, a string outside
+/// ruint's `FromStr` domain — including a padded one, which this door never
+/// trimmed — or a non-array `hop_outputs`): fixture corruption is unrecoverable
+/// for a correctness gate.
 #[must_use]
 pub fn parse_golden(golden: Option<&Value>) -> Option<GoldenOutcome> {
     let v = golden?;
     if v.is_null() {
         return None;
     }
-    let optimal_input: U256 = v
+    // The strict reader owns ruint's `FromStr` domain — the old bare `.parse()`
+    // this door had: 0x hex, 0o octal, 0b binary, else decimal, and NO outer
+    // trim, so a padded spelling panics exactly as it did. It also owns the
+    // digit-free rule: ruint reads a bare `""` as zero and skips `_`
+    // separators, so a bare `.parse()` would pin a zero-profit golden — the one
+    // golden every solve passes.
+    let optimal_text = v
         .get("optimal_input")
         .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("golden optimal_input is missing or not a string"))
-        .parse()
+        .unwrap_or_else(|| panic!("golden optimal_input is missing or not a string"));
+    let optimal_input: U256 = degenbot_core::hex_utils::parse_prefixed_quantity(optimal_text)
         .unwrap_or_else(|e| panic!("golden optimal_input does not parse as U256 ({e})"));
     let hop_outputs: Vec<U256> = v
         .get("hop_outputs")
@@ -171,7 +178,7 @@ pub fn parse_golden(golden: Option<&Value>) -> Option<GoldenOutcome> {
             let s = x
                 .as_str()
                 .unwrap_or_else(|| panic!("golden hop_outputs entry is not a string"));
-            s.parse().unwrap_or_else(|e| {
+            degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(s).unwrap_or_else(|e| {
                 panic!("golden hop_outputs entry {s:?} does not parse as U256 ({e})")
             })
         })
@@ -246,4 +253,75 @@ pub fn results_consistent(reps: &[Option<ReplaySolution>]) -> bool {
         return true;
     };
     reps.iter().all(|r| r == first)
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod tests {
+    use super::parse_golden;
+    use alloy::primitives::U256;
+    use serde_json::{json, Value};
+
+    /// The digit-free family at the golden door. The module's contract is
+    /// panic-on-malformed, so a digit-free body PANICS instead of pinning a
+    /// zero-profit golden: ruint reads `""` as zero and skips `_` separators,
+    /// and a zero golden is one every solve passes.
+    #[test]
+    fn the_golden_door_refuses_empty_bodies_in_every_spelling() {
+        for doc in [
+            json!({ "optimal_input": "", "hop_outputs": ["1"] }),
+            json!({ "optimal_input": "  ", "hop_outputs": ["1"] }),
+            json!({ "optimal_input": "0x", "hop_outputs": ["1"] }),
+            json!({ "optimal_input": "_", "hop_outputs": ["1"] }),
+            json!({ "optimal_input": "1", "hop_outputs": [""] }),
+            json!({ "optimal_input": "1", "hop_outputs": ["0x"] }),
+            json!({ "optimal_input": "1", "hop_outputs": ["__"] }),
+        ] {
+            let caught =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_golden(Some(&doc))));
+            assert!(
+                caught.is_err(),
+                "a malformed golden {doc} must panic, not pin zero profit"
+            );
+        }
+
+        // A padding-free spelling in ruint's `FromStr` domain — the old bare
+        // `.parse()` this door had, which never trimmed — reads; a PADDED one
+        // panics exactly as it did (and so did the empty body above).
+        let hexed = json!({ "optimal_input": "0x28", "hop_outputs": ["0x64", "0x8c"] });
+        let golden = parse_golden(Some(&hexed)).expect("a hex golden parses");
+        assert_eq!(golden.optimal_input, U256::from(40u64));
+        assert_eq!(golden.profit, U256::from(100u64));
+        // The octal and binary spellings of the same domain must read too — a
+        // future re-narrowing to decimal-only would fail here: 0o50 == 0x28 == 40
+        // and 0o144 == 0x64 == 100.
+        for (input, output) in [("0o50", "0o144"), ("0b101000", "0b1100100")] {
+            let doc = json!({ "optimal_input": input, "hop_outputs": [output] });
+            let caught =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_golden(Some(&doc))));
+            let golden = caught
+                .expect("an octal/binary golden reads, not panics")
+                .expect("a readable golden");
+            assert_eq!(golden.optimal_input, U256::from(40u64), "{input:?}");
+            assert_eq!(golden.profit, U256::from(60u64), "{output:?}");
+        }
+
+        for padded in [" 40 ", "40 ", " 0x28 "] {
+            let doc = json!({ "optimal_input": padded, "hop_outputs": ["140"] });
+            let caught =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_golden(Some(&doc))));
+            assert!(
+                caught.is_err(),
+                "padded golden input {padded:?} must panic, not pin profit"
+            );
+        }
+
+        // The pinned readable case, and the two gate-skipped shapes.
+        let doc = json!({ "optimal_input": "40", "hop_outputs": ["100", "140"] });
+        let golden = parse_golden(Some(&doc)).expect("a readable golden parses");
+        assert_eq!(golden.optimal_input, U256::from(40u64));
+        assert_eq!(golden.profit, U256::from(100u64));
+        assert!(parse_golden(None).is_none());
+        assert!(parse_golden(Some(&Value::Null)).is_none());
+    }
 }

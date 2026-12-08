@@ -34,8 +34,18 @@ use degenbot_pools::solve::concentrated_liquidity::{
 use degenbot_pools::state::int_v3_hop::IntV3TickRangeSequence;
 use serde_json::Value;
 
+/// Parse one captured `u256` field in ruint's `FromStr` domain — the reader
+/// this door has always gone through (`s.trim().parse::<U256>()`): a
+/// `0x`/`0X` prefix selects hex, `0o`/`0O` octal, `0b`/`0B` binary, and
+/// anything else is DECIMAL. The door's historical outer trim stays.
+///
+/// # Errors
+///
+/// Returns the strict reader's message when `s` is not a number of that domain.
+/// A digit-free body refuses — ruint reads `""` as zero in every radix and skips
+/// `_` separators.
 fn u256(s: &str) -> Result<U256, String> {
-    s.trim().parse::<U256>().map_err(|e| e.to_string())
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(s.trim()).map_err(|e| e.to_string())
 }
 
 fn str_of<'a>(item: &'a Value, k: &str) -> Result<&'a str, String> {
@@ -608,4 +618,38 @@ fn window_slide(seqs: &mut [IntV3TickRangeSequence], i: usize) {
     let mut ranges = seq.ranges.split_off(1);
     ranges[0].sqrt_price_x96 = entry;
     seq.ranges = ranges;
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::u256;
+    use alloy::primitives::U256;
+
+    /// The empty-body family at the cache lab's capture row door: ruint reads
+    /// `""` as zero in every radix and its `FromStr` delegates, so a row field
+    /// with no digits refuses instead of solving at price zero.
+    #[test]
+    fn the_row_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X ", "1 2"] {
+            assert!(
+                u256(text).is_err(),
+                "capture field {text:?} must refuse an empty or non-digit body"
+            );
+        }
+        // The pinned readable case.
+        assert_eq!(u256("123").unwrap(), U256::from(123u64));
+        // The domain is the old `s.trim().parse::<U256>()` one — ruint's
+        // `FromStr` (0x hex, 0o octal, 0b binary, else DECIMAL) around that
+        // door's historical outer trim.
+        for (text, expected) in [
+            ("0x10", 16u64),
+            ("0o10", 8),
+            ("0b10", 2),
+            ("10", 10),
+            (" 10 ", 10),
+        ] {
+            assert_eq!(u256(text).unwrap(), U256::from(expected), "{text:?}");
+        }
+    }
 }

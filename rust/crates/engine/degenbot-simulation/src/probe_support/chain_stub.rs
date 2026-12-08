@@ -490,7 +490,7 @@ impl ChainStub {
         let address = param(req, 0)
             .parse()
             .expect("the address is the first param");
-        let slot: U256 = param(req, 1).parse().expect("the slot is the second param");
+        let slot = storage_slot(&param(req, 1)).expect("the slot is the second param");
         let height = match self.pinned_height(req) {
             Ok(height) => height,
             Err(refusal) => return refusal,
@@ -539,6 +539,18 @@ fn bal_json(raw: &[u8]) -> Value {
 }
 
 /// The `n`th request param as raw text.
+/// One `eth_getStorageAt` slot parameter, as the stub node reads it.
+///
+/// The caller expects it — a slot the probe misspells is a broken probe call,
+/// not a serving decision — so this door only owns the READ. It keeps the
+/// historical radix choice (a `0x`/`0X` prefix selects hex, otherwise decimal)
+/// and refuses a digit-free body, which ruint would answer as zero: the zero
+/// word the probe never asked for.
+fn storage_slot(text: &str) -> Result<U256, String> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
+        .map_err(|error| format!("the slot {text:?} does not parse: {error}"))
+}
+
 fn param(req: &SerializedRequest, n: usize) -> String {
     let params: Value = serde_json::from_str(req.params().expect("a member carries params").get())
         .expect("member params are JSON");
@@ -628,5 +640,44 @@ impl ChainStub {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::storage_slot;
+    use alloy::primitives::U256;
+
+    /// The digit-free family at the stub node's slot door: ruint's `FromStr`
+    /// reads `""` as zero and skips `_` separators, so a slot with no digits
+    /// refuses instead of serving the zero word the probe never asked for.
+    /// (The caller `expect`s, so a misspelled slot still fails the run loudly.)
+    #[test]
+    fn the_stub_slot_door_refuses_digit_free_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "_", "0x_"] {
+            assert!(
+                storage_slot(text).is_err(),
+                "stub slot {text:?} must refuse a digit-free body"
+            );
+        }
+        // The pinned readable cases: the wire spelling and a decimal body.
+        assert_eq!(storage_slot("0x7").expect("a wire slot"), U256::from(7u8));
+        assert_eq!(storage_slot("7").expect("a decimal slot"), U256::from(7u8));
+
+        // The domain is the old bare `.parse::<U256>()` one — ruint's `FromStr`
+        // (0x hex, 0o octal, 0b binary, else DECIMAL) with NO outer trim.
+        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
+            assert_eq!(
+                storage_slot(text).expect("a readable slot"),
+                U256::from(expected),
+                "{text:?}"
+            );
+        }
+        for text in [" 10", "10 ", " 0x10 "] {
+            assert!(
+                storage_slot(text).is_err(),
+                "{text:?} must refuse a padded body"
+            );
+        }
     }
 }

@@ -443,6 +443,21 @@ fn the_native_value_policy_refuses_zero_max_and_exact_differently() {
         Err(ContractViolation::NativeValue { .. })
     ));
 
+    // The empty-body family at the value-policy amount door: an empty or
+    // whitespace-only amount (and a hex spelling at the decimal door)
+    // refuses instead of fabricating Max(0)/Exact(0) — ruint reads "" as
+    // zero in every radix.
+    for empty in ["", "  ", "0x", "0X"] {
+        assert!(
+            ValuePolicy::parse("max", Some(empty)).is_err(),
+            "max_wei {empty:?} must refuse an empty body"
+        );
+        assert!(
+            ValuePolicy::parse("exact", Some(empty)).is_err(),
+            "exact_wei {empty:?} must refuse an empty body"
+        );
+    }
+
     // A policy document that cannot mean anything is refused, not defaulted.
     for (kind, amount) in [
         ("sometimes", None),

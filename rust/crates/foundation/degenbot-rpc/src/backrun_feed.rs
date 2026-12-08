@@ -38,8 +38,8 @@ use degenbot_core::{op_info, time::unix_ms};
 use degenbot_eventhub::{detached_pending_ring, PendingTx, PendingTxPublisher, PendingTxView};
 
 use crate::feed_pump::{
-    hex_u128, hex_u256, hex_u64, raw_wire_bytes, run_loop, Count, FeedSession, FrameVerdict,
-    PumpConfig, PumpCounters, PumpShared, WsStream,
+    hex_u128, hex_u64, raw_wire_bytes, run_loop, Count, FeedSession, FrameVerdict, PumpConfig,
+    PumpCounters, PumpShared, WsStream,
 };
 use crate::feed_shell::{spawn_feed_loop, DeferredFeedShell};
 
@@ -355,16 +355,19 @@ fn quantity_field<T>(
     Some(value)
 }
 
-/// A frame quantity's wire spelling: at most one `0x` prefix and a NON-EMPTY
-/// body. The empty body needs its own refuse because `ruint`'s
-/// `from_str_radix("", 16)` answers ZERO: without this, `"value": ""` and
-/// `"value": "0x"` would land as the quantity zero the wire never sent.
-/// `frame_pipeline::quantity` refuses the empty body for exactly this reason.
+/// A frame quantity's wire spelling under this door's own dispatch — strip AT
+/// MOST one LOWERCASE `0x`, then read the body as hex — with the
+/// digits/emptiness rule owned by the family's one home
+/// (`degenbot_core::hex_utils::parse_hex_digits`; the wire field is read
+/// verbatim, so this door keeps its no-trim semantics).
+///
+/// Lowercase-only is the baseline shape: `"value": "0X10"` was never a prefix
+/// here, and a doubled prefix fails the same way. The digit-free rule matters
+/// twice over: `ruint`'s `from_str_radix("", 16)` answers ZERO, and it also
+/// SKIPS `_` separators — so `""`, `"0x"` and `"_"` would all land as the
+/// quantity zero the wire never sent.
 fn hex_quantity(s: &str) -> Option<U256> {
-    if s.strip_prefix("0x").unwrap_or(s).is_empty() {
-        return None;
-    }
-    hex_u256(s)
+    degenbot_core::hex_utils::parse_hex_digits::<U256>(s.strip_prefix("0x").unwrap_or(s)).ok()
 }
 
 /// A frame byte (the EIP-2718 type) under the same split: a value wider than
@@ -514,6 +517,32 @@ mod tests {
     use serde_json::Value as Json;
     use std::num::NonZeroUsize;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    /// The digit-free family at the frame quantity door: the empty check above
+    /// the parse catches `""` and `"0x"`, but ruint also SKIPS `_` separators
+    /// and answers its initial zero — so `"_"` and `"0x_"` must refuse too.
+    #[test]
+    fn the_hex_quantity_door_refuses_digit_free_bodies_in_every_spelling() {
+        for text in ["", "0x", "_", "__", "0x_", "0x__"] {
+            assert!(
+                super::hex_quantity(text).is_none(),
+                "frame quantity {text:?} must refuse a digit-free body"
+            );
+        }
+        // The pinned readable cases.
+        assert_eq!(super::hex_quantity("0x7"), Some(U256::from(7u8)));
+        assert_eq!(super::hex_quantity("7"), Some(U256::from(7u8)));
+        // Lowercase-only, exactly as the baseline dispatch was: an uppercase
+        // prefix and a doubled prefix both refuse.
+        assert!(
+            super::hex_quantity("0X10").is_none(),
+            "an uppercase prefix was never the frame's hex arm"
+        );
+        assert!(
+            super::hex_quantity("0x0x10").is_none(),
+            "a doubled prefix refuses"
+        );
+    }
 
     /// One `mevblocker_partialPendingTransactions` result in the searcher
     /// stream's own shape (unsigned: no v/r/s, and no `raw`).

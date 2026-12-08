@@ -351,7 +351,15 @@ impl DeltaRecorder {
                 let params = request.strip_prefix("eth_getStorageAt ")?;
                 let params: serde_json::Value = serde_json::from_str(params).ok()?;
                 let address: Address = params.get(0)?.as_str()?.parse().ok()?;
-                let slot: U256 = params.get(1)?.as_str()?.parse().ok()?;
+                // One strict read in the OLD `U256::from_str` domain
+                // (degenbot_core::hex_utils::parse_prefixed_quantity): a 0x/0o/0b
+                // prefix selects its radix and an unprefixed body is DECIMAL, so
+                // "10" stays slot 10. A digit-free body refuses, which ruint
+                // answered as zero.
+                let slot = degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(
+                    params.get(1)?.as_str()?,
+                )
+                .ok()?;
                 Some((address, slot))
             })
             .collect()
@@ -433,7 +441,11 @@ fn storage_key(req: &SerializedRequest) -> Option<(Address, U256)> {
     let params = req.params()?;
     let value: serde_json::Value = serde_json::from_str(params.get()).ok()?;
     let address: Address = value.get(0)?.as_str()?.parse().ok()?;
-    let slot: U256 = value.get(1)?.as_str()?.parse().ok()?;
+    // Same strict read as `storage_identities` (see there): the old
+    // `U256::from_str` domain (0x/0o/0b prefix dispatch, else decimal, no trim),
+    // refusing a digit-free body — which ruint answered as slot zero.
+    let slot =
+        degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(value.get(1)?.as_str()?).ok()?;
     Some((address, slot))
 }
 
@@ -648,4 +660,100 @@ fn respond(recorder: &DeltaRecorder, req: &SerializedRequest) -> Response {
 pub async fn settle_head(driver: &Arc<BalHeadDriver>, head: ChainAnchor) -> HeadOutcome {
     let ticket = driver.deliver(head);
     driver.advance(ticket, &[]).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{storage_key, DeltaRecorder};
+    use alloy::primitives::{Address, U256};
+    use alloy::rpc::json_rpc::{Id, Request, SerializedRequest};
+    use serde_json::json;
+
+    const IDENTITY: &str = "0x0000000000000000000000000000000000000001";
+
+    fn identity() -> Address {
+        IDENTITY.parse().expect("the fixture address parses")
+    }
+
+    fn request(slot: &str) -> SerializedRequest {
+        SerializedRequest::try_from(Request::new(
+            "eth_getStorageAt",
+            Id::Number(1),
+            (IDENTITY, slot),
+        ))
+        .expect("a request serializes")
+    }
+
+    /// The digit-free family at the dispatch wire doors. Both read a slot off the
+    /// wire, where ruint's `FromStr` reads `""` as zero and skips `_` separators:
+    /// a fabricated slot 0 would join the census as an identity the run never
+    /// read, so both doors DROP the entry instead.
+    #[test]
+    fn the_storage_key_door_drops_digit_free_slots_in_every_spelling() {
+        for slot in ["", "  ", "\t", "0x", "0X", "_", "0x_"] {
+            assert!(
+                storage_key(&request(slot)).is_none(),
+                "wire slot {slot:?} must drop the entry"
+            );
+        }
+        // The pinned readable case: the wire spelling and a bare hex body.
+        assert_eq!(
+            storage_key(&request("0x7")),
+            Some((identity(), U256::from(7u8)))
+        );
+        assert_eq!(
+            storage_key(&request("7")),
+            Some((identity(), U256::from(7u8)))
+        );
+    }
+
+    /// The slot domain is the one the old bare `.parse()` had — ruint's
+    /// `FromStr`: `0x`/`0X` hex, `0o`/`0O` octal, `0b`/`0B` binary, otherwise
+    /// DECIMAL, and never trimmed. Forcing radix 16 re-read every unprefixed
+    /// slot (`"10"` became slot 16) and dropped the octal/binary spellings.
+    #[test]
+    fn the_storage_key_door_keeps_the_from_str_slot_domain() {
+        let slot = |text: &str| storage_key(&request(text));
+        for (text, expected) in [
+            ("10", 10u64),
+            ("0x10", 16),
+            ("0X10", 16),
+            ("0o10", 8),
+            ("0O10", 8),
+            ("0b10", 2),
+            ("0B10", 2),
+        ] {
+            assert_eq!(
+                slot(text),
+                Some((identity(), U256::from(expected))),
+                "{text:?}"
+            );
+        }
+        // No outer trim: ruint refused a padded body and this door still does.
+        for text in [" 10", "10 ", " 0x10", "0x10 "] {
+            assert!(slot(text).is_none(), "{text:?} must refuse a padded body");
+        }
+        for text in ["", "0x", "_", "0o", "0b"] {
+            assert!(slot(text).is_none(), "{text:?} must refuse a bare prefix");
+        }
+    }
+
+    /// The same refusal at the recorder's census door, which reads the recorded
+    /// wire bodies back. A digit-free slot must not enter `storage_identities`.
+    #[test]
+    fn the_storage_identities_door_drops_digit_free_slots_in_every_spelling() {
+        let recorder = DeltaRecorder::default();
+        let mut wire = recorder.wire.lock().expect("recorder mutex");
+        for slot in ["", "  ", "0x", "0X", "_", "0x_"] {
+            wire.push(format!("eth_getStorageAt {}", json!([IDENTITY, slot])));
+        }
+        wire.push(format!("eth_getStorageAt {}", json!([IDENTITY, "0x7"])));
+        drop(wire);
+
+        assert_eq!(
+            recorder.storage_identities(),
+            vec![(identity(), U256::from(7u8))],
+            "only the readable slot joins the recorded identities"
+        );
+    }
 }

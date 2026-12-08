@@ -428,7 +428,7 @@ fn load_position_rows(
     Ok(rows)
 }
 
-/// The typed refusal for one unparseable position column: the table, the row,
+/// The typed refusal for one unparseable column of one row: the table, the row,
 /// the column, and the stored value.
 fn decode_position_row(
     table: &str,
@@ -444,14 +444,11 @@ fn decode_position_row(
 
 /// Parse a (decimal or `0x…` hex) U256 string from a DB TEXT/VARCHAR(78).
 fn parse_u256(s: &str) -> Result<U256, DbError> {
-    let s = s.trim();
-    if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        U256::from_str_radix(rest, 16)
-            .map_err(|e| DbError::Decode(format!("bad hex U256 {s:?}: {e}")))
-    } else {
-        U256::from_str_radix(s, 10)
-            .map_err(|e| DbError::Decode(format!("bad decimal U256 {s:?}: {e}")))
-    }
+    // One strict read (degenbot_core::hex_utils): a 0x/0X prefix selects hex
+    // under the one-prefix rule, otherwise decimal; an empty or
+    // whitespace-only body refuses — ruint reads "" as zero in every radix.
+    degenbot_core::hex_utils::parse_hex_or_decimal::<U256>(s)
+        .map_err(|e| DbError::Decode(format!("bad U256 {s:?}: {e}")))
 }
 
 /// keccak256("scaledBalanceOf(address)")[0..4] = `0x1da24f3e`.
@@ -842,8 +839,8 @@ pub struct VerificationTruthRows {
 ///
 /// # Errors
 ///
-/// A row whose address, balance or `last_index` column does not parse refuses
-/// the load (never a dropped row).
+/// A row whose address, balance, `last_index` or present `stk_aave_balance`
+/// column does not parse refuses the load (never a dropped row).
 pub fn load_verification_truth_rows(
     reads: &impl VerificationReads,
     market_id: i64,
@@ -937,6 +934,18 @@ fn gho_discount_target(
     Ok(Some((v_token_id, v_token_address)))
 }
 
+/// The stkAAVE holder rows the pass compares.
+///
+/// An ABSENT cached balance (`None`) is the documented default of zero — the
+/// holder's balance was never cached. A PRESENT balance the door cannot read
+/// refuses the load with its row context instead: folding it into that same
+/// zero would claim a balance the row never stated.
+///
+/// # Errors
+///
+/// A row whose present `stk_aave_balance` column does not parse is a
+/// [`DbError::Decode`] naming the table, the row id, the column and the stored
+/// value.
 fn load_stk_aave_rows(
     reads: &impl VerificationReads,
     market_id: i64,
@@ -947,11 +956,12 @@ fn load_stk_aave_rows(
         let Ok(user_address) = row.user_address.parse() else {
             continue;
         };
-        let expected = row
-            .stk_aave_balance
-            .as_deref()
-            .and_then(|s| parse_u256(s).ok())
-            .unwrap_or(U256::ZERO);
+        let expected = match row.stk_aave_balance.as_deref() {
+            None => U256::ZERO,
+            Some(text) => parse_u256(text).map_err(|e| {
+                decode_position_row("aave_v3_users", row.user_id, "stk_aave_balance", text, e)
+            })?,
+        };
         rows.push(StkAaveRow {
             user_id: row.user_id,
             user_address,
@@ -1252,6 +1262,121 @@ mod tests {
 
     fn a_token() -> Address {
         A_TOKEN_ADDRESS.parse().expect("the fixture address parses")
+    }
+
+    /// The empty-body family at the verify pass's position-column door: "" (the empty string),
+    /// `"  "`, `"0x"` and `"0X"` refuse instead of fabricating zero.
+    #[test]
+    fn the_verify_u256_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                super::parse_u256(text).is_err(),
+                "position column {text:?} must refuse an empty body"
+            );
+        }
+        assert_eq!(
+            super::parse_u256("255").unwrap(),
+            alloy::primitives::U256::from(255u64)
+        );
+        assert_eq!(
+            super::parse_u256("0xff").unwrap(),
+            alloy::primitives::U256::from(255u64)
+        );
+    }
+
+    /// The stkAAVE read side's empty-body rule: a PRESENT cached balance the
+    /// door cannot read refuses the load with its row context. Folding `""`
+    /// into zero would claim the holder holds no stkAAVE — a balance the DB
+    /// never stated.
+    #[test]
+    fn a_present_unreadable_stk_aave_balance_refuses_the_load_with_its_row() {
+        let conn = seed_with_position(USER_ADDRESS, A_TOKEN_ADDRESS, "0", None);
+        for text in ["", "  ", "0x", "nonsense"] {
+            conn.execute(
+                "UPDATE aave_v3_users SET stk_aave_balance = ?1 WHERE id = 1",
+                [text],
+            )
+            .unwrap();
+            let error = load_stk_aave_rows(&conn, 1, None)
+                .expect_err("a present unreadable cached balance is not zero");
+            let message = error.to_string();
+            assert!(
+                message.contains("aave_v3_users id=1") && message.contains("stk_aave_balance"),
+                "the refusal names the table, the row and the column, got {message}"
+            );
+            assert!(
+                message.contains(&format!("{text:?}")),
+                "the refusal names the stored value {text:?}, got {message}"
+            );
+        }
+    }
+
+    /// A reader serving exactly the stkAAVE holder rows handed to it: the
+    /// ABSENT-balance arm reaches the loader only through a reader, because the
+    /// DB query filters `stk_aave_balance IS NOT NULL`.
+    struct StkAaveRowsOnly(Vec<AaveStkAaveHolderRow>);
+
+    impl VerificationReads for StkAaveRowsOnly {
+        fn gho_asset(&self, _chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+            Ok(None)
+        }
+
+        fn v_token_revision(
+            &self,
+            _market_id: i64,
+            _v_token_id: i64,
+        ) -> Result<Option<i64>, DbError> {
+            Ok(None)
+        }
+
+        fn position_rows(
+            &self,
+            _market_id: i64,
+            _position: ScaledTokenPosition,
+            _user_addresses: Option<&[Address]>,
+        ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+            Ok(Vec::new())
+        }
+
+        fn stk_aave_rows(
+            &self,
+            _market_id: i64,
+            _user_addresses: Option<&[Address]>,
+        ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+            Ok(self.0.clone())
+        }
+
+        fn gho_discount_rows(
+            &self,
+            _market_id: i64,
+            _v_token_id: i64,
+            _user_addresses: Option<&[Address]>,
+        ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The stkAAVE read side's other arm: an ABSENT cached balance keeps the
+    /// documented default (no stkAAVE), and a readable spelling parses.
+    #[test]
+    fn an_absent_stk_aave_balance_keeps_the_default_and_a_readable_one_parses() {
+        let holder = |balance: Option<&str>| {
+            StkAaveRowsOnly(vec![AaveStkAaveHolderRow {
+                user_id: 7,
+                user_address: USER_ADDRESS.to_string(),
+                stk_aave_balance: balance.map(str::to_string),
+            }])
+        };
+
+        let rows = load_stk_aave_rows(&holder(None), 1, None).unwrap();
+        assert_eq!(rows.len(), 1, "the holder row loads");
+        assert_eq!(rows[0].user_id, 7);
+        assert_eq!(rows[0].expected, U256::ZERO, "an absent balance is zero");
+
+        for (text, expected) in [("12345", 12_345u64), ("0xff", 255), (" 255 ", 255)] {
+            let rows = load_stk_aave_rows(&holder(Some(text)), 1, None).unwrap();
+            assert_eq!(rows[0].expected, U256::from(expected), "{text:?}");
+        }
     }
 
     fn sel(signature: &str) -> [u8; 4] {

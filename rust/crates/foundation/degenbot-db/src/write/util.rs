@@ -11,7 +11,10 @@ use super::{DbError, OptionalExtension};
 /// Returns [`DbError::Decode`] if the string is not a valid decimal
 /// `U256`.
 pub(super) fn parse_decimal_u256(s: &str) -> Result<alloy::primitives::U256, DbError> {
-    alloy::primitives::U256::from_str_radix(s, 10)
+    // One strict decimal read (degenbot_core::hex_utils): an empty or
+    // whitespace-only body refuses — ruint reads "" as zero — and a 0x prefix
+    // is not a decimal spelling.
+    degenbot_core::hex_utils::parse_decimal_body::<alloy::primitives::U256>(s)
         .map_err(|e| DbError::Decode(format!("bad decimal U256 {s:?}: {e}")))
 }
 
@@ -26,4 +29,30 @@ pub(super) fn existing_row_id(
 ) -> Result<Option<i64>, DbError> {
     let mut s = conn.prepare_cached(sql)?;
     Ok(s.query_row(params, |r| r.get(0)).optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_decimal_u256;
+
+    /// The empty-body family at the write-substrate decimal door: "" (the empty string),
+    /// `"  "`, `"0x"` and `"0X"` refuse instead of fabricating zero.
+    #[test]
+    fn the_write_decimal_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_decimal_u256(text).is_err(),
+                "decimal cell {text:?} must refuse an empty body"
+            );
+        }
+        assert!(parse_decimal_u256("42").is_ok());
+        // The door never trimmed: a padded cell refused before the strict reader
+        // landed and must refuse again.
+        for text in [" 42 ", " 42", "42 ", "\t42"] {
+            assert!(
+                parse_decimal_u256(text).is_err(),
+                "decimal cell {text:?} must refuse a padded body"
+            );
+        }
+    }
 }

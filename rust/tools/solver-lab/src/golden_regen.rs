@@ -36,6 +36,12 @@ pub struct GoldenRefresh {
 }
 
 impl GoldenRefresh {
+    /// Read one over-shoot refresh out of a capture row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal naming the path id when the row records no golden, its
+    /// verdict is not an over-shoot, or the over-shoot carries no replay.
     pub fn try_new(
         line_index: usize,
         doc: &Value,
@@ -56,14 +62,13 @@ impl GoldenRefresh {
             .get("golden")
             .and_then(|golden| golden.get("hop_outputs"))
             .and_then(Value::as_array)
-            .map(|outputs| {
+            .map_or_else(Vec::new, |outputs| {
                 outputs
                     .iter()
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         Ok(Self {
             line_index,
             path_id,
@@ -127,11 +132,15 @@ impl GoldenRegenReport {
         })
     }
 
+    #[must_use]
     pub fn human(&self) -> String {
+        use std::fmt::Write as _;
         let mut out = String::new();
         for refresh in &self.refreshes {
-            out.push_str(&format!(
-                "path {}: optimal_input {} -> {} | profit {} -> {} | over_shoot {} | hop_outputs {:?} -> {:?}\n",
+            // Writing into a `String` cannot fail; the Result carries no state.
+            let _ = writeln!(
+                out,
+                "path {}: optimal_input {} -> {} | profit {} -> {} | over_shoot {} | hop_outputs {:?} -> {:?}",
                 refresh.path_id,
                 refresh.old_input,
                 refresh.new_input,
@@ -140,12 +149,18 @@ impl GoldenRegenReport {
                 refresh.over_shoot,
                 refresh.old_hop_outputs,
                 refresh.hop_outputs,
-            ));
+            );
         }
         out
     }
 }
 
+/// Apply the refresh set to `content` and rewrite `path`.
+///
+/// # Errors
+///
+/// Returns a refusal naming the path id when a refresh does not match the row
+/// it targets, and the write failure when the refreshed content cannot land.
 pub fn apply_golden_refreshes(
     path: &Path,
     content: &str,

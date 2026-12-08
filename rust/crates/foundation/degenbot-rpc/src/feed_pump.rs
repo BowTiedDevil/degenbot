@@ -266,9 +266,17 @@ pub(crate) fn hex_u128(v: Option<&Json>) -> Option<u128> {
     u128::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()
 }
 
-/// [`str_field`]'s `U256` read.
+/// [`str_field`]'s `U256` read under this door's own dispatch — strip AT MOST
+/// one LOWERCASE `0x`, then read the body as hex — with the digits/emptiness
+/// rule owned by the family's one home
+/// (`degenbot_core::hex_utils::parse_hex_digits`, no trim, no prefix handling).
+///
+/// Lowercase-only is the baseline shape: `"0X10"` was never a prefix here (it
+/// failed the radix-16 read), and a doubled prefix fails the same way. `ruint`
+/// reads `""` as ZERO and skips `_` separators, so `"_"` and `"0x_"` would
+/// otherwise land as the quantity zero the wire never sent.
 pub(crate) fn hex_u256(s: &str) -> Option<U256> {
-    U256::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()
+    degenbot_core::hex_utils::parse_hex_digits::<U256>(s.strip_prefix("0x").unwrap_or(s)).ok()
 }
 
 /// The frame's signed wire bytes — `raw`, the feeds' own extension (a node's tx
@@ -425,6 +433,26 @@ async fn run_session<S: FeedSession>(
                 if v.get("method").is_none()
                     && v.get("id").and_then(Json::as_u64) == Some(SUBSCRIBE_ID)
                 {
+                    // Error before result: a JSON-RPC error reply is never
+                    // data, so a non-null `error` refuses the ack even when a
+                    // string `result` rides along — reading that result first
+                    // would install it as the subscription id and log
+                    // "subscribed" on a handshake that failed. The
+                    // error-first classifiers only see frames AFTER this arm,
+                    // so the refusal happens here.
+                    if v.get("error").is_some_and(|e| !e.is_null()) {
+                        shared.count(Count::RejectedParse);
+                        op_warn!(
+                            domain = rpc,
+                            error = ?v
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(Json::as_str),
+                            "{}: subscribe ack carried an error reply",
+                            S::LABEL
+                        );
+                        return SessionEnd::Handshake;
+                    }
                     // An ack with no subscription id leaves every later
                     // notification unmatchable, and pumping on kept the watchdog
                     // fed: the socket neither reconnected nor subscribed while
@@ -488,6 +516,34 @@ mod tests {
     use degenbot_eventhub::detached_pending_ring;
 
     use super::*;
+
+    /// The digit-free family at the shared `U256` feed door (`hex_u256`, read by
+    /// the backrun, txpool and frame-quantity doors alike): ruint reads `""` as
+    /// zero AND skips `_` separators, so both spellings must refuse rather than
+    /// land as the quantity zero the wire never sent.
+    #[test]
+    fn the_hex_u256_door_refuses_digit_free_bodies_in_every_spelling() {
+        for text in ["", "_", "__", "0x_", "0x__"] {
+            assert!(
+                super::hex_u256(text).is_none(),
+                "feed quantity {text:?} must refuse a digit-free body"
+            );
+        }
+        // The pinned readable cases.
+        assert_eq!(super::hex_u256("0x7"), Some(U256::from(7u8)));
+        assert_eq!(super::hex_u256("7"), Some(U256::from(7u8)));
+        assert_eq!(super::hex_u256("1_0"), Some(U256::from(16u8)));
+        // The baseline dispatch stripped ONE lowercase `0x` and read radix 16:
+        // an uppercase prefix was never a prefix, so `"0X10"` refuses.
+        assert!(
+            super::hex_u256("0X10").is_none(),
+            "an uppercase prefix was never the feed's hex arm"
+        );
+        assert!(
+            super::hex_u256("0x0x10").is_none(),
+            "a doubled prefix refuses"
+        );
+    }
 
     /// The pump's reconnect contract, as literals derived from the curve
     /// spec: the wait before each dial starts at the base delay and doubles
@@ -682,5 +738,48 @@ mod tests {
             "the ack's string result is the subscription id the wire matches against"
         );
         assert_eq!(shared.counters().rejected_parse, 0);
+    }
+
+    /// Error-before-result in the ack arm: a JSON-RPC error reply is never
+    /// data, so an error ack that ALSO carries a string `result` must be
+    /// refused on the error before that result is read — otherwise the result
+    /// installs as the subscription id and the feed logs "subscribed" while
+    /// the handshake actually failed. The error-first classifiers only see
+    /// frames AFTER this arm, so the refusal can only happen here.
+    #[tokio::test]
+    async fn an_error_ack_with_a_string_result_ends_the_session_without_installing_the_id() {
+        let ack = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": SUBSCRIBE_ID,
+            "error": { "code": -32601, "message": "the method does not exist" },
+            "result": "0xabc"
+        })
+        .to_string();
+        let ws = socket_answered_with(ack, None).await;
+
+        let (source, _ring) = detached_pending_ring(NonZeroUsize::new(8).unwrap());
+        let shared = PumpShared::new(source);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let seen = Arc::new(Mutex::new(None));
+        let mut wire = RecordingWire {
+            seen: Arc::clone(&seen),
+        };
+        let end = run_session(ws, &shared, Duration::from_secs(2), &mut wire, &mut stop_rx).await;
+
+        assert_eq!(
+            end,
+            SessionEnd::Handshake,
+            "an error ack carrying a string result must end the session on the error, never install the result as the subscription id"
+        );
+        assert_eq!(
+            shared.counters().rejected_parse,
+            1,
+            "the refused error ack is counted exactly once"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            None,
+            "the error reply's result is never handed to the wire as a subscription id"
+        );
     }
 }

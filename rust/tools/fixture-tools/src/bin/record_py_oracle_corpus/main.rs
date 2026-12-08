@@ -762,8 +762,16 @@ fn cassette_pool_id(cassette: &Value) -> Result<&str, String> {
 const BAD_KEY_HEAD: &str = "golden key head segments do not match the method's surface";
 
 /// Parse a golden key's trailing amount.
+///
+/// # Errors
+///
+/// Returns the strict reader's message when the segment is not a decimal
+/// `U256`. An empty or whitespace-only segment refuses: ruint's
+/// `from_str_radix("", 10)` answers `Ok(ZERO)`, the amount the key never
+/// carried.
 fn amount_segment(segment: &str) -> Result<U256, String> {
-    U256::from_str_radix(segment, 10).map_err(|e| format!("golden key amount {segment:?}: {e}"))
+    degenbot_core::hex_utils::parse_decimal_body::<U256>(segment)
+        .map_err(|e| format!("golden key amount {segment:?}: {e}"))
 }
 
 /// The multiblock metapool keys tag their block; it must be the scenario's pin.
@@ -1751,8 +1759,38 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{all_scenarios, corpus_path, load_cassettes, Homes, CHAIN_DATA_ROOT, GOLDEN_ROOT};
+    use super::{
+        all_scenarios, amount_segment, corpus_path, load_cassettes, Homes, CHAIN_DATA_ROOT,
+        GOLDEN_ROOT,
+    };
+    use alloy::primitives::U256;
     use degenbot_fixture_tools::paths;
+
+    /// The empty-body family at the golden-key amount door: ruint's
+    /// `from_str_radix("", 10)` answers `Ok(ZERO)`, so a key with no amount
+    /// segment must refuse instead of pinning a zero amount the key never
+    /// carried.
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn the_amount_segment_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "\t", "0x", "2 3"] {
+            assert!(
+                amount_segment(text).is_err(),
+                "golden key amount {text:?} must refuse an empty body"
+            );
+        }
+        // The door never trimmed the key segment: a padded amount refused before
+        // the strict reader landed and must refuse again.
+        for text in [" 1 ", " 1", "1 ", "\t1"] {
+            assert!(
+                amount_segment(text).is_err(),
+                "golden key amount {text:?} must refuse a padded body"
+            );
+        }
+        // The pinned readable case.
+        assert_eq!(amount_segment("123").unwrap(), U256::from(123u64));
+        assert_eq!(amount_segment("000123").unwrap(), U256::from(123u64));
+    }
 
     /// The committed corpus home, spelled out rather than composed from the constant the
     /// production code also reads: the assertion is about the ANCHOR the paths land on.

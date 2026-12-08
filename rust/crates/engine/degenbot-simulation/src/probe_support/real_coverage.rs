@@ -201,9 +201,7 @@ impl RealCoverage {
                         })
                     };
                     let parse_slot = |value: &String| {
-                        value
-                            .parse::<U256>()
-                            .map_err(|error| format!("block {number} write slot {value}: {error}"))
+                        write_slot(value).map_err(|error| format!("block {number} {error}"))
                     };
                     let writes = block
                         .writes
@@ -362,6 +360,17 @@ pub fn fold_writes(seed: &BalSeed, tracked: &BTreeSet<Address>) -> (Vec<Key>, us
     (writes, other_writes)
 }
 
+/// One captured write slot, as the coverage file spells it.
+///
+/// The strict reader (`degenbot_core::hex_utils`) keeps the historical radix
+/// choice (a `0x`/`0X` prefix selects hex, otherwise decimal) and refuses the
+/// empty body ruint reads as zero — a bare `"0x"` would otherwise enter the
+/// working set as slot zero.
+fn write_slot(text: &str) -> Result<U256, String> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
+        .map_err(|error| format!("write slot {text}: {error}"))
+}
+
 /// Capture the stretch `first..=last` from the live node: each block's real
 /// header identity and parent hash, and each exact-hash list's write identities
 /// over `tracked`, acquired and folded through the production path
@@ -404,4 +413,52 @@ pub async fn capture(
     }
     let tracked_addresses = tracked.iter().copied().collect();
     RealCoverage::from_blocks(tracked_addresses, blocks)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::write_slot;
+    use alloy::primitives::U256;
+
+    /// The empty-body family at the coverage file's write-slot door: ruint's
+    /// `FromStr` strips the prefix and reads `""` as zero, so a slot with no
+    /// digits refuses instead of entering the working set as slot zero.
+    #[test]
+    fn the_coverage_slot_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "\t", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                write_slot(text).is_err(),
+                "write slot {text:?} must refuse an empty body"
+            );
+        }
+        // The pinned readable cases: the fixture's spelling and the decimal one
+        // the historical door also read.
+        assert_eq!(
+            write_slot("0x5044a65919cdde76f881f89accc7aad8aa2822bb9695c1c326fec8109f5c2f89")
+                .unwrap(),
+            U256::from_str_radix(
+                "5044a65919cdde76f881f89accc7aad8aa2822bb9695c1c326fec8109f5c2f89",
+                16
+            )
+            .unwrap()
+        );
+        assert_eq!(write_slot("123").unwrap(), U256::from(123u64));
+
+        // The domain is the old bare `.parse::<U256>()` one — ruint's `FromStr`
+        // (0x hex, 0o octal, 0b binary, else DECIMAL) with NO outer trim.
+        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
+            assert_eq!(
+                write_slot(text).expect("a readable slot"),
+                U256::from(expected),
+                "{text:?}"
+            );
+        }
+        for text in [" 10", "10 ", " 0x10 "] {
+            assert!(
+                write_slot(text).is_err(),
+                "{text:?} must refuse a padded body"
+            );
+        }
+    }
 }

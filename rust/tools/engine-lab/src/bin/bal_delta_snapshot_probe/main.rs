@@ -265,13 +265,24 @@ impl tower::Service<RequestPacket> for SkewChain {
     }
 }
 
+/// One `eth_getStorageAt` answer's word, as this probe reads it — in ruint's
+/// `FromStr` domain, the old bare `text.parse::<U256>()` (0x hex, 0o octal,
+/// 0b binary, else decimal, never trimmed).
+///
+/// `None` when the answer is not a number of that domain this probe can skew:
+/// there is no word to add one wei to, and a fabricated zero would plant a skew
+/// the node never answered.
+fn answered_word(text: &str) -> Option<U256> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text).ok()
+}
+
 /// The planted one-wei skew on one answered word.
 fn skew_response(response: &mut Response) {
     if let ResponsePayload::Success(raw) = &response.payload {
         let Ok(Value::String(text)) = serde_json::from_str::<Value>(raw.get()) else {
             return;
         };
-        let Ok(word) = text.parse::<U256>() else {
+        let Some(word) = answered_word(&text) else {
             return;
         };
         let skewed = format!("{:#x}", word + U256::from(1u8));
@@ -595,4 +606,40 @@ async fn main() {
         sizes, knobs.reps, knobs.lookups, knobs.max_depth
     );
     benchmark(&knobs, &sizes).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::answered_word;
+    use alloy::primitives::U256;
+
+    /// The empty-body family at the skew door: ruint's `FromStr` strips the
+    /// prefix and reads `""` as zero in every radix, so an answer with no
+    /// digits refuses instead of planting a one-wei skew on word zero.
+    #[test]
+    fn the_skew_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                answered_word(text).is_none(),
+                "storage answer {text:?} must refuse an empty body"
+            );
+        }
+        // The pinned readable case: a full 32-byte word answer.
+        assert_eq!(
+            answered_word("0x0000000000000000000000000000000000000000000000000000000000000007"),
+            Some(U256::from(7u8))
+        );
+
+        // The domain is the old bare `text.parse::<U256>()` one — ruint's
+        // `FromStr` (0x hex, 0o octal, 0b binary, else DECIMAL) with NO trim.
+        for (text, expected) in [("10", 10u64), ("0x10", 16), ("0o10", 8), ("0b10", 2)] {
+            assert_eq!(answered_word(text), Some(U256::from(expected)), "{text:?}");
+        }
+        for text in [" 0x0 ", "0x1 ", " 10"] {
+            assert!(
+                answered_word(text).is_none(),
+                "{text:?} must refuse a padded word"
+            );
+        }
+    }
 }

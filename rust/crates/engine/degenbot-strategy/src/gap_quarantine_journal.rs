@@ -264,22 +264,17 @@ fn hex_bytes(raw: &str) -> Result<Vec<u8>, JournalError> {
     alloy::hex::decode(body).map_err(|e| JournalError::Field(e.to_string()))
 }
 
-/// Parse a `0x`-prefixed (or bare) hex `U256` under that same rule.
+/// Parse a `0x`-prefixed (or bare) hex `U256` under that same rule — the
+/// family's one home, `degenbot_core::hex_utils::parse_hex_body`.
 ///
-/// An empty body is REFUSED: `ruint`'s `from_str_radix("", 16)` answers ZERO, so
-/// without this guard a `value: ""` or `value: "0x"` line would decode as the
-/// quantity zero the writer never persisted — a fabricated wire value. A real
-/// zero is spelled `"0x0"`, which the radix parse reads as the value it is.
+/// A digit-free body is REFUSED: `ruint` answers ZERO for `""` and, because it
+/// SKIPS `_` separators, for `"_"` too — so a `value: ""`, `value: "0x"` or
+/// `value: "_"` line would decode as the quantity zero the writer never
+/// persisted, a fabricated wire value. A real zero is spelled `"0x0"`, which
+/// the reader reads as the value it is.
 fn parse_u256(raw: &str) -> Result<U256, JournalError> {
-    let hex = raw.trim();
-    let body = degenbot_core::hex_utils::strip_hex_prefix(hex)
-        .map_err(|e| JournalError::Field(e.to_string()))?;
-    if body.is_empty() {
-        return Err(JournalError::Field(format!(
-            "{hex:?} carries no hex digits: an empty body is not the quantity zero"
-        )));
-    }
-    U256::from_str_radix(body, 16).map_err(|e| JournalError::Field(e.to_string()))
+    degenbot_core::hex_utils::parse_hex_body::<U256>(raw.trim())
+        .map_err(|e| JournalError::Field(e.to_string()))
 }
 
 /// The wire a park record persists: the complete wire, or the reason it is
@@ -1076,6 +1071,28 @@ mod tests {
 
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The digit-free family at the journal's quantity door: the empty-body guard
+    /// above it catches `""` and `"0x"`, but ruint also SKIPS `_` separators and
+    /// answers its initial zero — so `"_"` and `"0x_"` must refuse too.
+    #[test]
+    fn the_journal_u256_door_refuses_digit_free_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "_", "__", "0x_", "0x__"] {
+            assert!(
+                super::parse_u256(text).is_err(),
+                "journal quantity {text:?} must refuse a digit-free body"
+            );
+        }
+        // The pinned readable cases: a real zero is spelled with a digit.
+        assert_eq!(
+            super::parse_u256("0x0").expect("a zero quantity"),
+            U256::ZERO
+        );
+        assert_eq!(
+            super::parse_u256("0x10").expect("a hex quantity"),
+            U256::from(16u8)
+        );
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 

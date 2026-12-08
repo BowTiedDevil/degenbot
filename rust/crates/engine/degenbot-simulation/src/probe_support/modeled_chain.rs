@@ -497,12 +497,12 @@ impl StubChain {
             .map_err(|error| format!("member address: {error}"))?;
         match request.method() {
             "eth_getStorageAt" => {
-                let slot = params
-                    .get(1)
-                    .and_then(Value::as_str)
-                    .ok_or("the slot is the second param")?
-                    .parse::<U256>()
-                    .map_err(|error| format!("member slot: {error}"))?;
+                let slot = storage_slot(
+                    params
+                        .get(1)
+                        .and_then(Value::as_str)
+                        .ok_or("the slot is the second param")?,
+                )?;
                 let block = self.pinned_height(params.get(2))?;
                 let mut word = self
                     .chain
@@ -558,6 +558,17 @@ fn derived(tag: u8, seed: B256) -> [u8; 32] {
 /// The balance/nonce/code triple the modeled node serves for one account —
 /// accounts carry no modeled history: every leg fetches them at its own anchor,
 /// and the hub's account memo is per anchor.
+/// One `eth_getStorageAt` slot parameter, as the modeled node reads it.
+///
+/// The strict reader (`degenbot_core::hex_utils`) keeps the historical radix
+/// choice (a `0x`/`0X` prefix selects hex, otherwise decimal) and refuses the
+/// empty body ruint reads as zero — a bare `"0x"` would otherwise answer the
+/// probe with the zero word it never asked for.
+fn storage_slot(text: &str) -> Result<U256, String> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text)
+        .map_err(|error| format!("member slot: {error}"))
+}
+
 #[must_use]
 pub fn account_read(address: Address) -> AccountRead {
     let seed = keccak256(address.as_slice());
@@ -568,5 +579,53 @@ pub fn account_read(address: Address) -> AccountRead {
         balance: U256::from_be_bytes(derived(1, seed)),
         nonce: u64::from_be_bytes(nonce_bytes),
         code: Bytes::copy_from_slice(&derived(3, seed)),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::storage_slot;
+    use alloy::primitives::U256;
+
+    /// The empty-body family at the modeled node's slot door: ruint's
+    /// `FromStr` strips the prefix and reads `""` as zero, so a slot with no
+    /// digits refuses instead of answering the zero word.
+    #[test]
+    fn the_modeled_slot_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "\t", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                storage_slot(text).is_err(),
+                "slot {text:?} must refuse an empty body"
+            );
+        }
+        // The pinned readable cases: the wire spelling and the decimal one the
+        // historical door also read.
+        assert_eq!(
+            storage_slot("0x2044a65919cdde76f881f89accc7aad8aa2822bb9695c1c326fec8109f5c2f89")
+                .unwrap(),
+            U256::from_str_radix(
+                "2044a65919cdde76f881f89accc7aad8aa2822bb9695c1c326fec8109f5c2f89",
+                16
+            )
+            .unwrap()
+        );
+        assert_eq!(storage_slot("123").unwrap(), U256::from(123u64));
+
+        // The domain is the old bare `.parse::<U256>()` one — ruint's `FromStr`
+        // (0x hex, 0o octal, 0b binary, else DECIMAL) with NO outer trim.
+        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
+            assert_eq!(
+                storage_slot(text).expect("a readable slot"),
+                U256::from(expected),
+                "{text:?}"
+            );
+        }
+        for text in [" 10", "10 ", " 0x10 "] {
+            assert!(
+                storage_slot(text).is_err(),
+                "{text:?} must refuse a padded body"
+            );
+        }
     }
 }

@@ -92,6 +92,12 @@ impl BudgetEntry {
 }
 
 impl BudgetArtifact {
+    /// Build the artifact the given measurements imply.
+    ///
+    /// # Errors
+    ///
+    /// Returns the joined issues when the measurements disagree with the
+    /// artifact they build (a counter that did not measure, a shape mismatch).
     pub fn from_actuals(actuals: &[BudgetEntry]) -> Result<Self, String> {
         let mut entries = actuals.to_vec();
         entries.sort_by_key(BudgetEntry::owned_identity);
@@ -267,12 +273,22 @@ fn compare_entry(actual: &BudgetEntry, budget: &BudgetEntry, report: &mut Budget
     }
 }
 
+/// Load a budget artifact from `path`.
+///
+/// # Errors
+///
+/// Returns the read or JSON-parse failure, naming the path.
 pub fn load_budget(path: &Path) -> Result<BudgetArtifact, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("read budget {}: {error}", path.display()))?;
     serde_json::from_str(&text).map_err(|error| format!("parse budget {}: {error}", path.display()))
 }
 
+/// Write `artifact` to `path` atomically.
+///
+/// # Errors
+///
+/// Returns the serialize or fixture-write failure, naming the path.
 pub fn write_budget(path: &Path, artifact: &BudgetArtifact) -> Result<(), String> {
     write_budget_with(path, artifact, || Ok(()))
 }

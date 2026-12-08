@@ -32,6 +32,11 @@ degenbot-bot::otel_jaeger_e2e|rfc3339_utc_formats_known_instants|offline|ADR-043
 # excluded; the #[ignore] carries the owner's invocation contract.
 degenbot-bot::otel_tls_repro|*|ignored|ADR-043|Abort-by-design repro of the OTel guard-stack destructor hazard: the child is expected to abort and the non-ignored child leaks guards in-process. Excluded from every batch lane; invoke it directly when bisecting.
 
+# The frozen-cut child helper (ADR-112): spawn_frozen_reader invokes it with
+# --exact frozen_read_child --ignored; it holds a frozen HeldRead until the
+# parent releases it, so it must never run in an in-process batch.
+degenbot-db::metadata_writer|frozen_read_child|ignored|ADR-112|Child-process helper for the frozen-held-read cut: the parent test spawns it explicitly with --ignored and releases it over files; running it standalone would block on the release marker.
+
 # The soak binary's argv surface (ADR-051): a soak-gated harness integration
 # target, inventoried because the feature-lane inventory cannot see bin-inline
 # tests. Every item is offline — the parser is pure argv and touches no capture,

@@ -4,13 +4,37 @@
 use alloy::primitives::{B256, I256, U256};
 use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
 
-use super::JournaledDelta;
+use super::{parse_u256, JournaledDelta};
 use crate::projection::{
     journal_entry, CanonicalDelta, ConfigurationEffect, ContractRole, DeltaEffect,
     GenerationActivation, GenerationEntity, GenerationRef, PositionSubject, ProjectionError,
     DELTA_ENCODING_VERSION,
 };
 use degenbot_db::ScaledTokenPosition;
+
+/// The empty-body family at the projection's decimal row door: ruint's
+/// `from_str_radix("", 10)` answers `Ok(ZERO)`, so `""` must not decode as the
+/// amount zero the effect body never carried.
+#[test]
+fn the_projection_u256_door_refuses_empty_bodies_in_every_spelling() {
+    for text in ["", "  ", "\t", "0x", "0X"] {
+        assert!(
+            parse_u256(text).is_none(),
+            "projection field {text:?} must refuse an empty body"
+        );
+    }
+    // The pinned readable case.
+    assert_eq!(parse_u256("123").unwrap(), U256::from(123u64));
+
+    // The door never trimmed: a padded body refused before the strict reader
+    // landed and must refuse again.
+    for text in [" 1 ", " 1", "1 ", "\t1"] {
+        assert!(
+            parse_u256(text).is_none(),
+            "projection field {text:?} must refuse a padded body"
+        );
+    }
+}
 
 fn source(log_index: u64) -> LogRef {
     let anchor = ChainAnchor::new(

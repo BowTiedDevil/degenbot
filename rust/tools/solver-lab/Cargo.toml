@@ -24,6 +24,7 @@ workspace = true
 # The production tick-range sequences the generator writes and the solver entry
 # points both replays re-run; `capture-fixtures` is the feature that adds the
 # fixture reader the replays resolve their default capture path through.
+degenbot-core = { workspace = true }
 degenbot-pools = { workspace = true }
 
 # The tick math the synthetic geometry is built from and the V2 hop state the
@@ -81,7 +82,17 @@ default = []
 # own non-optional edge). Activating this lane is the one thing that makes
 # either name available to this package; neither is a declared default
 # dependency.
-capture-fixtures = ["degenbot-pools/capture-fixtures", "dep:rayon", "dep:tracing"]
+# The lane's own counters ride it: `budgets` is compiled under this feature and
+# asserts the live walk counters, so the lane that makes those tests runnable
+# must also make them MEANINGFUL — the package's own `telemetry` forward (and
+# through it `degenbot-pools/telemetry`) is intrinsic to it, never a separate
+# lane the caller has to remember.
+capture-fixtures = [
+    "degenbot-pools/capture-fixtures",
+    "telemetry",
+    "dep:rayon",
+    "dep:tracing",
+]
 
 # The instrumented cache strategies the cache-lab replay compares against the
 # full-rebuild reference. The cache-lab binaries also read a capture, so the
@@ -89,11 +100,11 @@ capture-fixtures = ["degenbot-pools/capture-fixtures", "dep:rayon", "dep:tracing
 cache-lab = ["degenbot-pools/cache-lab"]
 
 # The ambient walk telemetry this replay's `drain_ns` readout reads, forwarded to
-# the crate that owns it. Off by default: a plain `capture-fixtures,cache-lab`
-# build still replays, still prints the matrix, and the ns split comes back
-# zeroed, because the replay's collector-drain assertion sits behind this cfg.
-# It reaches `degenbot-pools` alone -- no exporter, no `/metrics` listener, and
-# no `degenbot-bot` edge.
+# the crate that owns it. Intrinsic to the capture-fixtures lane above, so the
+# ns split and the replay's collector-drain assertion are live in every lane that
+# reads a capture; this forward exists for a build that wants the telemetry
+# WITHOUT the capture lane. It reaches `degenbot-pools` alone -- no exporter, no
+# `/metrics` listener, and no `degenbot-bot` edge.
 telemetry = ["degenbot-pools/telemetry"]
 
 # Solver-phase function profiling: the per-invocation opt-in for the
@@ -142,9 +153,10 @@ required-features = ["capture-fixtures"]
 
 # The cache-lab replay: it reads a capture through the same fixture reader and
 # solves every state through the instrumented cache strategies, so its lane is
-# both forwards. Neither is a profiler, a ledger, or a database lane. Its
-# `telemetry` forward is optional and never a `required-features` entry: the
-# collector-drain assertion compiles only in that second build shape.
+# both forwards. Neither is a profiler, a ledger, or a database lane. The
+# `capture-fixtures` lane already carries `telemetry` (intrinsic, above), so the
+# replay's collector-drain assertion is live in this build too — there is no
+# second build shape to compile it in.
 
 [[bin]]
 name = "concentrated_liquidity_cache_lab"

@@ -147,8 +147,11 @@ fn parse_u256(
     range: usize,
     field: &'static str,
 ) -> Result<U256, CaptureError> {
-    text.trim()
-        .parse::<U256>()
+    // One strict read in the OLD `text.trim().parse::<U256>()` domain
+    // (degenbot_core::hex_utils::parse_prefixed_quantity): 0x/0o/0b select their
+    // radix and an unprefixed body is DECIMAL, around this door's historical
+    // outer trim. A digit-free body refuses — ruint answered it as zero.
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text.trim())
         .map_err(|error| CaptureError::new(hop, Some(range), field, error.to_string()))
 }
 
@@ -157,6 +160,44 @@ fn parse_u256(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The empty-body family at the capture row's u256 door: "" (the empty string), `"  "`,
+    /// `"0x"` and `"0X"` refuse instead of fabricating zero.
+    #[test]
+    fn the_capture_u256_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["", "  ", "0x", "0X", "0x  ", " 0X "] {
+            assert!(
+                parse_u256(text, 0, 1, "liquidity").is_err(),
+                "{text:?} must refuse an empty body"
+            );
+        }
+        assert_eq!(
+            parse_u256("123", 0, 1, "liquidity").unwrap(),
+            U256::from(123u64)
+        );
+    }
+
+    /// The capture field's domain is the one the old `text.trim().parse::<U256>()`
+    /// had — ruint's `FromStr`: `0x`/`0X` hex, `0o`/`0O` octal, `0b`/`0B` binary,
+    /// otherwise DECIMAL — around that door's historical outer trim.
+    #[test]
+    fn the_capture_u256_door_keeps_the_from_str_domain() {
+        for (text, expected) in [
+            ("0x10", 16u64),
+            ("0X10", 16),
+            ("0o10", 8),
+            ("0O10", 8),
+            ("0b10", 2),
+            ("10", 10),
+            (" 10 ", 10),
+        ] {
+            assert_eq!(
+                parse_u256(text, 0, 1, "liquidity").unwrap(),
+                U256::from(expected),
+                "{text:?}"
+            );
+        }
+    }
 
     fn range() -> Value {
         json!({

@@ -586,16 +586,32 @@ fn parse_reads(value: &Value) -> Result<ReadGroups, CorpusError> {
             let slots = slots
                 .split(',')
                 .filter(|slot| !slot.is_empty())
-                .map(|slot| {
-                    slot.parse::<U256>()
-                        .map_err(|error| CorpusError::Malformed {
-                            detail: format!("a `reads` slot: {error}"),
-                        })
-                })
+                .map(read_slot)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((address, slots))
         })
         .collect()
+}
+
+/// One `reads` slot, as a corpus row spells it.
+///
+/// The entry '|' split filters a literal empty slot before this door, so the
+/// reaching shapes are the bare prefixes (`"0x"`/`"0X"`) and padded ones:
+/// ruint's `FromStr` reads the empty body as zero, so the strict reader
+/// (`degenbot_core::hex_utils`) refuses them instead of recording a read of
+/// slot zero. The historical radix choice is kept — a `0x`/`0X` prefix selects
+/// hex, otherwise decimal.
+///
+/// # Errors
+///
+/// Returns `CorpusError::Malformed` naming the slot when the body is empty or
+/// its radix does not read it.
+fn read_slot(text: &str) -> Result<U256, CorpusError> {
+    degenbot_core::hex_utils::parse_prefixed_quantity::<U256>(text).map_err(|error| {
+        CorpusError::Malformed {
+            detail: format!("a `reads` slot {text:?}: {error}"),
+        }
+    })
 }
 
 /// The relevance the declared version requires, or the typed refusal.
@@ -1072,6 +1088,37 @@ mod tests {
 
     fn address(byte: u8) -> Address {
         Address::new([byte; 20])
+    }
+
+    /// The empty-body family at the corpus' read-slot door: the `|` split
+    /// filters a literal empty slot, so the reaching shapes are the bare
+    /// prefixes and padded spellings — each refuses instead of recording a read
+    /// of slot zero.
+    #[test]
+    fn the_reads_slot_door_refuses_empty_bodies_in_every_spelling() {
+        for text in ["0x", "0X", "0x  ", " 0X ", "  "] {
+            assert!(
+                read_slot(text).is_err(),
+                "read slot {text:?} must refuse an empty body"
+            );
+        }
+        // The pinned readable cases: the row spelling above and the decimal one
+        // the historical door also read.
+        assert_eq!(read_slot("0x1").unwrap(), U256::from(1u8));
+        assert_eq!(read_slot("123").unwrap(), U256::from(123u64));
+
+        // The domain is the old bare `slot.parse::<U256>()` one — ruint's
+        // `FromStr` (0x hex, 0o octal, 0b binary, else DECIMAL) with NO outer
+        // trim.
+        for (text, expected) in [("0x10", 16u64), ("0o10", 8), ("0b10", 2), ("10", 10)] {
+            assert_eq!(read_slot(text).unwrap(), U256::from(expected), "{text:?}");
+        }
+        for text in [" 10", "10 ", " 0x10 "] {
+            assert!(
+                read_slot(text).is_err(),
+                "{text:?} must refuse a padded body"
+            );
+        }
     }
 
     /// Parse one fixture row, failing loudly when the fixture itself is wrong.
