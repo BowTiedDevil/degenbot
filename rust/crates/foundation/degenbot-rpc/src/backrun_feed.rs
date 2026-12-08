@@ -14,7 +14,9 @@
 //!   "params":["mevblocker_partialPendingTransactions"]}`; the ack mirrors `id`.
 //! - notifications: `eth_subscription` whose `params.subscription` matches the
 //!   ack id; `params.result` is the unsigned pending tx (missing v/r/s) with
-//!   chainId/to/value/data/accessList/nonce/fees/gas/type/hash/from.
+//!   chainId/to/value/data/accessList/nonce/fees/gas/type/hash/from. The
+//!   tx is unsigned, so `raw` is normally absent; when a node delivers it the
+//!   feed reads it on the same absent/present split as the txpool feed.
 //!
 //! Robustness is the shared feed pump's (`crate::feed_pump`): a frame-silent
 //! socket is torn down and reconnected, any server close reconnects with the
@@ -370,6 +372,38 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
             v
         }
     };
+    // The access list is a FACT the frame vocabulary carries, and the capture
+    // loader preserves it only in its readable shape (a JSON array: a present
+    // non-array drops the whole captured line). Passing a node's spelling
+    // through verbatim therefore let a live frame vanish at reload. Keep the
+    // same absent/present split as the sibling `to`/`data`/`value` arms:
+    // absent (or null) is the documented omission, an array is delivered
+    // verbatim, anything else present rejects the frame.
+    let access_list = match v.get("accessList") {
+        None | Some(Json::Null) => Json::Null,
+        Some(x) if x.is_array() => x.clone(),
+        Some(_) => {
+            shared.count(Count::RejectedParse);
+            return None;
+        }
+    };
+    // The searcher stream carries the UNSIGNED pending tx, so `raw` is normally
+    // absent and `None` is the frame's honest state. A node that does deliver
+    // wire bytes must be read, not dropped: the capture loader refuses a present
+    // non-string or undecodable `raw_signed_tx` and drops that line, and reading
+    // one as the omission would capture a signed frame as unsigned. The two
+    // zero-byte spellings ("", "0x") are the documented omission — zero bytes
+    // are present but are not a transaction — exactly as the txpool feed's `raw`.
+    let raw_signed_tx = match v.get("raw") {
+        None | Some(Json::Null) => None,
+        Some(x) => {
+            let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
+                shared.count(Count::RejectedParse);
+                return None;
+            };
+            Some(Bytes::from(bytes)).filter(|bytes: &Bytes| !bytes.is_empty())
+        }
+    };
     Some(PendingTx {
         chain_id,
         from,
@@ -381,11 +415,173 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
         max_priority_fee_per_gas: hex_u128(v.get("maxPriorityFeePerGas")).unwrap_or_default(),
         nonce: hex_u64(v.get("nonce")).unwrap_or_default(),
         hash,
-        access_list: v.get("accessList").cloned().unwrap_or(Json::Null),
+        access_list,
         tx_type: hex_u64(v.get("type"))
             .and_then(|t| u8::try_from(t).ok())
             .unwrap_or_default(),
         received_unix_ms: unix_ms(),
-        raw_signed_tx: None,
+        raw_signed_tx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_event;
+    use crate::feed_pump::PumpShared;
+    use alloy::primitives::Bytes;
+    use degenbot_eventhub::detached_pending_ring;
+    use serde_json::Value as Json;
+    use std::num::NonZeroUsize;
+
+    /// One `mevblocker_partialPendingTransactions` result in the searcher
+    /// stream's own shape (unsigned: no v/r/s, and no `raw`).
+    fn result() -> Json {
+        serde_json::json!({
+            "chainId": "0x1",
+            "from": "0x5c603b8a137a40426e0ddfa981ec10c245af080e",
+            "to": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+            "hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+            "data": "0xdeadbeef",
+            "value": "0x5",
+            "gas": "0x33450",
+            "maxFeePerGas": "0x3b9aca00",
+            "maxPriorityFeePerGas": "0x3b9aca00",
+            "nonce": "0x7",
+            "type": "0x2",
+        })
+    }
+
+    /// The same result with one slot PRESENT and spelled by the caller.
+    fn with_slot(mut obj: Json, slot: &str, value: Json) -> Json {
+        obj[slot] = value;
+        obj
+    }
+
+    /// Counters over a ring nobody drains: `parse_event` only classifies, so the
+    /// smallest legal capacity carries the whole test.
+    fn shared() -> PumpShared {
+        let (publisher, _view) = detached_pending_ring(NonZeroUsize::MIN);
+        PumpShared::new(publisher)
+    }
+
+    /// The capture pair's loader (`frame_pipeline::parse_frame_line`) keeps one
+    /// absent/present split for the access list: absent (or null) is the
+    /// documented omission, a JSON ARRAY is the readable shape, and ANY other
+    /// present spelling drops the whole line. A live frame carrying one would
+    /// therefore be captured and then vanish at reload — silent corpus loss — so
+    /// the feed rejects it by count, exactly as its sibling `to`/`data`/`value`
+    /// arms do.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_access_list_is_rejected_not_captured() {
+        // The readable shapes: absent, null, and arrays (empty included).
+        for slot in [
+            None,
+            Some(Json::Null),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!([{
+                "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+                "storageKeys": [],
+            }])),
+        ] {
+            let shared = shared();
+            let obj = match slot.clone() {
+                None => result(),
+                Some(value) => with_slot(result(), "accessList", value),
+            };
+            let ev = parse_event(&obj, 1, &shared).expect("a readable access list parses");
+            assert_eq!(
+                ev.access_list,
+                slot.unwrap_or(Json::Null),
+                "a readable access list is preserved as delivered"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                0,
+                "a readable access list is a fact about the frame, not a malformed payload"
+            );
+        }
+
+        // Every other present spelling is unreadable on the capture line.
+        for bad in [
+            serde_json::json!("0x"),
+            serde_json::json!("[]"),
+            serde_json::json!(7),
+            serde_json::json!({ "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97" }),
+            serde_json::json!(true),
+        ] {
+            let shared = shared();
+            let ev = parse_event(&with_slot(result(), "accessList", bad.clone()), 1, &shared);
+            assert!(
+                ev.is_none(),
+                "accessList {bad} is present but unreadable: the frame must be rejected, not captured"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "accessList {bad} is a parse reject"
+            );
+        }
+    }
+
+    /// A `raw` that is present and does not decode is not an unsigned frame.
+    /// Reading it as the omission would capture a signed-transaction frame as one
+    /// that reveals no bytes — a fact silently replaced by an absence — so any
+    /// present-but-unreadable spelling rejects the frame.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_raw_is_rejected_not_the_omission() {
+        for bad in [
+            serde_json::json!(1234),
+            serde_json::json!({}),
+            serde_json::json!(["0x02f872"]),
+            serde_json::json!(true),
+            serde_json::json!("0x02f87"),
+            serde_json::json!("0x0x02f872"),
+            serde_json::json!("0xzz"),
+        ] {
+            let shared = shared();
+            let ev = parse_event(&with_slot(result(), "raw", bad.clone()), 1, &shared);
+            assert!(
+                ev.is_none(),
+                "raw {bad} is present but unreadable: the frame must be rejected, not read as unsigned"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "raw {bad} is a parse reject"
+            );
+        }
+
+        // The usable shapes: absent, null, the two spellings of zero bytes, and
+        // a non-empty encoding preserved verbatim.
+        for raw in [
+            None,
+            Some(Json::Null),
+            Some(serde_json::json!("")),
+            Some(serde_json::json!("0x")),
+        ] {
+            let shared = shared();
+            let obj = match raw.clone() {
+                None => result(),
+                Some(value) => with_slot(result(), "raw", value),
+            };
+            let ev = parse_event(&obj, 1, &shared)
+                .expect("a raw spelling that carries no bytes still parses");
+            assert_eq!(
+                ev.raw_signed_tx, None,
+                "raw {raw:?} reveals no signed bytes: it is the omission, not Some(empty)"
+            );
+            assert_eq!(shared.counters().rejected_parse, 0);
+        }
+
+        let shared = shared();
+        let ev = parse_event(
+            &with_slot(result(), "raw", serde_json::json!("0x02f872")),
+            1,
+            &shared,
+        )
+        .expect("a signed frame");
+        assert_eq!(ev.raw_signed_tx, Some(Bytes::from(vec![0x02, 0xf8, 0x72])));
+    }
 }

@@ -328,13 +328,36 @@ fn parse_full_tx(
     // frame reveals no signed transaction — so it lands as `None` rather than
     // `Some(empty)`, which the capture pair's loader refuses ("zero bytes are
     // present but are not a transaction") and would drop the whole captured
-    // frame from reload.
-    let raw = v
-        .get("raw")
-        .and_then(Json::as_str)
-        .and_then(|x| alloy::hex::decode(x).ok())
-        .map(Bytes::from)
-        .filter(|bytes| !bytes.is_empty());
+    // frame from reload. Every OTHER present spelling must read: the loader
+    // refuses a present non-string or undecodable `raw_signed_tx` and drops that
+    // line too, so folding one into the omission would capture a frame the
+    // corpus then refuses — silent loss either way. The present/present-but-
+    // unreadable split is the sibling `to`/`value` arms': reject the frame.
+    let raw_signed_tx = match v.get("raw") {
+        None | Some(Json::Null) => None,
+        Some(x) => {
+            let Some(bytes) = x.as_str().and_then(|s| alloy::hex::decode(s).ok()) else {
+                shared.count(Count::RejectedParse);
+                return None;
+            };
+            Some(Bytes::from(bytes)).filter(|bytes: &Bytes| !bytes.is_empty())
+        }
+    };
+    // The access list is a FACT the frame vocabulary carries, and the capture
+    // loader preserves it only in its readable shape (a JSON array: a present
+    // non-array drops the whole captured line). Passing a node's spelling
+    // through verbatim therefore let a live frame vanish at reload. Keep the
+    // same absent/present split as `to`/`value`: absent (or null) is the
+    // documented omission, an array is delivered verbatim, anything else present
+    // rejects the frame.
+    let access_list = match v.get("accessList") {
+        None | Some(Json::Null) => Json::Null,
+        Some(x) if x.is_array() => x.clone(),
+        Some(_) => {
+            shared.count(Count::RejectedParse);
+            return None;
+        }
+    };
     // Fee normalization: resource pricing collapses to the EIP-1559 caps.
     // 1559 -> direct; legacy/access-list -> the gas price IS the effective
     // fee, so it fills both caps.
@@ -364,12 +387,12 @@ fn parse_full_tx(
         max_priority_fee_per_gas: max_priority,
         nonce: hex_u64(v.get("nonce")).unwrap_or_default(),
         hash,
-        access_list: v.get("accessList").cloned().unwrap_or(Json::Null),
+        access_list,
         tx_type: hex_u64(v.get("type"))
             .and_then(|t| u8::try_from(t).ok())
             .unwrap_or_default(),
         received_unix_ms: unix_ms(),
-        raw_signed_tx: raw,
+        raw_signed_tx,
     })
 }
 
@@ -438,6 +461,122 @@ mod tests {
         // A non-empty encoding is the target's wire bytes, verbatim.
         let shared = shared();
         let ev = parse_full_tx(&body(Some("0x02f872")), hash, 1, &shared).expect("a signed frame");
+        assert_eq!(ev.raw_signed_tx, Some(Bytes::from(vec![0x02, 0xf8, 0x72])));
+    }
+
+    /// The same body with one slot PRESENT and spelled by the caller.
+    fn with_slot(mut obj: Json, slot: &str, value: Json) -> Json {
+        obj[slot] = value;
+        obj
+    }
+
+    /// The capture pair's loader (`frame_pipeline::parse_frame_line`) keeps one
+    /// absent/present split for the access list: absent (or null) is the
+    /// documented omission, a JSON ARRAY is the readable shape, and ANY other
+    /// present spelling drops the whole line. A live frame carrying one would
+    /// therefore be captured and then vanish at reload — silent corpus loss — so
+    /// the feed rejects it by count, exactly as the sibling `to`/`value` arms do.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_access_list_is_rejected_not_captured() {
+        let hash = B256::repeat_byte(0x44);
+
+        // The readable shapes: absent, null, and arrays (empty included).
+        for slot in [
+            None,
+            Some(Json::Null),
+            Some(serde_json::json!([])),
+            Some(serde_json::json!([{
+                "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+                "storageKeys": [],
+            }])),
+        ] {
+            let shared = shared();
+            let obj = match slot.clone() {
+                None => body(None),
+                Some(value) => with_slot(body(None), "accessList", value),
+            };
+            let ev = parse_full_tx(&obj, hash, 1, &shared).expect("a readable access list parses");
+            assert_eq!(
+                ev.access_list,
+                slot.unwrap_or(Json::Null),
+                "a readable access list is preserved as delivered"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                0,
+                "a readable access list is a fact about the frame, not a malformed payload"
+            );
+        }
+
+        // Every other present spelling is unreadable on the capture line.
+        for bad in [
+            serde_json::json!("0x"),
+            serde_json::json!("[]"),
+            serde_json::json!(7),
+            serde_json::json!({ "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97" }),
+            serde_json::json!(true),
+        ] {
+            let shared = shared();
+            let ev = parse_full_tx(
+                &with_slot(body(None), "accessList", bad.clone()),
+                hash,
+                1,
+                &shared,
+            );
+            assert!(
+                ev.is_none(),
+                "accessList {bad} is present but unreadable: the frame must be rejected, not captured"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "accessList {bad} is a parse reject"
+            );
+        }
+    }
+
+    /// A `raw` that is present and does not decode is not an unsigned frame.
+    /// Reading it as the omission would capture a signed-transaction frame as one
+    /// that reveals no bytes — the same silent corpus loss the empty spelling
+    /// above avoids — so any present-but-unreadable spelling rejects the frame.
+    #[test]
+    #[expect(clippy::expect_used, reason = "test fixtures fail loudly")]
+    fn a_present_but_unreadable_raw_is_rejected_not_the_omission() {
+        let hash = B256::repeat_byte(0x55);
+
+        for bad in [
+            serde_json::json!(1234),
+            serde_json::json!({}),
+            serde_json::json!(["0x02f872"]),
+            serde_json::json!(true),
+            serde_json::json!("0x02f87"),
+            serde_json::json!("0x0x02f872"),
+            serde_json::json!("0xzz"),
+        ] {
+            let shared = shared();
+            let ev = parse_full_tx(&with_slot(body(None), "raw", bad.clone()), hash, 1, &shared);
+            assert!(
+                ev.is_none(),
+                "raw {bad} is present but unreadable: the frame must be rejected, not read as unsigned"
+            );
+            assert_eq!(
+                shared.counters().rejected_parse,
+                1,
+                "raw {bad} is a parse reject"
+            );
+        }
+
+        // A bare (prefix-free) encoding still decodes: the spelling is the
+        // caller's, the bytes are the fact.
+        let shared = shared();
+        let ev = parse_full_tx(
+            &with_slot(body(None), "raw", serde_json::json!("02f872")),
+            hash,
+            1,
+            &shared,
+        )
+        .expect("a bare hex spelling decodes");
         assert_eq!(ev.raw_signed_tx, Some(Bytes::from(vec![0x02, 0xf8, 0x72])));
     }
 }
