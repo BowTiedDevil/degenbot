@@ -201,6 +201,23 @@ async fn loop_end_boot(
     crate::backrun_driver::BackrunStrategyBoot,
     degenbot_eventhub::Hub,
 ) {
+    boot_with(
+        crate::backrun_driver::BackrunEcosystem::Mevblocker,
+        |config| config.logging.dry_run_jsonl = dry_run_jsonl,
+    )
+    .await
+}
+
+/// The same offline boot for one caller-chosen ecosystem and facet edit, so a
+/// boot-path test (the key-file panics) names its own facet row without a
+/// second fixture.
+async fn boot_with(
+    ecosystem: crate::backrun_driver::BackrunEcosystem,
+    edit: impl FnOnce(&mut degenbot_config::BotConfig),
+) -> (
+    crate::backrun_driver::BackrunStrategyBoot,
+    degenbot_eventhub::Hub,
+) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("connectors.db");
     degenbot_db::create_new_database(&db_path).expect("fresh database");
@@ -219,7 +236,7 @@ async fn loop_end_boot(
         .as_alloy_provider(),
     );
     let mut config = degenbot_config::BotConfig::default();
-    config.logging.dry_run_jsonl = dry_run_jsonl;
+    edit(&mut config);
     let resources = crate::backrun_driver::resolve_backrun_boot(
         Arc::new(config),
         db_path,
@@ -231,9 +248,91 @@ async fn loop_end_boot(
         },
     )
     .await;
-    let boot = resources.strategy_boot(crate::backrun_driver::BackrunEcosystem::Mevblocker);
+    let boot = resources.strategy_boot(ecosystem);
     let hub = degenbot_eventhub::Hub::new();
     (boot, hub)
+}
+
+/// The boot's key-file panic names the FACET row and the FILE it read: "the
+/// facet's key_file readable" identified neither, so an operator running both
+/// backrun facets had to guess which row to fix and which path was read. The
+/// panic fires while the loop is still being composed — before the first node
+/// read — so the offline fixture reaches it: this drives `start` itself for
+/// BOTH facets, and the message a refused key exits the process with is the
+/// assertion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_key_file_panic_names_the_facet_and_the_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let absent = dir.path().join("absent.key");
+    let notakey = dir.path().join("notakey.key");
+    std::fs::write(&notakey, "nothex").expect("write the refused key");
+
+    for (label, path, cause) in [
+        ("unreadable", absent.clone(), "is unreadable"),
+        ("not a key", notakey.clone(), "is not a secp256k1 key"),
+    ] {
+        for (ecosystem, row) in [
+            (
+                crate::backrun_driver::BackrunEcosystem::Mevblocker,
+                "strategy.mevblocker_backrun.key_file",
+            ),
+            (
+                crate::backrun_driver::BackrunEcosystem::Txpool,
+                "strategy.txpool_backrun.key_file",
+            ),
+        ] {
+            let named = path.clone();
+            let (boot, hub) = boot_with(ecosystem, move |config| match ecosystem {
+                crate::backrun_driver::BackrunEcosystem::Mevblocker => {
+                    config.strategy.mevblocker_backrun.key_file = Some(named);
+                }
+                crate::backrun_driver::BackrunEcosystem::Txpool => {
+                    config.strategy.txpool_backrun.key_file = Some(named);
+                }
+            })
+            .await;
+            // The driver's loop future is deliberately not `Send` (it parks a
+            // local boxed future), so the boot runs on its own thread with its own
+            // current-thread runtime and the join hands back the panic payload.
+            let panicked = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a test runtime");
+                runtime.block_on(async move {
+                    let _ = crate::backrun_driver::BackrunDriver::start(
+                        boot,
+                        hub.subscribe_head(),
+                        None,
+                        loop_lane(),
+                        None,
+                        StopLatch::new(),
+                    )
+                    .await;
+                });
+            })
+            .join()
+            .err()
+            .expect("a refused key file is a fatal boot, never a running loop");
+            let message = panicked
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panicked.downcast_ref::<&str>().copied())
+                .expect("the panic carries a rendered message");
+            assert!(
+                message.contains(row),
+                "a {label} key file: the panic names the {row} row the operator must fix: {message}"
+            );
+            assert!(
+                message.contains(&path.display().to_string()),
+                "a {label} key file: the panic names the file the boot read: {message}"
+            );
+            assert!(
+                message.contains(cause),
+                "a {label} key file: the panic carries the cause, so the operator need not guess: {message}"
+            );
+        }
+    }
 }
 
 /// A submission lane the loop-end boots can carry: nothing is ever stamped

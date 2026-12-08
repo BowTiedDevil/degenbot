@@ -622,6 +622,38 @@ pub async fn build_block_handle<'a>(
 /// conventions: either the trace wrapper object carrying the verbatim feed
 /// event fields, or the bare event). Malformed lines are SKIPPED — the
 /// capture is best-effort by contract and a dry-run must process the rest.
+///
+/// # Field semantics
+///
+/// One rule governs every field: an ABSENT key (or an explicit JSON `null`) is
+/// the capture's documented omission and takes the default in the table below,
+/// while a PRESENT value must READ — every unreadable spelling of one, the
+/// empty string included, drops the whole line instead of quietly replaying the
+/// omission. Granularity is the LINE, not the field: a capture line is one
+/// transaction claim, so a claim with any unreadable field describes no
+/// transaction and is never replayed under a half-read identity.
+///
+/// | field | absent / `null` | empty string | present but unreadable |
+/// | --- | --- | --- | --- |
+/// | `chain_id` | `1` | drops the line | drops the line |
+/// | `from` | drops the line — a frame with no sender has no replay | drops the line | drops the line |
+/// | `to` | contract creation (`None`) | drops the line | drops the line |
+/// | `value` | `0` | drops the line | drops the line |
+/// | `data` | empty calldata | EMPTY CALLDATA — readable: a plain transfer | drops the line |
+/// | `gas` | `120_000` | drops the line | drops the line |
+/// | `max_fee_per_gas` | `0` | drops the line | drops the line |
+/// | `max_priority_fee_per_gas` | `0` | drops the line | drops the line |
+/// | `nonce` | `0` | drops the line | drops the line |
+/// | `hash` | drops the line — a frame with no identity has no replay | drops the line | drops the line |
+/// | `access_list` | JSON `null` (the wire feeds' own default) | drops the line | drops the line — its readable shape is a JSON array |
+/// | `tx_type` | `2` | drops the line | drops the line |
+/// | `received_unix_ms` | the loader's own stamp | drops the line | drops the line |
+/// | `raw_signed_tx` | `None` — the unsigned `MEVBlocker` source | drops the line — zero bytes are no transaction | drops the line |
+///
+/// Quantities read as a JSON unsigned integer or a decimal / single-`0x` string;
+/// the byte fields (`data`, `raw_signed_tx`) and `hash` hold the workspace's
+/// one prefix rule ([`degenbot_core::hex_utils::strip_hex_prefix`]) and an even
+/// digit count.
 #[must_use]
 pub fn load_fixture_frames(path: &std::path::Path) -> Vec<PendingTx> {
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -702,16 +734,17 @@ fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
         u64::try_from(quantity_field(k, U256::from(default))?).ok()
     };
     // One capture address field under the same absent/present split the
-    // quantity and `data` fields use: an ABSENT (or null, or empty) field is
-    // the capture's documented omission, and a PRESENT one must read.
-    // `string_field(k).and_then(|s| s.parse().ok())` collapsed the two, so a
-    // `0x0x…`- or garbage-spelled `to` came back as `None` — contract
-    // creation — and the line replayed as a transaction it never described
-    // (and simulated as a call to the zero address).
+    // quantity and `data` fields use: an ABSENT (or null) field is the
+    // capture's documented omission, and a PRESENT one must read. The EMPTY
+    // STRING is present and names no account, so it is unreadable, not absent —
+    // folding it into the omission would spell a contract creation the capture
+    // never stated. `string_field(k).and_then(|s| s.parse().ok())` collapsed
+    // the two, so a `0x0x…`- or garbage-spelled `to` came back as `None` —
+    // contract creation — and the line replayed as a transaction it never
+    // described (and simulated as a call to the zero address).
     let address_field = |k: &str| -> Option<Option<Address>> {
         match obj.get(k) {
             None | Some(serde_json::Value::Null) => Some(None),
-            Some(serde_json::Value::String(s)) if s.is_empty() => Some(None),
             Some(serde_json::Value::String(s)) => Some(Some(s.parse().ok()?)),
             Some(_) => None,
         }
@@ -728,12 +761,39 @@ fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
         Some(serde_json::Value::String(s)) => Bytes::from(capture_hex_bytes(s)?),
         Some(_) => return None,
     };
+    // The capture's access list and signed wire bytes are FACTS the frame
+    // vocabulary carries (`PendingTx::access_list`, `PendingTx::raw_signed_tx`).
+    // Both were hardcoded to the omission, so a capture that carried either
+    // replayed as a frame with no access list and no wire bytes — a present fact
+    // silently replaced by an absence, and the builder-relay arm left asking for
+    // target bytes the loader had already dropped. They keep the loader's one
+    // absent/present split: absent (or null) is the documented omission, a
+    // readable value is preserved as delivered, and any OTHER present spelling
+    // drops the line. An access list's readable shape is a JSON array — the shape
+    // the frame vocabulary's own consumer decodes — and the empty string is not
+    // one. Wire bytes are a NON-EMPTY even-length hex blob: `""` and `"0x"` are
+    // the two spellings of zero bytes, and zero bytes are present but are not a
+    // transaction, so they drop rather than standing in for "unsigned".
+    let access_list = match obj.get("access_list") {
+        None | Some(serde_json::Value::Null) => serde_json::Value::Null,
+        Some(value) if value.is_array() => value.clone(),
+        Some(_) => return None,
+    };
+    let raw_signed_tx = match obj.get("raw_signed_tx") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => match capture_hex_bytes(s) {
+            Some(bytes) if !bytes.is_empty() => Some(Bytes::from(bytes)),
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
     Some(PendingTx {
         chain_id: u64_field("chain_id", 1)?,
         // A frame with no sender has no replay: an absent `from` is malformed.
         from: address_field("from")??,
-        // `to` keeps its three states: absent = contract creation (a
-        // documented fact), readable = the call target, unreadable = dropped.
+        // `to` keeps its three states: absent (no key, or null) = contract
+        // creation (a documented fact), readable = the call target, anything
+        // else present — the empty string included — = dropped.
         to: address_field("to")?,
         value: quantity_field("value", U256::ZERO)?,
         data,
@@ -746,11 +806,11 @@ fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
         // or no hash at all — is malformed, so the loader drops it rather than
         // replaying it under a zero identity no node ever returned.
         hash: capture_hash(string_field("hash")?)?,
-        access_list: serde_json::Value::Null,
+        access_list,
         // A tx type wider than its byte is a malformed line, not tx type 2.
         tx_type: u8::try_from(u64_field("tx_type", 2)?).ok()?,
         received_unix_ms: u64_field("received_unix_ms", now)?,
-        raw_signed_tx: None,
+        raw_signed_tx,
     })
 }
 
@@ -2267,12 +2327,15 @@ mod tests {
     }
 
     /// The `to` field has three states and each one replays as a DIFFERENT
-    /// transaction: an ABSENT target is the capture's contract creation (a
-    /// documented fact about the line), a readable one is the call target, and a
-    /// PRESENT-but-unreadable one is a malformed line. `address_field`'s
-    /// `and_then(|s| s.parse().ok())` collapsed the last into the first, so a
-    /// `0x0x…`- or garbage-spelled target replayed as a CREATION under the
-    /// captured identity — and simulated as a call to the zero address.
+    /// transaction: an ABSENT target (no key, or JSON null) is the capture's
+    /// contract creation (a documented fact about the line), a readable one is
+    /// the call target, and a PRESENT-but-unreadable one is a malformed line.
+    /// The EMPTY STRING is that last kind: it is a present spelling that names
+    /// no account, so the line drops rather than replaying as a creation no
+    /// capture ever stated. `address_field`'s `and_then(|s| s.parse().ok())`
+    /// collapsed unreadable spellings into the creation arm, so a `0x0x…`- or
+    /// garbage-spelled target replayed as a CREATION under the captured
+    /// identity — and simulated as a call to the zero address.
     #[test]
     #[expect(
         clippy::unwrap_used,
@@ -2293,6 +2356,9 @@ mod tests {
             String::from("0xzz"),
             String::from("0x30b2"),
             target[..target.len() - 1].to_string(),
+            // The empty string is a PRESENT spelling of no address, not the
+            // absence of a target: a creation is spelled by dropping the key.
+            String::new(),
         ] {
             assert!(
                 parse_frame_line(&with_to(serde_json::json!(spelling)), 0).is_none(),
@@ -2304,14 +2370,9 @@ mod tests {
             "a numeric `to` is present-but-unreadable, not a creation"
         );
 
-        // An ABSENT target is a contract creation — the documented fact, never a
-        // default — and the empty string is the same spelling of "no target" the
-        // neighbouring `data` field's rule already folds into an absence.
-        for absent in [
-            None,
-            Some(serde_json::Value::Null),
-            Some(serde_json::json!("")),
-        ] {
+        // An ABSENT target — no key at all, or an explicit JSON null — is a
+        // contract creation: the documented fact, never a default.
+        for absent in [None, Some(serde_json::Value::Null)] {
             let line = match absent.clone() {
                 None => {
                     let mut line: serde_json::Value =
@@ -2336,6 +2397,102 @@ mod tests {
         let frame = parse_frame_line(&with_to(serde_json::json!(target)), 0)
             .expect("the canonical `to` loads");
         assert_eq!(frame.to, Some(target.parse().unwrap()));
+    }
+
+    /// A capture's `access_list` and `raw_signed_tx` are FACTS the line carries,
+    /// and the frame vocabulary declares them (`PendingTx`): the loader answered
+    /// `Value::Null` / `None` for every line, so a capture that carried either
+    /// replayed as a frame with no access list and no wire bytes — and the
+    /// builder-relay arm then asked for a target's verbatim bytes the loader had
+    /// already discarded. The split is the loader's one absent/present rule:
+    /// ABSENT (or JSON null) keeps the documented omission, a READABLE value is
+    /// preserved verbatim, and any other present spelling — the empty string
+    /// included — drops the line rather than replaying an omission it never had.
+    #[test]
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "test fixtures fail loudly"
+    )]
+    fn a_present_access_list_and_raw_signed_tx_survive_the_loader() {
+        let with_field = |key: &str, value: serde_json::Value| {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+            line[key] = value;
+            line.to_string()
+        };
+        let without_field = |key: &str| {
+            let mut line: serde_json::Value =
+                serde_json::from_str(&capture_line(CLEAN_HASH, Some("0xdead"))).unwrap();
+            line.as_object_mut().unwrap().remove(key);
+            line.to_string()
+        };
+
+        // ABSENT and an explicit null are the capture's documented omission: the
+        // wire feed itself defaults `accessList` to null and the MEVBlocker
+        // stream reveals no signed bytes.
+        for line in [
+            without_field("access_list"),
+            with_field("access_list", serde_json::Value::Null),
+        ] {
+            let frame = parse_frame_line(&line, 0).expect("an absent list is the omission");
+            assert_eq!(frame.access_list, serde_json::Value::Null);
+        }
+        for line in [
+            without_field("raw_signed_tx"),
+            with_field("raw_signed_tx", serde_json::Value::Null),
+        ] {
+            let frame = parse_frame_line(&line, 0).expect("absent wire bytes are the omission");
+            assert_eq!(frame.raw_signed_tx, None);
+        }
+
+        // A PRESENT list is preserved as delivered — the empty list included,
+        // because "the frame carried no entries" is a fact, not an absence.
+        for list in [
+            serde_json::json!([]),
+            serde_json::json!([{
+                "address": "0x30b28ed8aa581fbc0191c3b532b0697773070e97",
+                "storageKeys": ["0x00"],
+            }]),
+        ] {
+            let frame = parse_frame_line(&with_field("access_list", list.clone()), 0)
+                .expect("a present list reads");
+            assert_eq!(frame.access_list, list, "the list lands verbatim");
+        }
+
+        // A PRESENT wire encoding is the target's bytes, under the loader's one
+        // prefix rule.
+        let frame = parse_frame_line(
+            &with_field("raw_signed_tx", serde_json::json!("0x02f872")),
+            0,
+        )
+        .expect("present wire bytes read");
+        assert_eq!(
+            frame.raw_signed_tx,
+            Some(Bytes::from(vec![0x02, 0xf8, 0x72]))
+        );
+
+        // Everything else present is a malformed line: an access list is a JSON
+        // array (the shape the frame vocabulary's own consumer decodes) and wire
+        // bytes are even-length hex, so no other spelling may load.
+        for (key, spelling) in [
+            ("access_list", serde_json::json!("")),
+            ("access_list", serde_json::json!("0xdead")),
+            ("access_list", serde_json::json!(1234)),
+            ("access_list", serde_json::json!({})),
+            ("access_list", serde_json::json!(true)),
+            ("raw_signed_tx", serde_json::json!("")),
+            ("raw_signed_tx", serde_json::json!("0x")),
+            ("raw_signed_tx", serde_json::json!("0x0x02f872")),
+            ("raw_signed_tx", serde_json::json!("0x02f87")),
+            ("raw_signed_tx", serde_json::json!(1234)),
+            ("raw_signed_tx", serde_json::json!({})),
+        ] {
+            assert!(
+                parse_frame_line(&with_field(key, spelling.clone()), 0).is_none(),
+                "{key} {spelling} is present-but-unreadable; the line is skipped"
+            );
+        }
     }
 
     /// The sim's target leg asks the frame's own question: a targetless frame is

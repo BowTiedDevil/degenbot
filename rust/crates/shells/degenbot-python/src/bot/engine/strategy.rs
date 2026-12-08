@@ -1393,4 +1393,95 @@ mod tests {
             }
         });
     }
+
+    /// The refusal signal belongs to the PRODUCTION call site, not the helper:
+    /// `head_trigger` is the composer the boot installs as the hosted head edge,
+    /// and it is the one place the operator account is asked for. The
+    /// helper-driven tests above stay green if the composer stops asking — or
+    /// asks only after a gate a refused boot never clears — so this drives
+    /// `head_trigger` itself: a configured-but-refused key yields EXACTLY one
+    /// error event naming the file it read, and no trigger at all.
+    #[test]
+    fn the_head_trigger_site_announces_a_refused_key_and_composes_no_trigger() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let files = KeyFiles::new("trigger");
+        let readable = files.path("readable");
+        let notakey = files.path("notakey");
+        let absent = files.path("absent");
+        let hex = format!("0x{}", "02".repeat(32));
+        std::fs::write(&readable, format!("{hex}\n")).expect("write the operator key");
+        std::fs::write(&notakey, "nothex").expect("write the refused key");
+        let _ = std::fs::remove_file(&absent);
+        let with_key = |path: &std::path::Path| {
+            let mut cfg = degenbot_config::schema::BotConfig::default();
+            cfg.strategy.mevblocker_backrun.key_file = Some(path.to_path_buf());
+            cfg
+        };
+        // A joinless resource refuses the head edge on its own, so every arm
+        // below answers `None`; the EVENT is what separates a refused key from
+        // an absent one at this call site.
+        let resources = || {
+            degenbot_strategy::backrun_driver::BackrunBootResources::unresolved(
+                Arc::new(degenbot_config::schema::BotConfig::default()),
+                degenbot_strategy::backrun_driver::BackrunBootError::NodeJoin(String::from(
+                    "no node join in this test",
+                )),
+            )
+        };
+
+        let capture = EventCapture::default();
+        let subscriber = tracing_subscriber::Registry::default().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let unconfigured = degenbot_config::schema::BotConfig::default();
+            let unresourced = resources();
+            assert!(
+                head_trigger(&unconfigured, HeadLanes::new(), &unresourced).is_none(),
+                "a boot that names no key file composes no head trigger"
+            );
+            assert!(
+                capture.events().is_empty(),
+                "an unconfigured boot is a documented absence, never a signal: {:?}",
+                capture.events()
+            );
+
+            let signed = with_key(&readable);
+            let unresourced = resources();
+            assert!(
+                head_trigger(&signed, HeadLanes::new(), &unresourced).is_none(),
+                "a joinless boot composes no trigger even with a readable key"
+            );
+            assert!(
+                capture.events().is_empty(),
+                "a readable key signals nothing at the trigger site: {:?}",
+                capture.events()
+            );
+
+            for (label, path) in [("unreadable", &absent), ("not a key", &notakey)] {
+                let before = capture.events().len();
+                let cfg = with_key(path);
+                let unresourced = resources();
+                assert!(
+                    head_trigger(&cfg, HeadLanes::new(), &unresourced).is_none(),
+                    "a {label} key disables the head arm, so no trigger is composed"
+                );
+                let events = capture.events();
+                assert_eq!(
+                    events.len(),
+                    before + 1,
+                    "the production site emits exactly one signal for a {label} key: {events:?}"
+                );
+                let event = &events[before];
+                assert_eq!(
+                    event.0,
+                    tracing::Level::ERROR,
+                    "a lost head settlement is an error at the trigger site: {event:?}"
+                );
+                assert!(
+                    event.1.contains(&path.display().to_string()),
+                    "the signal names the file the composer read: {event:?}"
+                );
+            }
+        });
+    }
 }

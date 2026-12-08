@@ -11,7 +11,8 @@
 
 #![expect(
     clippy::expect_used,
-    reason = "driver start and loop wiring: fatal config, lock, and feed-registration failures exit the process loudly"
+    clippy::panic,
+    reason = "driver start and loop wiring: fatal config, lock, and feed-registration failures exit the process loudly; a refused key file must carry the facet row and the file it read into that exit"
 )]
 
 use std::future::Future;
@@ -46,7 +47,7 @@ use degenbot_submission::submission_ledger::SubmissionLedger;
 use degenbot_substrate::driver_spawn::{DriverStopRefusal, StopLatch, StopPosture};
 use degenbot_substrate::nonce::NonceLane;
 
-use super::driver_boot::{BackrunBootError, BackrunStrategyBoot};
+use super::driver_boot::{BackrunBootError, BackrunEcosystem, BackrunStrategyBoot};
 use super::driver_policy::{
     initial_priced_head, priced_head_for_head, wallet_gas_cost, BlockFeeReader,
 };
@@ -1071,7 +1072,9 @@ impl BackrunDriver {
     ///
     /// The driver boot panics on a malformed config (an unreadable or malformed
     /// key file, an unparseable executor/owner address, or a failed head
-    /// fetch), preserving the single-driver bin's loud-failure behavior.
+    /// fetch), preserving the single-driver bin's loud-failure behavior. Every
+    /// key-file panic names the facet's config row AND the file it read, so the
+    /// message identifies both the row to fix and the path the boot resolved.
     ///
     /// # Errors
     ///
@@ -1098,6 +1101,7 @@ impl BackrunDriver {
         stop: StopLatch,
     ) -> Result<DriverHandle, BackrunBootError> {
         let BackrunStrategyBoot {
+            ecosystem,
             cfg,
             execution,
             connector_db,
@@ -1121,12 +1125,22 @@ impl BackrunDriver {
 
         // Bid mode legality was already decided in `decide`; the signer only
         // loads when the key material exists so observe-only runs need none.
+        // A fatal key file is a panic (the single-driver bin's loud failure),
+        // and two backrun facets can both name one: the message carries the
+        // facet's config row and the file it read, or an operator is left
+        // guessing which row to fix and which path the boot resolved.
+        let facet = match ecosystem {
+            BackrunEcosystem::Mevblocker => "strategy.mevblocker_backrun.key_file",
+            BackrunEcosystem::Txpool => "strategy.txpool_backrun.key_file",
+        };
         let signer: Option<TxSigner> = cfg.key_file.as_ref().map(|p| {
             let hex = std::fs::read_to_string(p)
-                .expect("the facet's key_file readable")
+                .unwrap_or_else(|error| panic!("{facet} {} is unreadable: {error}", p.display()))
                 .trim()
                 .to_string();
-            TxSigner::from_key_hex(&hex, 1).expect("the facet's key_file parses as a secp256k1 key")
+            TxSigner::from_key_hex(&hex, 1).unwrap_or_else(|error| {
+                panic!("{facet} {} is not a secp256k1 key: {error}", p.display())
+            })
         });
 
         // Dry-run (offline-review): a captured frame JSONL replaces the live
