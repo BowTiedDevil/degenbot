@@ -22,7 +22,7 @@ under it. That mismatch is the "differing path" the rustup stream exists to
 escape.
 
 Fedora 45 removes it. The base ships the whole rust stack — `rust`, `cargo`,
-`clippy`, `rustfmt`, `rust-src` — at **1.100.0**, exactly the workspace MSRV
+`clippy`, `rustfmt`, `rust-src`, `rust-analyzer` — at **1.100.0**, exactly the workspace MSRV
 floor (`rust-version = "1.100"`). The stream has no remaining work here: its
 second toolchain (the MSRV one behind `just check-msrv`) is what the distro
 already is. What remains is its cost: a second toolchain manager in the image
@@ -34,12 +34,22 @@ devcontainer's host-parity bullet promises.
 
 ### D1 — The devcontainer's Rust is the dnf stack, un-pinned
 
-The Dockerfile installs `rust cargo clippy rustfmt rust-src` from dnf with no
+The Dockerfile installs `rust cargo clippy rustfmt rust-src rust-analyzer`
+from dnf with no
 version pins: the toolchain tracks Fedora 45's updates the way every other dnf
 tool in the image does, and a bump arrives with a routine rebuild instead of a
 build break. What is pinned is the contract, not the binary: the gates fail
 closed below `rust/Cargo.toml`'s `rust-version`, and `just check-msrv`
 compiles at exactly the floor.
+
+The language server is provisioned the same way as the compiler: the
+`rust-analyzer` RPM, with the extension pointed at `/usr/bin/rust-analyzer`
+through `rust-analyzer.server.path`. The extension's bundled-server path
+rides the marketplace VSIX, and a platform-neutral VSIX carries no server —
+the 2026-12-07 update to 0.3.3146 served exactly that, and the extension fell
+through to its misleading "we don't ship binaries for your platform yet"
+error. Naming the distro binary keeps the marketplace out of the editor's
+critical path.
 
 ### D2 — `just check-msrv` certifies the floor without rustup
 

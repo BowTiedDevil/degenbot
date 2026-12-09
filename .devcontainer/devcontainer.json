@@ -313,7 +313,13 @@
         // full recheck (~19s first-check tax; the perf analysis lived in
         // rust/PERF_RESULTS.md, dropped in `f082db7a7`
         // lever #4). `true` resolves to target/rust-analyzer.
-        "rust-analyzer.cargo.targetDir": true
+        "rust-analyzer.cargo.targetDir": true,
+        // Use the distro language server (the rust-analyzer RPM the Dockerfile
+        // installs) instead of one bundled in the extension's VSIX: the bundled
+        // path is marketplace-fragile — the 2026-12-07 0.3.3146 update served a
+        // platform-neutral VSIX with no server, and the extension's "we don't
+        // ship binaries for your platform yet" fallback misled (ADR-116).
+        "rust-analyzer.server.path": "/usr/bin/rust-analyzer"
       }
     }
   },

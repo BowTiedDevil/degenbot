@@ -15,7 +15,7 @@ import re
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-_DNF_RUST_STACK = ("rust", "cargo", "clippy", "rustfmt", "rust-src")
+_DNF_RUST_STACK = ("rust", "cargo", "clippy", "rustfmt", "rust-src", "rust-analyzer")
 
 
 def _msrv_floor() -> str:
@@ -40,10 +40,26 @@ def test_the_devcontainer_installs_the_rust_stack_unpinned() -> None:
     """The devcontainer's Rust comes from dnf with no version pins, so it bumps with the distro."""
     dockerfile = (_ROOT / ".devcontainer" / "Dockerfile").read_text()
     installed = set(
-        re.findall(r"^\s+(rust|cargo|clippy|rustfmt|rust-src)\s*\\?$", dockerfile, re.MULTILINE)
+        re.findall(
+            r"^\s+(rust|cargo|clippy|rustfmt|rust-src|rust-analyzer)\s*\\?$",
+            dockerfile,
+            re.MULTILINE,
+        )
     )
 
     assert installed == set(_DNF_RUST_STACK)
+
+
+def test_the_extension_is_pointed_at_the_distro_language_server() -> None:
+    """The editor's language server is the distro's, not one bundled in a marketplace VSIX.
+
+    The extension's bundled-server path is marketplace-fragile: the platform-neutral
+    VSIX carries no server binary, and its fallback error ("we don't ship binaries for
+    your platform yet") misleads. The setting must name the package installed above.
+    """
+    devcontainer = (_ROOT / ".devcontainer" / "devcontainer.json").read_text()
+
+    assert '"rust-analyzer.server.path": "/usr/bin/rust-analyzer"' in devcontainer
 
 
 def test_every_workflow_toolchain_pin_is_the_reference_channel_or_the_floor() -> None:

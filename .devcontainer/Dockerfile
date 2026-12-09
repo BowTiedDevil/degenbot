@@ -184,7 +184,11 @@ RUN uv tool install prek
 # the workspace MSRV floor (rust/Cargo.toml's rust-version), `just check-msrv`
 # compiles at exactly that floor, and rust-toolchain.toml keeps pinning the
 # reference channel (1.100.1) for rustup hosts and CI/release. clippy/rustfmt
-# cover the lint/format gates, rust-src serves rust-analyzer;
+# cover the lint/format gates; rust-src and the rust-analyzer package serve
+# the editor — rust-analyzer is the LSP binary the extension is pointed at
+# (rust-analyzer.server.path in devcontainer.json), because the extension's
+# own bundled server rides the marketplace VSIX and a platform-neutral VSIX
+# carries none;
 # llvm-cov/llvm-profdata come from the llvm-devel layer above (coverage.sh
 # finds them on PATH). sudo because this layer lives AFTER the USER switch
 # (below the tool layers, so a Fedora Rust bump does not invalidate them) and
@@ -195,6 +199,7 @@ RUN sudo dnf install -y \
         clippy \
         rustfmt \
         rust-src \
+        rust-analyzer \
     && sudo dnf clean all
 
 # `cargo-edit` provides `cargo upgrade` (rewrites Cargo.toml version requirements
