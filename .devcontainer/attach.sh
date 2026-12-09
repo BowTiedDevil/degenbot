@@ -56,21 +56,30 @@ if [ "$nano_cpus" = "0" ]; then
   echo "    devcontainer.json apply at creation only, never on 'podman start')." >&2
 fi
 
-# Guard against the plain-attach path landing in a container that was created
-# but never had postCreateCommand run. The attach path does podman start + exec
-# — it has no knowledge of devcontainer.json, so postCreateCommand (which runs
-# `uv sync` in the container-local venv via post-create.sh) is NOT invoked
-# here. The venv lives at $UV_PROJECT_ENVIRONMENT inside the container's
-# writable layer (not the bind-mounted repo), so we check it via podman exec.
-# Warn (don't block — the user may want to inspect) and point at the fix;
+# Guard against the plain-attach path landing in a container whose workspace
+# was never provisioned. The attach path does podman start + exec — it has no
+# knowledge of devcontainer.json, so postCreateCommand (post-create.sh: venv,
+# locked deps, the PyO3 extension build) is NOT invoked here. post-create.sh
+# drops a start marker before any repo work and the venv lands in the
+# container's writable layer, so together they distinguish "never ran" from
+# "ran, but its workspace steps failed against a broken tree" (post-create is
+# non-fatal by contract — a repo failure never blocks the create). Warn (don't
+# block — the user may want to inspect) and point at the fix for each case;
 # .devcontainer/rebuild.sh goes through `devcontainer up`, which DOES run postCreate.
 CONTAINER_VENV="/home/dev/.venvs/degenbot"
-if ! podman exec --user dev "$name" test -d "$CONTAINER_VENV/bin" 2>/dev/null; then
-  echo "⚠️  container venv missing — post-create.sh has not run on this container." >&2
+if ! podman exec --user dev "$name" bash -c 'test -e "${TMPDIR:-/tmp}/degenbot-post-create-started"' 2>/dev/null; then
+  echo "⚠️  post-create.sh has never run on this container." >&2
   echo "    Tests (just test-*) and 'uv run' will fail until the venv + PyO3" >&2
   echo "    extension are built. Fix with:" >&2
   echo "      .devcontainer/rebuild.sh" >&2
   echo "    (attaching anyway; Ctrl-b d to detach, then rebuild.)" >&2
+elif ! podman exec --user dev "$name" test -d "$CONTAINER_VENV/bin" 2>/dev/null; then
+  echo "⚠️  post-create.sh ran, but its workspace steps failed (the tree did not" >&2
+  echo "    compile at create time). The container is up; the venv + PyO3" >&2
+  echo "    extension are missing. Fix with (inside the container, once the tree" >&2
+  echo "    builds):" >&2
+  echo "      just bootstrap" >&2
+  echo "    (attaching anyway.)" >&2
 fi
 
 # Drop in as the container's regular user (remoteUser=dev, uid 1000) instead of

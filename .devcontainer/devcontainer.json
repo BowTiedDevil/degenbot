@@ -323,5 +323,9 @@
       }
     }
   },
+  // Runs ONCE at create. NON-FATAL by contract: post-create.sh names failed
+  // workspace steps (a tree that does not compile is the normal state of work
+  // in progress) but always exits 0 — repository state must never block
+  // container creation. Its summary carries the rerun command.
   "postCreateCommand": "bash .devcontainer/post-create.sh"
 }

@@ -135,7 +135,7 @@ exporting coverage HTML, wheel builds, etc.
 |---------------------|--------------------------------------------------------|
 | `Dockerfile`        | `fedora:latest` + dnf layer + `dev` user (uid 1000)  |
 | `devcontainer.json` | build/dockerfile, mounts, env vars, `postCreateCommand` |
-| `post-create.sh`    | `uv sync` (venv + PyO3 extension build), git hooks            |
+| `post-create.sh`    | `uv sync` (venv + PyO3 extension build), git hooks — non-fatal: names failed steps, never blocks the create            |
 | `attach.sh`         | CLI helper: find + start container, tmux attach  |
 | `tmux.conf`         | truecolor pass-through + extended-keys for pi in tmux |
 | `README.md`         | this file                                            |
@@ -225,7 +225,10 @@ tmux show -gv terminal-overrides         # expect *:Tc present
 - **Canonical extension build**: `post-create.sh` runs `just bootstrap`, which
   installs locked Python dependencies without a duplicate project build and
   then selects the explicit `dev-features` alias. Run `just dev` for a
-  one-shot rebuild after changing Rust sources.
+  one-shot rebuild after changing Rust sources. If the tree does not compile
+  at create time, `post-create.sh` reports `POST-CREATE INCOMPLETE` and the
+  container still comes up — re-run `just bootstrap` inside it once the tree
+  builds.
 - **Foundry is "latest"**: `foundryup` runs without a pin, so rebuilds may pick
   up newer Foundry releases.
 - **Podman, not Docker**: mounts are plain `type=bind` (no `consistency=cached`,

@@ -57,13 +57,15 @@ echo ">>> rebuilding container via devcontainer CLI + podman"
 # container's start event lands before that listener is subscribed, the CLI
 # waits for an event that already fired. The container is left Up but
 # UNPROVISIONED (postCreateCommand never execs). Workaround: watchdog the
-# create attempt; if the container is Up but the post-create venv (the first
-# thing post-create.sh makes; mirrors UV_PROJECT_ENVIRONMENT) never appears
-# within the grace window, kill the CLI and resume with a plain
-# `devcontainer up` — the existing-container path is unaffected by the bug
-# and re-runs postCreateCommand (verified 2026-10-01: full provisioning on
-# resume after a killed hung create).
-VENV_PY="/home/dev/.venvs/degenbot/bin/python"
+# create attempt; if the container is Up but post-create's start marker (its
+# very first action, written before any repo-dependent step — see
+# post-create.sh) never appears within the grace window, kill the CLI and
+# resume with a plain `devcontainer up` — the existing-container path is
+# unaffected by the bug and re-runs postCreateCommand (verified 2026-10-01:
+# full provisioning on resume after a killed hung create). The marker is
+# probed, NOT the post-create venv: repo state decides whether the venv ever
+# appears (post-create is non-fatal), so a tree whose steps failed must not
+# read as the hang and get the CLI killed mid-provisioning.
 GRACE_SECONDS=45
 
 dc_up() {
@@ -77,7 +79,7 @@ container_up_at=""
 hang=false
 while kill -0 "$dc_pid" 2>/dev/null; do
   cid="$(podman ps -q --filter "$SELECTOR" | head -1)"
-  if [ -n "$cid" ] && podman exec "$cid" test -x "$VENV_PY" 2>/dev/null; then
+  if [ -n "$cid" ] && podman exec "$cid" bash -c 'test -e "${TMPDIR:-/tmp}/degenbot-post-create-started"' 2>/dev/null; then
     break  # post-create started — the hang can only strike before this point
   fi
   now=$(date +%s)
@@ -107,3 +109,5 @@ else
 fi
 
 echo ">>> rebuild complete — attach with: .devcontainer/attach.sh"
+echo ">>> (if POST-CREATE INCOMPLETE was reported above, the container is up but"
+echo ">>>  the workspace is unbuilt: run 'just bootstrap' inside it once it compiles)"
