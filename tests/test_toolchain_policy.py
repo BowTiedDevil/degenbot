@@ -15,7 +15,7 @@ import re
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
-_DNF_RUST_STACK = ("rust", "cargo", "clippy", "rustfmt", "rust-src", "rust-analyzer")
+_DNF_RUST_STACK = ("rust", "cargo", "clippy", "rustfmt", "rust-src")
 
 
 def _msrv_floor() -> str:
@@ -37,7 +37,12 @@ def _channel() -> str:
 
 
 def test_the_devcontainer_installs_the_rust_stack_unpinned() -> None:
-    """The devcontainer's Rust comes from dnf with no version pins, so it bumps with the distro."""
+    """The devcontainer's Rust comes from dnf with no version pins, so it bumps with the distro.
+
+    The stack is exactly these packages: the editor's language server is deliberately
+    not one of them — it rides the extension's own VSIX (ADR-116 D4), so a re-added
+    `rust-analyzer` line fails this set equality.
+    """
     dockerfile = (_ROOT / ".devcontainer" / "Dockerfile").read_text()
     installed = set(
         re.findall(
@@ -50,30 +55,30 @@ def test_the_devcontainer_installs_the_rust_stack_unpinned() -> None:
     assert installed == set(_DNF_RUST_STACK)
 
 
-def test_the_extension_is_pointed_at_the_distro_language_server() -> None:
-    """The editor's language server is the distro's, not one bundled in a marketplace VSIX.
+def test_the_editor_runs_the_extensions_matched_bundled_server() -> None:
+    """The extension spawns its own bundled server; no distro override, no old-schema shim.
 
-    The extension's bundled-server path is marketplace-fragile: the platform-neutral
-    VSIX carries no server binary, and its fallback error ("we don't ship binaries for
-    your platform yet") misleads. The setting must name the package installed above.
+    Extension and server ship as a matched pair in the VSIX, so their config schemas
+    agree by construction. The distro pairing drifted (`implicitDrops.enable` is an
+    enum in the extension's schema, a boolean in the 1.100.0 server's). The distro
+    rust-analyzer package is deliberately not installed: the LSP has one home.
     """
     devcontainer = (_ROOT / ".devcontainer" / "devcontainer.json").read_text()
 
-    assert '"rust-analyzer.server.path": "/usr/bin/rust-analyzer"' in devcontainer
+    assert '"rust-analyzer.server.path":' not in devcontainer
+    assert '"rust-analyzer.inlayHints.implicitDrops.enable":' not in devcontainer
 
 
-def test_the_drifted_hint_key_is_shaped_for_the_distro_server() -> None:
-    """Schema-drifted extension defaults are shimmed to the distro server's types.
+def test_the_extension_version_pin_stabilizes_the_vsix_pair() -> None:
+    """The extension install is version-pinned, so the matched pair moves together.
 
-    The un-pinned extension tracks latest while the server tracks the distro, so
-    config keys drift in type: `inlayHints.implicitDrops.enable` became an
-    "always"/"never" enum in the extension's schema (default "never") while the
-    1.100.0 server still deserializes a boolean. The shim keeps the intent (hints
-    off) and silences the server's "invalid type" warning.
+    An auto-update is what pulled the 2026-12-07 platform-neutral VSIX — one with no
+    bundled server, hence the misleading "we don't ship binaries for your platform
+    yet". A deliberate pin closes that race; bump it deliberately, never automatically.
     """
     devcontainer = (_ROOT / ".devcontainer" / "devcontainer.json").read_text()
 
-    assert '"rust-analyzer.inlayHints.implicitDrops.enable": false' in devcontainer
+    assert '"rust-lang.rust-analyzer@0.3.3146"' in devcontainer
 
 
 def test_every_workflow_toolchain_pin_is_the_reference_channel_or_the_floor() -> None:

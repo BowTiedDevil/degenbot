@@ -300,7 +300,11 @@
         "ms-python.python",
         "ms-python.vscode-pylance",
         "pkief.material-icon-theme",
-        "rust-lang.rust-analyzer",
+        // Version-pinned so the extension and the bundled server it ships with
+        // (the matched pair, ADR-116 D4) move together — and so no auto-update
+        // pulls a platform-neutral VSIX that carries no server at all (the
+        // 2026-12-07 update did exactly that). Bump deliberately.
+        "rust-lang.rust-analyzer@0.3.3146",
         "tintinweb.vscode-vyper"
       ],
       "settings": {
@@ -313,19 +317,7 @@
         // full recheck (~19s first-check tax; the perf analysis lived in
         // rust/PERF_RESULTS.md, dropped in `f082db7a7`
         // lever #4). `true` resolves to target/rust-analyzer.
-        "rust-analyzer.cargo.targetDir": true,
-        // Use the distro language server (the rust-analyzer RPM the Dockerfile
-        // installs) instead of one bundled in the extension's VSIX: the bundled
-        // path is marketplace-fragile — the 2026-12-07 0.3.3146 update served a
-        // platform-neutral VSIX with no server, and the extension's "we don't
-        // ship binaries for your platform yet" fallback misled (ADR-116).
-        "rust-analyzer.server.path": "/usr/bin/rust-analyzer",
-        // Schema-drift shim: the un-pinned extension's schema made this key an
-        // "always"/"never" enum (default "never") while the 1.100.0 server still
-        // deserializes a boolean — "invalid type: string \"never\"", non-fatal but
-        // noisy on every config push. `false` is the old-boolean equivalent of
-        // "never": hints stay off and the server deserializes cleanly.
-        "rust-analyzer.inlayHints.implicitDrops.enable": false
+        "rust-analyzer.cargo.targetDir": true
       }
     }
   },
