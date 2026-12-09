@@ -62,6 +62,20 @@ def test_the_extension_is_pointed_at_the_distro_language_server() -> None:
     assert '"rust-analyzer.server.path": "/usr/bin/rust-analyzer"' in devcontainer
 
 
+def test_the_drifted_hint_key_is_shaped_for_the_distro_server() -> None:
+    """Schema-drifted extension defaults are shimmed to the distro server's types.
+
+    The un-pinned extension tracks latest while the server tracks the distro, so
+    config keys drift in type: `inlayHints.implicitDrops.enable` became an
+    "always"/"never" enum in the extension's schema (default "never") while the
+    1.100.0 server still deserializes a boolean. The shim keeps the intent (hints
+    off) and silences the server's "invalid type" warning.
+    """
+    devcontainer = (_ROOT / ".devcontainer" / "devcontainer.json").read_text()
+
+    assert '"rust-analyzer.inlayHints.implicitDrops.enable": false' in devcontainer
+
+
 def test_every_workflow_toolchain_pin_is_the_reference_channel_or_the_floor() -> None:
     """A workflow pin names the reference channel or the MSRV floor; both appear."""
     pins = set()

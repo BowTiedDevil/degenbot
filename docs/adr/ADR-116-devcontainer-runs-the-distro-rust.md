@@ -76,6 +76,13 @@ channel's verdict, run by CI — the tier model's existing division of labor.
   the reference formatter when the two disagree.
 - Every local build now compiles at the MSRV floor — the sharpest place to
   catch a dependency that silently needs newer than `rust-version` declares.
+- Extension and server can disagree on config schema: the extension is
+  un-pinned and tracks latest, the server tracks the distro. First drift
+  (2026-12-09): `inlayHints.implicitDrops.enable` became an "always"/"never"
+  enum in the extension while the 1.100.0 server still deserializes a
+  boolean. Non-fatal — a `WARN`, and the field keeps its default — so the
+  devcontainer shims the key to `false`, the old-boolean equivalent of
+  "never", with the shim pinned by `tests/test_toolchain_policy.py`.
 - A Fedora rust bump moves the local toolchain with a routine rebuild —
   accepted. Below the MSRV floor the gates fail closed (`just
   check-toolchain`); once the distro toolchain rises above the floor, `just

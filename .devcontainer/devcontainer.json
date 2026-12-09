@@ -319,7 +319,13 @@
         // path is marketplace-fragile — the 2026-12-07 0.3.3146 update served a
         // platform-neutral VSIX with no server, and the extension's "we don't
         // ship binaries for your platform yet" fallback misled (ADR-116).
-        "rust-analyzer.server.path": "/usr/bin/rust-analyzer"
+        "rust-analyzer.server.path": "/usr/bin/rust-analyzer",
+        // Schema-drift shim: the un-pinned extension's schema made this key an
+        // "always"/"never" enum (default "never") while the 1.100.0 server still
+        // deserializes a boolean — "invalid type: string \"never\"", non-fatal but
+        // noisy on every config push. `false` is the old-boolean equivalent of
+        // "never": hints stay off and the server deserializes cleanly.
+        "rust-analyzer.inlayHints.implicitDrops.enable": false
       }
     }
   },
