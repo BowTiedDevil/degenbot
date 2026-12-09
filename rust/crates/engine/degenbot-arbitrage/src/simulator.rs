@@ -1910,68 +1910,6 @@ fn record_no_profit(
 /// The `[sim-revert-swap]` log prefix — verbatim so log greps return here.
 const SIM_REVERT_SWAP_LOG_PREFIX: &str = "[sim-revert-swap]";
 
-/// The positive (output) side of a captured swap's signed amounts — the
-/// amount the swapper RECEIVED (the hop's output). `None` if neither side
-/// carries a non-zero magnitude (a degenerate zero-zero swap, shouldn't occur).
-///
-/// # Sign conventions differ per family
-///
-/// The V2/V3/V4 `Swap` event `amount0`/`amount1` signed deltas use DIFFERENT
-/// perspectives, so the output is on a different sign side per family:
-/// - **V2**: the [`from_log`](CapturedSwap::from_log) decoder maps to the
-///   `out - in` convention (positive = received by swapper) → output is the
-///   POSITIVE side.
-/// - **V4**: PoolManager amounts are the caller's delta (positive = received
-///   by swapper) → output is the POSITIVE side (verified: the V4 hop's
-///   positive side matches `hop_outputs[0]` on mainnet).
-/// - **V3**: the UniswapV3 `Swap` event amounts are the POOL's balance delta
-///   (positive = pool received = swapper paid INPUT; negative = pool paid =
-///   swapper received OUTPUT) → output is the NEGATIVE side. This was the
-///   subtle bug: picking the positive side for V3 returned the INPUT, not the
-///   output (the V3 hop's positive side = `hop_outputs[i-1]`, the prior hop's
-///   output = this hop's input).
-fn captured_swap_output_amount(swap: &CapturedSwap) -> Option<U256> {
-    use degenbot_simulation::SwapFamily;
-    // For V3, the output is the NEGATIVE side (pool paid out); for V2/V4, the
-    // POSITIVE side (swapper received). Pick the side whose sign matches the
-    // family's "received by swapper" convention.
-    match swap.family {
-        SwapFamily::V3 => negative_side_magnitude(swap.amount0, swap.amount1),
-        SwapFamily::V2 | SwapFamily::V4 => positive_side_magnitude(swap.amount0, swap.amount1),
-    }
-}
-
-/// The magnitude of the POSITIVE side (`out - in` / swapper-received).
-#[must_use]
-fn positive_side_magnitude(
-    a0: alloy::primitives::I256,
-    a1: alloy::primitives::I256,
-) -> Option<U256> {
-    if a0.is_positive() {
-        Some(U256::try_from(a0.abs()).unwrap_or(U256::ZERO))
-    } else if a1.is_positive() {
-        Some(U256::try_from(a1.abs()).unwrap_or(U256::ZERO))
-    } else {
-        None
-    }
-}
-
-/// The magnitude of the NEGATIVE side (pool-paid-out = swapper-received for
-/// V3's pool-perspective deltas).
-#[must_use]
-fn negative_side_magnitude(
-    a0: alloy::primitives::I256,
-    a1: alloy::primitives::I256,
-) -> Option<U256> {
-    if a0.is_negative() {
-        Some(U256::try_from(a0.abs()).unwrap_or(U256::ZERO))
-    } else if a1.is_negative() {
-        Some(U256::try_from(a1.abs()).unwrap_or(U256::ZERO))
-    } else {
-        None
-    }
-}
-
 /// For a reverted path, log each reverted-frame swap's ACTUAL output vs the
 /// solver's predicted `hop_outputs[i]` (by emission order). A mismatch on
 /// hop 0 (the V4 swap) means the V4 swap diverged (solver calc or engine
@@ -2007,17 +1945,14 @@ struct RevertedSwapMatch {
     /// driven at to reproduce a recurrence, closing the solve-vs-sim state gap
     /// the log's solve-time values cannot close.
     sim_scalars: degenbot_pools::Slot0HeadScalars,
-    /// The exact-in amount the swap consumed (the negative-side delta
-    /// magnitude) — the `amountSpecified` that produced `actual_out`.
+    /// The exact-in amount the swap consumed — the `amountSpecified` that
+    /// produced `actual_out`, read from the same family-aware pair.
     actual_in: Option<U256>,
     actual_out: Option<U256>,
     /// The FULL signed captured-swap deltas (from the pool's perspective): for
     /// V3, `amount0` is the positive input side and `amount1` the negative
-    /// output side (or vice-versa by zfo). The V3 `actual_in`/`actual_out`
-    /// collapse BOTH to the negative-side magnitude (both are
-    /// `negative_side_magnitude`), so the input amount is otherwise
-    /// unrecoverable from the log — logging these removes the ambiguity for
-    /// reconstruction (the solve-vs-sim state gap).
+    /// output side (or vice-versa by zfo). Logged beside the two magnitudes so
+    /// a reconstruction reads the raw event pair, not a derived side.
     captured_amount0: I256,
     captured_amount1: I256,
     predicted: Option<u128>,
@@ -2056,7 +1991,7 @@ fn match_reverted_swaps_to_hops(
                 break;
             }
         }
-        let actual = captured_swap_output_amount(swap);
+        let actual = swap.output_amount();
         let predicted = hop_index.and_then(|i| hop_outputs.get(i).copied());
         let is_match = match (actual, predicted) {
             (Some(a), Some(p)) => a == U256::from(p),
@@ -2073,7 +2008,7 @@ fn match_reverted_swaps_to_hops(
                 tick: swap.tick,
                 liquidity: swap.liquidity,
             },
-            actual_in: negative_side_magnitude(swap.amount0, swap.amount1),
+            actual_in: swap.input_amount(),
             actual_out: actual,
             captured_amount0: swap.amount0,
             captured_amount1: swap.amount1,
@@ -3320,125 +3255,6 @@ mod tests {
             scan_for_v4_v2_boundary_bridge(&hops, weth).is_none(),
             "native-path-ends with ERC20 boundary must NOT scan as boundary bridge"
         );
-    }
-
-    // ── captured_swap_output_amount sign conventions ───────
-    //
-    // The decisive divergence localizer: pick the swapper-RECEIVED side of
-    // a captured swap's signed amounts so `actual_out` can be compared to
-    // the solver's `hop_outputs[i]`. The sign side DIFFERS per family — V2/V4
-    // are swapper-perspective (output = POSITIVE side), V3 is pool-perspective
-    // (output = NEGATIVE side). Picking the wrong side for V3 returned the
-    // INPUT, masking the V4-doesn't-match-V3-does signal. These tests pin the
-    // convention per family so a future refactor can't silently flip it.
-
-    /// Build a minimal `CapturedSwap` with given signed amounts (the only
-    /// fields `captured_swap_output_amount` reads).
-    fn swap_with_amounts(
-        family: degenbot_simulation::SwapFamily,
-        amount0: alloy::primitives::I256,
-        amount1: alloy::primitives::I256,
-    ) -> CapturedSwap {
-        CapturedSwap {
-            emitter: Address::ZERO,
-            family,
-            amount0,
-            amount1,
-            sqrt_price_x96: U256::ZERO,
-            liquidity: U256::ZERO,
-            tick: 0,
-        }
-    }
-
-    #[test]
-    fn v2_captured_output_is_the_positive_side_swapper_received() {
-        // V2 `out - in` convention: amount0=-1e18 (paid in), amount1=+3000e6
-        // (received). Output = the positive side (+3000e6).
-        let swap = swap_with_amounts(
-            degenbot_simulation::SwapFamily::V2,
-            alloy::primitives::I256::try_from(-1_000_000_000_000_000_000_i128).unwrap(),
-            alloy::primitives::I256::try_from(3_000_000_000_i128).unwrap(),
-        );
-        assert_eq!(
-            captured_swap_output_amount(&swap),
-            Some(U256::from(3_000_000_000_u64)),
-            "V2 output = the positive (received) side"
-        );
-    }
-
-    #[test]
-    fn v4_captured_output_is_the_positive_side_swapper_received() {
-        // V4 PoolManager amounts are the caller's delta (positive = received).
-        // amount0=+997 (received token0), amount1=-1000 (paid token1).
-        // Output = the positive side (+997) — this is the field that diverges
-        // by 1-8 units vs hop_outputs[0] on mainnet V4-V3-V3 paths.
-        let swap = swap_with_amounts(
-            degenbot_simulation::SwapFamily::V4,
-            alloy::primitives::I256::try_from(997_i128).unwrap(),
-            alloy::primitives::I256::try_from(-1000_i128).unwrap(),
-        );
-        assert_eq!(
-            captured_swap_output_amount(&swap),
-            Some(U256::from(997_u64)),
-            "V4 output = the positive (received) side"
-        );
-    }
-
-    #[test]
-    fn v3_captured_output_is_the_negative_side_pool_paid_out() {
-        // V3 Swap amounts are the POOL's balance delta: positive = pool
-        // received (swapper paid IN), negative = pool paid (swapper received
-        // OUT). amount0=+1e18 (pool got token0 = input), amount1=-3000e6
-        // (pool paid token1 = output). Output = the NEGATIVE side (-3000e6).
-        // Picking the positive side here was the bug that masked the V4
-        // divergence — it returned the V3 INPUT (= hop_outputs[i-1]).
-        let swap = swap_with_amounts(
-            degenbot_simulation::SwapFamily::V3,
-            alloy::primitives::I256::try_from(1_000_000_000_000_000_000_i128).unwrap(),
-            alloy::primitives::I256::try_from(-3_000_000_000_i128).unwrap(),
-        );
-        assert_eq!(
-            captured_swap_output_amount(&swap),
-            Some(U256::from(3_000_000_000_u64)),
-            "V3 output = the negative (pool-paid) side magnitude, NOT the input"
-        );
-    }
-
-    #[test]
-    fn v3_reverse_direction_output_is_still_the_negative_side() {
-        // Reverse V3 direction: amount0=-2e6 (pool paid token0 = output),
-        // amount1=+500 (pool got token1 = input). Output still = negative side.
-        let swap = swap_with_amounts(
-            degenbot_simulation::SwapFamily::V3,
-            alloy::primitives::I256::try_from(-2_000_000_i128).unwrap(),
-            alloy::primitives::I256::try_from(500_i128).unwrap(),
-        );
-        assert_eq!(
-            captured_swap_output_amount(&swap),
-            Some(U256::from(2_000_000_u64)),
-            "V3 reverse: output still the negative side"
-        );
-    }
-
-    #[test]
-    fn zero_amounts_return_none_for_all_families() {
-        // A degenerate zero-zero swap: neither side carries an output → None.
-        for family in [
-            degenbot_simulation::SwapFamily::V2,
-            degenbot_simulation::SwapFamily::V3,
-            degenbot_simulation::SwapFamily::V4,
-        ] {
-            let swap = swap_with_amounts(
-                family,
-                alloy::primitives::I256::ZERO,
-                alloy::primitives::I256::ZERO,
-            );
-            assert_eq!(
-                captured_swap_output_amount(&swap),
-                None,
-                "zero-zero swap → None for {family:?}"
-            );
-        }
     }
 
     // ── match_reverted_swaps_to_hops emitter attribution (the IIA log lie) ─

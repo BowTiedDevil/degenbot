@@ -44,6 +44,7 @@ use crate::oracle::{
     set_code_size_limits, set_disable_nonce_check, set_native_balance, set_tx_gas_limit_cap,
     transact, FixtureEvm, TxSpec, Verdict,
 };
+use crate::sim::capture::HaltReason;
 
 pub mod declarative;
 
@@ -222,11 +223,11 @@ impl Harness {
     /// Deploy any committed stub artifact (`Token`/`Pair`/`PoolV3`/… by name)
     /// at a fresh CREATE address and return it.
     pub fn deploy_stub(&mut self, name: &str) -> Result<Address, String> {
-        deploy(
+        Ok(deploy(
             &mut self.evm,
             Bytes::from(load_stub_creation(name)),
             8_000_000,
-        )
+        )?)
     }
 
     /// Deploy a fresh `Token` (a ^0.8 minimal full-ERC20) and return its address.
@@ -453,7 +454,12 @@ impl Harness {
 
     /// A plain state-mutating call from the default caller (deployer).
     pub fn call(&mut self, to: Address, data: &[u8], gas: u64) -> Result<Bytes, String> {
-        call_bytes(&mut self.evm, to, Bytes::copy_from_slice(data), gas)
+        Ok(call_bytes(
+            &mut self.evm,
+            to,
+            Bytes::copy_from_slice(data),
+            gas,
+        )?)
     }
 
     /// Send a raw call on the executor's behalf (e.g. `approve` on a token so
@@ -496,7 +502,7 @@ impl Harness {
                 data,
                 gas,
             },
-        ) {
+        )? {
             Verdict::Accepted { logs, .. } => {
                 let swaps =
                     count_swap_events(&logs, &self.pools, &self.v3_pools, self.pool_manager);
@@ -772,8 +778,10 @@ pub enum ExecOutcome {
         reason: Option<String>,
         raw: Vec<u8>,
     },
-    /// The EVM halted (OOG / invalid opcode) with no verdict.
-    Halted(String),
+    /// The EVM halted (OOG / invalid opcode) with no verdict: the engine's own
+    /// stop code, which separates an out-of-gas truncation from an invalid
+    /// opcode.
+    Halted(HaltReason),
 }
 
 impl ExecOutcome {

@@ -3,6 +3,11 @@
 //! drive a call, and classify the verdict (Solidity `Revert` vs a verbless
 //! `Halt`), then read back output + logs.
 //!
+//! A step the fixture REQUIRES to succeed — the harness deploy, a getter, the
+//! envelope itself — reports a [`HarnessFailed`] beside the verdict, never as
+//! one: a refused deploy or a rejected envelope is a broken fixture, not an EVM
+//! outcome, so it can never be read as a halted swap.
+//!
 //! This is the genuinely reusable spine the tier-3 on-chain pool oracles and any
 //! **individual user investigation harness** share. It knows nothing about
 //! pools, executors, or arbitrage strategies: it only sequences EVM transactions
@@ -37,7 +42,10 @@ use serde_json::Value;
 use ::evm2::env::BlockEnv;
 use ::evm2::ethereum::{ethereum_tx_registry, RecoveredTxEnvelope, TxEnvelope};
 use ::evm2::evm::InMemoryDB;
+use ::evm2::registry::HandlerError;
 use ::evm2::{BaseEvmTypes, Evm, EvmFeatures, ExecutionConfig, Precompiles, SpecId, Version};
+
+use crate::sim::capture::HaltReason;
 
 /// The hardfork fixture transactions execute at (see the module doc).
 const SPEC: SpecId = SpecId::CANCUN;
@@ -117,8 +125,116 @@ pub enum Verdict {
     Accepted { output: Output, logs: Vec<Log> },
     /// Reverted via a Solidity `REVERT`; `reason` is the raw revert return-data.
     Reverted(Bytes),
-    /// The EVM halted (OOG / invalid opcode) with no verdict.
-    Halted(String),
+    /// The EVM halted (OOG / invalid opcode) with no verdict: the engine's own
+    /// stop code, so an out-of-gas truncation and an invalid opcode stay
+    /// distinct causes.
+    Halted(HaltReason),
+}
+
+/// The fixture step that had to succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupStep {
+    /// A raw transaction the driver itself ran (the deploy and call boundaries
+    /// name themselves).
+    Transaction,
+    /// The harness creation.
+    Deploy,
+    /// A required call, named by the selector it asked for.
+    Call {
+        /// The 4-byte selector the call carried.
+        selector: [u8; 4],
+    },
+}
+
+impl std::fmt::Display for SetupStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transaction => write!(f, "the fixture transaction"),
+            Self::Deploy => write!(f, "the harness deploy"),
+            Self::Call { selector } => write!(
+                f,
+                "a required call ({})",
+                alloy::primitives::hex::encode_prefixed(selector)
+            ),
+        }
+    }
+}
+
+/// Why a required fixture step did not complete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetupError {
+    /// The engine refused the transaction's envelope (nonce / balance /
+    /// gas-limit validation), so nothing executed.
+    Rejected(HandlerError),
+    /// The transaction reverted.
+    Reverted(Bytes),
+    /// The transaction halted (out of gas, invalid opcode).
+    Halted(HaltReason),
+    /// The transaction succeeded with an output the step cannot use (a creation
+    /// that yielded no address, or a call output where the step needed a
+    /// creation's).
+    UnusableOutput(Output),
+    /// A call answered fewer bytes than the value it names.
+    ShortAnswer {
+        /// How many bytes it answered.
+        len: usize,
+    },
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(error) => write!(f, "the engine refused its envelope: {error}"),
+            Self::Reverted(data) => write!(f, "the transaction reverted: {data:?}"),
+            Self::Halted(reason) => write!(f, "the transaction halted: {reason}"),
+            Self::UnusableOutput(output) => {
+                write!(f, "the transaction answered an unusable output: {output:?}")
+            }
+            Self::ShortAnswer { len } => write!(
+                f,
+                "the answer carried {len} bytes where the value it names needs 32"
+            ),
+        }
+    }
+}
+
+/// A fixture step that had to succeed did not: the harness deploy, a required
+/// call, or the driver's own transaction.
+///
+/// Returned BESIDE a [`Verdict`] — from the deploy, call and transact
+/// boundaries — and never as one: a broken fixture moves nothing, so it has no
+/// swap verdict to report, and a caller that read it as `Halted` would take a
+/// setup bug for an executed halt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarnessFailed {
+    /// The step that had to succeed.
+    pub step: SetupStep,
+    /// What stopped it.
+    pub cause: SetupError,
+}
+
+impl HarnessFailed {
+    /// The failure of `step` with `cause`.
+    const fn new(step: SetupStep, cause: SetupError) -> Self {
+        Self { step, cause }
+    }
+}
+
+impl std::fmt::Display for HarnessFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed: {}", self.step, self.cause)
+    }
+}
+
+impl std::error::Error for HarnessFailed {}
+
+/// The descriptive-error boundaries (the harness driver and the capture scratch
+/// driver) speak `String`: this rendering is their one conversion, so a typed
+/// refusal still names its cause where a caller only carries text.
+impl From<HarnessFailed> for String {
+    fn from(failure: HarnessFailed) -> Self {
+        failure.to_string()
+    }
 }
 
 /// Build a fresh, self-contained evm2 EVM over an empty in-memory database at
@@ -189,24 +305,41 @@ pub fn set_tx_gas_limit_cap(evm: &mut FixtureEvm, cap: u64) {
 ///
 /// The caller matches on [`Verdict`] to distinguish a math-level `Reverted`
 /// from a verbless `Halted`, exactly as the tier-3 oracles require (H1).
-pub fn transact(evm: &mut FixtureEvm, spec: TxSpec) -> Verdict {
-    run(evm, spec).0
+///
+/// # Errors
+///
+/// [`HarnessFailed::Rejected`] when the engine refused the envelope, so the
+/// transaction never executed and no verdict exists for it.
+pub fn transact(evm: &mut FixtureEvm, spec: TxSpec) -> Result<Verdict, HarnessFailed> {
+    run(evm, spec).map(|(verdict, _gas_used)| verdict)
 }
 
 /// Execute a raw transaction like [`transact`], additionally returning the gas
 /// the transaction consumed (the receipt gas-used value). Lets a probe
 /// attribute a `Halt` to out-of-gas (gas_used ≈ gas_limit) vs a genuine
 /// infeasible revert (gas_used ≪ gas_limit).
-pub fn transact_with_gas(evm: &mut FixtureEvm, spec: TxSpec) -> (Verdict, u64) {
+///
+/// # Errors
+///
+/// [`HarnessFailed::Rejected`], as [`transact`] reports it.
+pub fn transact_with_gas(
+    evm: &mut FixtureEvm,
+    spec: TxSpec,
+) -> Result<(Verdict, u64), HarnessFailed> {
     run(evm, spec)
 }
 
 /// Execute a call with the simulation inspector attached, returning its call
 /// trace for funding-topology failures that a bare revert string cannot name.
+///
+/// # Errors
+///
+/// [`HarnessFailed::Rejected`], as [`transact`] reports it: a refused
+/// envelope produced no frames, so it carries no verdict and no trace.
 pub fn transact_with_trace(
     evm: &mut FixtureEvm,
     spec: TxSpec,
-) -> (Verdict, crate::sim::capture::CallTrace) {
+) -> Result<(Verdict, crate::sim::capture::CallTrace), HarnessFailed> {
     let nonce = caller_nonce(evm);
     let (kind, tx) = match spec {
         TxSpec::Deploy { init_code, gas } => (
@@ -221,11 +354,13 @@ pub fn transact_with_trace(
     let mut inspector = crate::sim::evm2::inspectors::Evm2SimInspector::default();
     let executed = match evm.evm.transact_with_inspector(&tx, &mut inspector) {
         Ok(executed) => executed,
-        Err(e) => {
-            return (
-                Verdict::Halted(format!("transact error: {e:?}")),
-                inspector.drain().trace,
-            );
+        Err(error) => {
+            // The envelope never executed: the trace the inspector collected is
+            // the empty one, and the refusal is the fixture's setup failure.
+            return Err(HarnessFailed::new(
+                SetupStep::Transaction,
+                SetupError::Rejected(error),
+            ));
         }
     };
     let result = executed.commit();
@@ -242,14 +377,14 @@ pub fn transact_with_trace(
     } else if result.is_revert() {
         Verdict::Reverted(result.output)
     } else {
-        Verdict::Halted(format!("halted: {:?}", result.stop))
+        Verdict::Halted(HaltReason::new(result.stop))
     };
-    (verdict, trace)
+    Ok((verdict, trace))
 }
 
 /// One transaction (`spec`) through `evm`, settled and committed: the verdict
 /// plus the gas it used. Both `transact` verbs are this function's halves.
-fn run(evm: &mut FixtureEvm, spec: TxSpec) -> (Verdict, u64) {
+fn run(evm: &mut FixtureEvm, spec: TxSpec) -> Result<(Verdict, u64), HarnessFailed> {
     let nonce = caller_nonce(evm);
     let (kind, tx) = match spec {
         TxSpec::Deploy { init_code, gas } => (
@@ -263,7 +398,12 @@ fn run(evm: &mut FixtureEvm, spec: TxSpec) -> (Verdict, u64) {
     };
     let executed = match evm.evm.transact(&tx) {
         Ok(executed) => executed,
-        Err(e) => return (Verdict::Halted(format!("transact error: {e:?}")), 0),
+        Err(error) => {
+            return Err(HarnessFailed::new(
+                SetupStep::Transaction,
+                SetupError::Rejected(error),
+            ))
+        }
     };
     let result = executed.commit();
     let gas_used = result.tx_gas_used();
@@ -279,9 +419,9 @@ fn run(evm: &mut FixtureEvm, spec: TxSpec) -> (Verdict, u64) {
     } else if result.is_revert() {
         Verdict::Reverted(result.output)
     } else {
-        Verdict::Halted(format!("halted: {:?}", result.stop))
+        Verdict::Halted(HaltReason::new(result.stop))
     };
-    (verdict, gas_used)
+    Ok((verdict, gas_used))
 }
 
 /// The caller's live account nonce (see the envelope builder for why the
@@ -328,29 +468,40 @@ pub enum TxSpec {
     Call { to: Address, data: Bytes, gas: u64 },
 }
 
-/// Deploy a contract and return its address, or a descriptive error (the
-/// harness artifact deploy failing is a fixture problem, not a verdict).
+/// Deploy a contract and return its address.
+///
+/// A deploy the EVM refuses is a fixture problem, not a verdict: the harness the
+/// caller needs is not installed, so no transaction can be driven against it.
 ///
 /// # Errors
 ///
-/// Returns an `Err` if the deployment reverts, halts, or succeeds without
-/// yielding a `CREATE` address.
-pub fn deploy(evm: &mut FixtureEvm, init_code: Bytes, gas: u64) -> Result<Address, String> {
-    match transact(evm, TxSpec::Deploy { init_code, gas }) {
+/// Returns a [`HarnessFailed`] naming the refusal — a rejected envelope, a
+/// reverted or halted constructor, or a deployment whose output yields no
+/// address.
+pub fn deploy(evm: &mut FixtureEvm, init_code: Bytes, gas: u64) -> Result<Address, HarnessFailed> {
+    let step = SetupStep::Deploy;
+    match transact(evm, TxSpec::Deploy { init_code, gas })
+        .map_err(|failed| HarnessFailed::new(step, failed.cause))?
+    {
         Verdict::Accepted {
             output: Output::Create(_, Some(addr)),
             ..
         } => Ok(addr),
-        Verdict::Accepted {
-            output: Output::Create(_, None),
-            ..
-        } => Err("deploy succeeded without an address (Create output missing addr)".to_string()),
-        Verdict::Accepted { output, .. } => Err(format!(
-            "deploy succeeded with non-Create output {output:?}"
-        )),
-        Verdict::Reverted(r) => Err(format!("deploy reverted: {r:?}")),
-        Verdict::Halted(h) => Err(format!("deploy halted: {h}")),
+        Verdict::Accepted { output, .. } => {
+            Err(HarnessFailed::new(step, SetupError::UnusableOutput(output)))
+        }
+        Verdict::Reverted(data) => Err(HarnessFailed::new(step, SetupError::Reverted(data))),
+        Verdict::Halted(reason) => Err(HarnessFailed::new(step, SetupError::Halted(reason))),
     }
+}
+
+/// The 4-byte selector a call's calldata starts with (zero-padded when the
+/// calldata is shorter than four bytes).
+fn call_selector(data: &[u8]) -> [u8; 4] {
+    let mut selector = [0_u8; 4];
+    let len = data.len().min(4);
+    selector[..len].copy_from_slice(&data[..len]);
+    selector
 }
 
 /// Extract an `address` from a call that returned a 32-byte word (e.g. a Solidity
@@ -358,45 +509,55 @@ pub fn deploy(evm: &mut FixtureEvm, init_code: Bytes, gas: u64) -> Result<Addres
 ///
 /// # Errors
 ///
-/// Returns an `Err` if the getter call reverts/halts or returns fewer than 32
-/// bytes.
+/// Returns a [`HarnessFailed`] naming the required call when it reverts,
+/// halts, is refused, or answers fewer than 32 bytes.
 pub fn read_address(
     evm: &mut FixtureEvm,
     to: Address,
     data: Bytes,
     gas: u64,
-) -> Result<Address, String> {
+) -> Result<Address, HarnessFailed> {
+    let step = SetupStep::Call {
+        selector: call_selector(&data),
+    };
     let out = call_bytes(evm, to, data, gas)?;
     if out.len() < 32 {
-        return Err(format!("address getter returned {} bytes", out.len()));
+        return Err(HarnessFailed::new(
+            step,
+            SetupError::ShortAnswer { len: out.len() },
+        ));
     }
     Ok(Address::from_slice(&out.as_ref()[12..32]))
 }
 
-/// Run a call and return the raw success output bytes, or a descriptive error
-/// on revert/halt (for calls that must succeed, like setters/getters).
+/// Run a call and return the raw success output bytes (for calls that must
+/// succeed, like setters/getters).
 ///
 /// # Errors
 ///
-/// Returns an `Err` if the call reverts or halts, or if it unexpectedly returns
-/// a `Create` output.
+/// Returns a [`HarnessFailed`] naming the required call when it reverts,
+/// halts, is refused, or answers a `Create` output.
 pub fn call_bytes(
     evm: &mut FixtureEvm,
     to: Address,
     data: Bytes,
     gas: u64,
-) -> Result<Bytes, String> {
-    match transact(evm, TxSpec::Call { to, data, gas }) {
+) -> Result<Bytes, HarnessFailed> {
+    let step = SetupStep::Call {
+        selector: call_selector(&data),
+    };
+    match transact(evm, TxSpec::Call { to, data, gas })
+        .map_err(|failed| HarnessFailed::new(step, failed.cause))?
+    {
         Verdict::Accepted {
             output: Output::Call(b),
             ..
         } => Ok(b),
-        Verdict::Accepted {
-            output: Output::Create(..),
-            ..
-        } => Err("call unexpectedly returned a Create output".to_string()),
-        Verdict::Reverted(r) => Err(format!("call reverted: {r:?}")),
-        Verdict::Halted(h) => Err(format!("call halted: {h}")),
+        Verdict::Accepted { output, .. } => {
+            Err(HarnessFailed::new(step, SetupError::UnusableOutput(output)))
+        }
+        Verdict::Reverted(data) => Err(HarnessFailed::new(step, SetupError::Reverted(data))),
+        Verdict::Halted(reason) => Err(HarnessFailed::new(step, SetupError::Halted(reason))),
     }
 }
 

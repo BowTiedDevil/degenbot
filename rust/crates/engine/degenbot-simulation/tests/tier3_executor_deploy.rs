@@ -85,7 +85,9 @@ fn executor_deploys_with_four_constructor_args_and_embeds_computed_immutables() 
             init_code: Bytes::from(init),
             gas: 16_000_000,
         },
-    ) {
+    )
+    .expect("the fixture's executor deploy transaction executes")
+    {
         oracle::Verdict::Accepted {
             output: Output::Create(code, Some(addr)),
             ..

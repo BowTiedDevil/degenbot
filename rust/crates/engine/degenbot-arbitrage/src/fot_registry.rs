@@ -42,9 +42,7 @@ use std::collections::{HashMap, HashSet};
 use alloy::primitives::{Address, U256};
 use degenbot_execution::HopInfo;
 
-use crate::pool_divergence::{
-    captured_swap_output, hop_pool_key, is_solver_calc_failure, PoolDivergenceKey,
-};
+use crate::pool_divergence::{hop_pool_key, is_solver_calc_failure, PoolDivergenceKey};
 use crate::simulator::{RevertingFrame, SimFailure};
 
 /// The set of `reverting_frame.label` values that indicate a fee-on-transfer
@@ -173,7 +171,9 @@ pub fn fot_suspected_token_from_swap_mismatch(
         .zip(hop_outputs.iter())
         .zip(hops.iter())
         .find_map(|((swap, expected), hop)| {
-            if captured_swap_output(swap) == U256::from(*expected) {
+            // The family-aware output side, the same reading
+            // `diverging_pool_keys` takes.
+            if swap.output_amount() == Some(U256::from(*expected)) {
                 None
             } else {
                 // Use the hop's POOL KEY (not `swap.emitter`) so the failing-

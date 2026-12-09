@@ -214,7 +214,9 @@ fn one_unit_underpayment_reverts_iia_in_both_directions() {
                 data: do_swap_data(pool.pool, zfo, amount),
                 gas: GAS,
             },
-        ) {
+        )
+        .expect("the fixture's swap transaction executes")
+        {
             Verdict::Reverted(reason) => reason,
             Verdict::Accepted { .. } => {
                 panic!("zfo={zfo}: a one-unit underpayment must not be accepted")

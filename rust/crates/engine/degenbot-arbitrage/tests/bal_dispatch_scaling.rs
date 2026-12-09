@@ -189,10 +189,12 @@ fn every_leg_of_a_point_produces_the_same_candidate_verdicts() {
     let points = slice(&ScriptedWord::ALL);
     assert_eq!(points.len(), COUNTS.len() * ScriptedWord::ALL.len());
     for point in &points {
-        assert!(
+        assert_eq!(
             point.parity(),
+            scaling::Parity::Identical,
             "count {} word {}: every leg's verdict surface, read witness included, \
-             must be the legacy lane's",
+             must be the legacy lane's — and a point with an unmeasurable leg makes \
+             no claim at all",
             point.count,
             point.word.label()
         );
@@ -261,7 +263,12 @@ fn a_planted_one_word_divergence_in_the_delta_generation_fails_the_parity_check(
             "chain word {}",
             chain_word.label()
         );
-        assert!(!control.point.parity(), "chain word {}", chain_word.label());
+        assert_ne!(
+            control.point.parity(),
+            scaling::Parity::Identical,
+            "chain word {}: the control point covers two legs, so it must never claim whole-matrix identity",
+            chain_word.label()
+        );
         assert!(!ready.same_verdicts(off));
         // The difference is exactly the value-sensitive category flip: each
         // lane prices its own word's arm over the same simulated candidates.

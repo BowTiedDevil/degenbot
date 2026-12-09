@@ -207,6 +207,69 @@ impl CapturedSwap {
     }
 }
 
+impl CapturedSwap {
+    /// The amount the swapper RECEIVED — this hop's output.
+    ///
+    /// The signed `amount0`/`amount1` pair carries a FAMILY-SPECIFIC
+    /// perspective, so "received" sits on a different sign side per family:
+    ///
+    /// - **V2**: [`CapturedSwap::from_log`] maps the pair to `out - in`
+    ///   (positive = received), so the output is the POSITIVE side.
+    /// - **V4**: the `PoolManager` amounts are the CALLER's delta (positive =
+    ///   the caller received), so the output is the POSITIVE side.
+    /// - **V3**: the `Swap` event amounts are the POOL's balance delta (positive
+    ///   = the pool received, i.e. the swapper PAID IN; negative = the pool paid
+    ///   out, i.e. the swapper received), so the output is the NEGATIVE side.
+    ///   Reading the positive side there returns the INPUT — the previous hop's
+    ///   output — which makes a correct V3 simulation look divergent.
+    ///
+    /// `None` when neither side carries a magnitude (a degenerate zero-zero
+    /// swap states no measurement): never `0`, which would compare equal to a
+    /// hop that produced nothing.
+    #[must_use]
+    pub fn output_amount(&self) -> Option<U256> {
+        match self.family {
+            SwapFamily::V3 => negative_side_magnitude(self.amount0, self.amount1),
+            SwapFamily::V2 | SwapFamily::V4 => positive_side_magnitude(self.amount0, self.amount1),
+        }
+    }
+
+    /// The amount the swapper PAID IN — the output's opposite side in the same
+    /// family perspective (V3: the pool received, positive; V2/V4: the swapper
+    /// paid, negative).
+    ///
+    /// `None` for a degenerate zero-zero swap, as [`Self::output_amount`].
+    #[must_use]
+    pub fn input_amount(&self) -> Option<U256> {
+        match self.family {
+            SwapFamily::V3 => positive_side_magnitude(self.amount0, self.amount1),
+            SwapFamily::V2 | SwapFamily::V4 => negative_side_magnitude(self.amount0, self.amount1),
+        }
+    }
+}
+
+/// The magnitude of the POSITIVE side of a swap's signed delta pair.
+fn positive_side_magnitude(amount0: I256, amount1: I256) -> Option<U256> {
+    if amount0.is_positive() {
+        Some(amount0.unsigned_abs())
+    } else if amount1.is_positive() {
+        Some(amount1.unsigned_abs())
+    } else {
+        None
+    }
+}
+
+/// The magnitude of the NEGATIVE side of a swap's signed delta pair.
+fn negative_side_magnitude(amount0: I256, amount1: I256) -> Option<U256> {
+    if amount0.is_negative() {
+        Some(amount0.unsigned_abs())
+    } else if amount1.is_negative() {
+        Some(amount1.unsigned_abs())
+    } else {
+        None
+    }
+}
+
 /// Map a V2 swap in/out amount pair to the V3 signed-delta convention:
 /// `out - in` (positive = token received by the swapper, negative = paid in).
 ///
@@ -323,6 +386,85 @@ mod tests {
     fn empty_log_with_no_topics() {
         let log = Log::new_unchecked(Address::repeat_byte(0x42), vec![], Bytes::new());
         assert_eq!(CapturedSwap::from_log(&log), None);
+    }
+
+    // ── the family-aware output/input convention ───────────
+    //
+    // The divergence localizer compares a captured swap's swapper-RECEIVED
+    // amount to the solver's `hop_outputs[i]`. The sign side DIFFERS per
+    // family — V2/V4 are swapper-perspective (output = POSITIVE side), V3 is
+    // pool-perspective (output = NEGATIVE side) — so these pin the convention
+    // per family on the type that owns the deltas, and the paired input side
+    // with it.
+
+    /// Every family's signed pair, the output it names, and the input it names.
+    /// V2 is `out - in`, V4 is the caller's delta, V3 is the pool's delta.
+    fn convention_table() -> [(SwapFamily, i128, i128, u128, u128); 4] {
+        [
+            // V2: paid 1e18 of token0, received 3000e6 of token1.
+            (
+                SwapFamily::V2,
+                -1_000_000_000_000_000_000,
+                3_000_000_000,
+                3_000_000_000,
+                1_000_000_000_000_000_000,
+            ),
+            // V4: received 997 of token0, paid 1000 of token1.
+            (SwapFamily::V4, 997, -1000, 997, 1000),
+            // V3: the pool received 1e18 of token0 (the swapper's input) and
+            // paid 3000e6 of token1 (the swapper's output).
+            (
+                SwapFamily::V3,
+                1_000_000_000_000_000_000,
+                -3_000_000_000,
+                3_000_000_000,
+                1_000_000_000_000_000_000,
+            ),
+            // V3 reverse: the pool paid 2e6 of token0 and received 500 of
+            // token1, so the output is still the negative side.
+            (SwapFamily::V3, -2_000_000, 500, 2_000_000, 500),
+        ]
+    }
+
+    fn swap_with_amounts(family: SwapFamily, amount0: i128, amount1: i128) -> CapturedSwap {
+        CapturedSwap {
+            emitter: Address::ZERO,
+            family,
+            amount0: I256::try_from(amount0).unwrap(),
+            amount1: I256::try_from(amount1).unwrap(),
+            sqrt_price_x96: U256::ZERO,
+            liquidity: U256::ZERO,
+            tick: 0,
+        }
+    }
+
+    #[test]
+    fn every_family_reads_its_own_output_and_input_side() {
+        for (family, amount0, amount1, output, input) in convention_table() {
+            let swap = swap_with_amounts(family, amount0, amount1);
+            assert_eq!(
+                swap.output_amount(),
+                Some(U256::from(output)),
+                "{family:?} output is the swapper-received side ({amount0}, {amount1})"
+            );
+            assert_eq!(
+                swap.input_amount(),
+                Some(U256::from(input)),
+                "{family:?} input is the opposite side ({amount0}, {amount1})"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_amounts_state_no_measurement_for_any_family() {
+        // A degenerate zero-zero swap carries no amount on either side, so both
+        // accessors say "no measurement" rather than a zero that would compare
+        // equal to a hop that produced nothing.
+        for family in [SwapFamily::V2, SwapFamily::V3, SwapFamily::V4] {
+            let swap = swap_with_amounts(family, 0, 0);
+            assert_eq!(swap.output_amount(), None, "no output for {family:?}");
+            assert_eq!(swap.input_amount(), None, "no input for {family:?}");
+        }
     }
 
     #[test]

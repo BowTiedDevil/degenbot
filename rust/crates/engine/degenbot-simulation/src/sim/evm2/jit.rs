@@ -63,6 +63,12 @@
 //! and the backend's `on_compilation` callback reports each compilation attempt
 //! as it completes, so the compile rate and compile time are visible without a
 //! probe attached.
+//!
+//! A backend whose generation changed — or whose counters restarted — between
+//! two samples reports that interval as absent, never as a zero delta and never
+//! as a measurement. The generation is stamped where the backend is created
+//! (`holder_with_store`), so the epoch is a fact about the swap this code owns;
+//! a counter rewind is only the fallback signal for a restart it does not.
 
 use std::sync::Arc;
 
@@ -122,6 +128,7 @@ pub fn production_tuning() -> ::evm2_jit::runtime::RuntimeTuning {
 
 #[cfg(feature = "evm2-jit")]
 mod armed {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use ::evm2::evm::InterpreterRunner;
@@ -131,14 +138,161 @@ mod armed {
         RuntimeStatsSnapshot, RuntimeTuning,
     };
     use degenbot_bot::instruments::{record, CensusEvent};
+    use degenbot_core::op_warn;
+
+    /// The generation stamp of one backend.
+    ///
+    /// Minted where this code CREATES a backend for a holder — the one place it
+    /// owns a backend swap — so a sample's epoch is a fact about which backend
+    /// it looked at, never an inference from the counters. A replacement
+    /// backend's counters begin at zero and can reach, or pass, the previous
+    /// snapshot's totals before the next sample, and a rewind alone would then
+    /// measure straight across the swap.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct BackendEpoch(u64);
+
+    impl std::fmt::Display for BackendEpoch {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+
+    /// Mints the next backend generation stamp. Starts at 1 so `0` stays free
+    /// for "no backend yet".
+    static BACKEND_EPOCHS: AtomicU64 = AtomicU64::new(1);
+
+    /// The stamp the NEXT backend created for a holder carries.
+    pub(super) fn next_backend_epoch() -> BackendEpoch {
+        BackendEpoch(BACKEND_EPOCHS.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The cumulative snapshot the previous sample reported, and the backend
+    /// generation it belonged to.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct LastSample {
+        pub(super) epoch: BackendEpoch,
+        pub(super) stats: RuntimeStatsSnapshot,
+    }
+
+    /// What one sample says about the interval since the previous one.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum IntervalSample {
+        /// Nothing happened in the interval: no lookup and no gauge movement.
+        Quiet,
+        /// The interval names no measurement: the backend generation changed
+        /// under it, or one generation restarted its counters. Reported absent
+        /// and named, never as a zero delta and never as a measurement.
+        Indeterminate {
+            /// The generation the next baseline belongs to.
+            epoch: BackendEpoch,
+        },
+        /// The interval's lookup deltas and the sample's live gauges.
+        Measured {
+            lookup_hits: u64,
+            lookup_misses: u64,
+            resident_entries: u64,
+            jit_code_bytes: u64,
+        },
+    }
+
+    /// The interval one sample names against `previous`, which is `None` on the
+    /// first sample of a generation — there the cumulative counters ARE the
+    /// interval, because the generation began at zero.
+    pub(super) fn interval_sample(
+        previous: Option<LastSample>,
+        epoch: BackendEpoch,
+        snapshot: RuntimeStatsSnapshot,
+    ) -> IntervalSample {
+        let previous = match previous {
+            Some(previous) if previous.epoch != epoch => {
+                // A different backend generation: its counters began again at
+                // whatever the fresh backend has already reached, so nothing
+                // spans the swap — whatever the numbers happen to say.
+                return IntervalSample::Indeterminate { epoch };
+            }
+            // The fallback: one generation whose counters went backwards was
+            // restarted in place (a recycle this code does not own). The rewind
+            // can only ever name the interval absent, never a measurement.
+            Some(previous) if counters_rewound(&snapshot, &previous.stats) => {
+                return IntervalSample::Indeterminate { epoch };
+            }
+            previous => previous,
+        };
+        // Inside one epoch the counters are cumulative, so these subtractions
+        // are exact: [`counters_rewound`] has already excluded the rewind a
+        // saturating subtraction absorbs as a zero.
+        let (hits, misses) =
+            previous.map_or((snapshot.lookup_hits, snapshot.lookup_misses), |previous| {
+                (
+                    snapshot.lookup_hits - previous.stats.lookup_hits,
+                    snapshot.lookup_misses - previous.stats.lookup_misses,
+                )
+            });
+        let gauges_changed = previous.is_none_or(|previous| {
+            previous.stats.resident_entries != snapshot.resident_entries
+                || previous.stats.jit_code_bytes != snapshot.jit_code_bytes
+        });
+        if hits == 0 && misses == 0 && !gauges_changed {
+            return IntervalSample::Quiet;
+        }
+        IntervalSample::Measured {
+            lookup_hits: hits,
+            lookup_misses: misses,
+            resident_entries: snapshot.resident_entries,
+            jit_code_bytes: snapshot.jit_code_bytes,
+        }
+    }
+
+    /// Whether the backend restarted its cumulative counters between the two
+    /// snapshots.
+    ///
+    /// Every field named here only ever grows. The gauges (`resident_entries`,
+    /// the queue depths, the byte totals, and the derived `pending_jobs`) move
+    /// either way, so they name no epoch.
+    fn counters_rewound(after: &RuntimeStatsSnapshot, before: &RuntimeStatsSnapshot) -> bool {
+        macro_rules! rewound {
+            ($($field:ident),* $(,)?) => {
+                $(after.$field < before.$field)||*
+            };
+        }
+        rewound!(
+            lookup_hits,
+            lookup_misses,
+            events_dropped,
+            interpreter_fallbacks,
+            commands_dropped,
+            evictions,
+            compilations_dispatched,
+            compilations_succeeded,
+            compilations_failed,
+            compilations_discarded,
+            jit_helper_spawns,
+            jit_helper_spawn_failures,
+            jit_helper_restarts,
+            jit_helper_timeouts,
+            jit_helper_disconnects,
+            jit_helper_pause_requests,
+            jit_helper_pause_acknowledgements,
+            jit_helper_pause_failures,
+            jit_helper_pause_timeouts,
+            jit_helper_resume_requests,
+            jit_helper_resume_failures,
+        )
+    }
 
     /// The process-shared holder: the backend (its telemetry and its durable
     /// store) plus the runner the engine holds.
     pub(super) struct Holder {
         pub(super) backend: JitBackend,
         pub(super) runner: Arc<dyn InterpreterRunner<BaseEvmTypes>>,
-        /// The cumulative snapshot the previous telemetry sample reported.
-        last_sample: Mutex<Option<RuntimeStatsSnapshot>>,
+        /// The generation stamp of `backend`, minted where it was built.
+        pub(super) epoch: BackendEpoch,
+        /// The last sample reported, with the generation it belonged to.
+        ///
+        /// Guarding the whole sampling section, not just its arithmetic: the
+        /// counters are read while this is held, so no read can straddle another
+        /// sampler's interval.
+        pub(super) last_sample: Mutex<Option<LastSample>>,
     }
 
     static HOLDER: OnceLock<Option<Arc<Holder>>> = OnceLock::new();
@@ -184,6 +338,7 @@ mod armed {
         Some(Arc::new(Holder {
             backend,
             runner,
+            epoch: next_backend_epoch(),
             last_sample: Mutex::new(None),
         }))
     }
@@ -315,36 +470,69 @@ mod armed {
     /// its live gauges. A quiet sample (no lookups since the last one, gauges
     /// unchanged) reports nothing, so the emit site may call this as
     /// often as it likes and the totals stay exact regardless of cadence.
+    ///
+    /// A backend whose generation changed, or whose counters restarted, between
+    /// the two samples has no interval to report: the sample is named and
+    /// dropped, and the new snapshot becomes the next baseline. Emitting that
+    /// interval as a zero (or as the counters' coincidence) would bury the
+    /// reset in the numbers.
     pub(super) fn sample_into_census(holder: &Holder) {
-        let snapshot = holder.backend.stats();
+        match sample_with(holder, JitBackend::stats) {
+            IntervalSample::Quiet => {}
+            IntervalSample::Indeterminate { epoch } => op_warn!(
+                domain = sim,
+                epoch = %epoch,
+                "the JIT backend's counters do not name this interval (a replaced backend or a restarted counter set); the lookup delta is absent, not zero",
+            ),
+            IntervalSample::Measured {
+                lookup_hits,
+                lookup_misses,
+                resident_entries,
+                jit_code_bytes,
+            } => record(CensusEvent::JitBackendSample {
+                lookup_hits,
+                lookup_misses,
+                resident_programs: resident_entries,
+                code_bytes: jit_code_bytes,
+            }),
+        }
+    }
+
+    /// One sampling critical section: reads the backend's counters through
+    /// `read`, names the interval against the baseline and advances the
+    /// baseline — all under the sampler lock.
+    ///
+    /// Serializing the READ with the apply is the point: a snapshot taken
+    /// outside the lock can belong to either side of another sampler's interval,
+    /// and no post-hoc stamp can repair that (an ordered stamp over unordered
+    /// reads still measures a delta backwards).
+    ///
+    /// `read` is injected so a test can hold the section open; production
+    /// passes [`JitBackend::stats`].
+    pub(super) fn sample_with<F>(holder: &Holder, read: F) -> IntervalSample
+    where
+        F: FnOnce(&JitBackend) -> RuntimeStatsSnapshot,
+    {
         let mut last = match holder.last_sample.lock() {
             Ok(last) => last,
-            // The sampler holds the lock only for pure arithmetic, so a
-            // poisoned lock still carries a usable previous snapshot.
+            // The section only passes the previous snapshot through, so a
+            // poisoned lock still carries a usable baseline.
             Err(poisoned) => poisoned.into_inner(),
         };
-        let previous = last.replace(snapshot);
-        let hits = previous.map_or(snapshot.lookup_hits, |previous| {
-            snapshot.lookup_hits.saturating_sub(previous.lookup_hits)
+        let snapshot = read(&holder.backend);
+        let previous = *last;
+        let interval = interval_sample(previous, holder.epoch, snapshot);
+        let epoch = match interval {
+            IntervalSample::Indeterminate { epoch } => epoch,
+            IntervalSample::Quiet | IntervalSample::Measured { .. } => {
+                previous.map_or(holder.epoch, |previous| previous.epoch)
+            }
+        };
+        last.replace(LastSample {
+            epoch,
+            stats: snapshot,
         });
-        let misses = previous.map_or(snapshot.lookup_misses, |previous| {
-            snapshot
-                .lookup_misses
-                .saturating_sub(previous.lookup_misses)
-        });
-        let gauges_changed = previous.is_none_or(|previous| {
-            previous.resident_entries != snapshot.resident_entries
-                || previous.jit_code_bytes != snapshot.jit_code_bytes
-        });
-        if hits == 0 && misses == 0 && !gauges_changed {
-            return;
-        }
-        record(CensusEvent::JitBackendSample {
-            lookup_hits: hits,
-            lookup_misses: misses,
-            resident_programs: snapshot.resident_entries,
-            code_bytes: snapshot.jit_code_bytes,
-        });
+        interval
     }
 }
 
@@ -358,8 +546,8 @@ mod tests {
     use ::evm2_jit::eyre;
     use ::evm2_jit::runtime::{
         ArtifactKey, ArtifactManifest, ArtifactStore, JitBackend, LookupCode, LookupDecision,
-        LookupMissReason, LookupRequest, RuntimeCacheKey, RuntimeConfig, RuntimeTuning,
-        StoredArtifact,
+        LookupMissReason, LookupRequest, RuntimeCacheKey, RuntimeConfig, RuntimeStatsSnapshot,
+        RuntimeTuning, StoredArtifact,
     };
     use alloy::primitives::keccak256;
 
@@ -541,5 +729,231 @@ mod tests {
         // The sampler reports first-seen counters, then goes quiet.
         super::armed::sample_into_census(&holder);
         super::armed::sample_into_census(&holder);
+    }
+
+    /// A backend that restarted its counters between two samples names no
+    /// interval: the sample is absent and flagged, never the 0/0 a saturating
+    /// subtraction reports for it.
+    ///
+    /// A fresh backend IS the reset: nothing zeroes a live backend's counters in
+    /// place (the compiler recycle restarts LLVM's dylib, not the counters), so
+    /// the counters a sample sees restart exactly when the holder's backend is
+    /// replaced.
+    #[test]
+    fn a_backend_reset_between_samples_is_absent_not_a_zero_delta() {
+        use super::armed::{interval_sample, IntervalSample, LastSample};
+
+        let busy = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        busy.backend
+            .compile_jit_sync(lookup_request())
+            .expect("a one-opcode program compiles");
+        let previous = LastSample {
+            epoch: busy.epoch,
+            stats: busy.backend.stats(),
+        };
+
+        let fresh = super::armed::holder_with_store(None).expect("a fresh backend starts");
+        let after = fresh.backend.stats();
+        assert!(
+            previous.stats.compilations_succeeded > after.compilations_succeeded,
+            "the fresh backend's counters restart at zero: {after:?}"
+        );
+        assert_eq!(
+            interval_sample(Some(previous), fresh.epoch, after),
+            IntervalSample::Indeterminate { epoch: fresh.epoch },
+            "a replaced backend names no interval; the sample must be flagged, not reported as 0/0"
+        );
+        assert!(
+            after.lookup_hits == 0 && after.lookup_misses == 0,
+            "the 0/0 a saturating subtraction would report is exactly what the absent sample must not carry"
+        );
+
+        // The replacement's snapshot is the next baseline, so the sample after
+        // it measures again instead of staying quiet.
+        let mut next = after;
+        next.lookup_hits = 1;
+        assert_eq!(
+            interval_sample(
+                Some(LastSample {
+                    epoch: fresh.epoch,
+                    stats: after
+                }),
+                fresh.epoch,
+                next
+            ),
+            IntervalSample::Measured {
+                lookup_hits: 1,
+                lookup_misses: 0,
+                resident_entries: next.resident_entries,
+                jit_code_bytes: next.jit_code_bytes,
+            },
+        );
+    }
+
+    /// The counter read happens INSIDE the sampling critical section: a sample
+    /// cannot read the backend unless it also holds the lock that closes the
+    /// previous interval, which is what makes an ordering stamp unnecessary.
+    #[test]
+    fn the_counter_read_happens_under_the_sampler_lock() {
+        use super::armed::{sample_with, IntervalSample, LastSample};
+
+        let holder = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let base = holder.backend.stats();
+        // The baseline first, so the measured interval below is the movement
+        // after it.
+        let baseline = sample_with(&holder, |_| base);
+        assert!(
+            !matches!(baseline, IntervalSample::Indeterminate { .. }),
+            "the first sample of a generation measures, it does not claim a reset"
+        );
+
+        let mut held_during_read = false;
+        let interval = sample_with(&holder, |_| {
+            // Nobody else can be inside a sample while this read runs.
+            held_during_read = holder.last_sample.try_lock().is_err();
+            RuntimeStatsSnapshot {
+                lookup_hits: base.lookup_hits.saturating_add(5),
+                ..base
+            }
+        });
+        assert!(
+            held_during_read,
+            "the read must run while the sampler lock is held, or a read can straddle another interval"
+        );
+        assert_eq!(
+            interval,
+            IntervalSample::Measured {
+                lookup_hits: 5,
+                lookup_misses: 0,
+                resident_entries: base.resident_entries,
+                jit_code_bytes: base.jit_code_bytes,
+            },
+            "the section reads, names and applies as one step"
+        );
+        let last: Option<LastSample> =
+            *holder.last_sample.lock().expect("the lock is not poisoned");
+        assert_eq!(
+            last.map(|last| last.stats.lookup_hits),
+            Some(base.lookup_hits.saturating_add(5)),
+            "the baseline advanced to the snapshot the read returned"
+        );
+    }
+
+    /// Two samplers running at once account for every counter move exactly
+    /// once.
+    ///
+    /// The movement and the read are one step here (the move happens inside the
+    /// injected read), because a live backend drains its lookup counters on its
+    /// own loop: sampling that cadence would pin the backend, not this section.
+    #[test]
+    fn concurrent_samplers_account_for_every_counter_move_exactly_once() {
+        use std::sync::mpsc;
+
+        use super::armed::{sample_with, IntervalSample};
+
+        const MOVES: u64 = 64;
+        let holder = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let base = holder.backend.stats();
+        // The zero baseline: the counters as they stand.
+        let _ = sample_with(&holder, |_| base);
+
+        let movement = std::sync::atomic::AtomicU64::new(0);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let sender = sender.clone();
+                let movement = &movement;
+                let holder = Arc::clone(&holder);
+                scope.spawn(move || {
+                    for _ in 0..MOVES {
+                        let interval = sample_with(&holder, |_| {
+                            let hits = movement
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                .saturating_add(1);
+                            RuntimeStatsSnapshot {
+                                lookup_hits: base.lookup_hits.saturating_add(hits),
+                                ..base
+                            }
+                        });
+                        sender.send(interval).expect("the collector is open");
+                    }
+                });
+            }
+        });
+        drop(sender);
+        let intervals: Vec<IntervalSample> = receiver.iter().collect();
+        assert_eq!(
+            intervals.len() as u64,
+            2 * MOVES,
+            "every sample returned an interval"
+        );
+        assert!(
+            intervals
+                .iter()
+                .all(|interval| !matches!(interval, IntervalSample::Indeterminate { .. })),
+            "no interval is absent when the read and the apply cannot interleave"
+        );
+        let measured: u64 = intervals
+            .iter()
+            .filter_map(|interval| match interval {
+                IntervalSample::Measured { lookup_hits, .. } => Some(*lookup_hits),
+                IntervalSample::Quiet | IntervalSample::Indeterminate { .. } => None,
+            })
+            .sum();
+        assert_eq!(
+            measured,
+            2 * MOVES,
+            "the applied deltas sum to the counter movement — every move counted once, none twice"
+        );
+    }
+
+    /// A replacement backend whose counters have already CAUGHT UP with (here:
+    /// passed) the previous snapshot is still named a reset: the generation
+    /// stamp is minted at the backend's creation, so no counter coincidence can
+    /// make the interval look like a measurement taken across the swap.
+    #[test]
+    fn a_replacement_backend_that_caught_up_is_indeterminate_not_measured() {
+        use super::armed::{interval_sample, next_backend_epoch, IntervalSample, LastSample};
+
+        let busy = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        busy.backend
+            .compile_jit_sync(lookup_request())
+            .expect("a one-opcode program compiles");
+        let previous_stats = busy.backend.stats();
+        let previous = LastSample {
+            epoch: busy.epoch,
+            stats: previous_stats,
+        };
+
+        // The replacement backend's cumulative counters are ABOVE the snapshot
+        // the previous sample reported, so a rewind cannot betray the swap —
+        // exactly the case a counter-only heuristic measures straight through.
+        let caught_up = RuntimeStatsSnapshot {
+            lookup_hits: previous_stats.lookup_hits.saturating_add(10),
+            lookup_misses: previous_stats.lookup_misses.saturating_add(10),
+            ..previous_stats
+        };
+        let replacement = next_backend_epoch();
+        assert_eq!(
+            interval_sample(Some(previous), replacement, caught_up),
+            IntervalSample::Indeterminate {
+                epoch: replacement
+            },
+            "the generation stamp names the swap the counters hide; the interval must be absent, never measured"
+        );
+
+        // One generation whose counters went backwards is the fallback signal,
+        // and it too names the interval absent rather than a measurement. The
+        // compile above guarantees this counter is non-zero, so the rewind is a
+        // real decrease.
+        let rewound = RuntimeStatsSnapshot {
+            compilations_succeeded: previous_stats.compilations_succeeded.saturating_sub(1),
+            ..previous_stats
+        };
+        assert_eq!(
+            interval_sample(Some(previous), busy.epoch, rewound),
+            IntervalSample::Indeterminate { epoch: busy.epoch },
+            "a restarted counter set inside one generation is absent, never a measurement"
+        );
     }
 }

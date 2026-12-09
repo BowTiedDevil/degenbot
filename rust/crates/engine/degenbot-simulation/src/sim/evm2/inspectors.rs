@@ -24,7 +24,9 @@ use ::evm2::interpreter::{op, Interpreter, Message, MessageResult};
 use ::evm2::{BaseEvmTypes, Inspector};
 
 use crate::sim::capture::CollectedSlots;
-use crate::sim::capture::{CaptureDrain, CapturedSwap, FrameCall, FrameOutcome, FrameStack};
+use crate::sim::capture::{
+    CaptureDrain, CapturedSwap, FrameCall, FrameOutcome, FrameStack, HaltReason,
+};
 
 /// The evm2 composite inspector (see the module doc). `Default` — set into
 /// the EVM once at build; drained after runs via [`Self::drain`].
@@ -86,7 +88,7 @@ fn outcome_of(result: &MessageResult<BaseEvmTypes>) -> FrameOutcome {
     } else {
         FrameOutcome::Halt {
             gas_used,
-            reason: format!("{:?}", result.stop),
+            reason: HaltReason::new(result.stop),
         }
     }
 }

@@ -267,13 +267,15 @@ pub fn run_onchain_swap(
             data: Bytes::from(data),
             gas: 16_700_000,
         },
-    ) {
+    )
+    .expect("the fixture's swap transaction executes")
+    {
         oracle::Verdict::Accepted {
             output: Output::Call(b),
             logs,
         } => (b, logs),
         oracle::Verdict::Reverted(r) => return ProbeOutcome::Reverted { reason: r },
-        oracle::Verdict::Halted(h) => return ProbeOutcome::Halted(h),
+        oracle::Verdict::Halted(h) => return ProbeOutcome::Halted(h.to_string()),
         oracle::Verdict::Accepted {
             output: Output::Create(..),
             ..

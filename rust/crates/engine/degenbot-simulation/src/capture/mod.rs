@@ -609,7 +609,7 @@ impl ScratchDriver {
     /// Returns the fixture-driver verdict when the deploy reverts or halts —
     /// a scenario whose frame fails is a generator bug, not a served answer.
     pub fn deploy_frame(&mut self, init_code: Bytes, gas: u64) -> Result<Address, String> {
-        let verdict = oracle::transact(&mut self.evm, TxSpec::Deploy { init_code, gas });
+        let verdict = oracle::transact(&mut self.evm, TxSpec::Deploy { init_code, gas })?;
         let address = match verdict {
             Verdict::Accepted { output, logs } => {
                 let addr = match output {
@@ -636,7 +636,7 @@ impl ScratchDriver {
     ///
     /// Returns the revert data / halt reason verbatim.
     pub fn call_frame(&mut self, to: Address, data: Bytes, gas: u64) -> Result<Bytes, String> {
-        let verdict = oracle::transact(&mut self.evm, TxSpec::Call { to, data, gas });
+        let verdict = oracle::transact(&mut self.evm, TxSpec::Call { to, data, gas })?;
         let out = match verdict {
             Verdict::Accepted { output, logs } => {
                 let bytes = match output {
@@ -667,7 +667,7 @@ impl ScratchDriver {
     ///
     /// Returns the revert data / halt reason verbatim.
     pub fn call_view(&mut self, to: Address, data: Bytes, gas: u64) -> Result<Bytes, String> {
-        oracle::call_bytes(&mut self.evm, to, data, gas)
+        oracle::call_bytes(&mut self.evm, to, data, gas).map_err(Into::into)
     }
 
     /// State one account's storage slots in the published state, outside any

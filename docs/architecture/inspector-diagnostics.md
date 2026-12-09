@@ -223,9 +223,12 @@ gate the same claim against the reference pool bytecode without needing RPC.
   `depth,target,selector,outcome_kind,gas_used` summary for the no-profit
   case).
 - **The classifier** — `is_solver_calc_failure` answers the dispatch question:
-  `SolverCalc` means the failure carries captured swaps whose positive amount
-  differs from the solver's `hop_outputs[i]` (a count mismatch is deliberately
-  *not* `SolverCalc`). `diverging_pool_keys` names the mismatching hops so the
+  `SolverCalc` means the failure carries captured swaps whose swapper-received
+  output amount differs from the solver's `hop_outputs[i]` (a count mismatch is
+  deliberately *not* `SolverCalc`). The output side is family-aware
+  (`CapturedSwap::output_amount`): V2/V4 amounts are the swapper's delta, so the
+  output is the positive side; V3's `Swap` amounts are the POOL's delta, so the
+  output is the negative side and the positive side is the input. `diverging_pool_keys` names the mismatching hops so the
   feedback path can penalize those pools. The other verdicts in the log
   taxonomy (`Encoding`, `Drift`, `Unknown`) are render-side labels, not
   dispatch policy.

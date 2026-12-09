@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use hashbrown::{HashMap, HashSet};
 
-use crate::oracle::{self, TxSpec, Verdict};
+use crate::oracle::{self, HarnessFailed, TxSpec, Verdict};
 use alloy::primitives::{aliases::I256, Address, Bytes, U160, U256};
 use degenbot_pools::{
     encode_v4_liquidity_slot, encode_v4_slot0, encode_v4_tick_info_slot, v4_liquidity_slot,
@@ -190,15 +190,87 @@ pub fn decode_balance_delta(out: &[u8]) -> (I256, I256) {
 pub struct V4RealSwap {
     pub verdict: Verdict,
     /// The signed `(amount0, amount1)` the `PoolManager` answered, absent unless
-    /// the swap was accepted: a refused swap moved nothing, and a zero delta
-    /// reports it as a swap that settled at zero.
+    /// the swap was accepted: a reverted or halted swap moved nothing, and a
+    /// zero delta reports it as a swap that settled at zero.
+    ///
+    /// A broken fixture has no entry here at all — the deploy and seed steps
+    /// report a [`HarnessFailed`] instead of a swap result.
     pub delta: Option<(I256, I256)>,
     pub gas_used: u64,
+}
+
+/// Gas the harness creation is driven with — a fixture-scale budget, not a
+/// production one.
+const HARNESS_DEPLOY_GAS: u64 = 16_000_000;
+
+/// Gas a required getter call is driven with.
+const GETTER_GAS: u64 = 2_000_000;
+
+/// Deploy the `V4SwapOracleHarness` creation code (its constructor installs the
+/// canonical `PoolManager`) and return the harness address.
+///
+/// The deploy is the fixture's setup boundary: a creation the EVM refuses leaves
+/// no harness to drive, so it reports a [`HarnessFailed`] and never a verdict
+/// about a swap that never ran.
+///
+/// # Errors
+///
+/// The deploy's own [`HarnessFailed`]: a rejected envelope, a reverted or
+/// halted constructor, or a creation with no address.
+pub fn deploy_harness(
+    evm: &mut oracle::FixtureEvm,
+    init_code: Bytes,
+) -> Result<Address, HarnessFailed> {
+    oracle::deploy(evm, init_code, HARNESS_DEPLOY_GAS)
+}
+
+/// The addresses a deployed `V4SwapOracleHarness` reports: its two currencies and
+/// the `PoolManager` it constructed.
+#[derive(Debug)]
+struct HarnessAddresses {
+    currency0: Address,
+    currency1: Address,
+    manager: Address,
+}
+
+/// Read the addresses the deployed harness reports.
+///
+/// Every read here is REQUIRED — a harness whose getters cannot answer leaves no
+/// pool to seed, so no swap could run against it — and each takes the deploy's
+/// own error path, [`HarnessFailed`], rather than stopping the process.
+///
+/// # Errors
+///
+/// The getter's own [`HarnessFailed`]: a reverted or halted call, a refused
+/// envelope, or an answer too short to name an address.
+fn harness_addresses(
+    evm: &mut oracle::FixtureEvm,
+    harness: Address,
+) -> Result<HarnessAddresses, HarnessFailed> {
+    let getter = |evm: &mut oracle::FixtureEvm, signature: &str| {
+        oracle::read_address(
+            evm,
+            harness,
+            Bytes::from(oracle::selector(signature).to_vec()),
+            GETTER_GAS,
+        )
+    };
+    Ok(HarnessAddresses {
+        currency0: getter(evm, "currency0()")?,
+        currency1: getter(evm, "currency1()")?,
+        manager: getter(evm, "manager()")?,
+    })
 }
 
 /// Deploy the real v4-core `PoolManager` via the `V4SwapOracleHarness`, seed
 /// `state` slot-for-slot, and drive an exact-in swap at `amount_specified`
 /// (NEGATIVE for V4 exact-in) with the given price limit and gas budget.
+///
+/// # Errors
+///
+/// A [`HarnessFailed`] when the fixture cannot be set up — the harness deploy
+/// or the `PoolManager` it constructs. A swap the EVM refuses is a [`Verdict`],
+/// not an error.
 pub fn drive_real_v4_swap(
     state: &V4PoolState,
     fee: u32,
@@ -207,7 +279,7 @@ pub fn drive_real_v4_swap(
     amount_specified: I256,
     sqrt_price_limit: U160,
     gas: u64,
-) -> V4RealSwap {
+) -> Result<V4RealSwap, HarnessFailed> {
     let mut evm = oracle::new_fixture_evm();
     oracle::set_disable_nonce_check(&mut evm, true);
     oracle::set_code_size_limits(&mut evm, None);
@@ -218,39 +290,12 @@ pub fn drive_real_v4_swap(
     let mut init_code =
         load_creation_bytecode("V4SwapOracleHarness.sol", "V4SwapOracleHarness").to_vec();
     init_code.extend_from_slice(&harness_constructor_args(fee, tick_spacing));
-    let harness = match oracle::deploy(&mut evm, Bytes::from(init_code), 16_000_000) {
-        Ok(a) => a,
-        Err(e) => {
-            return V4RealSwap {
-                verdict: Verdict::Halted(format!("harness deploy failed: {e}")),
-                delta: None,
-                gas_used: 0,
-            }
-        }
-    };
-
-    // Read back the harness-deployed currency addresses.
-    let cur0 = oracle::read_address(
-        &mut evm,
-        harness,
-        Bytes::from(oracle::selector("currency0()").to_vec()),
-        2_000_000,
-    )
-    .expect("read currency0");
-    let cur1 = oracle::read_address(
-        &mut evm,
-        harness,
-        Bytes::from(oracle::selector("currency1()").to_vec()),
-        2_000_000,
-    )
-    .expect("read currency1");
-    let manager = oracle::read_address(
-        &mut evm,
-        harness,
-        Bytes::from(oracle::selector("manager()").to_vec()),
-        2_000_000,
-    )
-    .expect("read manager");
+    let harness = deploy_harness(&mut evm, Bytes::from(init_code))?;
+    let HarnessAddresses {
+        currency0: cur0,
+        currency1: cur1,
+        manager,
+    } = harness_addresses(&mut evm, harness)?;
 
     let pool_key = V4PoolKey {
         currency0: cur0,
@@ -274,26 +319,30 @@ pub fn drive_real_v4_swap(
             data,
             gas,
         },
-    );
+    )?;
 
+    // Every verdict named: a refused swap has no delta to decode, and an added
+    // or renamed variant breaks this match rather than falling into a wildcard
+    // that reports the new outcome as an absent delta.
     let delta = match &verdict {
         Verdict::Accepted {
             output: oracle::Output::Call(b),
             ..
         } => Some(decode_balance_delta(b.as_ref())),
-        _ => None,
+        Verdict::Accepted { .. } | Verdict::Reverted(_) | Verdict::Halted(_) => None,
     };
-    V4RealSwap {
+    Ok(V4RealSwap {
         verdict,
         delta,
         gas_used,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::decode_balance_delta;
-    use alloy::primitives::U256;
+    use super::{decode_balance_delta, deploy_harness, harness_addresses};
+    use crate::oracle;
+    use alloy::primitives::{Address, Bytes, U256};
 
     /// Pack a `(amount0, amount1)` pair the way a `PoolManager` returns it: each
     /// amount a 128-bit two's-complement word, amount0 in the high half.
@@ -332,5 +381,88 @@ mod tests {
             "the 128-bit amount sign-extends into the 256-bit word"
         );
         assert_eq!(zero.unsigned_abs(), U256::ZERO);
+    }
+
+    /// A harness deploy the EVM refuses is a setup failure, not a verdict: the
+    /// caller receives [`HarnessFailed`] naming the refusal, and there is no
+    /// [`Verdict`](crate::oracle::Verdict) to read as a halted swap.
+    #[test]
+    fn a_broken_harness_deploy_is_a_setup_failure_not_a_verdict() {
+        // `PUSH1 0 PUSH1 0 REVERT`: a constructor that refuses to construct.
+        const REVERTING: &[u8] = &[0x60, 0x00, 0x60, 0x00, 0xfd];
+        // `INVALID`: a constructor that halts on the designated invalid opcode.
+        const HALTING: &[u8] = &[0xfe];
+
+        let mut evm = oracle::new_fixture_evm();
+        oracle::set_disable_nonce_check(&mut evm, true);
+
+        let reverted = deploy_harness(&mut evm, Bytes::from_static(REVERTING))
+            .expect_err("a reverting constructor installs no harness");
+        assert_eq!(
+            reverted.step,
+            oracle::SetupStep::Deploy,
+            "the refusal names the deploy step: {reverted:?}"
+        );
+        assert!(
+            matches!(reverted.cause, oracle::SetupError::Reverted(_)),
+            "the refusal carries the constructor's revert: {reverted:?}"
+        );
+
+        let halted = deploy_harness(&mut evm, Bytes::from_static(HALTING))
+            .expect_err("an invalid opcode installs no harness");
+        assert_eq!(halted.step, oracle::SetupStep::Deploy);
+        assert!(
+            matches!(halted.cause, oracle::SetupError::Halted(_)),
+            "the refusal carries the engine's stop code: {halted:?}"
+        );
+    }
+
+    /// A required getter the fixture cannot answer is a setup failure, never a
+    /// panic: the seam `drive_real_v4_swap` reads its currencies and manager
+    /// through reports [`HarnessFailed`] naming the call.
+    #[test]
+    fn a_failing_required_getter_is_a_setup_failure_not_a_panic() {
+        // A contract whose every call reverts: it deploys, and no getter
+        // answers. `PUSH1 len; PUSH1 offset; PUSH1 0; CODECOPY; PUSH1 len;
+        // PUSH1 0; RETURN` followed by the runtime a constructor returns.
+        const REVERTING_HARNESS: &[u8] = &[
+            0x60, 0x05, 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, 0x05, 0x60, 0x00, 0xf3, // init
+            0x60, 0x00, 0x60, 0x00, 0xfd, // runtime: PUSH1 0 PUSH1 0 REVERT
+        ];
+
+        let mut evm = oracle::new_fixture_evm();
+        oracle::set_disable_nonce_check(&mut evm, true);
+        let harness = deploy_harness(&mut evm, Bytes::from_static(REVERTING_HARNESS))
+            .expect("a contract that only reverts still deploys");
+
+        let reverted = harness_addresses(&mut evm, harness)
+            .expect_err("a getter that reverts leaves no address to read");
+        assert_eq!(
+            reverted.step,
+            oracle::SetupStep::Call {
+                selector: oracle::selector("currency0()"),
+            },
+            "the refusal names the call that had to succeed: {reverted:?}"
+        );
+        assert!(
+            matches!(reverted.cause, oracle::SetupError::Reverted(_)),
+            "the refusal carries the getter's revert: {reverted:?}"
+        );
+
+        // The short-answer path: an account with no code behind it answers
+        // nothing, which names the unusable word rather than inventing an
+        // address.
+        let empty = harness_addresses(&mut evm, Address::repeat_byte(0x99))
+            .expect_err("a getter with no contract behind it answers nothing");
+        assert_eq!(
+            empty.step,
+            oracle::SetupStep::Call {
+                selector: oracle::selector("currency0()"),
+            }
+        );
+        assert!(
+            matches!(empty.cause, oracle::SetupError::ShortAnswer { len: 0 }),
+            "an empty answer names its short word: {empty:?}"
+        );
     }
 }

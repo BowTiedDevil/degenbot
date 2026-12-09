@@ -139,7 +139,8 @@ fn clamped_committed_input_fills_byte_exact_under_5m() {
         clamped_neg,
         limit_low_u160(),
         EXECUTOR_5M,
-    );
+    )
+    .expect("the v4 harness fixture deploys and the swap executes");
     match &green.verdict {
         Verdict::Accepted { .. } => {
             let amount0 = green.delta.map(|(amount0, _)| amount0);
@@ -195,7 +196,8 @@ fn unclamped_recorded_input_still_marches_under_5m() {
         neg,
         limit_low_u160(),
         EXECUTOR_5M,
-    );
+    )
+    .expect("the v4 harness fixture deploys and the swap executes");
     match &red.verdict {
         Verdict::Accepted { .. } => {
             // If it accepts at 5M with a clean low gas bill, the RED guard is

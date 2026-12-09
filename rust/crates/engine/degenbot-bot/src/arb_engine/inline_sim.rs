@@ -195,9 +195,14 @@ pub struct CapturedSwapRow {
     pub emitter: Address,
     /// Which Uniswap family emitted the event.
     pub family: InlineSwapFamily,
-    /// Amount of token0/currency0 (signed — negative for exact-in).
+    /// Amount of token0/currency0, signed in the emitting family's own
+    /// perspective (V2/V4: the swapper's delta; V3: the POOL's delta). Which
+    /// side the swapper received therefore differs per family — the capture's
+    /// `output_amount`/`input_amount` own that rule and this row copies the
+    /// pair verbatim rather than re-deriving it.
     pub amount0: I256,
-    /// Amount of token1/currency1 (signed — negative for exact-in).
+    /// Amount of token1/currency1, signed in the emitting family's own
+    /// perspective (see `amount0`).
     pub amount1: I256,
     /// Post-swap `sqrtPriceX96` (V3/V4) or `U256::ZERO` (V2 `Sync`).
     pub sqrt_price_x96: U256,

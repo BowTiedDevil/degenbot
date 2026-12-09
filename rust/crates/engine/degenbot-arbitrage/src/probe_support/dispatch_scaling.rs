@@ -819,7 +819,7 @@ pub async fn run_leg(
     deployment: &SimulationDeployment,
     plan: &GenerationPlan,
     model: &StorageLatency,
-) -> Result<RunMeasure, String> {
+) -> Result<LegMeasure<RunMeasure>, String> {
     let lagging = matches!(leg, Leg::ReadyPrevious);
     let candidates = if lagging {
         corpus.lagged()
@@ -971,16 +971,59 @@ async fn prepare_leg(
     Ok((cache, generation))
 }
 
+/// One leg's place in a repetition: the measured row, or the typed absence that
+/// names the leg a lab-counter reset left without a measurable interval.
+#[derive(Clone, Debug)]
+pub enum LegMeasure<Row> {
+    /// The leg measured: its fan-out row.
+    Measured(Row),
+    /// The leg's sim/build interval straddled a counter reset, so the row names
+    /// no measurement. It is skipped and named; the other legs still measure.
+    Unmeasurable {
+        /// The leg whose interval the reset invalidated.
+        leg: Leg,
+    },
+}
+
+/// Split one repetition's leg measures into the rows that measured and the legs
+/// a reset left unmeasurable, naming each absence.
+fn split_legs<Row>(measures: impl IntoIterator<Item = LegMeasure<Row>>) -> (Vec<Row>, Vec<Leg>) {
+    let mut rows = Vec::new();
+    let mut unmeasurable = Vec::new();
+    for measure in measures {
+        match measure {
+            LegMeasure::Measured(row) => rows.push(row),
+            LegMeasure::Unmeasurable { leg } => unmeasurable.push(leg),
+        }
+    }
+    (rows, unmeasurable)
+}
+
+/// The lab-counter interval one leg's fan-out bracketed: the delta of two
+/// snapshots of one epoch, or the typed absence naming the leg when a reset
+/// landed between them.
+fn leg_interval<Row>(
+    leg: Leg,
+    interval: Option<sim_metrics::SimLabSnapshot>,
+) -> Result<sim_metrics::SimLabSnapshot, LegMeasure<Row>> {
+    interval.ok_or(LegMeasure::Unmeasurable { leg })
+}
+
 /// The measured fan-out: the ONE production dispatch entry over the candidates
 /// and the cache the leg prepared, its wire, and the background work that made
 /// the cache what it is.
+///
+/// The sim/build counts are one lab-counter interval over the fan-out, so a
+/// reset inside it leaves this leg with no attributable delta: the leg reports
+/// [`LegMeasure::Unmeasurable`] and the matrix names it, rather than folding a
+/// zero into the column or stopping the run.
 async fn measure_leg(
     leg: Leg,
     candidates: &[DispatchCandidate],
     recorder: &DeltaRecorder,
     session: &Session<'_>,
     generation: Option<Generation>,
-) -> RunMeasure {
+) -> LegMeasure<RunMeasure> {
     recorder.clear_wire();
     let before = recorder.census();
     let sims_before = sim_metrics::snapshot();
@@ -995,7 +1038,10 @@ async fn measure_leg(
     let sims_after = sim_metrics::snapshot();
     let census = census_delta(before, recorder.census());
     let lane = lane_label(session.provider, &session.cache, session.anchor).await;
-    let sims = sim_metrics::delta(sims_after, sims_before);
+    let sims = match leg_interval(leg, sim_metrics::delta(sims_after, sims_before)) {
+        Ok(sims) => sims,
+        Err(absent) => return absent,
+    };
     // The post-execution read witness: only a result row carries an access
     // list, so the tally is (rows returned, rows that name the read identity).
     let mut result_rows = 0usize;
@@ -1014,7 +1060,7 @@ async fn measure_leg(
             read_rows += 1;
         }
     }
-    RunMeasure {
+    LegMeasure::Measured(RunMeasure {
         leg,
         wall_us,
         modeled_us: census.modeled_us(&session.latency),
@@ -1032,7 +1078,7 @@ async fn measure_leg(
         result_rows,
         read_rows,
         generation,
-    }
+    })
 }
 
 /// The whole matrix.
@@ -1060,6 +1106,62 @@ pub struct Point {
     pub simulated: usize,
     /// Every run of every leg, in interleaved repetition order.
     pub runs: Vec<RunMeasure>,
+    /// The legs whose repetitions a lab-counter reset left unmeasurable, in the
+    /// order that threw them away: their rows are ABSENT (never a zero), and
+    /// [`render`] names each one.
+    pub unmeasurable: Vec<Leg>,
+}
+
+/// The parity claim one point supports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parity {
+    /// Every leg ran and its verdict surface is `OffLegacy`'s.
+    Identical,
+    /// At least one executed leg disagreed with `OffLegacy`.
+    Divergent,
+    /// The point claims neither: a leg's measurement was absent (a counter reset
+    /// invalidated its interval) or the reference leg never ran. A leg that did
+    /// not run is not a leg that agreed.
+    Indeterminate,
+}
+
+impl Parity {
+    /// The word a rendered row uses for this claim.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Identical => "identical",
+            Self::Divergent => "MISMATCH",
+            Self::Indeterminate => "indeterminate",
+        }
+    }
+}
+
+/// The parity claim `runs` supports when `unmeasurable` legs were dropped.
+///
+/// A dropped leg states nothing about its own verdicts, so a point that lost one
+/// is [`Parity::Indeterminate`] — never `Identical`, which would claim the
+/// legs it could not measure agreed.
+fn parity_of(runs: &[RunMeasure], unmeasurable: &[Leg]) -> Parity {
+    if !unmeasurable.is_empty() {
+        return Parity::Indeterminate;
+    }
+    // Completeness: a leg with no row at all did not agree either — it did not
+    // run. Only a point that covers every leg speaks about parity.
+    if Leg::ALL
+        .iter()
+        .any(|expected| runs.iter().all(|run| run.leg != *expected))
+    {
+        return Parity::Indeterminate;
+    }
+    let Some(reference) = runs.iter().find(|run| run.leg == Leg::OffLegacy) else {
+        return Parity::Indeterminate;
+    };
+    if runs.iter().all(|run| run.same_verdicts(reference)) {
+        Parity::Identical
+    } else {
+        Parity::Divergent
+    }
 }
 
 impl Point {
@@ -1069,13 +1171,11 @@ impl Point {
         self.runs.iter().filter(|run| run.leg == leg).collect()
     }
 
-    /// Every leg's verdict surface is `OffLegacy`'s.
+    /// Every leg's verdict surface is `OffLegacy`'s, or the point claims
+    /// nothing because a leg's interval was unmeasurable.
     #[must_use]
-    pub fn parity(&self) -> bool {
-        let Some(reference) = self.leg(Leg::OffLegacy).first().copied() else {
-            return false;
-        };
-        self.runs.iter().all(|run| run.same_verdicts(reference))
+    pub fn parity(&self) -> Parity {
+        parity_of(&self.runs, &self.unmeasurable)
     }
 
     /// One leg's summary, or `None` when the leg did not run.
@@ -1230,9 +1330,11 @@ fn run_point(
         };
 
         let mut runs = Vec::new();
+        let mut unmeasurable = Vec::new();
         for _rep in 0..reps {
+            let mut measures = Vec::new();
             for leg in Leg::ALL {
-                runs.push(
+                measures.push(
                     run_leg(
                         leg,
                         &corpus,
@@ -1245,6 +1347,9 @@ fn run_point(
                     .await?,
                 );
             }
+            let (measured, absent) = split_legs(measures);
+            runs.extend(measured);
+            unmeasurable.extend(absent);
         }
         let simulated = runs.first().map_or(0, |run| run.simulated);
         Ok::<Point, String>(Point {
@@ -1255,6 +1360,7 @@ fn run_point(
             pool_identities: corpus.pools.len(),
             simulated,
             runs,
+            unmeasurable,
         })
     })
 }
@@ -1319,27 +1425,27 @@ pub fn planted_divergence(
             unknown: Vec::new(),
         };
         let mut runs = Vec::new();
-        for leg in [Leg::OffLegacy, Leg::ReadyCurrent] {
-            runs.push(
-                run_leg(
-                    leg,
-                    &corpus,
-                    &recorder,
-                    &provider,
-                    &declaration,
-                    &plan,
-                    &model,
-                )
-                .await?,
-            );
+        let mut unmeasurable = Vec::new();
+        {
+            let mut measures = Vec::new();
+            for leg in [Leg::OffLegacy, Leg::ReadyCurrent] {
+                measures.push(
+                    run_leg(
+                        leg,
+                        &corpus,
+                        &recorder,
+                        &provider,
+                        &declaration,
+                        &plan,
+                        &model,
+                    )
+                    .await?,
+                );
+            }
+            let (measured, absent) = split_legs(measures);
+            runs.extend(measured);
+            unmeasurable.extend(absent);
         }
-        let plant_applied = runs.iter().any(|run| {
-            run.leg == Leg::ReadyCurrent
-                && run
-                    .generation
-                    .as_ref()
-                    .is_some_and(|generation| generation.read_value == Some(planted_word.value()))
-        });
         let point = Point {
             count: corpus.count,
             word: chain_word,
@@ -1348,8 +1454,28 @@ pub fn planted_divergence(
             pool_identities: corpus.pools.len(),
             simulated: runs.first().map_or(0, |run| run.simulated),
             runs,
+            unmeasurable,
         };
-        let divergence_detected = !point.parity();
+        // The control's plant rides the `ReadyCurrent` leg: without that row the
+        // control states no divergence at all, so it fails loudly instead of
+        // reporting a gap it never observed.
+        let planted = required_control_row(&point.runs, &point.unmeasurable)?;
+        let reference = point
+            .runs
+            .iter()
+            .find(|run| run.leg == Leg::OffLegacy)
+            .ok_or_else(|| {
+                "the planted control's OffLegacy reference leg is absent, so the control states no divergence"
+                    .to_string()
+            })?;
+        let plant_applied = planted
+            .generation
+            .as_ref()
+            .is_some_and(|generation| generation.read_value == Some(planted_word.value()));
+        // The control runs exactly the two legs it compares, so its claim is
+        // THEIR difference — the whole-point parity question belongs to the
+        // matrix, where every leg runs.
+        let divergence_detected = !planted.same_verdicts(reference);
         Ok(PlantedControl {
             point,
             chain_word,
@@ -1358,6 +1484,27 @@ pub fn planted_divergence(
             divergence_detected,
         })
     })
+}
+
+/// The planted control's required row: the plant rides the `ReadyCurrent`
+/// leg's settled list, so a point without that row observed nothing about the
+/// plant and is not a control.
+fn required_control_row<'a>(
+    runs: &'a [RunMeasure],
+    unmeasurable: &[Leg],
+) -> Result<&'a RunMeasure, String> {
+    runs.iter()
+        .find(|run| run.leg == Leg::ReadyCurrent)
+        .ok_or_else(|| {
+            let why = if unmeasurable.is_empty() {
+                "it never ran"
+            } else {
+                "a lab-counter reset invalidated its interval"
+            };
+            format!(
+                "the planted control's ReadyCurrent leg is absent ({why}), so the control states no divergence"
+            )
+        })
 }
 
 /// The negative-control table: what was planted, whether it reached the
@@ -1476,7 +1623,25 @@ pub fn render(bench: &Bench) -> String {
     render_controls(bench, &mut out);
     render_background(bench, &mut out);
     render_variability(bench, &mut out);
+    render_unmeasurable(bench, &mut out);
     out
+}
+
+/// The legs a counter reset left unmeasurable: one named line per absence, so a
+/// skipped row can never read as a zero.
+fn render_unmeasurable(bench: &Bench, out: &mut String) {
+    let mut headed = false;
+    for point in &bench.points {
+        for leg in &point.unmeasurable {
+            if !headed {
+                out.push_str(
+                    "\n## Unmeasurable legs\n\n                     A lab-counter reset landed inside these legs' fan-out, so the interval\n                     they bracket names no measurement. Their rows are ABSENT — never a zero —\n                     and the other legs of the same point still measured.\n\n",
+                );
+                headed = true;
+            }
+            let _ = writeln!(out, "- count={} leg={leg:?}", point.count);
+        }
+    }
 }
 
 /// The corpus-identity table: what the counts actually are.
@@ -1551,15 +1716,7 @@ fn render_absolute(bench: &Bench, out: &mut String) {
                 summary.exceptions,
             );
         }
-        let _ = write!(
-            out,
-            "\nparity: {}\n\n",
-            if point.parity() {
-                "every leg identical"
-            } else {
-                "MISMATCH"
-            }
-        );
+        let _ = write!(out, "\nparity: {}\n\n", point.parity().label());
     }
 }
 
@@ -1601,11 +1758,7 @@ fn render_verdicts(bench: &Bench, out: &mut String) {
             } else {
                 buckets.join(", ")
             },
-            if point.parity() {
-                "identical"
-            } else {
-                "MISMATCH"
-            },
+            point.parity().label(),
         );
     }
     out.push('\n');
@@ -2185,4 +2338,144 @@ fn render_wait_figures(shapes: &[WaitShape], out: &mut String) {
         previous = figure("previous-block", |shape| shape.wait_us),
         failure = figure("explicit-failure", |shape| shape.wait_us),
     );
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, clippy::panic)] // the fold's arms ARE the assertions
+mod tests {
+    use super::*;
+
+    /// A reset inside one leg names THAT leg and leaves the others measured: the
+    /// fold skips the absent row instead of folding a zero into the column or
+    /// stopping the run.
+    #[test]
+    fn a_reset_inside_one_leg_names_it_and_the_others_still_measure() {
+        let (rows, unmeasurable) = split_legs([
+            LegMeasure::Measured("off-legacy"),
+            LegMeasure::Unmeasurable {
+                leg: Leg::ReadyCurrent,
+            },
+            LegMeasure::Measured("ready-previous"),
+        ]);
+        assert_eq!(
+            rows,
+            vec!["off-legacy", "ready-previous"],
+            "the measured legs keep their rows, in order"
+        );
+        assert_eq!(
+            unmeasurable,
+            vec![Leg::ReadyCurrent],
+            "the reset leg is named, and only that leg"
+        );
+    }
+
+    /// A row with no verdicts, no failures and no background generation: the
+    /// minimum a completeness test needs.
+    fn bare_run(leg: Leg) -> RunMeasure {
+        RunMeasure {
+            leg,
+            wall_us: 1,
+            census: WireCensus::default(),
+            modeled_us: 1,
+            lane: leg.label().to_string(),
+            simulated: 0,
+            sim_calls: 0,
+            handle_builds: 0,
+            verdicts: Vec::new(),
+            fail_buckets: Vec::new(),
+            candidate_count: 0,
+            fail_count: 0,
+            exception_count: 0,
+            profitable_rows: 0,
+            result_rows: 0,
+            read_rows: 0,
+            generation: None,
+        }
+    }
+
+    /// A point covering only the reference leg claims nothing: the legs that
+    /// never produced a row did not agree, they did not run.
+    #[test]
+    fn a_reference_only_point_makes_no_parity_claim() {
+        let only_reference = vec![bare_run(Leg::OffLegacy)];
+        assert_eq!(
+            parity_of(&only_reference, &[]),
+            Parity::Indeterminate,
+            "an OffLegacy-only point is incomplete, never identical"
+        );
+
+        let partial = vec![bare_run(Leg::OffLegacy), bare_run(Leg::ReadyCurrent)];
+        assert_eq!(
+            parity_of(&partial, &[]),
+            Parity::Indeterminate,
+            "a point missing any expected leg makes no claim"
+        );
+
+        let complete: Vec<RunMeasure> = Leg::ALL.iter().map(|leg| bare_run(*leg)).collect();
+        assert_eq!(parity_of(&complete, &[]), Parity::Identical);
+
+        let mut diverging = complete;
+        diverging[1]
+            .verdicts
+            .push(("row".to_string(), "other".to_string()));
+        assert_eq!(parity_of(&diverging, &[]), Parity::Divergent);
+    }
+
+    /// A point that lost a leg to a reset claims NOTHING: the surviving rows
+    /// agreeing is not the missing leg agreeing, so the parity verdict is
+    /// indeterminate rather than identical.
+    #[test]
+    fn a_point_with_an_unmeasurable_leg_claims_no_parity() {
+        assert_eq!(
+            parity_of(&[], &[Leg::ReadyCurrent]),
+            Parity::Indeterminate,
+            "a dropped leg makes the point indeterminate, never identical"
+        );
+        assert_eq!(
+            parity_of(&[], &[]),
+            Parity::Indeterminate,
+            "without the reference row there is no claim to make"
+        );
+        assert_eq!(Parity::Identical.label(), "identical");
+        assert_eq!(Parity::Divergent.label(), "MISMATCH");
+        assert_eq!(Parity::Indeterminate.label(), "indeterminate");
+    }
+
+    /// The planted control requires its own row: without the `ReadyCurrent` leg
+    /// it observed nothing about the plant, so it fails loudly instead of
+    /// reporting a divergence it never saw.
+    #[test]
+    fn the_planted_control_requires_its_ready_current_row() {
+        let missing = required_control_row(&[], &[Leg::ReadyCurrent])
+            .expect_err("a control without its planted row states nothing");
+        assert!(
+            missing.contains("ReadyCurrent") && missing.contains("reset"),
+            "the refusal names the row and the cause: {missing}"
+        );
+        let ran = required_control_row(&[], &[])
+            .expect_err("a control whose leg never ran states nothing either");
+        assert!(ran.contains("never ran"), "{ran}");
+    }
+
+    /// The interval a leg brackets yields the typed absence when a reset landed
+    /// inside it — the value the fold above names — and passes a measured
+    /// interval through.
+    #[test]
+    fn a_reset_interval_is_the_typed_absence_not_a_panic() {
+        let absent = leg_interval::<RunMeasure>(Leg::ReadyCurrent, None)
+            .expect_err("a reset interval names no measurement");
+        assert!(matches!(
+            absent,
+            LegMeasure::Unmeasurable {
+                leg: Leg::ReadyCurrent
+            }
+        ));
+
+        let measured = leg_interval::<RunMeasure>(
+            Leg::OffLegacy,
+            Some(sim_metrics::SimLabSnapshot::default()),
+        )
+        .expect("a same-epoch interval measures");
+        assert_eq!(measured.sim_calls, 0);
+    }
 }

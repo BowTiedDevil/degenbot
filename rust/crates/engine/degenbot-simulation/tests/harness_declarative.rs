@@ -691,7 +691,8 @@ fn full_three_hop_zero_balance_matrix_executes_without_token_funding() {
                     ),
                     gas: c.gas,
                 },
-            );
+            )
+            .expect("the fixture's replay transaction executes");
             panic!(
                 "{} zero-balance failure: {:?}; replay={verdict:?};\n{}",
                 c.name,

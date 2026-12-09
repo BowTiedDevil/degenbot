@@ -549,9 +549,19 @@ pub fn scripted_argument_actor_creation_code(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::panic)]
+#[expect(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The scripted fixture's transaction, driven to a verdict. A refused
+    /// envelope is the fixture's own bug, so it stops the test here instead of
+    /// standing in for a verdict the script never wrote.
+    fn transact(
+        evm: &mut crate::oracle::FixtureEvm,
+        spec: crate::oracle::TxSpec,
+    ) -> crate::oracle::Verdict {
+        crate::oracle::transact(evm, spec).expect("the scripted fixture's transaction executes")
+    }
 
     fn word(low_byte: u8) -> [u8; 32] {
         let mut w = [0u8; 32];
@@ -735,7 +745,7 @@ mod tests {
         let Verdict::Accepted {
             output: Output::Create(_, Some(actor)),
             logs: deploy_logs,
-        } = oracle::transact(
+        } = transact(
             &mut evm,
             TxSpec::Deploy {
                 init_code: Bytes::from(creation),
@@ -751,7 +761,7 @@ mod tests {
         let call = |evm: &mut crate::oracle::FixtureEvm, word: [u8; 32], log_expected: bool| {
             let mut data = vec![0x92, 0xbf, 0x2b, 0xe0];
             data.extend_from_slice(&word);
-            let verdict = oracle::transact(
+            let verdict = transact(
                 evm,
                 TxSpec::Call {
                     to: actor,
@@ -776,7 +786,7 @@ mod tests {
         assert_eq!(call(&mut evm, [0x33u8; 32], false), word(0xcc));
 
         // Any other calldata length never reaches the lane.
-        let Verdict::Accepted { output, logs } = oracle::transact(
+        let Verdict::Accepted { output, logs } = transact(
             &mut evm,
             TxSpec::Call {
                 to: actor,
@@ -844,7 +854,7 @@ mod tests {
         let Verdict::Accepted {
             output: Output::Create(_, Some(actor)),
             logs: deploy_logs,
-        } = oracle::transact(
+        } = transact(
             &mut evm,
             TxSpec::Deploy {
                 init_code: Bytes::from(creation),
@@ -857,7 +867,7 @@ mod tests {
         assert!(deploy_logs.is_empty(), "the deploy emits nothing");
 
         // Branch call: the log + the branch word.
-        let verdict = oracle::transact(
+        let verdict = transact(
             &mut evm,
             TxSpec::Call {
                 to: actor,
@@ -878,7 +888,7 @@ mod tests {
         assert_eq!(ret.as_ref(), &word(0x11));
 
         // The second branch: the empty-data log (the Upgraded shape).
-        let Verdict::Accepted { output, logs } = oracle::transact(
+        let Verdict::Accepted { output, logs } = transact(
             &mut evm,
             TxSpec::Call {
                 to: actor,
@@ -896,7 +906,7 @@ mod tests {
         assert_eq!(ret.as_ref(), &word(0x12));
 
         // Selector-shaped call (36 bytes): no branch — the fallback word, no log.
-        let Verdict::Accepted { output, logs } = oracle::transact(
+        let Verdict::Accepted { output, logs } = transact(
             &mut evm,
             TxSpec::Call {
                 to: actor,
@@ -948,7 +958,7 @@ mod tests {
             let Verdict::Accepted {
                 output: Output::Create(_, Some(address)),
                 ..
-            } = oracle::transact(
+            } = transact(
                 &mut evm,
                 TxSpec::Deploy {
                     init_code: Bytes::from(creation),
@@ -965,7 +975,7 @@ mod tests {
         let coordinator_creation =
             scripted_coordinator_creation_code(&[(actor_a, 1), (actor_b, 1)], word(0x66)).unwrap();
         let coordinator = deploy(coordinator_creation);
-        let verdict = oracle::transact(
+        let verdict = transact(
             &mut evm,
             TxSpec::Call {
                 to: coordinator,
@@ -1029,7 +1039,7 @@ mod tests {
         let Verdict::Accepted {
             output: Output::Create(_, Some(actor)),
             ..
-        } = oracle::transact(
+        } = transact(
             &mut evm,
             TxSpec::Deploy {
                 init_code: Bytes::from(creation),
@@ -1041,7 +1051,7 @@ mod tests {
         };
 
         // Branch 1: four topics, EXACT generator order.
-        let Verdict::Accepted { logs, .. } = oracle::transact(
+        let Verdict::Accepted { logs, .. } = transact(
             &mut evm,
             TxSpec::Call {
                 to: actor,
@@ -1056,7 +1066,7 @@ mod tests {
         assert_eq!(logs[0].data.data.as_ref(), &[0xee; 64]);
 
         // Branch 2: two logs, each with its own topic and data intact.
-        let Verdict::Accepted { logs, .. } = oracle::transact(
+        let Verdict::Accepted { logs, .. } = transact(
             &mut evm,
             TxSpec::Call {
                 to: actor,

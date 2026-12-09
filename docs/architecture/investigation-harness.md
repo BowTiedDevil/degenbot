@@ -53,14 +53,31 @@ backruns — it only sequences EVM transactions against a fresh self-contained
 | `new_fixture_evm()` | Build a pristine evm2 EVM over an empty `CacheDB`. One per probe. |
 | `set_disable_nonce_check(&mut, bool)` | Turn off the nonce check for arbitrary staged txs. |
 | `set_code_size_limits(&mut, Option<usize>)` | Raise/clear contract+initcode size caps (deploying oversized harnesses, e.g. EIP-170).
-| `deploy(&mut, Bytes, gas) -> Result<Address, String>` | Deploy creation bytecode, return its address. |
-| `transact(&mut, TxSpec) -> Verdict` | Run a `Deploy`/`Call` and classify the result. |
-| `call_bytes(&mut, to, data, gas) -> Result<Bytes, String>` | A call that must succeed; returns the raw output. |
-| `read_address(&mut, to, data, gas) -> Result<Address, String>` | Read an address out of a getter that returns a 32-byte word. |
+| `deploy(&mut, Bytes, gas) -> Result<Address, HarnessFailed>` | Deploy creation bytecode, return its address. |
+| `transact(&mut, TxSpec) -> Result<Verdict, HarnessFailed>` | Run a `Deploy`/`Call` and classify the result. |
+| `call_bytes(&mut, to, data, gas) -> Result<Bytes, HarnessFailed>` | A call that must succeed; returns the raw output. |
+| `read_address(&mut, to, data, gas) -> Result<Address, HarnessFailed>` | Read an address out of a getter that returns a 32-byte word. |
 | `seed_slots(&mut, account, &[(U256, U256)])` | Seed raw storage slots (`slot, value`) — no pool/executor interpretation. |
 | `selector(&str) -> [u8;4]` | `keccak256(signature)` first 4 bytes. |
 | `decode_error_string(&[u8]) -> Option<String>` | Decode a Solidity `Error(string)` revert payload. |
 | `load_foundry_creation_bytecode(&Path, file, contract) -> Result<Vec<u8>,String>` | Load a foundry artifact's creation bytecode. |
+
+### Setup failures are values, not panics
+
+Every step that has to succeed returns `Err(HarnessFailed { step, cause })`:
+
+- `step`: `SetupStep::Transaction` (a raw transaction the driver ran),
+  `SetupStep::Deploy` (the harness creation), or `SetupStep::Call { selector }`
+  (a required getter, named by the 4-byte selector it asked for).
+- `cause`: `SetupError::Rejected(handler)` (the engine refused the envelope, so
+  nothing executed), `Reverted(bytes)`, `Halted(halt_reason)`,
+  `UnusableOutput(output)`, or `ShortAnswer { len }` (a getter answered too few
+  bytes).
+
+A reverting `manager()` therefore reads back as `Err` with
+`step == Call { selector: manager() }` and `cause == Reverted(_)` — the same
+path a failed deploy takes. Only a `Verdict` you asked to *classify* is a
+value; a call the harness requires is never asserted with `expect`.
 
 ### The Revert-vs-Halt distinction (write this down)
 
@@ -84,7 +101,7 @@ use degenbot_simulation::oracle::{
     deploy, new_fixture_evm, selector, set_disable_nonce_check, transact, TxSpec, Verdict,
 };
 
-fn probe() -> Result<(), String> {
+fn probe() -> Result<(), Box<dyn std::error::Error>> {
     // Load your contract's creation bytecode (or paste hex).
     let init = degenbot_simulation::oracle::load_foundry_creation_bytecode(
         std::path::Path::new("tier3-oracle/artifacts"),
@@ -101,15 +118,21 @@ fn probe() -> Result<(), String> {
     // Seed raw storage (your layout).
     degenbot_simulation::oracle::seed_slots(&mut evm, contract, &[]);
 
-    // Drive a call and classify the verdict.
-    match transact(&mut evm, TxSpec::Call {
-        to: contract,
-        data: Bytes::from(selector("swap(bool,int256,uint160)").to_vec()),
-        gas: 16_700_000,
-    }) {
+    // Drive a call and classify the verdict. The `?` propagates a SETUP
+    // failure: `transact` returns `Result<Verdict, HarnessFailed>`, so an
+    // unusable transaction is a typed value naming its step and cause — never
+    // a panic.
+    match transact(
+        &mut evm,
+        TxSpec::Call {
+            to: contract,
+            data: Bytes::from(selector("swap(bool,int256,uint160)").to_vec()),
+            gas: 16_700_000,
+        },
+    )? {
         Verdict::Accepted { output, .. } => println!("accepted: {output:?}"),
-        Verdict::Reverted(r) => println!("REVERTED (verdict): {r:?}"),
-        Verdict::Halted(h) => println!("HALTED (no verdict): {h}"),
+        Verdict::Reverted(reason) => println!("REVERTED (verdict): {reason:?}"),
+        Verdict::Halted(halt) => println!("HALTED (no verdict): {halt}"),
     }
     Ok(())
 }

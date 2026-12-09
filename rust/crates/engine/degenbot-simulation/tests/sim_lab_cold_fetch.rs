@@ -165,7 +165,8 @@ fn read_slot_tx() -> RecoveredTxEnvelope {
 fn measured_run(session: &mut Evm2SimSession<'_, '_>) -> (U256, SimLabSnapshot) {
     let before = sim_metrics::snapshot();
     let run = session.run(&read_slot_tx()).expect("the run settles");
-    let delta = sim_metrics::delta(sim_metrics::snapshot(), before);
+    let delta = sim_metrics::delta(sim_metrics::snapshot(), before)
+        .expect("no lab counter reset inside one measured run");
     let output = &run.output;
     (U256::from_be_slice(&output[output.len() - 32..]), delta)
 }

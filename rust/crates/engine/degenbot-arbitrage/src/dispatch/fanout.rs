@@ -462,16 +462,30 @@ pub(super) fn simulate_fanout(
             degenbot_simulation::sim::sim_metrics::snapshot(),
             lab_before,
         );
+        // A lab counter reset inside the fan-out leaves its interval
+        // unmeasured: the row keeps the fan-out identity a capture joins on and
+        // names the reset, instead of printing the zeroes the reset rewound.
+        let line = lab.as_ref().map_or_else(
+            || {
+                degenbot_simulation::sim::sim_metrics::format_reset(
+                    fanout_candidate_count,
+                    fanout_id,
+                )
+            },
+            |lab| {
+                degenbot_simulation::sim::sim_metrics::format_delta(
+                    lab,
+                    fanout_candidate_count,
+                    fanout_id,
+                )
+            },
+        );
         op_info!(
             domain = sim,
             current_block,
             fanout_ms = u64::try_from(lab_fanout_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "{}",
-            degenbot_simulation::sim::sim_metrics::format_delta(
-                &lab,
-                fanout_candidate_count,
-                fanout_id
-            )
+            line
         );
     }
     sim_results

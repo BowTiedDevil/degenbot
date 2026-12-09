@@ -58,7 +58,6 @@ use alloy::primitives::{Address, B256, U256};
 use degenbot_execution::HopInfo;
 
 use crate::simulator::SimFailure;
-use degenbot_simulation::CapturedSwap;
 
 /// The decay window for the divergent-pool memo — mirrors
 /// `PATH_SUPPRESS_RETRY_INTERVAL` (the existing path-suppress retry
@@ -212,11 +211,17 @@ pub fn is_solver_calc_failure(failure: &SimFailure) -> bool {
     if failure.captured_swaps.len() != hop_outputs.len() {
         return false;
     }
+    // The comparison reads the family-aware output side
+    // ([`CapturedSwap::output_amount`]): V3's `Swap` amounts are the POOL's
+    // balance delta, so its output is the negative side — the positive side is
+    // the INPUT, and comparing it made every correct V3 hop look divergent. A
+    // degenerate zero-zero swap names no amount at all, so it cannot confirm a
+    // match either.
     failure
         .captured_swaps
         .iter()
         .zip(hop_outputs.iter())
-        .any(|(swap, expected)| captured_swap_output(swap) != U256::from(*expected))
+        .any(|(swap, expected)| swap.output_amount() != Some(U256::from(*expected)))
 }
 
 /// The diverging pools in a `SolverCalc` failure — the keys of the hops whose
@@ -253,30 +258,15 @@ pub fn diverging_pool_keys(failure: &SimFailure, hops: &[HopInfo]) -> Vec<PoolDi
         .zip(hop_outputs.iter())
         .zip(hops.iter())
         .filter_map(|((swap, expected), hop)| {
-            if captured_swap_output(swap) == U256::from(*expected) {
+            // The family-aware output side ([`CapturedSwap::output_amount`]),
+            // the same reading `is_solver_calc_failure` takes.
+            if swap.output_amount() == Some(U256::from(*expected)) {
                 None
             } else {
                 hop_pool_key(hop)
             }
         })
         .collect()
-}
-
-/// The output amount of a captured swap — the POSITIVE one (token received by
-/// the swapper). For an exact-input swap exactly one of `amount0`/`amount1` is
-/// positive; `max` picks the output (`actual_output = max(amount0, amount1)`).
-pub(crate) fn captured_swap_output(swap: &CapturedSwap) -> U256 {
-    // amount0/amount1 are I256 (signed deltas — positive = received,
-    // negative = paid in). The output is the positive one; clamp negatives
-    // to 0 so `max` picks the received amount (and a swap with both negative
-    // — adversarial / malformed — yields 0, which won't match any
-    // non-zero expected).
-    let a0 = swap.amount0.max(alloy::primitives::I256::ZERO);
-    let a1 = swap.amount1.max(alloy::primitives::I256::ZERO);
-    // Safe: both are non-negative I256; a non-negative I256 fits in U256.
-    U256::try_from(a0)
-        .unwrap_or(U256::ZERO)
-        .max(U256::try_from(a1).unwrap_or(U256::ZERO))
 }
 
 #[expect(clippy::unwrap_used, clippy::expect_used)]
@@ -286,7 +276,7 @@ mod tests {
     use crate::simulator::SimFailure;
     use alloy::primitives::{address, Address, I256};
     use degenbot_execution::{HopInfo, V2HopInfo, V3HopInfo, V4HopInfo};
-    use degenbot_simulation::SwapFamily;
+    use degenbot_simulation::{CapturedSwap, SwapFamily};
 
     const V2_POOL: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     const V3_POOL: Address = address!("cccccccccccccccccccccccccccccccccccccccc");
@@ -303,6 +293,36 @@ mod tests {
             fee: 30,
             zfo: true,
         })
+    }
+
+    /// A REAL V3 `Swap` log emitted by `pool`:
+    /// `Swap(address indexed sender, address indexed recipient, int256 amount0,
+    /// int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)`.
+    fn v3_swap_log(pool: Address, amount0: I256, amount1: I256) -> alloy::primitives::Log {
+        use degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC;
+
+        let mut data = Vec::with_capacity(160);
+        data.extend_from_slice(&amount0.to_be_bytes::<32>());
+        data.extend_from_slice(&amount1.to_be_bytes::<32>());
+        // sqrtPriceX96 ~ 1.0: the decoder validates it against uint160.
+        data.extend_from_slice(
+            &alloy::primitives::U256::from(79_228_162_514_264_337_593_543_950_336_u128)
+                .to_be_bytes::<32>(),
+        );
+        let mut liquidity_word = [0_u8; 32];
+        liquidity_word[16..32].copy_from_slice(&1_000_000_u128.to_be_bytes());
+        data.extend_from_slice(&liquidity_word);
+        // tick 0, sign-extended into the int24 word.
+        data.extend_from_slice(&I256::ZERO.to_be_bytes::<32>());
+        alloy::primitives::Log::new_unchecked(
+            pool,
+            vec![
+                V3_SWAP_TOPIC,
+                Address::repeat_byte(0xaa).into_word(),
+                Address::repeat_byte(0xbb).into_word(),
+            ],
+            alloy::primitives::Bytes::from(data),
+        )
     }
 
     fn v3_hop(pool: Address) -> HopInfo {
@@ -486,8 +506,12 @@ mod tests {
         let hops = vec![v2_hop(pool_a), v3_hop(pool_b)];
         let f = failure(
             vec![
+                // V2 is swapper-perspective (positive = received); V3 is the
+                // POOL's delta (positive = the pool took the input, negative =
+                // the pool paid the output). The V3 row therefore encodes
+                // `(+in, -out)`: it received 500 and paid 1500.
                 swap(SwapFamily::V2, -1000, 3000),
-                swap(SwapFamily::V3, -500, 1500),
+                swap(SwapFamily::V3, 500, -1500),
             ],
             vec![2900, 1450],
         );
@@ -525,7 +549,7 @@ mod tests {
         let f = failure(
             vec![
                 swap(SwapFamily::V2, -1000, 3000),
-                swap(SwapFamily::V3, -500, 1500),
+                swap(SwapFamily::V3, 500, -1500),
             ],
             vec![2900],
         );
@@ -562,11 +586,56 @@ mod tests {
         let f = failure(
             vec![
                 swap(SwapFamily::V2, -1000, 3000),
-                swap(SwapFamily::V3, -500, 1500),
+                // The V3 row states the pool's own delta: +500 in, -1500 out.
+                swap(SwapFamily::V3, 500, -1500),
             ],
             vec![3000, 1450],
         );
         assert!(is_solver_calc_failure(&f));
+    }
+
+    /// A REAL V3 `Swap` log encodes the POOL's balance delta: positive = the
+    /// pool received (the swapper's INPUT), negative = the pool paid (the
+    /// swapper's OUTPUT). The classifier must read the output side, so a
+    /// correct V3 hop matches its `hop_outputs` entry and benches nothing.
+    ///
+    /// Reading the positive side — the pre-fix rule — compared the hop's INPUT
+    /// to the solver's OUTPUT, so every correct V3 hop looked divergent and its
+    /// pool was dropped from dispatch for the decay window.
+    #[test]
+    fn a_v3_swap_matches_its_hop_output() {
+        let pool = V3_POOL;
+        // The pool received 1e18 of token0 (the swapper paid it in) and paid
+        // 3000e6 of token1 (the swapper received it).
+        let input = I256::try_from(1_000_000_000_000_000_000_i128).unwrap();
+        let output = I256::try_from(-3_000_000_000_i128).unwrap();
+        let expected_out = 3_000_000_000_u128;
+        let log = v3_swap_log(pool, input, output);
+        let swap = CapturedSwap::from_log(&log).expect("a V3 Swap log decodes");
+        assert_eq!(swap.family, SwapFamily::V3);
+
+        let matching = failure(vec![swap.clone()], vec![expected_out]);
+        assert!(
+            !is_solver_calc_failure(&matching),
+            "the V3 output is the pool-paid (negative) side, which matches the solver's hop output"
+        );
+        assert!(
+            diverging_pool_keys(&matching, &[v3_hop(pool)]).is_empty(),
+            "a V3 hop that matches its hop output benches no pool"
+        );
+
+        // The mirrored case: an expectation off the pool-paid side is still a
+        // divergence, and it names the pool.
+        let diverging = failure(vec![swap], vec![expected_out + 1]);
+        assert!(
+            is_solver_calc_failure(&diverging),
+            "a hop whose output differs from the capture is still divergent"
+        );
+        assert_eq!(
+            diverging_pool_keys(&diverging, &[v3_hop(pool)]),
+            vec![PoolDivergenceKey::V3(pool)],
+            "the divergence names the V3 pool"
+        );
     }
 
     // =====================================================================

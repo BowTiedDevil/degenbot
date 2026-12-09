@@ -81,7 +81,7 @@
 use degenbot_arbitrage::probe_support::{dispatch_probe as probe, dispatch_scaling as scaling};
 
 use probe::StorageLatency;
-use scaling::{Bench, Leg, LegSummary, Point, RunMeasure, ScriptedWord};
+use scaling::{Bench, Leg, LegSummary, Parity, Point, RunMeasure, ScriptedWord};
 
 /// The default fan-out sizes: one candidate through a burst fan-out. The
 /// production fan-out truncates at `MAX_SIMULATE_CONCURRENT`, so the points
@@ -244,8 +244,17 @@ fn fixture_failures(bench: &Bench) -> Vec<String> {
             read_failures(point, leg, &summary, &at, &mut failures);
             wire_failures(point, leg, &summary, &at, &mut failures);
         }
-        if !point.parity() {
-            failures.push(format!("{at}: candidate verdicts differ between lanes"));
+        // Three verdicts, three outcomes: a point whose measurement is absent
+        // claims NOTHING, and a gate that passed on that silence would call an
+        // unmeasured matrix identical.
+        match point.parity() {
+            Parity::Identical => {}
+            Parity::Divergent => {
+                failures.push(format!("{at}: candidate verdicts differ between lanes"));
+            }
+            Parity::Indeterminate => failures.push(format!(
+                "{at}: a leg's measurement is absent, so the point makes no parity claim"
+            )),
         }
         for run in &point.runs {
             generation_failures(point, run, &at, &mut failures);

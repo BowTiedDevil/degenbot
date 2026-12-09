@@ -386,20 +386,21 @@ fn probe_v4(
     };
 
     // Resolve the three public address getters through the shared driver.
-    let get_addr = |evm: &mut oracle::FixtureEvm, sig: &str| -> Result<Address, String> {
-        oracle::read_address(evm, harness, Bytes::from(selector(sig).to_vec()), 2_000_000)
-    };
+    let get_addr =
+        |evm: &mut oracle::FixtureEvm, sig: &str| -> Result<Address, oracle::HarnessFailed> {
+            oracle::read_address(evm, harness, Bytes::from(selector(sig).to_vec()), 2_000_000)
+        };
     let manager = match get_addr(&mut evm, "manager()") {
         Ok(a) => a,
-        Err(e) => return ProbeOutcome::Halted(e),
+        Err(e) => return ProbeOutcome::Halted(e.to_string()),
     };
     let cur0 = match get_addr(&mut evm, "currency0()") {
         Ok(a) => a,
-        Err(e) => return ProbeOutcome::Halted(e),
+        Err(e) => return ProbeOutcome::Halted(e.to_string()),
     };
     let cur1 = match get_addr(&mut evm, "currency1()") {
         Ok(a) => a,
-        Err(e) => return ProbeOutcome::Halted(e),
+        Err(e) => return ProbeOutcome::Halted(e.to_string()),
     };
     // The harness's `swap` builds its PoolKey from the CONSTRUCTOR-DEPLOYED
     // token order (`currency0`, `currency1`), so the poolId we seed must use
@@ -424,7 +425,9 @@ fn probe_v4(
             data: Bytes::from(data),
             gas: 16_000_000,
         },
-    ) {
+    )
+    .expect("the fixture's swap transaction executes")
+    {
         oracle::Verdict::Accepted {
             output: Output::Call(b),
             ..

@@ -24,10 +24,48 @@
 //!
 //! [`classify_revert`]: degenbot_decoders::revert::classify_revert
 
+use std::fmt;
+
 use alloy::primitives::{Address, Bytes};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use super::swap_event::CapturedSwap;
+
+/// The stop code a frame halted with — the engine's own value (out of gas,
+/// invalid opcode, call-too-deep, …) rather than its rendering, so two halts
+/// with different causes stay different values.
+///
+/// A capture serializes it as the one text its readers already parse, and a
+/// diagnostic line renders the same text, so the typed payload changes what the
+/// code can compare without changing what a capture says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HaltReason(::evm2::interpreter::InstrStop);
+
+impl HaltReason {
+    /// The halt a frame or a driven transaction ended with.
+    #[must_use]
+    pub const fn new(stop: ::evm2::interpreter::InstrStop) -> Self {
+        Self(stop)
+    }
+
+    /// The engine's stop code.
+    #[must_use]
+    pub const fn stop(self) -> ::evm2::interpreter::InstrStop {
+        self.0
+    }
+}
+
+impl fmt::Display for HaltReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl Serialize for HaltReason {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
 
 /// The outcome of a single call frame, captured at `call_end`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -38,11 +76,10 @@ pub enum FrameOutcome {
     /// `REVERT` — the frame reverted; `data` is the revert reason (the
     /// thing [`classify_revert`] consumes).
     Revert { gas_used: u64, data: Bytes },
-    /// Any other halt (OOG, invalid opcode, call-too-deep, …). `reason` is the
-    /// human-readable `InstructionResult` (e.g. `Halt(HaltReason::OutOfGas)`)
-    /// that distinguishes an OOG-truncated march from a genuine invalid-opcode
-    /// halt at low gas.
-    Halt { gas_used: u64, reason: String },
+    /// Any other halt (OOG, invalid opcode, call-too-deep, …): the engine's own
+    /// stop code, which distinguishes an OOG-truncated march from a genuine
+    /// invalid-opcode halt at low gas.
+    Halt { gas_used: u64, reason: HaltReason },
 }
 
 /// A `call`/`create` frame's identity as its hook recorded it — everything a
@@ -175,7 +212,7 @@ impl CallTrace {
                 out.push_str("  ");
             }
             let reason = match &f.outcome {
-                FO::Halt { reason, .. } if !reason.is_empty() => format!(" reason={reason}"),
+                FO::Halt { reason, .. } => format!(" reason={reason}"),
                 _ => String::new(),
             };
             let data = if matches!(kind, "revert" | "halt") {
