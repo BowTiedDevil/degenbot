@@ -220,6 +220,118 @@ async fn a_failed_backfill_aborts_resume_and_starts_no_live_loop() {
     );
 }
 
+/// The gap close must never report a dead stream as the no-op success: with
+/// `S = 85 < W = 100`, a live stream that ends mid-backfill leaves that whole
+/// range UNAPPLIED, which is the `StreamEnded` arm — and the resume path refuses
+/// it exactly as it refuses a failed `eth_getLogs`, so no live loop ever runs
+/// over the unclosed gap.
+#[tokio::test]
+async fn a_stream_that_ends_during_backfill_reports_the_gap_unapplied() {
+    use crate::bot_core::block_pump::lifecycle::GapClose;
+
+    let bot = Arc::new(Bot::new(1));
+    bot.state_arc()
+        .write_at(degenbot_substrate::state_lock::LockSite::Pump)
+        .set_snapshot_seed_block(Some(85));
+    let (pump, _sink, _shutdown, _asserter) = pump_for_test_with_asserter(bot, None);
+
+    // The gap-close future stays pending — a mock `eth_getLogs` resolves
+    // instantly, so the real race (a WS socket dying while the fetch is in
+    // flight) needs the seam — and the stream ends on its first poll.
+    let mut combined = stream::iter(Vec::<WsEvent>::new()).boxed();
+    let (res, drained) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        pump.drain_with(
+            100,
+            &mut combined,
+            std::future::pending::<Result<GapClose, String>>(),
+        ),
+    )
+    .await
+    .expect("a dead stream resolves the drain instead of parking in it");
+
+    let close = res.expect("a dead stream is a typed outcome, not an io error");
+    assert!(
+        matches!(
+            close,
+            GapClose::StreamEnded {
+                unapplied: 15,
+                at: 100
+            }
+        ),
+        "S=85 < W=100 leaves 15 blocks unapplied, got {close:?}"
+    );
+    assert!(
+        drained.is_empty(),
+        "nothing was drained before the stream ended"
+    );
+    assert!(
+        close.refusal().is_some(),
+        "the resume path refuses this close: no live loop over an unapplied gap"
+    );
+}
+
+/// The other two arms: every no-gap case reports `NotNeeded` (never the
+/// `StreamEnded` refusal, never a fabricated block count).
+#[tokio::test]
+async fn a_gap_close_reports_not_needed_for_every_no_gap_case() {
+    use crate::bot_core::block_pump::lifecycle::GapClose;
+
+    // Cold start: no snapshot seed at all.
+    let (cold, _sink) = pump_for_test(None);
+    assert_eq!(
+        cold.backfill_to_ws_block(100).await,
+        Ok(GapClose::NotNeeded),
+        "cold start has no gap to close"
+    );
+
+    // `S >= W`: the snapshot already covers the WS block.
+    let (caught_up, _sink2) = pump_for_test(None);
+    caught_up
+        .bot_arc_for_test()
+        .state_arc()
+        .write_at(degenbot_substrate::state_lock::LockSite::Pump)
+        .set_snapshot_seed_block(Some(100));
+    assert_eq!(
+        caught_up.backfill_to_ws_block(100).await,
+        Ok(GapClose::NotNeeded),
+        "S >= W has no gap to close"
+    );
+
+    // `S = 0`: the degenerate guard.
+    let (degenerate, _sink3) = pump_for_test(None);
+    degenerate
+        .bot_arc_for_test()
+        .state_arc()
+        .write_at(degenbot_substrate::state_lock::LockSite::Pump)
+        .set_snapshot_seed_block(Some(0));
+    assert_eq!(
+        degenerate.backfill_to_ws_block(100).await,
+        Ok(GapClose::NotNeeded),
+        "S = 0 is the degenerate no-op"
+    );
+}
+
+/// A gap that really closed reports the applied block count, so the caller can
+/// tell `Applied` from `NotNeeded`.
+#[tokio::test]
+async fn a_closed_gap_reports_the_applied_block_count() {
+    use crate::bot_core::block_pump::lifecycle::GapClose;
+
+    let bot = Arc::new(Bot::new(1));
+    bot.state_arc()
+        .write_at(degenbot_substrate::state_lock::LockSite::Pump)
+        .set_snapshot_seed_block(Some(85));
+    let (pump, _sink, _shutdown, asserter) = pump_for_test_with_asserter(bot, None);
+    asserter.push_success(&Vec::<Log>::new());
+
+    assert_eq!(
+        pump.backfill_to_ws_block(100).await,
+        Ok(GapClose::Applied(15)),
+        "S+1..=W is 15 blocks"
+    );
+}
+
 /// Race regression: `backfill_to_ws_block` is the
 /// synchronously-awaitable backfill that `PumpState::resume` `block_on`s
 /// BEFORE spawning the live loop. The backfill running INSIDE the

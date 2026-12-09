@@ -322,6 +322,21 @@ impl BatchState {
 /// says so in its signature. The stages after [`Self::sign_and_record`] cannot
 /// skip a candidate — they always continue, and their verdict exists so the
 /// loop reads as one pipeline.
+/// One delivered submission's identity.
+///
+/// `tx_hash` is the only hash a receipt probe can resolve: it is the hash of
+/// the signed bytes (or the node's echo of it). A bundle channel's own bundle id
+/// names an auction entry no chain object carries, so it never travels here —
+/// feeding it to the receipt probe is what left a landed backrun unconfirmable
+/// and eventually released a consumed nonce. The wire trace keeps that id; this
+/// carrier keeps only what the monitor can track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeliveredTx {
+    /// The submitted transaction's hash — what [`SubmitBatch::spawn_monitor`]
+    /// tracks.
+    tx_hash: B256,
+}
+
 struct SubmitBatch<'a> {
     dispatcher: &'a Arc<Mutex<Dispatcher>>,
     provider: &'a AlloyProvider,
@@ -585,7 +600,7 @@ impl SubmitBatch<'_> {
         raw_signed: &Bytes,
         lease: &NonceLease,
         held_fees: HeldFees,
-    ) -> Result<StepVerdict<B256>, crate::SubmissionError> {
+    ) -> Result<StepVerdict<DeliveredTx>, crate::SubmissionError> {
         match self.target {
             SubmissionTarget::Bundle(bundle_target) => {
                 self.deliver_bundle(candidate, bundle_target, raw_signed, lease, held_fees)
@@ -642,7 +657,7 @@ impl SubmitBatch<'_> {
         raw_signed: &Bytes,
         lease: &NonceLease,
         held_fees: HeldFees,
-    ) -> Result<StepVerdict<B256>, crate::SubmissionError> {
+    ) -> Result<StepVerdict<DeliveredTx>, crate::SubmissionError> {
         let bid = crate::bundle::BundleBid {
             target_tx_hash: bundle_target.target_tx_hash,
             backrun_raw: raw_signed.clone(),
@@ -660,19 +675,33 @@ impl SubmitBatch<'_> {
         .await
         {
             Ok(resp) => {
-                let raw = resp
+                // `eth_sendBundle`'s result is the AUCTION's bundle id, not a
+                // transaction hash: the receipt probe could never resolve it.
+                // The id goes to the wire trace only, and the monitor gets the
+                // signed bytes' hash — never the auction's identity.
+                let bundle_id: Option<alloy::primitives::B256> = resp
                     .get("result")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                let hash = alloy::hex::FromHex::from_hex(raw)
-                    .unwrap_or_else(|_| alloy::primitives::keccak256(raw_signed));
+                    .and_then(|raw| alloy::hex::FromHex::from_hex(raw).ok());
+                let tx_hash = alloy::primitives::keccak256(raw_signed);
                 degenbot_bot::instruments::record(
                     degenbot_bot::instruments::CensusEvent::SubmitOutcome {
                         outcome: "bundle_accepted",
                     },
                 );
+                crate::bundle::trace_wire_jsonl(
+                    "bundle_accepted",
+                    &json!({
+                        "path_id": candidate.candidate_id.path_id(),
+                        "deployment_id": candidate.candidate_id.deployment_id().value(),
+                        "bundle_id": bundle_id.map(|id| format!("0x{id}")),
+                        "tx_hash": format!("0x{tx_hash}"),
+                        "target": format!("0x{}", bundle_target.target_tx_hash),
+                        "block": bundle_target.block_number,
+                    }),
+                );
                 self.promote_broadcast(lease)?;
-                Ok(StepVerdict::Continue(hash))
+                Ok(StepVerdict::Continue(DeliveredTx { tx_hash }))
             }
             Err(e) => {
                 degenbot_bot::telemetry::record_exception(
@@ -740,7 +769,7 @@ impl SubmitBatch<'_> {
         raw_signed: &Bytes,
         lease: &NonceLease,
         held_fees: HeldFees,
-    ) -> Result<StepVerdict<B256>, crate::SubmissionError> {
+    ) -> Result<StepVerdict<DeliveredTx>, crate::SubmissionError> {
         let bundle = crate::relay::BuilderRelayBundle {
             target_raw: target_raw.clone(),
             backrun_raw: raw_signed.clone(),
@@ -778,9 +807,9 @@ impl SubmitBatch<'_> {
                 },
             );
             self.promote_broadcast(lease)?;
-            return Ok(StepVerdict::Continue(alloy::primitives::keccak256(
-                raw_signed,
-            )));
+            return Ok(StepVerdict::Continue(DeliveredTx {
+                tx_hash: alloy::primitives::keccak256(raw_signed),
+            }));
         }
         degenbot_bot::telemetry::record_exception(
             degenbot_bot::telemetry::error_kind::SUBMIT_FAILURE,
@@ -826,7 +855,7 @@ impl SubmitBatch<'_> {
         raw_signed: &Bytes,
         lease: &NonceLease,
         held_fees: HeldFees,
-    ) -> Result<StepVerdict<B256>, crate::SubmissionError> {
+    ) -> Result<StepVerdict<DeliveredTx>, crate::SubmissionError> {
         let broadcast_targets: Vec<&AlloyProvider> = if self.extra_broadcast.is_empty() {
             vec![self.provider]
         } else {
@@ -871,7 +900,7 @@ impl SubmitBatch<'_> {
             outcome: "relay_accepted",
         });
         self.promote_broadcast(lease)?;
-        Ok(StepVerdict::Continue(tx_hash))
+        Ok(StepVerdict::Continue(DeliveredTx { tx_hash }))
     }
 
     /// Promote the lease on both books once a channel accepted the signed bytes.
@@ -923,7 +952,7 @@ impl SubmitBatch<'_> {
         raw_signed: &Bytes,
         held_fees: HeldFees,
         detail: String,
-    ) -> Result<StepVerdict<B256>, crate::SubmissionError> {
+    ) -> Result<StepVerdict<DeliveredTx>, crate::SubmissionError> {
         let verdict = classify_delivery_failure(failures);
         degenbot_bot::instruments::record(
             degenbot_bot::instruments::CensusEvent::DeliveryVerdict {
@@ -935,9 +964,9 @@ impl SubmitBatch<'_> {
         match verdict {
             DeliveryVerdict::Promote => {
                 self.promote_broadcast(lease)?;
-                Ok(StepVerdict::Continue(alloy::primitives::keccak256(
-                    raw_signed,
-                )))
+                Ok(StepVerdict::Continue(DeliveredTx {
+                    tx_hash: alloy::primitives::keccak256(raw_signed),
+                }))
             }
             DeliveryVerdict::Hold => {
                 self.hold_delivery(lease, held_fees)?;
@@ -1053,7 +1082,7 @@ impl SubmitBatch<'_> {
                     )
                     .await;
                     if matches!(outcome, Ok(ref o) if o.is_expired()) {
-                        let _ = lane_clone.release_broadcast(nonce);
+                        SubmitBatch::release_expired_broadcast(&lane_clone, nonce);
                     }
                     match &outcome {
                         Ok(o) if o.is_confirmed() => {
@@ -1090,6 +1119,22 @@ impl SubmitBatch<'_> {
                 });
         }
         StepVerdict::Continue(())
+    }
+
+    /// Declare an expired broadcast dead and hand its authority slot back.
+    ///
+    /// An expired transaction will never land, so its slot must come back or the
+    /// account's nonce prefix wedges on it. The authority's refusal — its own
+    /// [`DeclineKind`] — is recorded as a `monitor_failure` exception instead of
+    /// being discarded: a refusal means the two books already disagree about
+    /// which strategy owns the slot, which is what an operator needs named.
+    fn release_expired_broadcast(lane: &NonceLane<SubmissionLedger>, nonce: u64) {
+        if let Err(decline) = lane.release_broadcast(nonce) {
+            degenbot_bot::telemetry::record_exception(
+                degenbot_bot::telemetry::error_kind::MONITOR_FAILURE,
+                format_args!("expired broadcast {nonce} release declined: {decline}"),
+            );
+        }
     }
 }
 
@@ -1257,11 +1302,14 @@ pub async fn dispatch_and_submit(
             tx_params.max_priority_fee_per_gas,
         );
         let raw_signed = stage!(batch.sign_and_record(&tx_params, &lease)?);
-        let tx_hash = stage!(
+        // Two identities, two fields: the monitor reads `tx_hash` alone, and the
+        // bundle id (when the arm has one) never stands in for it.
+        let delivered = stage!(
             batch
                 .deliver(candidate, &raw_signed, &lease, held_fees)
                 .await?
         );
+        let tx_hash = delivered.tx_hash;
         let () = stage!(batch.reserve_and_record(&path_pools, &mut state));
 
         degenbot_bot::instruments::record(degenbot_bot::instruments::CensusEvent::SubmitOutcome {
@@ -2102,6 +2150,239 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listed_rejection_phrase_releases_and_an_unlisted_one_holds() {
+        // A RELEASE now requires a LISTED rejection phrasing: the JSON-RPC code
+        // alone is not evidence, because "unnamed" is exactly the case where the
+        // node's answer was never understood. `nonce too low` is listed and
+        // definitive, so the lease goes back. `intrinsic gas too low` is a real
+        // geth refusal this table does not know yet, so it HOLDS — one held slot
+        // (time) bought instead of a double-issued nonce, until a marker-table
+        // row names it.
+        for (message, released) in [
+            ("nonce too low: next nonce 8, tx nonce 7", true),
+            (
+                "eth_sendRawTransaction failed: error code -32000: intrinsic gas too low",
+                false,
+            ),
+        ] {
+            let asserter = Asserter::new();
+            asserter.push_success(&empty_access_list_response());
+            asserter.push_failure(alloy::rpc::json_rpc::ErrorPayload {
+                code: -32_000,
+                message: message.into(),
+                data: None,
+            });
+            let provider = mock_provider(&asserter);
+            let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+            let s = signer();
+            let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
+            let (authority, ledger, lane, strategy) = books(7);
+
+            let outcome = dispatch_and_submit(
+                vec![candidate(1, 5_000_000_000u128, &[POOL_A])],
+                &dispatcher,
+                &provider,
+                &s,
+                probe,
+                &lane,
+                100,
+                false,
+                false,
+                &[],
+                SubmissionTarget::Public,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(outcome.skipped_count(), 1, "{message}");
+            assert_eq!(
+                dispatcher.lock().unwrap().active_task_count(),
+                0,
+                "{message}"
+            );
+            if released {
+                assert_eq!(
+                    authority.lease_of(&strategy),
+                    None,
+                    "{message}: a listed refusal hands the slot back"
+                );
+                assert_eq!(authority.hold_of(&strategy), None, "{message}");
+                assert!(authority.outstanding_nonces().is_empty(), "{message}");
+                assert_eq!(
+                    ledger.state_of(&strategy, 7),
+                    Some(SubmissionState::Signed),
+                    "{message}: a refused delivery never becomes a broadcast"
+                );
+            } else {
+                assert_eq!(
+                    authority.hold_of(&strategy).map(|hold| hold.nonce()),
+                    Some(7),
+                    "{message}: an unlisted phrase keeps the slot"
+                );
+                assert_eq!(
+                    authority.outstanding_nonces(),
+                    vec![7],
+                    "{message}: the nonce is NOT released on an unnamed refusal"
+                );
+                assert_eq!(
+                    ledger.state_of(&strategy, 7),
+                    Some(SubmissionState::DeliveryUnknown),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transport_rpc_error_holds_the_slot_instead_of_releasing_it() {
+        // `code: -1` is the rpc layer's transport leftover and the message names
+        // no refusal marker, so the attempt's class is `Unclassified`: nothing
+        // proves the bytes are not live. The verdict is Hold, so the nonce stays
+        // occupied by the delivery hold instead of being handed back to the
+        // authority's free pool, the ledger record parks in `DeliveryUnknown`,
+        // and no monitor is spawned (there is no tracked hash).
+        let asserter = Asserter::new();
+        asserter.push_success(&empty_access_list_response());
+        asserter.push_failure(alloy::rpc::json_rpc::ErrorPayload {
+            code: -1,
+            message: "eth_sendRawTransaction failed: transport error".into(),
+            data: None,
+        });
+        let provider = mock_provider(&asserter);
+        let dispatcher = Arc::new(Mutex::new(Dispatcher::default()));
+        let s = signer();
+        let probe: Arc<dyn ReceiptProbe + Send + Sync> = Arc::new(NoopProbe);
+        let (authority, ledger, lane, strategy) = books(7);
+
+        let outcome = dispatch_and_submit(
+            vec![candidate(1, 5_000_000_000u128, &[POOL_A])],
+            &dispatcher,
+            &provider,
+            &s,
+            probe,
+            &lane,
+            100,
+            false,
+            false,
+            &[],
+            SubmissionTarget::Public,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.skipped_count(), 1);
+        assert_eq!(outcome.submitted_count(), 0);
+        assert_eq!(
+            authority.hold_of(&strategy).map(|hold| hold.nonce()),
+            Some(7),
+            "an unclassifiable failure keeps the slot: the bytes may be live"
+        );
+        assert_eq!(
+            authority.outstanding_nonces(),
+            vec![7],
+            "the nonce is NOT released on an unnamed failure"
+        );
+        assert_eq!(
+            authority.lease_of(&strategy),
+            None,
+            "the lease became the delivery hold it must not outlive by being released"
+        );
+        assert_eq!(
+            ledger.state_of(&strategy, 7),
+            Some(SubmissionState::DeliveryUnknown)
+        );
+        assert_eq!(dispatcher.lock().unwrap().active_task_count(), 0);
+        assert!(!dispatcher
+            .lock()
+            .unwrap()
+            .is_pool_pending(&PoolKey::new(POOL_A)));
+    }
+
+    /// A `MakeWriter` that keeps every recorded event's formatted line.
+    #[derive(Clone, Default)]
+    struct Recording(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Recording {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Recording {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl Recording {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn an_expired_release_refusal_records_the_authoritys_decline_kind() {
+        // The lane never broadcast nonce 7, so the authority refuses the release
+        // with `UnknownBroadcast`. The record carries that kind instead of the
+        // result being dropped.
+        let (_authority, _ledger, lane, _strategy) = books(7);
+        let recording = Recording::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(recording.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            SubmitBatch::release_expired_broadcast(&lane, 7);
+        });
+
+        let text = recording.text();
+        assert!(
+            text.contains("expired broadcast 7 release declined"),
+            "the refused release is recorded: {text}"
+        );
+        assert!(
+            text.contains("broadcast is not outstanding"),
+            "the record names the authority's own DeclineKind: {text}"
+        );
+    }
+
+    #[test]
+    fn an_expired_broadcast_release_frees_the_authoritys_slot() {
+        let (authority, _ledger, lane, _strategy) = books(7);
+        let lease = lane.stamp().expect("the batch's stamp");
+        lane.record_signed(
+            &lease,
+            B256::repeat_byte(0x11),
+            B256::repeat_byte(0x22),
+            100,
+            None,
+        )
+        .expect("record the signed stamp");
+        // Both books, the same pairing `promote_broadcast` writes.
+        authority
+            .record_broadcast(&lease)
+            .expect("promote on the authority book");
+        lane.record_broadcast(&lease)
+            .expect("promote the broadcast");
+        assert_eq!(authority.outstanding_nonces(), vec![7]);
+
+        SubmitBatch::release_expired_broadcast(&lane, 7);
+
+        assert!(
+            authority.outstanding_nonces().is_empty(),
+            "the expired slot came back so a dropped tx cannot wedge the prefix"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unreadable_relay_answer_holds_the_lease_and_the_ledger_record() {
         // The relay's answer cannot be read back as a transaction hash. The
         // bytes were sent, so whether they are live is unknown: the classifier
@@ -2688,6 +2969,26 @@ mod tests {
 
     // ── MEVBlocker bundle channel (wiring, doc how-to/searchers/bid) ──
 
+    /// A receipt probe that confirms exactly one hash and records every hash it
+    /// was asked about — the one-hash witness a bundle delivery needs.
+    struct OneHashProbe {
+        confirms: B256,
+        seen: Mutex<Vec<B256>>,
+    }
+
+    impl ReceiptProbe for OneHashProbe {
+        fn receipt_found(
+            &self,
+            tx_hash: B256,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::SubmissionResult<bool>> + Send + '_>,
+        > {
+            self.seen.lock().unwrap().push(tx_hash);
+            let hit = tx_hash == self.confirms;
+            Box::pin(async move { Ok(hit) })
+        }
+    }
+
     /// A one-shot in-process WS relay: accepts one connection, captures the
     /// first frame, answers with a bundle id, closes.
     async fn relay_once() -> (String, tokio::task::JoinHandle<serde_json::Value>) {
@@ -2722,8 +3023,9 @@ mod tests {
         // The bid leaves EXCLUSIVELY as eth_sendBundle on the searcher WS:
         // txs[0] = the feed frame's target hash, txs[1] = the signed
         // backrun, blockNumber pinned to the target's block. The provider
-        // (public mempool) is never asked to broadcast — the ONLY Submitted
-        // record's hash is the RELAY's bundle id.
+        // (public mempool) is never asked to broadcast, and the Submitted
+        // record's hash is the signed bytes' — the bundle id stays the
+        // auction's own identity.
         let (url, relay) = relay_once().await;
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
@@ -2766,18 +3068,46 @@ mod tests {
         let uuid = p["replacementUuid"].as_str().expect("uuid");
         assert!(uuid.starts_with("degenbot-"), "deterministic uuid: {uuid}");
 
-        assert_eq!(
-            outcome.records,
-            vec![SubmitRecord::Submitted {
-                candidate_id: CandidateId::new(7, deployment_id()),
-                tx_hash: alloy::hex::FromHex::from_hex(
-                    "0x164d7d41f24b7d41f24b7d41f24b7d41f24b7d41f24b7d41f24b7d41f24b7d41"
-                )
-                .unwrap(),
-                nonce: 0,
-            }],
-            "the recorded hash is the RELAY's bundle id — the public provider saw nothing"
+        // The recorded hash is the SIGNED BYTES' hash — the only hash a receipt
+        // probe can resolve — not the relay's bundle id.
+        let raw_hex = p["txs"][1].as_str().expect("raw tx string");
+        let raw_bytes = alloy::hex::decode(raw_hex).expect("signed bytes");
+        let tx_hash = alloy::primitives::keccak256(&raw_bytes);
+        match &outcome.records[..] {
+            [SubmitRecord::Submitted {
+                candidate_id,
+                tx_hash: recorded,
+                nonce,
+            }] => {
+                assert_eq!(*candidate_id, CandidateId::new(7, deployment_id()));
+                assert_eq!(
+                    *recorded, tx_hash,
+                    "the bundle arm's tx hash is keccak(raw_signed), not the auction's bundle id"
+                );
+                assert_eq!(*nonce, 0);
+            }
+            other => panic!("expected exactly one Submitted record, got {other:?}"),
+        }
+
+        // The probe is asked for that hash and a confirmation resolves the
+        // monitor — the bundle id never reaches it.
+        let one = OneHashProbe {
+            confirms: tx_hash,
+            seen: Mutex::new(Vec::new()),
+        };
+        let submitted = SubmittedTx::new(tx_hash, 0, std::collections::HashSet::new(), 4241);
+        let monitor = monitor_pending_transaction_default(submitted, &one, &dispatcher)
+            .await
+            .expect("monitor runs");
+        assert!(
+            monitor.is_confirmed(),
+            "a probe confirming the signed-bytes hash resolves the monitor: {monitor:?}"
         );
+        assert!(
+            one.seen.lock().unwrap().contains(&tx_hash),
+            "the probe was asked about the signed-bytes hash"
+        );
+        dispatcher.lock().unwrap().abort_all_tasks();
     }
 
     #[tokio::test]

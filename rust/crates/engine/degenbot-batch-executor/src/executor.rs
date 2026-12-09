@@ -27,7 +27,7 @@ use degenbot_submission::{
 use degenbot_substrate::nonce::NonceLane;
 
 use crate::policy::{ExecutorPolicy, ExecutorRuntime, SubmissionPolicy};
-use crate::record::{BatchOutcome, SubmitVerdict};
+use crate::record::BatchOutcome;
 use crate::row::{PayloadRow, RawResult};
 use crate::stage::SimStage;
 
@@ -296,6 +296,31 @@ fn log_submit_arm(candidates: &[degenbot_submission::SubmitCandidate], solve_blo
     }
 }
 
+/// Report the submit records that found no owning row.
+///
+/// The census counter counts EVENTS, so each orphan gets its own: one event per
+/// batch would read as one record-ownership disagreement no matter how many
+/// verdicts went unplaceable, and the series that should trend with the fault
+/// would not. `emit` is the census door — injected so the count is asserted at
+/// the seam that decides it.
+fn report_orphan_submit_records(
+    orphans: usize,
+    emit: &mut impl FnMut(degenbot_bot::instruments::CensusEvent),
+) {
+    if orphans == 0 {
+        return;
+    }
+    for _ in 0..orphans {
+        emit(degenbot_bot::instruments::CensusEvent::SubmitOutcome {
+            outcome: "orphan_submit_record",
+        });
+    }
+    degenbot_core::op_error!(
+        domain = exec,
+        "{orphans} submit record(s) found no profitable row to stamp"
+    );
+}
+
 impl SubmitLeaf<BatchWork, SimStageOutput> for EngineLeaves {
     fn submit<'a>(
         &'a self,
@@ -336,26 +361,13 @@ impl SubmitLeaf<BatchWork, SimStageOutput> for EngineLeaves {
             .map_err(|e| e.to_string())?;
 
             let mut stamped = outcomes;
-            for record in &submit_outcome.records {
-                let (candidate_id, verdict) = match record {
-                    SubmitRecord::Submitted { candidate_id, .. } => {
-                        (*candidate_id, SubmitVerdict::Submitted)
-                    }
-                    SubmitRecord::Skipped {
-                        candidate_id,
-                        reason,
-                    } => (
-                        *candidate_id,
-                        SubmitVerdict::Failed(crate::record::FailureKind::from_skip_reason(reason)),
-                    ),
-                };
-                if let Some(slot) = stamped
-                    .iter_mut()
-                    .find(|o| o.candidate_id == candidate_id && o.submit.is_none())
-                {
-                    slot.submit = Some(verdict);
-                }
-            }
+            // The verdict lands on the row that produced the submit candidate
+            // (the profitable one), never on the first row carrying the id.
+            let orphans =
+                crate::record::stamp_submit_verdicts(&mut stamped, &submit_outcome.records);
+            report_orphan_submit_records(orphans, &mut |event| {
+                degenbot_bot::instruments::record(event)
+            });
             // The record stream is the module's product: one Vec per batch,
             // published in the ordered lane's arrival order. After `shutdown`
             // dropped the executor's strong half the upgrade fails — the
@@ -696,7 +708,7 @@ mod tests {
 
     use crate::assembly::{assemble_batch, AssembledBatch, AssemblyInputs, PathResolver};
     use crate::record::{
-        AssemblyVerdict, FailureDetail, PathInfoView, SimReceipt, SimulateVerdict,
+        AssemblyVerdict, FailureDetail, PathInfoView, SimReceipt, SimulateVerdict, SubmitVerdict,
     };
 
     /// The fake leaves tag batches by their block (one batch per block).
@@ -1426,5 +1438,69 @@ mod tests {
             "the stream stays closed"
         );
         assert_eq!(executor.submitted(), 2, "no batch ran twice");
+    }
+
+    /// Two orphan records must move the census counter by TWO: the event count
+    /// is the metric, so the series tracks how many verdicts went unplaceable
+    /// rather than how many batches had any. The test drives the executor's own
+    /// stamping pass (which decides the orphan count) and then the reporter that
+    /// turns it into census events.
+    #[test]
+    fn two_orphan_submit_records_emit_two_census_events() {
+        let ids = [
+            CandidateId::new(11, test_deployment_id()),
+            CandidateId::new(12, test_deployment_id()),
+        ];
+        // No row is profitable, so no row OWNS a verdict: both records orphan
+        // out of the stamping pass.
+        let mut rows: Vec<crate::record::BatchOutcome> = ids
+            .iter()
+            .map(|id| crate::record::BatchOutcome {
+                candidate_id: *id,
+                block: BASE_BLOCK,
+                assembly: AssemblyVerdict::Assembled,
+                simulate: Some(SimulateVerdict::GasUnprofitable(SimReceipt {
+                    gross_profit: alloy::primitives::U256::ZERO,
+                    net_profit: alloy::primitives::U256::ZERO,
+                    gas_used: 1,
+                    priority_fee: 1,
+                })),
+                submit: None,
+                path_info: PathInfoView::empty(),
+            })
+            .collect();
+        let records: Vec<degenbot_submission::SubmitRecord> = ids
+            .iter()
+            .map(|id| degenbot_submission::SubmitRecord::Skipped {
+                candidate_id: *id,
+                reason: degenbot_submission::SkipReason::DryRun,
+            })
+            .collect();
+
+        let orphans = crate::record::stamp_submit_verdicts(&mut rows, &records);
+        assert_eq!(orphans, 2, "both records found no profitable row");
+
+        let mut emitted: Vec<degenbot_bot::instruments::CensusEvent> = Vec::new();
+        super::report_orphan_submit_records(orphans, &mut |event| emitted.push(event));
+
+        assert_eq!(
+            emitted.len(),
+            2,
+            "the counter's delta is the orphan count, not one per batch"
+        );
+        assert!(
+            emitted.iter().all(|event| matches!(
+                event,
+                degenbot_bot::instruments::CensusEvent::SubmitOutcome {
+                    outcome: "orphan_submit_record"
+                }
+            )),
+            "every event names the orphan outcome: {emitted:?}"
+        );
+
+        // The control: a batch with no orphans records nothing.
+        let mut none = Vec::new();
+        super::report_orphan_submit_records(0, &mut |event| none.push(event));
+        assert!(none.is_empty(), "a clean batch must not count anything");
     }
 }

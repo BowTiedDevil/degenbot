@@ -12,6 +12,7 @@
 use alloy::primitives::U256;
 use degenbot_arbitrage::SimFailure;
 use degenbot_execution::{CandidateId, HopInfo, PathInfo};
+use degenbot_submission::SubmitRecord;
 
 /// The typed result of one candidate's ordered pass through the pipeline.
 #[derive(Debug, Clone)]
@@ -223,6 +224,45 @@ impl FailureKind {
     }
 }
 
+/// Stamp each submit record's verdict on the row that OWNS it.
+///
+/// A verdict belongs to the row that PRODUCED the submit candidate — the one
+/// whose simulation was [`SimulateVerdict::Profitable`] — never to whichever row
+/// happens to carry the identity first: a payload failure row ordered before the
+/// profitable one is a different record about the same candidate, and stamping
+/// it hides the submit outcome from every drain.
+///
+/// Returns the number of records that found no owning row. The caller counts
+/// and reports them; a record is never silently dropped.
+#[must_use]
+pub fn stamp_submit_verdicts(rows: &mut [BatchOutcome], records: &[SubmitRecord]) -> usize {
+    let mut orphans = 0usize;
+    for record in records {
+        let (candidate_id, verdict) = match record {
+            SubmitRecord::Submitted { candidate_id, .. } => {
+                (*candidate_id, SubmitVerdict::Submitted)
+            }
+            SubmitRecord::Skipped {
+                candidate_id,
+                reason,
+            } => (
+                *candidate_id,
+                SubmitVerdict::Failed(FailureKind::from_skip_reason(reason)),
+            ),
+        };
+        let owner = rows.iter_mut().find(|row| {
+            row.candidate_id == candidate_id
+                && row.submit.is_none()
+                && matches!(row.simulate, Some(SimulateVerdict::Profitable(_)))
+        });
+        match owner {
+            Some(row) => row.submit = Some(verdict),
+            None => orphans += 1,
+        }
+    }
+    orphans
+}
+
 /// Display context for one candidate: the combined pool-type label
 /// (`"V2-V3"`, `"V4-V2"`, … — the renderers' `path_type`) + the typed hops.
 #[derive(Debug, Clone)]
@@ -341,5 +381,75 @@ mod tests {
         let view = PathInfoView::from(&v2_path());
         assert_eq!(view.path_type, "V2");
         assert_eq!(view.hops.len(), 1);
+    }
+
+    fn receipt(net: u64) -> SimReceipt {
+        SimReceipt {
+            gross_profit: U256::from(net),
+            net_profit: U256::from(net),
+            gas_used: 1,
+            priority_fee: 1,
+        }
+    }
+
+    fn row(id: CandidateId, simulate: Option<SimulateVerdict>) -> BatchOutcome {
+        BatchOutcome {
+            candidate_id: id,
+            block: 1,
+            assembly: AssemblyVerdict::Assembled,
+            simulate,
+            submit: None,
+            path_info: PathInfoView::empty(),
+        }
+    }
+
+    fn one_id(path_id: u64) -> CandidateId {
+        CandidateId::new(path_id, degenbot_execution::DeploymentId::new(1))
+    }
+
+    #[test]
+    fn a_submit_verdict_lands_on_the_profitable_row_not_the_first_row_with_the_id() {
+        // Two records for one candidate: a payload row that FAILED, ordered
+        // first, and the profitable row that produced the submit candidate.
+        // The verdict belongs to the profitable row; stamping the first row by
+        // id would attribute a broadcast to a record that never reached the
+        // lane.
+        let id = one_id(7);
+        let mut rows = vec![
+            row(id, Some(SimulateVerdict::Exception)),
+            row(id, Some(SimulateVerdict::Profitable(receipt(5)))),
+        ];
+        let records = vec![SubmitRecord::Submitted {
+            candidate_id: id,
+            tx_hash: alloy::primitives::B256::repeat_byte(0x11),
+            nonce: 3,
+        }];
+
+        let orphans = stamp_submit_verdicts(&mut rows, &records);
+
+        assert_eq!(orphans, 0, "the profitable row owns the verdict");
+        assert!(
+            rows[0].submit.is_none(),
+            "the failure row is not the submit row"
+        );
+        assert_eq!(rows[1].submit, Some(SubmitVerdict::Submitted));
+    }
+
+    #[test]
+    fn a_submit_record_with_no_profitable_row_is_counted_not_dropped() {
+        let id = one_id(8);
+        let mut rows = vec![row(id, Some(SimulateVerdict::GasUnprofitable(receipt(0))))];
+        let records = vec![SubmitRecord::Skipped {
+            candidate_id: id,
+            reason: degenbot_submission::SkipReason::DryRun,
+        }];
+
+        let orphans = stamp_submit_verdicts(&mut rows, &records);
+
+        assert_eq!(
+            orphans, 1,
+            "an unplaceable record is counted, never dropped"
+        );
+        assert!(rows[0].submit.is_none(), "the row stays unstamped");
     }
 }

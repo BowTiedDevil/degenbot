@@ -4,6 +4,41 @@ use super::{
     Watchdog, WsEvent, WsIngestor, DEFAULT_BACKFILL_CHUNK_SIZE,
 };
 
+/// How a snapshot→WS gap close ended — the three outcomes the resume path must
+/// tell apart.
+///
+/// A failed fetch was always distinguishable (`Err`); a live stream that DIED
+/// mid-backfill was not, so it reported the no-op success and the pump resumed
+/// over a range it never applied. The stream end is its own arm so the caller
+/// refuses on it exactly as it refuses an `Err`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GapClose {
+    /// `S+1..=W` was buffered into pool state; this many blocks were applied.
+    Applied(u64),
+    /// There was no gap to close (cold start, `S == 0`, `S >= W`).
+    NotNeeded,
+    /// The live stream ended at `at` before the gap closed: `unapplied` blocks
+    /// of `S+1..=at` never reached pool state. The caller must NOT drive the
+    /// live loop — the same refusal an `Err` takes.
+    StreamEnded { unapplied: u64, at: u64 },
+}
+
+impl GapClose {
+    /// The refusal this close carries, if the resume must abort.
+    ///
+    /// `Applied`/`NotNeeded` close the gap. `StreamEnded` does not: the bytes of
+    /// `S+1..=at` are unapplied, so a live loop from `at` would run over stale
+    /// pool state.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Applied(_) | Self::NotNeeded => None,
+            Self::StreamEnded { unapplied, at } => Some(format!(
+                "the live stream ended at block {at} with the {unapplied}-block gap S+1..={at} UNAPPLIED"
+            )),
+        }
+    }
+}
+
 impl BlockPump {
     /// Open the WS subscriptions and observe until the first complete block.
     ///
@@ -101,9 +136,10 @@ impl BlockPump {
     /// the live head), the backfill step is skipped — the live loop anchors
     /// on `W` directly.
     ///
-    /// A failed backfill aborts the resume: the snapshot→WS gap `S+1..W` is
-    /// then UNAPPLIED, so the live loop is never started — a pool is never
-    /// admitted over an unclosed gap.
+    /// A failed backfill — and equally a live WS stream that ends while the
+    /// backfill is still running — aborts the resume: the snapshot→WS gap
+    /// `S+1..W` is then UNAPPLIED, so the live loop is never started. A pool is
+    /// never admitted over an unclosed gap.
     ///
     /// # Panics
     ///
@@ -128,12 +164,19 @@ impl BlockPump {
             .expect("resume() called without WS stream — did you call subscribe() first?");
         let first_block = subscribe_state.first_block;
         let (backfill_res, combined) = self.backfill_with_drain(first_block, combined).await;
-        if let Err(backfill) = backfill_res {
+        // A failed fetch and a stream that died mid-backfill are the same
+        // refusal: `S+1..=W` is UNAPPLIED either way, so the live loop must not
+        // start. Only a closed gap lets it run.
+        let refusal = match &backfill_res {
+            Ok(close) => close.refusal(),
+            Err(backfill) => Some(backfill.clone()),
+        };
+        if let Some(refusal) = refusal {
             op_error!(domain = pump, first_block,
-                error = %backfill,
+                error = %refusal,
                 "BlockPump: auto-backfill failed — resume aborted, live loop NOT started (gap not closed)"
             );
-            return Err(backfill);
+            return Err(refusal);
         }
         self.run_with_stream(combined, first_block).await;
         Ok(())
@@ -184,13 +227,17 @@ impl BlockPump {
     /// one the live loop drives. A caller that drops the returned stream (or
     /// drives the original `combined` instead) discards the re-injected prefix —
     /// the drained events would then be lost exactly as if the drain had never
-    /// run. And an `Err` means the `S+1..W` gap is UNAPPLIED: the caller must
-    /// abort its resume rather than drive the stream.
-    pub async fn backfill_with_drain(
+    /// run. Both an `Err` and [`GapClose::StreamEnded`] mean the `S+1..W` gap is
+    /// UNAPPLIED: the caller must refuse the resume rather than drive the
+    /// stream.
+    pub(crate) async fn backfill_with_drain(
         &self,
         first_block: u64,
         combined: stream::BoxStream<'static, WsEvent>,
-    ) -> (Result<u64, String>, stream::BoxStream<'static, WsEvent>) {
+    ) -> (
+        Result<GapClose, String>,
+        stream::BoxStream<'static, WsEvent>,
+    ) {
         let mut combined = combined;
         let (backfill_res, drained) = self
             .drain_stream_during_backfill(first_block, &mut combined)
@@ -200,6 +247,17 @@ impl BlockPump {
         } else {
             stream::iter(drained).chain(combined).boxed()
         };
+        // The applied count is the resume's one success measure: it says how
+        // much of `S+1..=W` the live loop starts from. Both consumers (the
+        // driver's resume and `start_from_snapshot`) get it here, once.
+        if let Ok(GapClose::Applied(applied)) = &backfill_res {
+            op_info!(
+                domain = pump,
+                first_block,
+                applied,
+                "BlockPump: snapshot→WS gap closed — applied {applied} block(s) before the live loop"
+            );
+        }
         (backfill_res, combined)
     }
 
@@ -215,9 +273,30 @@ impl BlockPump {
         &self,
         first_block: u64,
         combined: &mut stream::BoxStream<'static, WsEvent>,
-    ) -> (Result<u64, String>, Vec<WsEvent>) {
+    ) -> (Result<GapClose, String>, Vec<WsEvent>) {
+        self.drain_with(
+            first_block,
+            combined,
+            self.backfill_to_ws_block(first_block),
+        )
+        .await
+    }
+
+    /// The drain/select itself, over an arbitrary gap-close future.
+    ///
+    /// The future is a parameter so the resume-path tests can hold the gap open:
+    /// a mock provider's `eth_getLogs` resolves too fast to lose the race a real
+    /// one loses whenever the WS dies mid-backfill.
+    pub(super) async fn drain_with<F>(
+        &self,
+        first_block: u64,
+        combined: &mut stream::BoxStream<'static, WsEvent>,
+        backfill: F,
+    ) -> (Result<GapClose, String>, Vec<WsEvent>)
+    where
+        F: std::future::Future<Output = Result<GapClose, String>>,
+    {
         let mut drained: Vec<WsEvent> = Vec::new();
-        let backfill = self.backfill_to_ws_block(first_block);
         tokio::pin!(backfill);
         loop {
             tokio::select! {
@@ -227,12 +306,49 @@ impl BlockPump {
                     if let Some(ev) = ev {
                         drained.push(ev);
                     } else {
-                        op_warn!(domain = pump, "BlockPump: WS stream ended during backfill (no re-inject gap)"
+                        // The live stream died before the gap closed, so the
+                        // `S+1..=W` range is UNAPPLIED. That is a refusal, not
+                        // the no-op success this arm used to report: a resume on
+                        // it drives a live loop over stale pool state.
+                        let unapplied = self.unapplied_gap_blocks(first_block);
+                        if unapplied == 0 {
+                            op_warn!(
+                                domain = pump,
+                                first_block,
+                                "BlockPump: WS stream ended during backfill (no gap to close)"
+                            );
+                            return (Ok(GapClose::NotNeeded), drained);
+                        }
+                        op_warn!(
+                            domain = pump,
+                            first_block,
+                            unapplied,
+                            "BlockPump: WS stream ended during backfill — the S+1..=W gap is UNAPPLIED"
                         );
-                        return (Ok(0), drained);
+                        return (
+                            Ok(GapClose::StreamEnded {
+                                unapplied,
+                                at: first_block,
+                            }),
+                            drained,
+                        );
                     }
                 },
             }
+        }
+    }
+
+    /// How many blocks of the `S+1..=W` gap a stream end leaves unapplied —
+    /// the read-only measure `StreamEnded` reports.
+    fn unapplied_gap_blocks(&self, ws_block: u64) -> u64 {
+        let seed = self
+            .bot
+            .state_arc()
+            .read_at(degenbot_substrate::state_lock::LockSite::Pump)
+            .snapshot_seed_block();
+        match seed {
+            Some(seed) if seed != 0 && seed < ws_block => ws_block - seed,
+            _ => 0,
         }
     }
 
@@ -249,24 +365,29 @@ impl BlockPump {
     /// `build_paths` drains → `VerificationMismatchError` at post-drain
     /// verify.
     ///
-    /// No-op (`Ok(0)`) when `S` is unset (cold start), `S >= W` (catch-up
-    /// snapshot), or `S == 0` — those are successes, not failures. An `Err` is a
-    /// FAILED resume rather than a degraded one: `S+1..W` is unapplied, so the
-    /// caller must abort and NOT start the live loop.
+    /// Three outcomes, because two of them used to look alike: `NotNeeded` when
+    /// `S` is unset (cold start), `S >= W` (catch-up snapshot), or `S == 0` —
+    /// there is no gap to close; `Applied(n)` when the `S+1..=W` range was
+    /// buffered; `StreamEnded { unapplied, at }` when the live stream died
+    /// first. The last is a FAILED resume rather than a degraded one — `S+1..=W`
+    /// is unapplied, so the caller must refuse and NOT start the live loop. An
+    /// `Err` is the fetch path's own refusal, refused the same way.
     ///
     /// # Errors
     ///
     /// Returns `Err(String)` if a chunk's `eth_getLogs` call fails (message
     /// includes the offending block range + provider error).
-    pub async fn backfill_to_ws_block(&self, ws_block: u64) -> Result<u64, String> {
+    pub(crate) async fn backfill_to_ws_block(&self, ws_block: u64) -> Result<GapClose, String> {
         let s = self
             .bot
             .state_arc()
             .read_at(degenbot_substrate::state_lock::LockSite::Pump)
             .snapshot_seed_block();
-        let Some(seed) = s else { return Ok(0) };
+        let Some(seed) = s else {
+            return Ok(GapClose::NotNeeded);
+        };
         if seed == 0 || ws_block == 0 || seed >= ws_block {
-            return Ok(0);
+            return Ok(GapClose::NotNeeded);
         }
         op_info!(
             domain = pump,
@@ -276,5 +397,12 @@ impl BlockPump {
         );
         self.backfill_from_snapshot(ws_block, DEFAULT_BACKFILL_CHUNK_SIZE)
             .await
+            .map(|applied| {
+                if applied == 0 {
+                    GapClose::NotNeeded
+                } else {
+                    GapClose::Applied(applied)
+                }
+            })
     }
 }

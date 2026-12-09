@@ -176,11 +176,14 @@ impl PathSuppression {
 
     /// A candidate succeeded at simulation — reset its failure counter (and
     /// permanently un-suppress if it was suppressed).
+    ///
+    /// The retry stamp goes with them: it belongs to the suppression window
+    /// that just ended, so a later re-suppression must start its own interval
+    /// rather than inherit a stamp from before the success.
     pub fn record_success(&mut self, candidate_id: CandidateId) {
         self.fail_counts.remove(&candidate_id);
-        if self.suppressed.remove(&candidate_id) {
-            // matches the Python debug log path; no observable behavior.
-        }
+        self.suppressed.remove(&candidate_id);
+        self.last_retry_block.remove(&candidate_id);
     }
 
     /// A candidate failed simulation — increment its counter, maybe suppress.
@@ -582,6 +585,54 @@ impl Dispatcher {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A success ends the suppression window it interrupts: the re-suppression
+    /// after it starts its own retry interval instead of inheriting the stamp
+    /// from before the success (which would suppress the retry the fresh window
+    /// owes).
+    #[test]
+    fn a_success_clears_the_retry_stamp_so_a_re_suppression_starts_a_fresh_window() {
+        let mut s = PathSuppression::new();
+        let id = CandidateId::new(7, degenbot_execution::DeploymentId::new(1));
+        const FIRST: u64 = 1_000;
+
+        // First window: suppressed at FIRST, and the retry is granted there —
+        // the stamp the success must not leak.
+        for _ in 0..PATH_SUPPRESS_THRESHOLD {
+            s.record_failure(id);
+        }
+        assert!(
+            !s.is_suppressed(id, FIRST),
+            "a fresh suppression owes one retry"
+        );
+        assert!(
+            s.is_suppressed(id, FIRST + 1),
+            "inside the interval: suppressed"
+        );
+
+        s.record_success(id);
+
+        // Second window: re-suppressed after the success. Its retry must be due
+        // at the first check (no stale stamp), and the rest of the interval
+        // suppressed.
+        for _ in 0..PATH_SUPPRESS_THRESHOLD {
+            s.record_failure(id);
+        }
+        assert!(
+            !s.is_suppressed(id, FIRST + 1),
+            "a re-suppressed candidate is owed its own retry"
+        );
+        for block in (FIRST + 2)..(FIRST + 1 + PATH_SUPPRESS_RETRY_INTERVAL) {
+            assert!(
+                s.is_suppressed(id, block),
+                "block {block} is inside the re-suppression interval"
+            );
+        }
+        assert!(
+            !s.is_suppressed(id, FIRST + 1 + PATH_SUPPRESS_RETRY_INTERVAL),
+            "the next window's retry is due at the interval's end"
+        );
+    }
 
     proptest! {
         /// `is_path_blocked` is true iff at least one path pool overlaps pending ∪

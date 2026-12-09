@@ -894,15 +894,25 @@ impl SessionConsumer {
             .dispatcher
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        dispatcher
-            .block_priority_fees()
-            .last_key_value()
-            .map(|(&block, fees)| BlockPriorityFees {
-                block,
-                p10: alloy::primitives::U256::from(*fees.get(&10).unwrap_or(&0)),
-                p50: alloy::primitives::U256::from(*fees.get(&50).unwrap_or(&0)),
-            })
+        block_priority_fees_from(dispatcher.block_priority_fees())
     }
+}
+
+/// The batch work record's priority-fee sample, from the dispatcher's ring.
+///
+/// Both percentiles or nothing: `p10` and `p50` are two different facts, and a
+/// missing p10 published as zero would price the batch's fees off a percentile
+/// the window never carried. The ring's newest block is the sample's identity,
+/// so a partial window for that block is a state the caller must see as absent.
+fn block_priority_fees_from(
+    ring: &std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, u128>>,
+) -> Option<BlockPriorityFees> {
+    let (&block, fees) = ring.last_key_value()?;
+    Some(BlockPriorityFees {
+        block,
+        p10: alloy::primitives::U256::from(*fees.get(&10)?),
+        p50: alloy::primitives::U256::from(*fees.get(&50)?),
+    })
 }
 
 /// A session move the consumer could not make: no session was ever attached.
@@ -1210,6 +1220,31 @@ mod tests {
     use super::*;
 
     use std::time::Duration;
+
+    /// A partial fee window is ABSENT, not zero: publishing a missing p10 as 0
+    /// prices the batch off a percentile the window never carried.
+    #[test]
+    fn a_priority_fee_window_missing_a_percentile_is_absent() {
+        let mut ring = std::collections::BTreeMap::new();
+        let mut only_p50 = std::collections::BTreeMap::new();
+        only_p50.insert(50u64, 2_500_000_000u128);
+        ring.insert(9u64, only_p50);
+
+        assert!(
+            block_priority_fees_from(&ring).is_none(),
+            "a ring holding only p50 carries no usable sample"
+        );
+
+        let mut both = std::collections::BTreeMap::new();
+        both.insert(10u64, 1_000_000_000u128);
+        both.insert(50u64, 2_500_000_000u128);
+        ring.insert(10u64, both);
+
+        let fees = block_priority_fees_from(&ring).expect("both percentiles present");
+        assert_eq!(fees.block, 10, "the newest sample is the one carried");
+        assert_eq!(fees.p10, alloy::primitives::U256::from(1_000_000_000u64));
+        assert_eq!(fees.p50, alloy::primitives::U256::from(2_500_000_000u64));
+    }
 
     use degenbot_submission::{SimFuture, SimLeaf, SubmitFuture, SubmitLeaf};
 

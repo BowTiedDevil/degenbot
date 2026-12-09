@@ -1144,38 +1144,45 @@ impl EngineDriver {
             pump.backfill_with_drain(first_block, stream).await
         };
 
-        let combined = match backfill_res {
-            Ok(_) => combined,
+        // The gap close's three outcomes decide the resume: `Applied` and
+        // `NotNeeded` close the gap, while `StreamEnded` does not — a live
+        // stream that died mid-backfill leaves `S+1..=W` unapplied exactly as a
+        // failed `getLogs` does, so it takes the same refusal.
+        let refusal = match &backfill_res {
+            Ok(close) => close.refusal(),
+            Err(detail) => Some(detail.clone()),
+        };
+        let combined = if let Some(detail) = refusal {
             // The gap `S+1..W` is UNAPPLIED, so a live loop from `W` would run
             // over stale pool state: abort the resume instead. The pump and its
             // WS session drop with this early return, exactly as they do on a
             // cancelled resume, so the table's honest landing is the same
             // `Resuming -> Abandoned` edge. The failure itself is the caller's,
             // typed — the pose carries no payload.
-            Err(detail) => {
-                op_error!(
+            op_error!(
+                domain = pump,
+                first_block,
+                error = %detail,
+                "EngineDriver: auto-backfill failed — resume aborted, live loop NOT started (gap not closed)"
+            );
+            if let Err(landing) = mv.land_empty(PumpEvent::ResumeAbandoned) {
+                op_warn!(
                     domain = pump,
-                    first_block,
-                    error = %detail,
-                    "EngineDriver: auto-backfill failed — resume aborted, live loop NOT started (gap not closed)"
+                    error = %landing,
+                    "EngineDriver: a failed backfill could not land the abandon edge"
                 );
-                if let Err(landing) = mv.land_empty(PumpEvent::ResumeAbandoned) {
-                    op_warn!(
-                        domain = pump,
-                        error = %landing,
-                        "EngineDriver: a failed backfill could not land the abandon edge"
-                    );
-                }
-                let Some(gap) = gap else {
-                    // No gap means the failure was not about `S+1..W`; report it
-                    // as the empty range at the link block.
-                    return Err(DriverError::Backfill(BackfillGap {
-                        from: first_block,
-                        to: first_block,
-                    }));
-                };
-                return Err(DriverError::Backfill(gap));
             }
+            let Some(gap) = gap else {
+                // No gap means the failure was not about `S+1..W`; report it
+                // as the empty range at the link block.
+                return Err(DriverError::Backfill(BackfillGap {
+                    from: first_block,
+                    to: first_block,
+                }));
+            };
+            return Err(DriverError::Backfill(gap));
+        } else {
+            combined
         };
 
         // Hand the pump's independent liveness channel to the session's end
