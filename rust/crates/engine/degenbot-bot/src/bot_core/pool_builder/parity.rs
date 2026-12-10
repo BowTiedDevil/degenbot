@@ -246,7 +246,6 @@ pub fn verify_address_identity(
 /// tick_spacing)` — the immutable-key fields the resolver and the builder must
 /// agree on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct V4Identity {
     /// The pool key's first currency.
     pub currency0: Address,
@@ -260,10 +259,16 @@ pub struct V4Identity {
 
 /// Refuse a V4 identity that diverges from the registered one.
 ///
+/// The identity is the pool key's immutable fields, compared STRICTLY:
+/// a dynamic-fee pool's mint carries the sentinel exactly as its key does
+/// (`V4_DYNAMIC_FEE_FLAG` is the key's fee field, not an absence). The
+/// hook-charged fee is not an identity field and never belongs in one -
+/// a minted fee that disagrees with the registered fee is a divergence,
+/// sentinel or not.
+///
 /// # Errors
 ///
 /// [`IdentityDivergence`] when any field differs.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn verify_v4_identity(
     minted: V4Identity,
     registered: V4Identity,
@@ -275,6 +280,23 @@ pub fn verify_v4_identity(
         address: minted.currency0,
         detail: format!("minted {minted:?} != registered {registered:?}"),
     })
+}
+
+/// Read the registered V4 identity (the pool key's immutable fields) for
+/// `pool_id`. `None` when the id names no registered V4 pool — an address-keyed
+/// pool has no key to compare.
+#[must_use]
+pub fn registered_v4_identity(bot: &Bot, pool_id: u64) -> Option<V4Identity> {
+    let core = bot.state_arc();
+    let state = core.read_at(LockSite::Core);
+    state
+        .pool_slice::<degenbot_pools::V4PoolIdentity>(pool_id)
+        .map(|identity| V4Identity {
+            currency0: identity.pool_key.currency0,
+            currency1: identity.pool_key.currency1,
+            fee: identity.pool_key.fee,
+            tick_spacing: identity.pool_key.tick_spacing,
+        })
 }
 
 /// Read the registered address-keyed identity for `pool_id` off the shared
@@ -405,6 +427,40 @@ mod tests {
             IdentityDivergence::MintedVsRegistered { address, .. } => assert_eq!(address, a(4)),
             other => panic!("a minted-vs-registered divergence: {other:?}"),
         }
+    }
+
+    /// A dynamic-fee key holds the sentinel where a static key holds its fee:
+    /// the sentinel IS the key's fee field, so a mint that fabricates a
+    /// charged fee where the key carries the sentinel is exactly the
+    /// divergence this tripwire exists to refuse (the currencies and spacing
+    /// are compared too).
+    #[test]
+    fn v4_identity_parity_refuses_a_fabricated_fee_on_a_dynamic_key() {
+        let registered = V4Identity {
+            currency0: a(4),
+            currency1: a(5),
+            fee: degenbot_pools::V4_DYNAMIC_FEE_FLAG,
+            tick_spacing: 60,
+        };
+        let minted = V4Identity {
+            fee: 500,
+            ..registered
+        };
+        assert!(
+            verify_v4_identity(minted, registered).is_err(),
+            "a fabricated fee where the key carries the sentinel is a divergence, not an incomparable pair"
+        );
+        // A mint carrying the sentinel exactly matches.
+        assert!(verify_v4_identity(registered, registered).is_ok());
+        // The other fields are compared regardless.
+        let wrong_spacing = V4Identity {
+            tick_spacing: 10,
+            ..minted
+        };
+        assert!(
+            verify_v4_identity(wrong_spacing, registered).is_err(),
+            "the spacing diverges too"
+        );
     }
 
     /// The shared `CREATE2` verdict renders the deployment table's own

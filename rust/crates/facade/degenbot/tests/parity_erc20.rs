@@ -147,17 +147,22 @@ async fn erc20_metadata_dual_driver_matches_python() {
         .insert(SEL_DECIMALS, abi_uint(fx.fixture.decimals));
     let io = ConstructionIo::new(std::sync::Arc::new(NoDb), std::sync::Arc::new(fake));
 
-    let (name, symbol, decimals) = build_erc20_metadata(&io, 1, token, None)
+    let resolved = build_erc20_metadata(&io, 1, token, None)
         .await
         .expect("build_erc20_metadata over the fixture RPC");
-    assert_eq!(name, fx.expected.name, "name must match the shared fixture");
     assert_eq!(
-        symbol, fx.expected.symbol,
+        resolved.name.as_deref(),
+        Some(fx.expected.name.as_str()),
+        "name must match the shared fixture"
+    );
+    assert_eq!(
+        resolved.symbol.as_deref(),
+        Some(fx.expected.symbol.as_str()),
         "symbol must match the shared fixture"
     );
     assert_eq!(
-        u64::from(decimals),
-        fx.expected.decimals,
+        resolved.decimals.map(u64::from),
+        Some(fx.expected.decimals),
         "decimals must match the shared fixture"
     );
 }

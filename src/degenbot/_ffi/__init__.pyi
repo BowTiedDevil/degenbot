@@ -1060,10 +1060,12 @@ class Bot:
         on-chain (the core twin of `Erc20Builder.build`).
 
         `builder::build_erc20_metadata` resolves `name`/`symbol`/`decimals`
-        (DB row → on-chain batched read → alternate-prototype fallback →
-        UNKNOWN sentinels, with a DB write-back), then this adapter registers
-        the token into `BotState.tokens` (ADR-006) exactly like
-        [`Self::register_token`], and returns a thin [`PyErc20Token`] handle.
+        (DB row → on-chain batched read → alternate-prototype fallback, with a
+        DB write-back), then this adapter registers the token into
+        `BotState.tokens` (ADR-006) exactly like [`Self::register_token`], and
+        returns a thin [`PyErc20Token`] handle. A token whose `decimals` read
+        answered nothing is refused: a registered decimals is consumed as a
+        measurement, so it has no display stand-in.
 
         Args:
             `address`: token contract address (hex string).
@@ -1858,9 +1860,13 @@ class Bot:
         """
     def update_v2_pool(
         self, /, address: str, reserve0: Any, reserve1: Any, block_number: SupportsIndex
-    ) -> None:
+    ) -> int | None:
         """
         Update a V2 pool's reserves from a Sync event.
+
+        Returns the `pool_id` the Sync moved, or `None` when the address names no
+        registered reserve pair: the core verb's refusal reaches the Python
+        caller instead of being dropped one layer down.
         """
     def update_v3_pool(
         self,
@@ -1876,17 +1882,22 @@ class Bot:
 
         No-op if the pool is not registered.
         """
-    def v2_journal_len(self, /, pool_id: SupportsIndex) -> int:
+    def v2_journal_len(self, /, pool_id: SupportsIndex) -> int | None:
         """
         Get the number of deltas in the reorg journal for a V2 pool.
 
-        Returns 0 if the pool ID is not registered.
+        `None` when this verb does not serve the id (unregistered, or not a V2
+        pool) and `0` for a registered pool whose journal is EMPTY.
         """
-    def v3_journal_len(self, /, pool_id: SupportsIndex) -> int:
+    def v3_journal_len(self, /, pool_id: SupportsIndex) -> int | None:
         """
         Get the number of deltas in the reorg journal for a V3 pool.
 
-        Returns 0 if the pool ID is not registered or is not a V3 pool.
+        `None` when this verb does not serve the id (unregistered, or not a
+        V3/V4 pool) and `0` for a registered pool whose journal is EMPTY. The
+        core read ([`Bot::v3_journal_len`]) is `Option<usize>` for exactly
+        that reason, so the boundary carries the distinction to Python instead
+        of collapsing both into one total count.
         """
 
 @final
@@ -2191,8 +2202,9 @@ class BotIo:
 
         Errors:
         - `PyValueError` — a typed identity refusal (an unknown DB kind, an
-          unknown identity, an unsupported or contradictory identity); the
-          caller wraps as `DegenbotValueError`.
+          unknown identity, an unsupported or contradictory identity, or a
+          chain id the pool-row key cannot hold); the caller wraps as
+          `DegenbotValueError`.
         - `PyRuntimeError` / `DbError` — a transport or database failure,
           which is never a classification.
         """
@@ -3817,9 +3829,11 @@ class Pool:
         and V3 pools carry this; other registered families return an empty
         string; raises if the id is not registered.
         """
-    def journal_len(self, /) -> int:
+    def journal_len(self, /) -> int | None:
         """
-        Number of reorg journal deltas for this registered pool.
+        Number of reorg journal deltas for this registered pool, or `None`
+        when this pool carries no journal at all — an ABSENT journal, which is a
+        different fact from an EMPTY one (`0`).
         """
     @property
     def lp_fee(self, /) -> int:

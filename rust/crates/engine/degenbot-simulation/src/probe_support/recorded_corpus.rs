@@ -39,6 +39,22 @@
 //!   Only a version-2 corpus satisfies it — a version-1 corpus is refused
 //!   ([`CorpusError::ReadDrivenOnly`]) rather than served its reads.
 //!
+//! # Attribution is the row's minted fan-out id
+//!
+//! Two dispatches can simulate candidates at the same anchor, interleaving
+//! their rows in one capture. The row's `fanout` key is the only thing that
+//! says which dispatch produced it: `degenbot_arbitrage::fanout_trace` mints
+//! one identifier per dispatch and echoes it on every row that fan-out emits, so
+//! reading the field attributes a candidate exactly, and row order cannot.
+//! [`group_by_fanout`] groups on that id; [`group_by_anchor`] groups on the
+//! block for the per-anchor measures and is not attribution.
+//!
+//! The key is absent — not a placeholder, not a sentinel — for a row emitted
+//! outside any fan-out (the inline hook re-quote arm) and for every version-1
+//! row, and it is not a schema-version field: its absence is a fact about that
+//! row, not about the corpus's schema. [`group_by_fanout`] reports those rows
+//! as [`FanoutGroups::unattributed`] rather than filing them under an anchor.
+//!
 //! Recorded reads are what the run turned out to read: an oracle the live run did
 //! not have when it had to decide what to snapshot. No door here substitutes them
 //! for relevance — [`row_relevance`] and [`anchor_relevance`] answer
@@ -63,6 +79,9 @@ pub const VERSION_KEY: &str = "v";
 
 /// The key carrying a row's production relevance set.
 pub const RELEVANCE_KEY: &str = "relevance";
+
+/// The key carrying the id the fan-out that emitted the row minted.
+pub const FANOUT_KEY: &str = "fanout";
 
 /// The fan-out trace row's schema version, declared on every row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -187,6 +206,11 @@ pub struct Recorded {
     /// production set for a version-2 row, nothing for a version-1 row. Never a
     /// set derived from [`Self::reads`].
     pub relevance: RowRelevance,
+    /// The fan-out that simulated this candidate, or `None` for a row emitted
+    /// outside any fan-out (the inline hook re-quote arm) or written before the
+    /// key existed. The emitter omits the key rather than rendering a
+    /// placeholder, so `None` claims nothing about which dispatch ran it.
+    pub fanout: Option<u64>,
 }
 
 impl Recorded {
@@ -531,6 +555,7 @@ pub fn parse_trace_line(line: &str) -> Result<Option<Recorded>, CorpusError> {
         sim_ns: integer(&value, "sim_ns")?,
         reads: parse_reads(&value)?,
         relevance: parse_relevance(version, &value)?,
+        fanout: optional_integer(&value, FANOUT_KEY)?,
     }))
 }
 
@@ -558,6 +583,18 @@ fn integer(value: &Value, key: &str) -> Result<u64, CorpusError> {
         .ok_or_else(|| CorpusError::Malformed {
             detail: format!("no integer `{key}`"),
         })
+}
+
+/// One optional integer field of a row: an absent key is a fact about the row,
+/// a present key that is not an integer is a malformed one.
+fn optional_integer(value: &Value, key: &str) -> Result<Option<u64>, CorpusError> {
+    let Some(raw) = value.get(key) else {
+        return Ok(None);
+    };
+    let number = raw.as_u64().ok_or_else(|| CorpusError::Malformed {
+        detail: format!("a non-integer `{key}`"),
+    })?;
+    Ok(Some(number))
 }
 
 /// A row's read walk: `address|slot,slot` per entry, an empty slot list a
@@ -650,7 +687,55 @@ fn parse_relevance(version: CorpusVersion, value: &Value) -> Result<RowRelevance
     }
 }
 
-/// Group the rows into fan-outs: one per recorded anchor, in file order.
+/// The rows a capture attributes to a fan-out, and the rows it cannot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FanoutGroups {
+    /// One group per minted fan-out id, in first-appearance order; a group
+    /// keeps its own rows in file order.
+    pub groups: Vec<(u64, Vec<Recorded>)>,
+    /// The rows the capture attributes to no fan-out at all: an inline hook
+    /// re-quote row, or a row written before the key existed. A named
+    /// degradation — never folded into a group by its anchor.
+    pub unattributed: Vec<Recorded>,
+}
+
+/// Group the rows by the fan-out id their dispatch minted.
+///
+/// Two dispatches at one anchor interleave their rows in a capture, so the id —
+/// not the block, and not adjacency — is what puts a candidate in its group.
+/// A row carrying no id lands in [`FanoutGroups::unattributed`].
+#[must_use]
+pub fn group_by_fanout(rows: Vec<Recorded>) -> FanoutGroups {
+    let mut order: Vec<u64> = Vec::new();
+    let mut groups: BTreeMap<u64, Vec<Recorded>> = BTreeMap::new();
+    let mut unattributed: Vec<Recorded> = Vec::new();
+    for row in rows {
+        match row.fanout {
+            Some(fanout) => {
+                if !groups.contains_key(&fanout) {
+                    order.push(fanout);
+                }
+                groups.entry(fanout).or_default().push(row);
+            }
+            None => unattributed.push(row),
+        }
+    }
+    FanoutGroups {
+        groups: order
+            .into_iter()
+            .filter_map(|fanout| groups.remove(&fanout).map(|rows| (fanout, rows)))
+            .collect(),
+        unattributed,
+    }
+}
+
+/// Group adjacent rows into their anchors: one group per consecutive run of
+/// same-block rows, in file order.
+///
+/// This is the per-anchor view the anchored-read measures are computed over,
+/// not fan-out attribution: two dispatches at one anchor are ONE group here and
+/// two groups under [`group_by_fanout`], which keys on the id each dispatch
+/// minted. A dispatch's candidates cannot be recovered from this grouping.
 #[must_use]
 pub fn group_by_anchor(rows: Vec<Recorded>) -> Vec<(u64, Vec<Recorded>)> {
     let mut groups: Vec<(u64, Vec<Recorded>)> = Vec::new();
@@ -1466,5 +1551,100 @@ mod tests {
         assert_eq!(CorpusUse::RelevanceDependent.label(), "relevance-dependent");
         assert_eq!(CorpusVersion::V1.to_string(), "v1");
         assert_eq!(CorpusVersion::V2.to_string(), "v2");
+    }
+
+    /// One version-2 row carrying the fan-out id its dispatch minted, or no key
+    /// at all for a row emitted outside any fan-out.
+    fn fanout_row(block: u64, fanout: Option<u64>) -> String {
+        use std::fmt::Write;
+
+        let mut row = format!(
+            r#"fanout-trace {{"v":2,"block":{block},"cand":"1@1","sim_ns":4,"reads":["0x1111111111111111111111111111111111111111|0x1"],"relevance":[]"#
+        );
+        if let Some(id) = fanout {
+            let _ = write!(row, r#","fanout":{id}"#);
+        }
+        row.push('}');
+        row
+    }
+
+    /// Two dispatches at one anchor interleave their rows. The minted `fanout`
+    /// id separates them; adjacency at the anchor cannot, so the anchor view
+    /// files both dispatches under one block.
+    #[test]
+    fn group_by_fanout_keeps_two_interleaved_fanouts_apart() {
+        let rows: Vec<Recorded> = [Some(7u64), Some(8), Some(7), Some(8)]
+            .into_iter()
+            .map(|fanout| parse(&fanout_row(9, fanout)))
+            .collect();
+
+        let groups = group_by_fanout(rows.clone());
+        assert_eq!(groups.groups.len(), 2, "one group per minted fan-out");
+        assert_eq!(
+            groups
+                .groups
+                .iter()
+                .map(|(fanout, _)| *fanout)
+                .collect::<Vec<_>>(),
+            [7, 8],
+            "first-appearance order, not a re-sort"
+        );
+        assert_eq!(
+            groups
+                .groups
+                .iter()
+                .map(|(_, group)| group.len())
+                .collect::<Vec<_>>(),
+            [2, 2],
+            "each group keeps exactly its own dispatch's candidate count"
+        );
+        for (fanout, group) in &groups.groups {
+            assert!(
+                group.iter().all(|row| row.fanout == Some(*fanout)),
+                "no row is filed under another dispatch's id: {group:?}"
+            );
+        }
+        assert!(
+            groups.unattributed.is_empty(),
+            "every row carried its minted id"
+        );
+
+        assert_eq!(
+            group_by_anchor(rows.clone()).len(),
+            1,
+            "the anchor view joins both dispatches into one group"
+        );
+        assert_eq!(
+            shape(&rows).candidate_anchors,
+            1,
+            "the anchor view and the corpus shape agree on one anchor"
+        );
+    }
+
+    /// A row with no `fanout` key — an inline-hook re-quote row, or a capture
+    /// written before the key existed — is reported unattributed, never filed
+    /// into a group by its block.
+    #[test]
+    fn a_row_without_the_fanout_id_is_reported_unattributed_never_grouped() {
+        let attributed = parse(&fanout_row(9, Some(7)));
+        let unattributed = parse(PRODUCTION_ROW);
+        assert_eq!(unattributed.block, 9, "the fixture shares the anchor");
+
+        let groups = group_by_fanout(vec![attributed, unattributed.clone()]);
+        assert_eq!(groups.groups.len(), 1);
+        assert_eq!(
+            groups.groups[0].1.len(),
+            1,
+            "the shared anchor did not merge the unattributed row"
+        );
+        assert_eq!(
+            groups.unattributed,
+            vec![unattributed],
+            "the row is named as a degradation, not dropped"
+        );
+        assert!(
+            groups.unattributed.iter().all(|row| row.fanout.is_none()),
+            "an unattributed row carries no id"
+        );
     }
 }

@@ -1,9 +1,9 @@
-//! Seat context (LW-T2, Seam B): a lane unit takes ALL external capability
+//! Seat context: a lane unit takes ALL external capability
 //! through a passed `LaneCtx` — never through ambient state, and seats run
 //! with NO ambient tokio runtime (the `Handle::try_current() == Err` wedge
 //! test pins this structurally). Pyo3-free by construction (worker-fleet.md §8).
 //!
-//! Seam C (LW-T3): escalation is an injected, typed, BOUNDED port — the
+//! Seam C: escalation is an injected, typed, BOUNDED port — the
 //! cold-miss budget is the capacity ceiling and is visible at the port's
 //! gauge surface; escalated work drives on the port's own capability lane
 //! (CPU cannot starve I/O) and propagates the caller's span context.
@@ -24,7 +24,7 @@ use crate::slot::PinKey;
 /// on the caller's CPU seat.
 pub type EscalationWork = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Typed escalation failure (LW-T3, Seam C). Fail-fast over fail-slow: a
+/// Typed escalation failure. Fail-fast over fail-slow: a
 /// port NEVER hangs a lane unit waiting for out-of-band capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscalationError {
@@ -107,7 +107,7 @@ impl std::fmt::Debug for FinishOnDrop {
 
 impl Drop for FinishOnDrop {
     fn drop(&mut self) {
-        // THE reclaim (LW-T3, reth `IncCounterOnDrop`): completion, panic
+        // THE reclaim (reth `IncCounterOnDrop`): completion, panic
         // and cancel all land HERE, exactly once per admission — the
         // in-flight slot can never leak, and only completed work counts as
         // completed (a CANCELLED escalation is reclaimed, never tallied).
@@ -246,12 +246,14 @@ pub struct QuitSig;
 pub struct LaneCtx {
     // Debug is manual (the dyn port is not Debug)
     /// The lane's pinned bin key: the pin IS the key, so the ctx names the
-    /// bin the unit is running for.
-    pub pin: PinKey,
+    /// bin the unit is running for. `None` is the ABSENT pin (a pooled seat,
+    /// and any unit whose role carries no bin) — absence is a fact, not bin 0:
+    /// every Solver bin key and the merge key are real lanes.
+    pub pin: Option<PinKey>,
     /// The seat's warm arena token (`DETACHED` for pooled seats, which
     /// carry no warm arena).
     pub arena: ArenaToken,
-    /// The injected escalation port (LW-T3, Seam C): typed, bounded,
+    /// The injected escalation port: typed, bounded,
     /// self-contained; never the caller's CPU seat.
     pub escalation: Arc<dyn EscalationPort>,
     /// Cooperative quit signal (stub).
@@ -272,12 +274,12 @@ impl std::fmt::Debug for LaneCtx {
 impl LaneCtx {
     /// The stub context for pooled seats (no warm arena, no pin, no
     /// escalation capability): the pinned solve lanes hand the real
-    /// pin-bound ctx at the T2 grant seam (LW-T8 landed: the executors
+    /// pin-bound ctx at the grant seam (the executors
     /// submit through the ONE Executor seam).
     #[must_use]
     pub fn detached() -> Self {
         Self {
-            pin: 0,
+            pin: None,
             arena: ArenaToken::DETACHED,
             escalation: no_escalation_port(),
             quit: QuitSig,
@@ -299,7 +301,24 @@ impl LaneCtx {
 mod lane_tests {
     use super::*;
 
-    /// LW-T3 (Seam C): the cold-miss budget IS the escalation capacity
+    /// A detached (pooled) lane states its ABSENT pin — `None` is the absence,
+    /// never bin 0: every Solver bin key (and the merge key) is a real seat, so
+    /// a defaulted 0 would name another lane.
+    #[test]
+    fn the_detached_lane_states_an_absent_pin_and_never_bin_zero() {
+        let ctx = LaneCtx::detached();
+        assert_eq!(
+            ctx.pin, None,
+            "a pooled seat has no pin; absence is not bin 0"
+        );
+        assert_eq!(
+            ctx.arena,
+            ArenaToken::DETACHED,
+            "the pooled stub carries no warm arena either"
+        );
+    }
+
+    /// The cold-miss budget IS the escalation capacity
     /// ceiling — beyond it the port refuses SYNCHRONOUSLY (typed, fail-fast,
     /// never a hang) and the refusal is visible on the gauge surface;
     /// completing escalations re-free capacity (deterministic).
@@ -323,7 +342,7 @@ mod lane_tests {
             .expect("completed escalations re-free capacity");
     }
 
-    /// LW-T3 green arm (reth `IncCounterOnDrop`): in-flight slots are
+    /// green arm (reth `IncCounterOnDrop`): in-flight slots are
     /// reclaimed ON DROP — cancel-before-completion reclaims identically
     /// to completion; a leaked slot would be a budget leak into permanent
     /// hard-refusal (the raddest fail-fast failure mode).
@@ -356,7 +375,7 @@ mod lane_tests {
         assert_eq!(gate.counters().in_flight, 0, "retire frees the last slot");
     }
 
-    /// LW-T3 (Seam C): a lane without an installed port (or a pooled seat's
+    /// A lane without an installed port (or a pooled seat's
     /// detached stub) refuses escalation with the TYPED error — never a
     /// panic, never a silent drop.
     #[test]

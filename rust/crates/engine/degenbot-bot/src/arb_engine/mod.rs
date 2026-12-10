@@ -109,7 +109,7 @@ mod engine_stages;
 mod driver;
 pub(crate) mod executor;
 
-// The PRG-3 registration intake surface — a crate-private tree behind the
+// The registration intake surface — a crate-private tree behind the
 // crate-root `fleet_intake` door.
 pub(crate) mod fleet_intake;
 mod fleet_registration_executor;
@@ -226,7 +226,8 @@ pub(crate) use fleet_wake::feed_throttle;
 pub use fleet_wake::wake_hosts;
 pub use hooked_leg_requote::{
     commit_hook_fees, commit_plan_hook_fees, hooked_leg_facts, HookedLeg, HookedLegAnchor,
-    HookedLegAnswer, HookedLegPlan, HookedLegQuote, HookedLegReQuote, HookedLegStage,
+    HookedLegAnswer, HookedLegFacts, HookedLegPlan, HookedLegQuote, HookedLegReQuote,
+    HookedLegStage, LegQuoteRequest,
 };
 pub use inline_sim::{
     AccessListRow, CapturedSwapRow, InlineRevertingFrame, InlineSimFailure, InlineSimRequest,
@@ -562,7 +563,7 @@ impl ArbitrageEngine {
         self.cycle.solve_admission = retune.solve_admission;
         self.cycle.admission_target_depth = retune.admission_target_depth;
         self.cycle.admission_retention_blocks = retune.admission_retention_blocks;
-        // The registered-path cap (PRG-4).
+        // The registered-path cap.
         self.registry.set_cap(retune.path_cap);
         // The delivery profit window.
         self.delivery
@@ -598,7 +599,6 @@ impl ArbitrageEngine {
     /// convenience — production code goes through `PyBot::register_v2_pool`,
     /// which surfaces the rejection as a typed Python exception.
     #[cfg(test)]
-    #[expect(clippy::expect_used)] // test convenience: assert registration succeeds
     #[must_use]
     pub fn register_v2_pool(
         &self,
@@ -607,6 +607,36 @@ impl ArbitrageEngine {
         reserve1: U112,
         gamma_numer: u64,
         fee_denom: u64,
+    ) -> u64 {
+        self.register_v2_pool_stamped(
+            address,
+            reserve0,
+            reserve1,
+            gamma_numer,
+            fee_denom,
+            crate::bot_core::refresh::UpdateBlock::NeverAdvanced,
+        )
+    }
+
+    /// Register a V2 pool with an EXPLICIT state stamp — the write door's typed
+    /// value, so a test states which fact it means instead of spelling a bare
+    /// `0`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the underlying `BotState::register_v2_pool` rejects the params
+    /// (the same test-convenience contract as [`Self::register_v2_pool`]).
+    #[cfg(test)]
+    #[expect(clippy::expect_used)]
+    #[must_use]
+    pub fn register_v2_pool_stamped(
+        &self,
+        address: Address,
+        reserve0: U112,
+        reserve1: U112,
+        gamma_numer: u64,
+        fee_denom: u64,
+        update_block: crate::bot_core::refresh::UpdateBlock,
     ) -> u64 {
         let params = degenbot_pools::RegisterV2PoolParams {
             address,
@@ -617,7 +647,7 @@ impl ArbitrageEngine {
             fee_token0: fee_ratio(gamma_numer, fee_denom),
             fee_token1: fee_ratio(gamma_numer, fee_denom),
             factory: Address::ZERO,
-            update_block: 0,
+            update_block: update_block.stamp(),
             variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
             stable_swap: false,
             deployer: Address::ZERO,

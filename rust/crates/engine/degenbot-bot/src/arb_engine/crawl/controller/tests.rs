@@ -1250,6 +1250,86 @@ async fn a_pre_existing_cap_admits_the_operator_sweep_and_latches_nothing() {
     );
 }
 
+/// A REFUSED latch is counted, and the pose is what says so.
+///
+/// A capped crawl refuses `SweepLatched` by design (a full registry keeps
+/// refusing), so a natural completion over a capped crawl asks for a latch it
+/// cannot have. Dropped, the refusal left the counters saying the edition was
+/// latched while the pose still read `Capped` — the one observer that can tell
+/// was the pose itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_sweep_latch_is_counted_and_leaves_the_capped_pose_unadvanced() {
+    let fixture = fixture(
+        FakeRpc::new(),
+        skip_graph(3),
+        config(4, 4),
+        TokioSeat::new(Duration::ZERO, None),
+    );
+    fixture.controller.fold(&cap_receipt());
+    assert_eq!(fixture.controller.state(), CrawlState::Capped);
+
+    // The sweep runs to its natural end and asks for the latch on the way out.
+    assert_eq!(fixture.controller.trigger_discovery(None).await.unwrap(), 6);
+
+    assert_eq!(
+        fixture.controller.state(),
+        CrawlState::Capped,
+        "the refused latch moved nothing"
+    );
+    assert_eq!(
+        fixture.controller.last_complete(),
+        None,
+        "a capped crawl never latches the edition"
+    );
+    assert_eq!(
+        fixture
+            .controller
+            .refused_moves()
+            .get("sweep_latched")
+            .copied(),
+        Some(1),
+        "the refused latch is counted by name, never dropped: {:?}",
+        fixture.controller.refused_moves()
+    );
+}
+
+/// A REFUSED cap latch is counted, and a terminal pose stays terminal.
+///
+/// A unit that answers the cap AFTER the crawl stopped asks the pose for a move
+/// the terminal pose refuses (`Stopped` is absorbing). The receipt fold cannot
+/// hand the refusal to a caller, so it records it: the pose is unchanged, and
+/// the refusal is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_cap_reached_is_counted_and_does_not_move_the_pose() {
+    let fixture = fixture(
+        FakeRpc::new(),
+        skip_graph(3),
+        config(4, 4),
+        TokioSeat::new(Duration::ZERO, None),
+    );
+    // No run is live, so the stop applies the resolution edge itself.
+    fixture.controller.stop();
+    assert_eq!(fixture.controller.state(), CrawlState::Stopped);
+
+    fixture.controller.fold(&cap_receipt());
+
+    assert_eq!(
+        fixture.controller.state(),
+        CrawlState::Stopped,
+        "a refused cap latch never re-opens a terminal pose"
+    );
+    assert_eq!(
+        fixture
+            .controller
+            .refused_moves()
+            .get("cap_reached")
+            .copied(),
+        Some(1),
+        "the refused cap is counted by name, never dropped: {:?}",
+        fixture.controller.refused_moves()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_during_the_crawl_latches_stopping_and_drains() {
     let holder: Arc<OnceLock<Arc<CrawlController>>> = Arc::new(OnceLock::new());

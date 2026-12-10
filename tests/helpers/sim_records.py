@@ -97,9 +97,11 @@ def captured_swap(**overrides: object) -> dict[str, object]:
         "emitter": "0x" + "aa" * 20,
         "amount0": -1000,
         "amount1": 3000,
-        "sqrt_price_x96": 0,
-        "liquidity": 0,
-        "tick": 0,
+        # A V2 row states amounts only: the post-swap scalars are ABSENT on the
+        # wire (null), never a 0 a consumer could read as a measurement.
+        "sqrt_price_x96": None,
+        "liquidity": None,
+        "tick": None,
     }
     base.update(overrides)
     return base

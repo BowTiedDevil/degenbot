@@ -80,6 +80,18 @@ _SHAPES = [
     pytest.param("gr" + "ep compat", id="incident-grep-compat"),
     pytest.param("cr" + "ash #42", id="incident-ordinal"),
     pytest.param("RE" + "D placeholders", id="incident-gate-placeholder"),
+    pytest.param("SIM" + "PIPE2 M2", id="round-pipeline-digit"),
+    pytest.param("SIM" + "PIPE10 M2", id="round-pipeline-multidigit"),
+    pytest.param("SIM" + "PIPE T1", id="round-pipeline"),
+    pytest.param("VER" + "IFY2 T2", id="round-verify-digit"),
+    pytest.param("VER" + "IFY10 T2", id="round-verify-multidigit"),
+    pytest.param("spi" + "ke finding Q1", id="finding-spike"),
+    pytest.param("spi" + "ke, finding Q3", id="finding-spike-comma"),
+    pytest.param("PR" + "G-3", id="plan-prg"),
+    pytest.param("FF-" + "T2", id="step-ff-t"),
+    pytest.param("LW-" + "T2", id="step-lw-t"),
+    pytest.param("[" + "DIAG" + "]", id="diag-tag"),
+    pytest.param("[" + "DIAG" + "] newHeads-stall", id="diag-tag-with-subject"),
 ]
 
 # Review-owned: the change's voice, which no anchor word separates from live
@@ -98,9 +110,14 @@ _PAST_VOICE = [
     "used to " + "live",
 ]
 
-# Review-owned: bare six-character tokens with no anchor word. A legit identifier,
-# an acronym and a tracker citation share one surface form.
-_BARE_TOKENS = ["SI" + "GINT", "WE" + "TH", "SELF" + "DESTRUCT", "ABC" + "XYZ"]
+# Review-owned: bare tokens with no anchor word — six-character words and a
+# commit hash. A legit identifier, an acronym and a tracker citation share one
+# surface form.
+_BARE_TOKENS = ["SI" + "GINT", "WE" + "TH", "SELF" + "DESTRUCT", "ABC" + "XYZ", "9e8db" + "621e"]
+
+# Review-owned: labels that resolve to nothing a reader can look up (a probe
+# question, a finding ordinal, a change's decision letter, a test unit number).
+_UNRESOLVABLE_LABELS = ["Q" + "6", "S" + "12", "unit " + "1316", "deci" + "sion (a)"]
 
 # Prose about the code: data slicing, the call and index forms, an algorithm phase.
 _LEGITIMATE_PROSE = [
@@ -108,6 +125,9 @@ _LEGITIMATE_PROSE = [
     "pl" + "an(1.5)",
     "pl" + "an[0]",
     "the eager " + "phase 2 ignores it",
+    "verif" + "y the reservation exactly once",
+    "one " + "pipeline round per block",
+    "a latency " + "spike is expected",
 ]
 
 
@@ -163,6 +183,53 @@ def test_every_retained_shape_fires_on_its_own_red_source(tmp_path: Path, band: 
     assert band in result.stderr, result.stderr
 
 
+def test_a_multiline_string_content_line_opening_like_a_comment_is_a_comment(
+    tmp_path: Path,
+) -> None:
+    """THE LIMIT: the scope test is line-based, not a lexer.
+
+    A multiline string's content line that begins with a comment opener IS read
+    as a comment, so a label on it fails the gate. Pinning the behaviour keeps
+    the docs honest: the repair for such a site is the ordinary one — keep the
+    band out of that line.
+    """
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    body = (
+        'const LOG: &str = "first line\n'
+        "// a content line that opens like a comment (FF-" + "T4)\n"
+        'last line";\n'
+    )
+    (tree / "mod.rs").write_text(body, encoding="utf-8")
+
+    result = _run(tree)
+
+    assert result.returncode == 1, result.stderr
+    assert "mod.rs:2:" in result.stderr, result.stderr
+
+
+def test_a_label_inside_a_string_is_behavior_not_a_comment(tmp_path: Path) -> None:
+    """A log string is code: the label in it is behavior, so the gate is silent.
+
+    The comment form of the SAME line fails, which is what proves the scope test
+    is the line's opening characters and not the shape.
+    """
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    log = 'op_error!("lane died mid-flight (FF-' + 'T4)");'
+    (tree / "mod.rs").write_text(f"fn f() {{\n    {log}\n}}\n", encoding="utf-8")
+
+    string_result = _run(tree)
+
+    assert string_result.returncode == 0, string_result.stderr
+
+    (tree / "mod.rs").write_text("// lane died mid-flight (FF-" + "T4)\n", encoding="utf-8")
+    comment_result = _run(tree)
+
+    assert comment_result.returncode == 1, comment_result.stderr
+    assert "mod.rs:1:" in comment_result.stderr, comment_result.stderr
+
+
 # --- the classes review owns ------------------------------------------------
 
 
@@ -178,6 +245,15 @@ def test_review_owned_narration_passes(tmp_path: Path) -> None:
 def test_review_owned_bare_tokens_pass(tmp_path: Path) -> None:
     """A bare six-character token has no anchor word to judge it by."""
     tree = _fixture(tmp_path, *_BARE_TOKENS)
+
+    result = _run(tree)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_review_owned_unresolvable_labels_pass(tmp_path: Path) -> None:
+    """A label no one can look up is review's, not the detector's."""
+    tree = _fixture(tmp_path, *_UNRESOLVABLE_LABELS)
 
     result = _run(tree)
 

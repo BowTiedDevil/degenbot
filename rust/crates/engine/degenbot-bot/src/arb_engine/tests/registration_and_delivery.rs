@@ -1,5 +1,6 @@
 use super::*;
 use crate::arb_engine::solve_cycle::{ClampReport, ClampStatus};
+use crate::arb_engine::test_harness::metered;
 /// ADR-107 D10: a route over fully supported families that the encoder's shape
 /// key has no producer for is refused at admission — the C4 class, which a
 /// family-roster check alone cannot see — instead of registering, solving every
@@ -669,7 +670,7 @@ fn register_path_after_start_succeeds() {
     .unwrap();
 }
 use crate::arb_engine::lifecycle::PathRegistrationError;
-/// PRG-4: the engine path registry owns the registered-path
+/// the engine path registry owns the registered-path
 /// cap. At the cap, a NEW path registration is refused with the typed
 /// benign-stop refusal (`RegistryFull`) — no Python counters involve —
 /// while a DUPLICATE registration still answers with the existing id
@@ -739,7 +740,7 @@ fn register_path_refuses_new_paths_at_the_cap() {
     let id2 = register_path(&mut engine, hops2).expect("registry grown by the operator");
     assert_ne!(id1, id2);
 }
-/// PRG-4: dedup hits are counted engine-side (the `dup` skip telemetry
+/// dedup hits are counted engine-side (the `dup` skip telemetry
 /// no longer has a Python witness — the duplicate never crosses the FFI
 /// as a skip).
 #[test]
@@ -1033,6 +1034,7 @@ fn solve_all_paths_does_not_advance_delivered_without_channel() {
         "solve_all_paths must not advance `delivered` without a channel"
     );
 }
+
 #[test]
 fn solve_does_not_send_result_batch_only_send_does() {
     // Contract (lock granularity): solving
@@ -1060,7 +1062,7 @@ fn solve_does_not_send_result_batch_only_send_does() {
     let v2_addr_a = Address::from([0x11u8; 20]);
     let v2_fwd_a = engine.register_v2_pool(
         v2_addr_a,
-        usdc(1_500_000),
+        usdc(1_500_000_000_000_000_000),
         weth(800),
         GAMMA_03,
         FEE_DENOM_03,
@@ -1069,7 +1071,7 @@ fn solve_does_not_send_result_batch_only_send_does() {
     let v2_fwd_b = engine.register_v2_pool(
         v2_addr_b,
         weth(800),
-        usdc(1_600_000),
+        usdc(1_600_000_000_000_000_000),
         GAMMA_03,
         FEE_DENOM_03,
     );
@@ -1109,7 +1111,7 @@ fn solve_does_not_send_result_batch_only_send_does() {
         "solve must not advance `delivered` (Python has received nothing)"
     );
     // Only the explicit send drives the channel.
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    compute_diff_and_send(&mut engine, &metered());
     let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
         .expect("send_result_batch must deliver the batch");
     assert!(
@@ -1136,7 +1138,7 @@ fn send_result_batch_advances_delivered_to_above_threshold() {
     let v2_addr_a = Address::from([0x11u8; 20]);
     let v2_fwd_a = engine.register_v2_pool(
         v2_addr_a,
-        usdc(1_500_000),
+        usdc(1_500_000_000_000_000_000),
         weth(800),
         GAMMA_03,
         FEE_DENOM_03,
@@ -1145,7 +1147,7 @@ fn send_result_batch_advances_delivered_to_above_threshold() {
     let v2_fwd_b = engine.register_v2_pool(
         v2_addr_b,
         weth(1000),
-        usdc(2_000_000),
+        usdc(2_000_000_000_000_000_000),
         GAMMA_03,
         FEE_DENOM_03,
     );
@@ -1175,7 +1177,7 @@ fn send_result_batch_advances_delivered_to_above_threshold() {
     engine.cycle.cursor.set_results_block_for_test(100);
     // send_result_batch computes the diff, sends it, and advances
     // `delivered` to the above-threshold subset.
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    compute_diff_and_send(&mut engine, &metered());
     // Batch was actually delivered to the channel.
     let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
         .expect("send_result_batch should deliver a batch");
@@ -1223,7 +1225,7 @@ fn set_solve_anchor_seeds_cold_start_results_for_immediate_delivery() {
     let v2_addr_a = Address::from([0x11u8; 20]);
     let v2_fwd_a = engine.register_v2_pool(
         v2_addr_a,
-        usdc(1_500_000),
+        usdc(1_500_000_000_000_000_000),
         weth(800),
         GAMMA_03,
         FEE_DENOM_03,
@@ -1232,7 +1234,7 @@ fn set_solve_anchor_seeds_cold_start_results_for_immediate_delivery() {
     let v2_fwd_b = engine.register_v2_pool(
         v2_addr_b,
         weth(1000),
-        usdc(2_000_000),
+        usdc(2_000_000_000_000_000_000),
         GAMMA_03,
         FEE_DENOM_03,
     );
@@ -1253,7 +1255,7 @@ fn set_solve_anchor_seeds_cold_start_results_for_immediate_delivery() {
     let (results_before, _) = latest_results(&engine);
     assert!(!results_before.get(&path_id).unwrap().profit.is_zero());
     // Delivery uses the seeded settled anchor — immediate, no deferral.
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    compute_diff_and_send(&mut engine, &metered());
     let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
         .expect("compute_diff_and_send should deliver a batch");
     assert_eq!(
@@ -1341,7 +1343,7 @@ fn profit_threshold_includes_results_above_u64_max_when_unbounded() {
     // once `results_block` is non-zero (solve-anchor delivery guard — a 0
     // anchor would sim at block 0, the 0x841820 code-less panic).
     engine.cycle.cursor.set_results_block_for_test(100);
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    compute_diff_and_send(&mut engine, &metered());
     let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
         .expect("compute_diff_and_send should deliver a batch");
     assert!(
@@ -1385,7 +1387,7 @@ fn profit_threshold_max_bound_is_inclusive() {
     // Anchor the solve at a real block (solve-anchor delivery guard — see
     // `diff_and_send_with_zero_anchor_defers_candidates_and_does_not_commit`).
     engine.cycle.cursor.set_results_block_for_test(100);
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    compute_diff_and_send(&mut engine, &metered());
     let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
         .expect("compute_diff_and_send should deliver a batch");
     assert!(

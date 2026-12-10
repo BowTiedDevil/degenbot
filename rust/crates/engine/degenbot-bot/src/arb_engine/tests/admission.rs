@@ -665,7 +665,7 @@ fn duplicate_lane_outcome_does_not_double_apply() {
             payload: None,
             clamp: crate::arb_engine::executor::SolveClamp::Finalized(fresh_result),
             cycle_seq,
-            solve_block: 100,
+            anchor: crate::bot_core::solve_anchor::SolveAnchor::at(100),
             metadata: BlockMetadata::default(),
             pid,
             update_stamp: fresh_stamp,

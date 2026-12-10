@@ -521,8 +521,12 @@ pub async fn admit_extracted_verified(
 }
 
 /// U112 → u128 (lossless; the workspace re-validates the uint112 class).
+///
+/// Two 64-bit limbs ARE the `u128`, so the widening is total: there is no
+/// failure arm that could stand in a reserve value the pool does not hold.
 fn u112_to_u128(v: alloy::primitives::aliases::U112) -> u128 {
-    u128::try_from(U256::from(v)).unwrap_or(0)
+    let [lo, hi] = v.into_limbs();
+    u128::from(lo) | (u128::from(hi) << 64)
 }
 // ─────────────────────────────────────────────────────────────────────────
 // Same-chain-view reads (connector state; raw-RPC fallback only)
@@ -543,12 +547,7 @@ fn view_v2_reserves(
     let parts = slot_layout::decode_v2_reserves_word(word);
     (parts.reserve0 != alloy::primitives::aliases::U112::ZERO
         || parts.reserve1 != alloy::primitives::aliases::U112::ZERO)
-        .then(|| {
-            (
-                u128::try_from(U256::from(parts.reserve0)).unwrap_or(0),
-                u128::try_from(U256::from(parts.reserve1)).unwrap_or(0),
-            )
-        })
+        .then(|| (u112_to_u128(parts.reserve0), u112_to_u128(parts.reserve1)))
 }
 
 // ─────────────────────────────────────────────────────────────────────────

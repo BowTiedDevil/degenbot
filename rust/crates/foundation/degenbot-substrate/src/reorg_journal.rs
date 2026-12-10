@@ -64,9 +64,12 @@ impl BotState {
     ///
     /// # Errors
     ///
-    /// `NoStatePriorToBlock` if no state is known prior to the target — the
-    /// target is at/before the registration (genesis) delta, or the journal is
-    /// empty. Every family reports that one error for that one condition.
+    /// `NoStatePriorToBlock` if the pool's journal holds no state prior to
+    /// the target. Every family reports that one error, but which targets land
+    /// in it is family-dependent: a genesis-anchored journal (V2, Curve,
+    /// Balancer, Aerodrome) refuses a target at or before its earliest
+    /// surviving delta, while an anchorless V3/V4 journal refuses only an EMPTY
+    /// one (a first delta at the target restores to registration state).
     pub fn restore_pool_before_block(
         &mut self,
         pool_id: u64,

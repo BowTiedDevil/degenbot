@@ -975,11 +975,14 @@ pub fn build_descriptors(
 
 /// One digest field: an OBSERVED value rides an explicit tag and its width; an
 /// UNOBSERVED half rides the absent tag alone, so it can never hash as a zero.
+///
+/// The width rides a `U256`, which no `usize` can overflow, so a length is
+/// always the length of the bytes that follow it.
 fn push_field(buf: &mut Vec<u8>, observed: Option<Vec<u8>>) {
     match observed {
         Some(bytes) => {
             buf.push(1);
-            buf.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+            buf.extend_from_slice(&U256::from(bytes.len()).to_be_bytes::<32>());
             buf.extend_from_slice(&bytes);
         }
         None => buf.push(0),
@@ -1014,11 +1017,7 @@ pub fn state_digest(state: &PoolPostState) -> String {
             );
             push_field(&mut buf, tick.map(|t| i64::from(t).to_be_bytes().to_vec()));
             push_field(&mut buf, liquidity.map(|l| l.to_be_bytes().to_vec()));
-            buf.extend_from_slice(
-                &u64::try_from(touched_ticks.len())
-                    .unwrap_or(u64::MAX)
-                    .to_be_bytes(),
-            );
+            buf.extend_from_slice(&U256::from(touched_ticks.len()).to_be_bytes::<32>());
             for t in touched_ticks {
                 buf.extend_from_slice(&i64::from(t.tick).to_be_bytes());
                 buf.extend_from_slice(&t.liquidity_net.to_be_bytes());
@@ -1039,11 +1038,7 @@ pub fn state_digest(state: &PoolPostState) -> String {
             );
             push_field(&mut buf, tick.map(|t| i64::from(t).to_be_bytes().to_vec()));
             push_field(&mut buf, liquidity.map(|l| l.to_be_bytes().to_vec()));
-            buf.extend_from_slice(
-                &u64::try_from(touched_ticks.len())
-                    .unwrap_or(u64::MAX)
-                    .to_be_bytes(),
-            );
+            buf.extend_from_slice(&U256::from(touched_ticks.len()).to_be_bytes::<32>());
             for t in touched_ticks {
                 buf.extend_from_slice(&i64::from(t.tick).to_be_bytes());
                 buf.extend_from_slice(&t.liquidity_net.to_be_bytes());
@@ -1707,7 +1702,17 @@ pub async fn dispatch_frame(
             // bundles the target's verbatim signed bytes, and the legacy
             // public arm fans the signed bytes out. The reaction machinery
             // above is identical for every arm.
-            let broadcast_relays = build_broadcast_relays(cfg, provider).await;
+            let broadcast_relays = match build_broadcast_relays(cfg, provider).await {
+                Ok(relays) => relays,
+                Err(refusal) => {
+                    tracing::warn!(
+                        tx = %ev.hash,
+                        %refusal,
+                        "raw broadcast relay unavailable - refusing the bid"
+                    );
+                    return FrameDispatch::Decided(product);
+                }
+            };
             let Some(target) =
                 bid_submission_target(cfg, ev.hash, head + 1, ev.raw_signed_tx.as_ref())
             else {
@@ -1801,32 +1806,37 @@ pub fn priority_fee_wei(cfg: &BackrunConfig) -> u128 {
 /// Empty when the `MEVBlocker` slot's private endpoint is unset: the submit leaf then
 /// broadcasts to the read provider alone. When set, the configured private
 /// endpoint leads and the read provider follows, so the private path is tried
-/// first and the public provider is the fallback relay. An endpoint that cannot
-/// be constructed degrades to the read-provider-only list.
+/// first and the public provider is the fallback relay.
+///
+/// # Errors
+///
+/// A configured endpoint that cannot be built refuses the list. Dropping that
+/// endpoint would leave the read provider as the sole relay, so a
+/// private-broadcast facet would publish its bid to the public mempool while the
+/// frame kept bidding.
 pub async fn build_broadcast_relays(
     cfg: &BackrunConfig,
     provider: &Arc<AlloyProvider>,
-) -> Vec<Arc<AlloyProvider>> {
+) -> Result<Vec<Arc<AlloyProvider>>, String> {
     let urls = cfg.submission.raw_relay_urls();
     if urls.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut relays = Vec::new();
     for url in &urls {
         match AlloyProvider::new(url, DEFAULT_MAX_RETRIES).await {
             Ok(relay) => relays.push(Arc::new(relay)),
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    url,
-                    "raw broadcast relay build failed - skipped"
-                );
+                tracing::error!(%error, url, "raw broadcast relay build failed - fan-out refused");
+                return Err(format!(
+                    "the raw broadcast relay {url} cannot be built: {error}"
+                ));
             }
         }
     }
     // The read provider is the public fallback relay on every raw fan-out.
     relays.push(Arc::clone(provider));
-    relays
+    Ok(relays)
 }
 
 /// The bid's submission target, bound by the composition's slot: the

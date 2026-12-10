@@ -202,7 +202,13 @@ use tokio::sync::oneshot;
 use super::bal_prefetch::{
     fetch_bal_seed, BalPlan, BalPrefetchReport, BalSeed, BalSeedReport, BalSkip,
 };
+use super::carry_forward::{
+    self, AppliedWrites, Built, CarryStorage, PreparedList, RelevanceSet, WriteDisposition,
+    WriteFacts, WriteTarget,
+};
 use crate::sim::storage_memo::ReadAnchor;
+
+pub use super::carry_forward::{CarryOutcome, CarryRefusal};
 
 /// Why a hub read has no value.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -665,14 +671,11 @@ impl ReadHub {
     }
 
     /// Apply the child BAL's final writes to this hub's memo under the carry's
-    /// write policy. A write to a slot the snapshot already holds OVERWRITES it
-    /// whatever `relevance` says — a stale carried value outliving the block
-    /// that changed it is the one outcome the carry must never produce, and a
-    /// zero or deletion final overwrites like any other. A write to an UNKNOWN
-    /// slot is seeded only when its address is in `relevance`; an irrelevant
-    /// unknown write is left unknown (counted, never hidden) so a later read
-    /// takes the ordinary dynamic path and unrelated mainnet state never
-    /// accumulates in the snapshot.
+    /// write policy ([`carry_forward::apply_final_writes`]): a write to a slot
+    /// the snapshot already holds OVERWRITES it whatever `relevance` says, and a
+    /// write to an UNKNOWN slot seeds only when its address is relevant. The
+    /// policy is the transition's, not this representation's: a memo supplies
+    /// only what it has for an identity and what applying a write costs in it.
     ///
     /// The snapshot is built before the hub is installed, so there is never a
     /// waiter to settle here (unlike [`Self::seed_bal`], there is no
@@ -680,30 +683,16 @@ impl ReadHub {
     fn apply_final_writes(
         &self,
         writes: &[(Address, U256, U256)],
-        relevance: &[Address],
+        relevance: &RelevanceSet,
     ) -> AppliedWrites {
         let mut state = self.state.lock();
-        let mut applied = Vec::new();
-        let mut overwritten = 0;
-        let mut skipped = 0;
-        for &(address, slot, value) in writes {
-            let key = (address, slot);
-            let known = state.storage_values.contains_key(&key);
-            if !known && !relevance.contains(&address) {
-                skipped += 1;
-                continue;
-            }
-            state.storage_values.insert(key, value);
-            if known {
-                overwritten += 1;
-            }
-            applied.push(key);
-        }
-        AppliedWrites {
-            applied,
-            overwritten,
-            skipped,
-        }
+        carry_forward::apply_final_writes(
+            writes,
+            relevance,
+            &mut MemoWrites {
+                values: &mut state.storage_values,
+            },
+        )
     }
 
     /// One storage batch at the anchor, one member outcome per slot (empty queue
@@ -743,6 +732,27 @@ impl ReadHub {
                 &Err(ReadHubError::Abandoned),
             );
         }
+    }
+}
+
+/// The anchor memo as the write policy's target: an identity the map holds is a
+/// served identity, and applying a write replaces it in place.
+struct MemoWrites<'a> {
+    /// The hub's settled storage words.
+    values: &'a mut HashMap<Slot, StorageValue>,
+}
+
+impl WriteTarget for MemoWrites<'_> {
+    fn facts(&mut self, key: Slot) -> WriteFacts {
+        let served = self.values.contains_key(&key);
+        WriteFacts {
+            served,
+            held: served,
+        }
+    }
+
+    fn apply(&mut self, key: Slot, value: StorageValue, _: WriteDisposition, _: WriteFacts) {
+        self.values.insert(key, value);
     }
 }
 
@@ -920,72 +930,6 @@ fn count_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 
-/// Why a carry-forward refused to link the child to the installed parent.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CarryRefusal {
-    /// Nothing is installed, so there is no settled chain to carry.
-    #[error("no parent anchor is installed, so there is no settled chain to carry")]
-    NoParent,
-    /// The installed parent is not exactly one block below the child: a gap, a
-    /// backwards step, or a child at the parent's own height.
-    #[error("the installed parent anchor is not exactly one block below the child")]
-    NotConsecutive,
-    /// The installed parent is number-only: its hash cannot be compared against
-    /// the child's parent hash, so the link is unverifiable, never assumed.
-    #[error(
-        "the installed parent anchor is number-only, so the child's parent hash cannot be verified against it"
-    )]
-    ParentHashUnknown,
-    /// The installed parent's hash is not the child's parent hash — a wrong
-    /// hash, or a same-height reorg whose abandoned block the child still names.
-    #[error("the installed parent anchor's hash is not the child's parent hash")]
-    ParentHashMismatch,
-}
-
-impl CarryRefusal {
-    /// The closed-vocabulary label this refusal reports.
-    ///
-    /// One label per VARIANT, so a diagnostic row can name the cause a caller's
-    /// collapsed `lineage-refused` label deliberately hides: the label is the
-    /// dispatch contract (a closed set a scrape and a metric share), while this
-    /// vocabulary is the explanation of why the chain did not carry.
-    #[must_use]
-    pub const fn label(&self) -> &'static str {
-        match self {
-            Self::NoParent => "no-parent",
-            Self::NotConsecutive => "not-consecutive",
-            Self::ParentHashUnknown => "parent-hash-unknown",
-            Self::ParentHashMismatch => "parent-hash-mismatch",
-        }
-    }
-}
-
-/// What one parent-linked carry-forward advance did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CarryOutcome {
-    /// The child anchor was already installed: the same hub handed back, and no
-    /// BAL work repeated.
-    AlreadyCurrent,
-    /// The settled parent chain was cloned into the child snapshot and the
-    /// child's final writes applied over it.
-    Carried {
-        /// Settled parent storage words cloned into the child snapshot.
-        carried_values: usize,
-    },
-    /// The child snapshot holds no parent values: the lineage refused, the BAL
-    /// stage stepped aside, or both. The child's final writes may still be
-    /// applied under the same relevance rule (they are the child's own
-    /// post-block words); every other read follows the ordinary dynamic path.
-    Cold {
-        /// Why the chain was not carried; `None` when the lineage matched and
-        /// the BAL stage is what stepped aside.
-        lineage: Option<CarryRefusal>,
-        /// Why the child's final writes were not read; `None` when the child's
-        /// BAL decoded.
-        bal: Option<BalSkip>,
-    },
-}
-
 /// One child BAL's fetch and full decode — the prepare phase of a parent-linked
 /// advance, runnable before the head that will use it is applied.
 ///
@@ -1071,6 +1015,19 @@ impl PreparedBal {
     pub fn final_writes(&self) -> &[(Address, U256, U256)] {
         &self.final_writes
     }
+
+    /// This prepared list as the carry transition sees it: the decoded final
+    /// writes, the skip that made the list unreadable, and the fetch+decode wall
+    /// time — the input both snapshot owners hand to
+    /// [`carry_forward::advance`].
+    #[must_use]
+    pub(super) fn list(&self) -> PreparedList<'_> {
+        PreparedList {
+            final_writes: &self.final_writes,
+            bal: self.skip.as_ref(),
+            latency: self.latency,
+        }
+    }
 }
 
 /// A snapshot's retention split — what candidates read, versus what only the
@@ -1084,16 +1041,6 @@ pub struct SnapshotRetention {
     /// was relevant when the write landed, never because an irrelevant write
     /// was kept.
     pub bal_only: usize,
-}
-
-/// What one application of a child's final writes did.
-struct AppliedWrites {
-    /// The identities applied, in BAL order.
-    applied: Vec<(Address, U256)>,
-    /// How many applied writes replaced a value the snapshot already held.
-    overwritten: usize,
-    /// Unknown-slot writes left unknown: address outside the relevance set.
-    skipped: usize,
 }
 
 /// One parent-linked carry-forward advance: its outcome, what its writes did,
@@ -1119,25 +1066,18 @@ pub struct CarryReport {
     pub clone_time: Duration,
 }
 
-/// Classify the child→installed-parent link: carried only when the parent is
-/// exactly one block below the child and its hash is the child's parent hash.
-/// A number-only parent's hash is unknown, so the link is unverifiable rather
-/// than matched.
-pub(crate) fn classify_link(
-    parent: Option<&ReadAnchor>,
-    child: ReadAnchor,
-    child_parent_hash: B256,
-) -> Option<CarryRefusal> {
-    let Some(parent) = parent else {
-        return Some(CarryRefusal::NoParent);
-    };
-    if parent.number().checked_add(1) != Some(child.number()) {
-        return Some(CarryRefusal::NotConsecutive);
-    }
-    match parent.hash() {
-        None => Some(CarryRefusal::ParentHashUnknown),
-        Some(hash) if hash != child_parent_hash => Some(CarryRefusal::ParentHashMismatch),
-        Some(_) => None,
+impl CarryReport {
+    /// The no-op report of a same-anchor repeat: no BAL work, no writes, and no
+    /// carry.
+    fn already_current(bal_latency: Duration) -> Self {
+        Self {
+            outcome: CarryOutcome::AlreadyCurrent,
+            writes: Vec::new(),
+            writes_overwritten: 0,
+            writes_skipped: 0,
+            bal_latency,
+            clone_time: Duration::ZERO,
+        }
     }
 }
 
@@ -1186,43 +1126,22 @@ impl ReadHubCache {
     /// block's own anchor (number AND hash) and `child_parent_hash` is the
     /// parent hash from that block's ACTUAL header. The chain is carried only
     /// when the installed anchor is exactly one block below the child AND its
-    /// hash equals `child_parent_hash`. Without a match — nothing installed, a
+    /// hash equals `child_parent_hash`; without a match — nothing installed, a
     /// gap, a number-only parent, a same-height reorg naming the abandoned
     /// block — the child starts cold rather than guessing lineage.
     ///
-    /// The child BAL is fetched at the child's exact hash and FULLY decoded
-    /// before anything is cloned: a missing, unsupported, RPC-failed, or
-    /// malformed list returns a cold child with the skip reported, and parent
-    /// values are never served at a child whose list could not be read. What is
-    /// cloned is only the parent's SETTLED storage words. Carry-forward V1 is
-    /// write-only — no read-only prefetch, no plan, no caps — and unknown child
-    /// reads queue and settle through the ordinary batch path.
+    /// The transition itself — idempotence, the lineage classification, the
+    /// carry, the child's final-write policy, and the reported outcome — is
+    /// `carry_forward`'s, consumed here and by
+    /// [`DeltaSnapshotCache::advance_bal`](super::delta_snapshot::DeltaSnapshotCache::advance_bal)
+    /// alike. What this owner supplies is its representation: a child hub whose
+    /// memo clones the parent's SETTLED storage words, and final writes applied
+    /// to that memo.
     ///
-    /// # The write policy: update known keys, seed only relevant new ones
-    ///
-    /// `relevance` is the caller's current-candidate (or tracked MEV) address
-    /// set. Every final write to a slot the snapshot already holds — carried
-    /// parent value included, zero or deletion final included — OVERWRITES it
-    /// whatever `relevance` says: a stale carried value outliving the block
-    /// that changed it is the one outcome the carry must never produce, so
-    /// relevance may add entries but never veto updates. A final write to an
-    /// UNKNOWN slot is seeded only when its address is in `relevance`; anything
-    /// else is left unknown — counted in [`CarryReport::writes_skipped`], never
-    /// hidden — so a later read takes the ordinary dynamic path and unrelated
-    /// mainnet state never accumulates. Cold children follow the same rule:
-    /// with no carried values, only relevant new writes seed.
-    ///
-    /// Same-anchor calls are idempotent: the installed hub is handed back and
-    /// no BAL work is repeated. Two CONCURRENT advances to the same child may
-    /// duplicate the BAL fetch — there is no single-flight here.
-    ///
-    /// # The write-coverage trust boundary
-    ///
-    /// A syntactically valid BAL from the trusted node is assumed COMPLETE for
-    /// writes. A write the list omits is undetectable here — the carried parent
-    /// value for that slot would silently outlive the block that changed it —
-    /// so this is a TRUST boundary, not a fallback path. Read omissions are
-    /// safe: a slot no source mentions stays dynamic and misses nothing.
+    /// Carry-forward V1 is write-only — no read-only prefetch, no plan, no caps
+    /// — and unknown child reads queue and settle through the ordinary batch
+    /// path. Two CONCURRENT advances to the same child may duplicate the BAL
+    /// fetch: there is no single-flight here.
     pub async fn advance_bal(
         &self,
         child: ReadAnchor,
@@ -1231,87 +1150,34 @@ impl ReadHubCache {
     ) -> (Arc<ReadHub>, CarryReport) {
         // Idempotence precedes any RPC: the same child anchor repeats no BAL
         // work, and no lock guard crosses the fetch.
-        {
-            let current = self.current.lock();
-            if let Some((installed, hub)) = current.as_ref() {
-                if *installed == child {
-                    return (
-                        Arc::clone(hub),
-                        CarryReport {
-                            outcome: CarryOutcome::AlreadyCurrent,
-                            writes: Vec::new(),
-                            writes_overwritten: 0,
-                            writes_skipped: 0,
-                            bal_latency: Duration::ZERO,
-                            clone_time: Duration::ZERO,
-                        },
-                    );
-                }
-            }
+        if let Some(hub) = carry_forward::installed_at(self.current.lock().as_ref(), child) {
+            return (hub, CarryReport::already_current(Duration::ZERO));
         }
 
         // The child BAL is fetched and FULLY decoded before anything is
         // cloned: a skip here can never return a child serving parent values.
         let prepared = PreparedBal::prepare(&self.provider, child).await;
-        let final_writes = prepared.final_writes();
-        let bal = prepared.skip().cloned();
-        let bal_latency = prepared.latency();
 
-        // Link, snapshot, and install under one lock hold, so the lineage check
-        // and the anchor move are one transition. The clone reads the SAME
-        // installed parent the check validated: a reorg or a concurrent
-        // transition while the BAL is in flight re-classifies against what is
-        // actually installed, and the reported lineage can never disagree with
-        // the hub the values were cloned from.
+        // The transition runs under one lock hold, so the lineage check and the
+        // anchor move are one step.
         let mut current = self.current.lock();
-        if let Some((installed, hub)) = current.as_ref() {
-            if *installed == child {
-                return (
-                    Arc::clone(hub),
-                    CarryReport {
-                        outcome: CarryOutcome::AlreadyCurrent,
-                        writes: Vec::new(),
-                        writes_overwritten: 0,
-                        writes_skipped: 0,
-                        bal_latency,
-                        clone_time: Duration::ZERO,
-                    },
-                );
-            }
-        }
-        let lineage = classify_link(
-            current.as_ref().map(|(anchor, _)| anchor),
+        let (hub, record) = carry_forward::advance(
+            self,
+            &mut current,
             child,
             child_parent_hash,
+            &RelevanceSet::from_slice(relevance),
+            prepared.list(),
         );
-        let linked = lineage.is_none() && bal.is_none();
-        let hub = ReadHub::new(&self.provider, child);
-        let mut carried_values = 0;
-        let mut clone_time = Duration::ZERO;
-        if linked {
-            if let Some((_, parent_hub)) = current.as_ref() {
-                let clone_started = Instant::now();
-                carried_values = hub.carry_settled_storage(parent_hub);
-                clone_time = clone_started.elapsed();
-            }
-        }
-        let applied = hub.apply_final_writes(final_writes, relevance);
-        let outcome = if linked {
-            CarryOutcome::Carried { carried_values }
-        } else {
-            CarryOutcome::Cold { lineage, bal }
-        };
-        let hub = Arc::new(hub);
-        *current = Some((child, Arc::clone(&hub)));
         (
             hub,
             CarryReport {
-                outcome,
-                writes: applied.applied,
-                writes_overwritten: applied.overwritten,
-                writes_skipped: applied.skipped,
-                bal_latency,
-                clone_time,
+                outcome: record.outcome,
+                writes: record.applied.applied,
+                writes_overwritten: record.applied.overwritten,
+                writes_skipped: record.applied.skipped,
+                bal_latency: record.bal_latency,
+                clone_time: record.carry_time,
             },
         )
     }
@@ -1320,6 +1186,38 @@ impl ReadHubCache {
     #[must_use]
     pub fn anchor(&self) -> Option<ReadAnchor> {
         self.current.lock().as_ref().map(|(anchor, _)| *anchor)
+    }
+}
+
+impl CarryStorage for ReadHubCache {
+    type Frame = ReadHub;
+    type Detail = ();
+
+    /// The control's half of the transition: a cold child hub at `anchor`, plus
+    /// a CLONE of the parent hub's settled storage words when the carry linked.
+    fn build(
+        &self,
+        anchor: ReadAnchor,
+        parent: Option<&ReadHub>,
+        final_writes: &[(Address, U256, U256)],
+        relevance: &RelevanceSet,
+    ) -> Built<ReadHub, ()> {
+        let hub = ReadHub::new(&self.provider, anchor);
+        let mut carried_values = 0;
+        let mut carry_time = Duration::ZERO;
+        if let Some(parent) = parent {
+            let clone_started = Instant::now();
+            carried_values = hub.carry_settled_storage(parent);
+            carry_time = clone_started.elapsed();
+        }
+        let applied = hub.apply_final_writes(final_writes, relevance);
+        Built {
+            frame: hub,
+            carried_values,
+            carry_time,
+            applied,
+            detail: (),
+        }
     }
 }
 

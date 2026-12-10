@@ -322,7 +322,7 @@ impl EngineStages {
         path_count(&self.engine.lock())
     }
 
-    /// Dedup hits counted registry-side (PRG-4).
+    /// Dedup hits counted registry-side.
     #[must_use]
     pub fn path_dedups(&self) -> u64 {
         path_dedups(&self.engine.lock())
@@ -345,7 +345,7 @@ impl EngineStages {
         latest_results(&self.engine.lock())
     }
 
-    /// Set the registered-path cap (PRG-4). `None` = unlimited.
+    /// Set the registered-path cap. `None` = unlimited.
     pub fn set_path_cap(&self, cap: Option<usize>) {
         set_path_cap(&mut self.engine.lock(), cap);
     }
@@ -993,9 +993,12 @@ impl PumpControl for EngineStages {
         };
         // The session stream's Block arm: the header edge is the one place a
         // block becomes visible, so the clock and the batches can never
-        // disagree, and `Block(N)` is on the stream before any `Batch(N)` this
-        // task later publishes (ADR-093 D5).
-        self.session_events.send(SessionEvent::Block(notification));
+        // disagree. Publishing it through the ordered door is what ADMITS this
+        // block's batches — a `Batch(N)` written while the door's clock is
+        // behind `N` is refused by name, so `Block(N)` precedes every
+        // `Batch(N)` by the channel's own rule rather than this task's call
+        // order (ADR-093 D5).
+        self.session_events.send_block(notification);
     }
     fn on_canonical_head(&self, head: &ChainAnchor) {
         // The chain fact, forwarded to the session's one head consumer. The

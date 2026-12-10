@@ -1,7 +1,7 @@
 //! The block-pump investigation telemetry seam (`PumpTelemetry`).
 //!
 //! One module owns the block pump's **diagnostic/instrumentation** concern — the
-//! `[DIAG]` header-stall counters, the periodic freeze-probe stats, and the
+//! `DIAG` header-stall counters, the periodic freeze-probe stats, and the
 //! live-stream liveness signals that a long-running freeze/de-sync investigation
 //!  left woven into the hot loop. The decision maker
 //! (`BlockPump::run_with_stream`) calls a tiny API (`on_header` / `on_log` /
@@ -13,7 +13,7 @@
 //!
 //! Because every diagnostic is behind one interface, the *deletion test*
 //! applies cleanly in the intended direction: removing the whole seam means
-//! deleting this one module — not surgically carving interleaved `[DIAG]`
+//! deleting this one module — not surgically carving interleaved `DIAG`
 //! sites out of the decision loop. The env-gated solver-state diagnostics
 //! retired separately: the
 //! solve-anchor probe was deleted; the dispatch trace was superseded by
@@ -30,9 +30,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// How often the periodic `[DIAG] stats` log is emitted (see `maybe_stats`).
+/// How often the periodic `DIAG stats` log is emitted (see `maybe_stats`).
 const DIAG_STATS_INTERVAL: Duration = Duration::from_secs(10);
-/// A header gap beyond this window is flagged as a `[DIAG] HEADER STALL`.
+/// A header gap beyond this window is flagged as a `DIAG HEADER STALL`.
 const HEADER_STALL_WINDOW: Duration = Duration::from_secs(20);
 
 /// Owns the block pump's diagnostic counters, intervals, and stats emission.
@@ -71,7 +71,7 @@ impl PumpTelemetry {
         }
     }
 
-    /// Record an accepted block header and emit the `[DIAG] HEADER` / stall
+    /// Record an accepted block header and emit the `DIAG HEADER` / stall
     /// signals (the newHeads-liveness questions: are headers arriving at all?).
     pub fn on_header(&mut self, number: u64) {
         self.header_count += 1;
@@ -107,7 +107,7 @@ impl PumpTelemetry {
         self.last_apply_at = Instant::now();
     }
 
-    /// Emit the periodic `[DIAG] stats`/freeze-probe log at most once per
+    /// Emit the periodic `DIAG stats`/freeze-probe log at most once per
     /// `stats_interval`. `current_block` is the pump's engine clock, and
     /// `pool_state_head` the max pool `update_block` — the two fields whose
     /// divergence is the post-backfill drain-freeze signature .
@@ -117,7 +117,7 @@ impl PumpTelemetry {
         }
         self.stat_emissions += 1;
         // T2: the freeze-signature divergence as a scrapeable gauge (the
-        // [DIAG] log below stays for the investigation trail).
+        // DIAG log below stays for the investigation trail).
         {
             let head = i64::from(u32::try_from(pool_state_head).unwrap_or(i32::MAX as u32));
             let clock = i64::from(u32::try_from(current_block).unwrap_or(i32::MAX as u32));

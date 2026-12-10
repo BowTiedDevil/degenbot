@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.7", features = ["full", "transport-throttle", "json-rpc"] }
+alloy = { version = "^2.8", features = ["full", "transport-throttle", "json-rpc"] }
 # Tick-bootstrap structs for degenbot-pools now carry hashbrown maps.
 hashbrown.workspace = true
 dashmap = { version = "^6.2" }
@@ -36,7 +36,7 @@ futures-util = { version = "^0.3", default-features = false, features = ["async-
 # no-ops in default builds (hotpath's `lib_off.rs`); they turn real when any
 # crate in the graph enables `hotpath/hotpath` — the bot's feature, or the
 # console's `--features hotpath`. Same declaration as `degenbot-bot`.
-hotpath = { version = "^0.33.2", default-features = false }
+hotpath = { version = "^0.33.3", default-features = false }
 parking_lot = { version = "^0.13" }
 rand = { version = "^0.10" }
 serde = { version = "^1.0", features = ["derive"] }

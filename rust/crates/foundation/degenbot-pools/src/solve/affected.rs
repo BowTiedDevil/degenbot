@@ -1,6 +1,5 @@
 //! Tiny container for the set of pool keys affected by a single engine event,
-//! and the path-index key type the affected-path derivation is keyed on
-//!.
+//! and the path-index key type the affected-path derivation is keyed on.
 
 use crate::solve::HopType;
 

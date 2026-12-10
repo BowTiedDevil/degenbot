@@ -1,4 +1,4 @@
-//! Fleet-hosted registration intake executor (PRG-3 / ADR-042 F2):
+//! Fleet-hosted registration intake executor (ADR-042 F2):
 //! `PoolStateUpdater`-role hosting of the registration crawl's pool-build
 //! consumers — the fleet becomes the unit pool for the crawl's build work
 //! under the `fleet.stance=Fleet` migration stance. The incumbent private
@@ -35,7 +35,7 @@
 //! `fleet_pool_state_updater_slots`.
 //!
 //! Units carry no pin key (the role is pooled, T5: run → back-to-idle);
-//! keyed admission is ENGINE-side (PRG-1 build flights), so the host FSM's
+//! keyed admission is ENGINE-side (build flights), so the host FSM's
 //! pin/merge lanes never fire here. The `BlockingAsyncDb` runtime-capture
 //! caveat (the FFI boundary rule, `docs/architecture/worker-fleet.md` §8) is
 //! unchanged: build callables already enter the
@@ -132,7 +132,8 @@ mod tests {
     use degenbot_workers::budget::{BudgetError, BudgetOverrides};
     use degenbot_workers::dispatcher::{BootError, FleetBoot};
     use degenbot_workers::posture::{FleetPosture, PostureOwner, PosturePolicy, ThrottleSample};
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
     /// A FRESH hermetic posture owner (leaked to `'static`): every test
     /// boot gets its own owner, never the process global.
@@ -141,10 +142,10 @@ mod tests {
             PosturePolicy::doc_defaults(),
         )))
     }
-    /// FF-T1: a refused fleet boot is a TYPED, STICKY error at
+    /// A refused fleet boot is a TYPED, STICKY error at
     /// the process materializer — never a process abort. A below-host-floor
-    /// stamp (quota 1.0: today's typed boot refusal — the FF-T2/FF-T4 tier
-    /// work turned the old pinned-floor refusal into serial placement or a
+    /// stamp (quota 1.0: the typed boot refusal; the tier rules turn a
+    /// pinned-floor refusal into serial placement or a
     /// marked-oversubscribed boot) is installed directly; the FIRST
     /// materialization surfaces the typed `BootError`, the SECOND
     /// re-surfaces the SAME refusal (the sticky `OnceLock` — “at every
@@ -197,16 +198,16 @@ mod tests {
     fn hermetic_boot() -> FleetBoot {
         hermetic_boot_with_owner(hermetic_owner())
     }
-    /// FF-T3: no new binding is reachable from `auto` yet — the
-    /// serial arm lands with FF-T4. A sub-floor auto host refuses with
-    /// FF-T4 — AC 1: serial boot on a simulated 2-core quota
+    /// No new binding is reachable from `auto` yet — the
+    /// serial arm lands. A sub-floor auto host refuses with the typed
+    /// floor refusal; at a simulated 2-core quota the serial boot still
     /// executes callables on the named seat, returns receipts, and
     /// balances the ledger (every submitted unit completes exactly once
     /// — the same never-drop receipt contract the pooled seats hold).
     #[test]
     fn serial_boot_executes_callables_on_the_named_seat() {
         // AUTO on a 2-core host: the plan resolves the serial tier
-        // (FF-T2) and the binding seam instantiates the serial seat
+        // and the binding seam instantiates the serial seat
         // model — ONE `work-fleet-serial-0` cycle thread over the same
         // HostPump (§10 never-drop unchanged).
         let executor = FleetRegistrationExecutor::boot(FleetBoot {
@@ -231,7 +232,7 @@ mod tests {
             "every serial-lane unit completes its receipt exactly once"
         );
     }
-    /// FF-T4 — the named seat: serial-lane units execute ON the
+    /// The named seat: serial-lane units execute ON the
     /// `work-fleet-serial-0` cycle thread (the callable itself reports
     /// its thread).
     #[test]
@@ -258,7 +259,7 @@ mod tests {
             );
         }
     }
-    /// FF-T4 — the forced serial profile on a PINNED-floor host also
+    /// The forced serial profile on a PINNED-floor host also
     /// boots serial (the operator override is honored, never a silent
     /// narrow).
     #[test]
@@ -281,7 +282,7 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, vec![0, 1, 2, 3]);
     }
-    /// FF-T4 — AC 5: a FORCED pinned binding on a 4-core quota runs
+    /// AC 5: a FORCED pinned binding on a 4-core quota runs
     /// marked-oversubscribed (the projection's marks, never a refusal).
     #[test]
     fn forced_pinned_on_four_cores_runs_marked_oversubscribed() {
@@ -305,7 +306,7 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
-    /// FF-T3: the census prints the lane-to-thread binding per
+    /// the census prints the lane-to-thread binding per
     /// entry — the fleet rows stamp `pinned` (dedicated seat threads)
     /// under the pinned binding.
     #[test]
@@ -321,12 +322,12 @@ mod tests {
             !fleet_rows.is_empty(),
             "the host registers the fleet census rows"
         );
-        // FF-T4: the census is PROCESS-GLOBAL and the test
+        // the census is PROCESS-GLOBAL and the test
         // binary boots serial-binding hosts in parallel tests — a row
         // stamps whichever binding last registered that role. The
-        // deterministic assertion is the VOCABULARY contract (FF-T2:
-        // every fleet row stamps a member of {pinned, shared, logical});
-        // the binding RESOLUTION determinism is the plan tests.
+        // deterministic assertion is the VOCABULARY contract: every fleet
+        // row stamps a member of {pinned, shared, logical}; the binding
+        // RESOLUTION determinism is the plan tests.
         for row in fleet_rows {
             assert!(
                 matches!(row.binding, "pinned" | "shared" | "logical"),
@@ -454,20 +455,31 @@ mod tests {
             "no unit dropped across the backlog spill"
         );
     }
-    /// The design-gate admission policy, BEHAVIORAL and REACHED (
-    /// The dissolved `CordonAdmission::Hold` descriptor arm
-    /// and made the Cordoned arm reachable): `PoolStateUpdater` is
-    /// Deferrable cordon class — a forced-Cordoned hermetic owner HOLDS
-    /// intake (the unit waits in the unbounded backlog, no receipt), and
-    /// the held unit COMPLETES once the clean hysteresis lifts the cordon
-    /// (never dropped; in-flight units are never cancelled).
+    /// The design-gate admission policy, BEHAVIORAL and REACHED:
+    /// `PoolStateUpdater` is Deferrable cordon class — a forced-Cordoned
+    /// hermetic owner HOLDS intake (the unit waits in the unbounded backlog,
+    /// no receipt), and the held unit COMPLETES once the clean hysteresis lifts
+    /// the cordon (never dropped; in-flight units are never cancelled).
+    ///
+    /// The hold is asserted with the cordon UP and no timing window: each
+    /// submission under the cordon is one HELD pump pass, so the flood below
+    /// offers the no-progress watchdog more held passes than its K (8 by
+    /// default) — a hold the watchdog misreads aborts the process here as soon
+    /// as the host drains those submissions. Each unit body also records the
+    /// posture it observed, so a unit that ran early fails on the witness
+    /// instead of racing a timer. The hold stays a WAIT across any number of
+    /// passes by contract, and the deterministic class proof is the pump
+    /// seam's `a_cordon_hold_never_trips_the_no_progress_watchdog`.
     #[test]
     fn a_cordoned_posture_holds_registration_intake_until_the_cordon_lifts() {
+        // Twice the default K: the held backlog is re-pumped once per
+        // submission, so any watchdog threshold in range is crossed.
+        const HELD: u64 = 16;
         let owner = hermetic_owner();
         let executor =
             FleetRegistrationExecutor::boot(hermetic_boot_with_owner(owner)).expect("fleet boot");
         // Force the shared owner Cordoned (the event-burst trigger the
-        // dispatcher fixtures use) — previously unreachable at this seam.
+        // dispatcher fixtures use).
         owner.feed_throttle(
             0,
             ThrottleSample {
@@ -479,13 +491,20 @@ mod tests {
         );
         assert!(owner.current().is_cordoned());
         let (tx, rx) = mpsc::channel::<u64>();
-        let tx1 = tx.clone();
-        executor.spawn(move || {
-            let _ = tx1.send(1);
-        });
-        // The Hold arm: no receipt while the cordon holds (the unit waits
-        // in the backlog; admission consulted the shared owner directly).
-        std::thread::sleep(Duration::from_millis(150));
+        let ran_cordoned = Arc::new(AtomicBool::new(false));
+        for id in 1..=HELD {
+            let tx = tx.clone();
+            let witness = Arc::clone(&ran_cordoned);
+            executor.spawn(move || {
+                if owner.current().is_cordoned() {
+                    witness.store(true, Ordering::Relaxed);
+                }
+                let _ = tx.send(id);
+            });
+        }
+        // The Hold arm: no receipt while the cordon holds, and none is
+        // possible — every unit waits in the backlog (admission consulted the
+        // shared owner directly).
         assert!(
             rx.try_recv().is_err(),
             "a Cordoned posture HOLDS Deferrable registration intake"
@@ -509,13 +528,20 @@ mod tests {
             now += 1_000;
             assert!(now <= 60_000, "the cordon never lifted");
         }
-        // A fresh submission wakes the host loop: the backlog head (the
-        // held unit) drains FIRST, then the new unit — both complete.
+        // A fresh submission wakes the host loop: the held backlog drains
+        // FIRST, then the new unit — every one of them completes.
         executor.spawn(move || {
-            let _ = tx.send(2);
+            let _ = tx.send(u64::MAX);
         });
-        let mut got = await_receipts(&rx, 2, Instant::now() + Duration::from_secs(10));
+        let want = usize::try_from(HELD + 1).expect("the held flood fits a usize");
+        let mut got = await_receipts(&rx, want, Instant::now() + Duration::from_secs(30));
         got.sort_unstable();
-        assert_eq!(got, vec![1, 2], "the held unit completed (never dropped)");
+        let mut expected: Vec<u64> = (1..=HELD).collect();
+        expected.push(u64::MAX);
+        assert_eq!(got, expected, "every held unit completed (never dropped)");
+        assert!(
+            !ran_cordoned.load(Ordering::Relaxed),
+            "no intake unit may run under the cordon: the hold is a wait, not an early execution"
+        );
     }
 }

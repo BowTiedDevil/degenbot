@@ -4,7 +4,7 @@
 //! which of those swaps a committed run keeps lives in
 //! [`FrameStack`](super::call_trace::FrameStack).
 //!
-//! # The onchain-recompute replacement (spike findings Q1)
+//! # The onchain-recompute replacement
 //!
 //! `execute()` drives real swaps into V2/V3/V4 pools; those pools emit
 //! `Swap` LOG events the inspector surfaces via its `log` hook. The existing
@@ -25,7 +25,7 @@
 //! and required a `getAmountOut` recompute from separately-fetched reserves,
 //! which is the half `diagnostic.rs` the onchain-recompute retirement deletes.
 //!
-//! # Why `log_full` and not `log` (spike finding Q1)
+//! # Why `log_full` and not `log`
 //!
 //! For LOG opcodes, revm calls `Inspector::log_full` (with the `&mut
 //! Interpreter`), NOT `Inspector::log`. `log` fires only for the frame-init
@@ -34,7 +34,7 @@
 //! the `Log` itself (`.address`), so the interpreter is not strictly needed
 //! for the address — but the hook that fires is `log_full`.
 //!
-//! # The Log-type conversion (spike finding Q1)
+//! # The Log-type conversion
 //!
 //! `Inspector::log_full` hands out `alloy_primitives::Log`, but the decoders
 //! consume `alloy::rpc::types::Log` (an RPC wrapper around `primitives::Log`
@@ -110,6 +110,47 @@ impl SwapFamily {
     }
 }
 
+/// The post-swap state a family's `Swap` event states — the family tag that
+/// keeps a V2 row from being read as carrying a price, liquidity, or tick it
+/// never had.
+///
+/// V2 pairs emit amounts only (`Swap` carries in/out amounts; the reserves live
+/// in a separate `Sync`), while V3/V4 emit the post-swap price, active
+/// liquidity, and tick. Carrying the difference in the type means a reader
+/// cannot compare a V2 row's `0` against a real tick: the row states no
+/// measurement there, and absence is spelled `AmountsOnly`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PostSwapState {
+    /// The family's event states amounts only — no post-swap price, liquidity,
+    /// or tick exists in the row.
+    AmountsOnly,
+    /// The family's event states the post-swap concentrated-liquidity state.
+    Concentrated(PostSwapScalars),
+}
+
+impl PostSwapState {
+    /// The post-swap scalars, or `None` when the family's event states none.
+    #[must_use]
+    pub const fn scalars(&self) -> Option<PostSwapScalars> {
+        match self {
+            Self::AmountsOnly => None,
+            Self::Concentrated(scalars) => Some(*scalars),
+        }
+    }
+}
+
+/// The post-swap concentrated-liquidity state a V3/V4 `Swap` event carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PostSwapScalars {
+    /// Post-swap `sqrtPriceX96`.
+    pub sqrt_price_x96: U256,
+    /// Post-swap active liquidity.
+    pub liquidity: U256,
+    /// Post-swap tick.
+    pub tick: i32,
+}
+
 /// A captured swap event — the decoded, pool-family-tagged shape consumed by
 /// the settlement-arbitrage strategy's four-way classifier (Drift/SolverCalc/Encoding).
 /// Engine-generic: no `SimulateContext`/`SimResult`/strategy vocabulary.
@@ -123,12 +164,9 @@ pub struct CapturedSwap {
     pub amount0: I256,
     /// Amount of token1/currency1 (signed — negative for exact-in).
     pub amount1: I256,
-    /// Post-swap `sqrtPriceX96` (V3/V4) or `U256::ZERO` (V2 `Sync` has none).
-    pub sqrt_price_x96: U256,
-    /// Post-swap active liquidity (V3/V4) or `U256::ZERO` (V2 `Sync`).
-    pub liquidity: U256,
-    /// Post-swap tick (V3/V4) or `0` (V2 `Sync`).
-    pub tick: i32,
+    /// The post-swap state the family's `Swap` event states (`None`-shaped for
+    /// V2, which states amounts only).
+    pub state: PostSwapState,
 }
 
 impl CapturedSwap {
@@ -172,9 +210,7 @@ impl CapturedSwap {
                 family: SwapFamily::V2,
                 amount0,
                 amount1,
-                sqrt_price_x96: U256::ZERO,
-                liquidity: U256::ZERO,
-                tick: 0,
+                state: PostSwapState::AmountsOnly,
             })
         } else if *topic0 == V3_SWAP_TOPIC {
             let ev = decode_v3_swap_log(&rpc_log)?;
@@ -183,9 +219,11 @@ impl CapturedSwap {
                 family: SwapFamily::V3,
                 amount0: ev.amount0,
                 amount1: ev.amount1,
-                sqrt_price_x96: ev.sqrt_price_x96,
-                liquidity: U256::from(ev.liquidity),
-                tick: ev.tick,
+                state: PostSwapState::Concentrated(PostSwapScalars {
+                    sqrt_price_x96: ev.sqrt_price_x96,
+                    liquidity: U256::from(ev.liquidity),
+                    tick: ev.tick,
+                }),
             })
         } else if *topic0 == V4_SWAP_TOPIC {
             let ev = decode_v4_swap_log(&rpc_log)?;
@@ -197,9 +235,11 @@ impl CapturedSwap {
                 family: SwapFamily::V4,
                 amount0: ev.amount0,
                 amount1: ev.amount1,
-                sqrt_price_x96: ev.sqrt_price_x96,
-                liquidity: U256::from(ev.liquidity),
-                tick: ev.tick,
+                state: PostSwapState::Concentrated(PostSwapScalars {
+                    sqrt_price_x96: ev.sqrt_price_x96,
+                    liquidity: U256::from(ev.liquidity),
+                    tick: ev.tick,
+                }),
             })
         } else {
             None
@@ -245,6 +285,13 @@ impl CapturedSwap {
             SwapFamily::V3 => positive_side_magnitude(self.amount0, self.amount1),
             SwapFamily::V2 | SwapFamily::V4 => negative_side_magnitude(self.amount0, self.amount1),
         }
+    }
+
+    /// The post-swap scalars this row carries — `None` for a family whose event
+    /// states none (V2), never a zeroed stand-in.
+    #[must_use]
+    pub const fn post_swap_scalars(&self) -> Option<PostSwapScalars> {
+        self.state.scalars()
     }
 }
 
@@ -354,8 +401,11 @@ mod tests {
             I256::try_from(3_000_000_000_i128).unwrap(),
             "amount1 = out - in = +3000e6 (token1 received)"
         );
-        assert_eq!(swap.sqrt_price_x96, U256::ZERO);
-        assert_eq!(swap.tick, 0);
+        assert_eq!(
+            swap.post_swap_scalars(),
+            None,
+            "a V2 row states no post-swap tick, price, or liquidity"
+        );
     }
 
     #[test]
@@ -432,9 +482,7 @@ mod tests {
             family,
             amount0: I256::try_from(amount0).unwrap(),
             amount1: I256::try_from(amount1).unwrap(),
-            sqrt_price_x96: U256::ZERO,
-            liquidity: U256::ZERO,
-            tick: 0,
+            state: PostSwapState::AmountsOnly,
         }
     }
 
@@ -465,6 +513,29 @@ mod tests {
             assert_eq!(swap.output_amount(), None, "no output for {family:?}");
             assert_eq!(swap.input_amount(), None, "no input for {family:?}");
         }
+    }
+
+    /// A V2 capture states amounts only: no tick, price, or liquidity is
+    /// readable from the row, so a reader cannot mistake absence for the
+    /// perfectly legal V3/V4 tick `0`.
+    #[test]
+    fn v2_swap_row_states_no_post_swap_scalars() {
+        let log = v2_swap_log(
+            Address::repeat_byte(0x42),
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            U256::from(1_000_000_000_000_000_000_u64),
+            U256::ZERO,
+            U256::ZERO,
+            U256::from(3_000_000_000_u64),
+        );
+        let swap = CapturedSwap::from_log(&log).expect("V2 Swap decodes");
+        assert_eq!(swap.state, PostSwapState::AmountsOnly);
+        assert_eq!(
+            swap.post_swap_scalars(),
+            None,
+            "a V2 row states no post-swap tick, price, or liquidity"
+        );
     }
 
     #[test]

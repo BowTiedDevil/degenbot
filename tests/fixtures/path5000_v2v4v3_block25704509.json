@@ -38,6 +38,7 @@
    "currency1_symbol": "MATIC",
    "db_currency0": "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984",
    "db_currency1": "0x7D1AfA7B718fb893dB30A3aBc0Cfc608AaCfeBB0",
+   "hooks": "0x0000000000000000000000000000000000000000",
    "fee_currency0": 100,
    "fee_currency1": 100,
    "fee_denominator": 1000000,

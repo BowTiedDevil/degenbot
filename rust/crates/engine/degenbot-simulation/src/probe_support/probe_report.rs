@@ -14,16 +14,19 @@ use super::wall_ledger::{Digests, Span, WallBucket, WallReport};
 
 /// One anchor's snapshot hits split across their sources. The first two
 /// classes come from the corpus's read-call counts and the policy's own key
-/// sets; `other` is the hub counter's residual (same-anchor repeats of an
-/// identity an earlier candidate fetched, and re-served account rows).
+/// sets; `unexplained` is the hub counter's residual — same-anchor repeats of
+/// an identity an earlier candidate fetched, and re-served account rows — and it
+/// is its OWN field, never a third hit class: the report says how many hits the
+/// classification could not explain instead of counting them as hits it did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HitSplit {
     /// Hits of identities the anchor's own final writes seeded or overwrote.
     pub final_write: u64,
     /// Hits of identities the snapshot already held from earlier in the run.
     pub carried: u64,
-    /// Memo hits neither class above explains.
-    pub other: u64,
+    /// Memo hits neither class above explains — the hub counter's residual,
+    /// reported beside the classes rather than inside them.
+    pub unexplained: u64,
 }
 
 impl HitSplit {
@@ -31,14 +34,15 @@ impl HitSplit {
     pub fn add(&mut self, other: Self) {
         self.final_write += other.final_write;
         self.carried += other.carried;
-        self.other += other.other;
+        self.unexplained += other.unexplained;
     }
 }
 
 /// Classify one anchor's memo hits: every recorded read call of an identity the
 /// anchor's own final writes carry is a final-write hit, every recorded read
 /// call the snapshot already held (and the writes did not overwrite) is a
-/// carried hit, and the hub's counter minus those two is the residual.
+/// carried hit, and the hub's counter minus those two is the UNEXPLAINED
+/// residual — a figure the report prints as such, never as a hit class.
 #[must_use]
 pub fn classify_hits(
     read_calls: &BTreeMap<(Address, U256), u64>,
@@ -54,7 +58,7 @@ pub fn classify_hits(
             split.carried += calls;
         }
     }
-    split.other = memo_hits.saturating_sub(split.final_write + split.carried);
+    split.unexplained = memo_hits.saturating_sub(split.final_write + split.carried);
     split
 }
 
@@ -145,17 +149,23 @@ pub fn eliminable_ceiling(
     cold: &WallReport,
     policies: &[(&'static str, WallReport)],
 ) -> Result<CeilingReport, String> {
-    if policies.is_empty() {
-        return Err("the ceiling needs at least one measured policy".to_string());
-    }
     if cold.wall_ns == 0 {
         return Err("the cold leg's wall is zero".to_string());
     }
+    // ONE refusal for the empty input, and the minimum is a TOTAL fold over the
+    // list this refusal just proved non-empty — no second error arm exists
+    // between the check and the number (it could never be taken).
+    let Some(first) = policies.first() else {
+        return Err("the ceiling needs at least one measured policy".to_string());
+    };
     let storage = WallBucket::StorageWait;
-    let (policy, best) = policies
-        .iter()
-        .min_by_key(|(_, report)| report.bucket(storage))
-        .ok_or_else(|| "the policy list is non-empty".to_string())?;
+    let (mut policy, mut best) = (first.0, &first.1);
+    for (label, report) in policies {
+        if report.bucket(storage) < best.bucket(storage) {
+            policy = *label;
+            best = report;
+        }
+    }
     let eliminated_ns = cold.bucket(storage).saturating_sub(best.bucket(storage));
     let eliminated_gross_ns = cold
         .gross_bucket(storage)

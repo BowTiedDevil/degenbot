@@ -73,18 +73,39 @@ migration-work-item labels (`slice 14j`, `slice-3b`, `Plan 102`, `plan-101`),
 `TODO-<hex>` / `TODO(<word>)` tracker IDs, `Epic <token>` / `slice <token>` /
 `Phase <letter><digit>` labels (the epic and slice shapes require a digit in
 the token, so "an epic feature" and "the two-slice intake" are prose), the pre-
-and post-epic forms, and the concrete incident labels a change leaves behind (a retired-artifact note, the
+and post-epic forms, the project round-and-step labels (`SIMPIPE` / `SIMPIPE<n>`,
+`VERIFY<n>`, a `spike finding` citation, `PRG-<n>`, `FF-T<n>`, `LW-T<n>` — an
+`<n>` is one or more digits, so `SIMPIPE10` and `VERIFY10` are labels too),
+and the concrete incident labels a change leaves behind (a retired-artifact note, the
 repair's name, a grep-compat marker, a crash ordinal, gate placeholders).
+It reads **comment lines only** — a line whose first non-space characters open a
+comment (`//`, `/*`, a block-comment continuation, or `#` outside Rust and
+Solidity). A code line is out of scope, so a label inside a single-line string
+literal — a log message, a metric description, an exception sentence — is
+behavior, not a comment, and does not fail the gate; the reviewer still reads it
+for a citation that should have gone to the ADR. The test is line-based, not a
+lexer: a **multiline string's content line** that itself begins with a comment
+opener is read as a comment, and a label on it fails the gate (the fixture
+`test_a_multiline_string_content_line_opening_like_a_comment_is_a_comment` pins
+that). Keep bands out of such lines.
 There is no census and no waiver: a red gate is repaired by editing the code.
 See [gate ratchets](gates.md) for the shapes, the scope, and the entry recipe.
 
-Two classes are **review-owned**, not gate-owned, because their surface forms
-are indistinguishable from live prose:
+Classes are **review-owned**, not gate-owned, because their surface forms are
+indistinguishable from live prose:
 
-- a **bare six-character token** with no anchor word. A citation, an acronym,
-an EVM opcode and a scream-case static share one shape, and the lexicon that
-told them apart needed a row per legitimate identifier — a file review had to
-keep true forever.
+- a **bare token with no anchor word**: a six-character word, or a bare commit
+hash such as `9e8db621e`, in a comment. A citation, an acronym, an EVM opcode
+and a scream-case static share one shape, and the lexicon that told them apart
+needed a row per legitimate identifier — a file review had to keep true forever.
+- an **unresolvable label**: a tag that names no work item a reader can look up
+(`Q6`, `S12`, `unit 1316`, `decision (a)`). There is no prefix to anchor on:
+the same three characters are an ordinary identifier somewhere else.
+- the bracketed `[DIAG]` tag in COMMENTS is gate-caught (card IWWWIW; the
+detector matches the bracketed form). The pump's runtime log prefix is a
+string, not a comment: runtime strings printing it are outside the gate's
+comment scan, and comments referencing those logs name the prefix unbracketed
+(`DIAG`).
 - **broad past-voice narration**: a permanence assertion (`must STAY`, `the
 guard STAYS`), the value a change replaced (`the prior constant`), slice-dated
 deletion and then-future prose (`deleted in slice …`, `a later slice's …`),
@@ -97,8 +118,18 @@ UNCHANGED`, `the mode STAYS`), present passive mechanism (`is removed when`,
 ellipses plus one runtime refusal string's `used to be` clause are live prose,
 and they are why a lexical matcher cannot be trusted on this class.
 
-Reviewers read for both. A swept site states its claim in the present ("the
-failure this pins: …", "without the cache, …").
+Reviewers read for every class above. A swept site states its claim in the
+present ("the failure this pins: …", "without the cache, …").
+
+The two-question test a reviewer applies to one candidate line:
+
+1. Does the token resolve to a work item, a plan step, a round, or a tracker ID —
+   something a reader would have to look up?
+2. Does the sentence still say something true about the code once the token and
+   the date are deleted?
+
+`yes` then `no` is the repair: delete the token (or the sentence). Anything
+else is a legitimate identifier or live prose, and it stays.
 
 The optional grep below is a quick manual check for the worst offender
 (tracker IDs):

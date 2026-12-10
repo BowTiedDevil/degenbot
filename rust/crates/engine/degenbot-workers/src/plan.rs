@@ -1,6 +1,6 @@
 //! `plan` — the `FleetPlan` tiered boot authority (FLEETFLOOR).
 //!
-//! LW-T4 made the budget the sole sizing authority with ONE
+//! The budget is the sole sizing authority with ONE
 //! floor: below the pinned-role floor the boot refused. This module
 //! generalizes that one floor into ordered HOST TIERS, one pure function of the
 //! budget:
@@ -10,10 +10,12 @@
 //!   `FleetBudget::derive`, unchanged);
 //! - serial: 2-5 core hosts (the pinned derivation refuses but the host
 //!   has the 2-core minimum: one core for I/O work, one core for solve
-//!   work) — the arm itself is pending; until then the boot
-//!   refuses with the tier's own typed refusal, never a silent narrow
-//!   (the reth `has_enough_parallelism` lesson: lane capability is
-//!   explicit);
+//!   work) — one solve seat on the shared cycle lane plus exactly one ambient
+//!   I/O lane. BOTH bindings boot (the serial topology is the shared-thread
+//!   one, not a refused arm); the pinned refusal that placed the host here
+//!   RIDES the plan ([`FleetPlan::tier_refusal`]) so the runtime status names
+//!   the floor it fell from, and nothing re-raises it (the reth
+//!   `has_enough_parallelism` lesson: lane capability is explicit);
 //! - refused: below 2 cores — `BudgetError::BelowHostFloor`, typed.
 //!
 //! Forced bindings (`runtime.fleet_profile = pinned | serial`, env
@@ -61,8 +63,8 @@ pub enum Binding {
     /// The pinned binding: dedicated seats per role, today's topology
     /// (6 cores or more under default overrides).
     Pinned,
-    /// The serial binding: one ambient I/O lane plus one cycle lane, one
-    /// solve seat (the arm is pending).
+    /// The serial binding: one ambient I/O lane plus one cycle lane and one
+    /// solve seat — the shared-thread topology both bindings boot under.
     Serial,
 }
 
@@ -116,9 +118,9 @@ pub struct FleetPlan {
     pub budget_cpus: f64,
     /// The typed budget refusal the resolved plan overrode or fell from
     /// (`None` when nothing was refused): under `auto`, the pinned-budget
-    /// refusal that placed this host in the serial tier (the boot re-raises
-    /// it while the serial arm is pending, so the refusal stays
-    /// the typed, named budget error the pinned derivation produced); under
+    /// refusal that placed this host in the serial tier (the serial topology
+    /// boots on it; the refusal is REPORTED through the runtime status, never
+    /// re-raised by the boot); under
     /// a FORCED pinned profile below the pinned-role floor, the overridden
     /// `QuotaTooSmallForPinnedRoles` the marked plan runs past (the runtime
     /// status names the floor it fell from);
@@ -147,24 +149,6 @@ impl FleetPlan {
             Binding::Serial => BudgetMode::Serial,
         };
         FleetBudget::project(self.budget_cpus, overrides, mode).map_err(BootError::from)
-    }
-
-    /// The typed refusal the BOOT raises while the serial arm is pending
-    /// pending: under `auto` the tier's own pinned-budget refusal (the
-    /// CI-stable message); under a FORCED serial profile the named
-    /// pending-arm invariant (the operator asked for a binding that does
-    /// not exist yet — refusing is the honest answer, never a silent
-    /// narrow).
-    #[must_use]
-    pub fn pending_serial_refusal(&self) -> BootError {
-        match self.tier_refusal {
-            Some(refusal) => BootError::Budget(refusal),
-            None => BootError::Invariant(
-                "the serial binding (the 2-5-core tier) is pending \
-                 — forced serial refuses rather than run the pinned topology \
-                 silently narrower",
-            ),
-        }
     }
 }
 
@@ -350,18 +334,16 @@ mod tests {
             ),
             "the carried refusal is the pinned derivation's own, got {refusal:?}"
         );
-        // The boot-facing refusal is the SAME budget error (the
-        // pending-arm gate), and a forced serial profile gets the
-        // named pending invariant instead.
-        assert!(matches!(
-            p.pending_serial_refusal(),
-            BootError::Budget(BudgetError::QuotaTooSmallForPinnedRoles { .. })
-        ));
+        // ONE contract for the serial arm: the topology BOOTS (no refusal is
+        // re-raised) and the carried refusal is only ever the pinned
+        // derivation's own report. A forced serial profile carries nothing —
+        // there was no tier to fall from.
         let forced = plan(24.0, FleetProfile::Serial, &overrides()).expect("forced serial plans");
-        assert!(matches!(
-            forced.pending_serial_refusal(),
-            BootError::Invariant(_)
-        ));
+        assert_eq!(forced.binding, Binding::Serial);
+        assert!(
+            forced.tier_refusal.is_none(),
+            "a forced serial binding fell from nothing"
+        );
     }
 
     /// A forced pinned binding below the
@@ -464,8 +446,10 @@ mod tests {
             assert!(b.sim_slot_cap >= 1, "sim per budget");
             // The layout is legal (every hosted range non-empty, the merge
             // sidecar last); the seat counts were asserted on the budget
-            // fields above — the ONE geometry derivation accepted them.
-            SlotLayout::of(&b).expect("the serial projection hosts a legal layout");
+            // fields above — the ONE geometry derivation accepted them, and its
+            // solver guard compared the seat to the SERIAL contract's authority.
+            SlotLayout::of(&b, Binding::Serial, &overrides())
+                .expect("the serial projection hosts a legal layout");
         }
         // The forced-pinned marked projection: legal stations, the pin
         // count floors at 1, the mark carries the deficit story.
@@ -483,7 +467,8 @@ mod tests {
                 (b.fractional_remainder - 0.0).abs() < 1e-9,
                 "oversubscribed: no spendable remainder"
             );
-            SlotLayout::of(&b).expect("the marked projection hosts a legal layout");
+            SlotLayout::of(&b, Binding::Pinned, &overrides())
+                .expect("the marked projection hosts a legal layout");
         }
     }
 

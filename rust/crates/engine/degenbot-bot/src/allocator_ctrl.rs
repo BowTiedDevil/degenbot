@@ -1,5 +1,4 @@
-//! Runtime mimalloc purge-delay control driven by observed block cadence
-//!.
+//! Runtime mimalloc purge-delay control driven by observed block cadence.
 //!
 //! # Why
 //!

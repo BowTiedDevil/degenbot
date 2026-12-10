@@ -19,6 +19,20 @@ use degenbot_pools::V3SwapUpdate;
 use degenbot_substrate::concentrated_liquidity_route::ApplyOutcome;
 use hashbrown::HashSet;
 
+/// A block that PRICES gas, for fixtures whose subject is not the fee rule.
+///
+/// `BlockMetadata::default()` states no base fee, which the admission floor
+/// reads as an unpriceable block — a fixture that only needs a clock must say
+/// what gas costs, or it is refused for a reason it does not test.
+pub(crate) fn metered() -> BlockMetadata {
+    BlockMetadata {
+        timestamp: 1,
+        base_fee_per_gas: Some(1_000_000_000),
+        gas_used: 0,
+        gas_limit: 30_000_000,
+    }
+}
+
 /// Read one `ResultBatch` off the session's ordered stream in a test.
 ///
 /// The delivery edge writes `SessionEvent::Batch` and nothing else, so a test

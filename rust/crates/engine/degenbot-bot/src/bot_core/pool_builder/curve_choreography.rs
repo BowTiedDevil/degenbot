@@ -1,13 +1,14 @@
 //! Curve `StableSwap` detection choreography over [`ConstructionIo`].
 //!
-//! The Curve detection pipeline that the Python `builders/curve_pool_builder.py`
-//! drove through `PyBotIo` moves **core-side** here as free async functions over
-//! a [`ConstructionIo`] handle — a standalone `cargo add degenbot` consumer
-//! enumerates a Curve pool's coins/balances/params without Python. It mirrors
-//! `curve/detection/*` (coin discovery, A-ramping, lending, crypto, `lp_token`,
-//! metapool) + the `CurvePoolBuilder.build` pool-params fetch **byte-for-byte**:
-//! uint256→int128 prototype fallback, zero-address stop, optional-revert
-//! tolerance. No `pyo3` here (the no-pyo3-in-cores invariant).
+//! The Curve detection pipeline: free async functions over a [`ConstructionIo`]
+//! handle, so a standalone `cargo add degenbot` consumer enumerates a Curve
+//! pool's coins/balances/params without a Python driver. The rules those
+//! functions implement — coin discovery, A-ramping, lending, crypto,
+//! `lp_token`, metapool detection, and the pool-params fetch — are stated in
+//! the functions below: the uint256 prototype is read first and the int128
+//! prototype is the fallback, a zero address ends coin enumeration, and the
+//! optional getters tolerate a revert while the required ones propagate. No
+//! `pyo3` here (the no-pyo3-in-cores invariant).
 //!
 //! Every calldata shape and return decode comes from [`degenbot_rpc::abi`]: the
 //! probes name the getter as a typed `sol!` call and cross
@@ -124,8 +125,8 @@ const THREE_CRV_LP_TOKEN: Address = address!("0x6c3F90f043a72FA612Cbac8115ee7e52
 /// 3pool (DAI/USDC/USDT) — the `tripool`, the canonical 3Crv base pool.
 const THREE_CRV_POOL: Address = address!("0xbEbc44782C7dB0a1A60Cb6fe97d0b483032FF1C7");
 
-/// Tolerance-aware read: returns `None` on revert OR decode failure (mirrors
-/// Python `try/except (RpcError, AbiDecodeError, ValueError)`).
+/// Tolerance-aware read: `None` when the getter does not answer — a revert
+/// or a decode failure both mean the contract has no such value here.
 async fn read_opt<C: SolCall>(
     io: &impl ContractRead,
     to: Address,
@@ -275,8 +276,9 @@ async fn read_curve_balance(
 }
 
 /// Fetch the immutable pool parameters `A()`, `fee()`, `admin_fee()`. Unlike
-/// the optional detection reads this is **required** (mirrors Python
-/// `_fetch_pool_params`, which propagates failures).
+/// the optional detection reads, these are **required**: a missing parameter
+/// leaves no pool to build, so a failure propagates instead of answering
+/// `None`.
 ///
 /// # Errors
 ///
@@ -300,8 +302,9 @@ pub async fn fetch_curve_pool_params(
 /// Fetch a Curve pool's token balances via `balances(uint256)` indexed
 /// `0..count` (mirrors `CurvePoolBuilder.update`'s snapshot loop).
 ///
-/// Uses the `uint256` argument prototype (modern pools), matching the Python
-/// builder's primitive. Returns one `U256` per index.
+/// Uses the `uint256` argument prototype, which modern pools take; the
+/// `int128` prototype is the fallback for older pools (see the coin
+/// enumeration above). Returns one `U256` per index.
 ///
 /// # Errors
 ///
@@ -399,11 +402,12 @@ pub async fn detect_curve_crypto_params(
 
 /// Detect lending tokens (cTokens via `isCToken()`/`underlying()`, yTokens via
 /// `token()`) and compute underlying-decimals-adjusted precision multipliers.
-/// Mirrors `detect_lending_tokens`.
+/// Both shapes are probes: a coin that answers neither is not a lending token.
 ///
-/// `token_decimals` is the per-coin ERC20 `decimals()` (owned Python-side by
-/// the driver, which builds the token companions); used for the default
-/// precision multiplier `10**(18 - decimals)` for non-overridden coins.
+/// `token_decimals` is the per-coin ERC20 `decimals()`, supplied by the
+/// caller that owns the token companions (the `PyO3` shell in the Python-driven
+/// bot; a Rust consumer supplies its own); it sets the default precision
+/// multiplier `10**(18 - decimals)` for non-overridden coins.
 pub async fn detect_curve_lending_tokens(
     io: &impl ContractRead,
     token_addresses: &[Address],
@@ -459,6 +463,7 @@ pub async fn detect_curve_lending_tokens(
         Some(
             (0..token_addresses.len())
                 .map(|i| {
+                    // fact-fallback: an absent per-coin override derives the multiplier from that coin's decimals
                     overrides.get(&i).copied().unwrap_or_else(|| {
                         U256::from(10u64).pow(U256::from(18 - token_decimals[i]))
                     })

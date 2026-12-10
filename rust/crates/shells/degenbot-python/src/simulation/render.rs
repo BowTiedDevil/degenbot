@@ -218,10 +218,20 @@ pub(crate) fn captured_swap_to_dict<'py>(
     sdict.set_item("amount0", amount0)?;
     let amount1 = alloy_py::i256_to_py(py, &s.amount1)?;
     sdict.set_item("amount1", amount1)?;
-    let sqrt_price = alloy_py::u256_to_py(py, &s.sqrt_price_x96)?;
-    sdict.set_item("sqrt_price_x96", sqrt_price)?;
-    let liquidity = alloy_py::u256_to_py(py, &s.liquidity)?;
-    sdict.set_item("liquidity", liquidity)?;
-    sdict.set_item("tick", s.tick)?;
+    // A family whose event states no post-swap state (V2) renders NULL for the
+    // three scalar keys: absence on the wire, never a `0` a consumer could read
+    // as a measurement.
+    if let Some(scalars) = s.post_swap_scalars() {
+        sdict.set_item(
+            "sqrt_price_x96",
+            alloy_py::u256_to_py(py, &scalars.sqrt_price_x96)?,
+        )?;
+        sdict.set_item("liquidity", alloy_py::u256_to_py(py, &scalars.liquidity)?)?;
+        sdict.set_item("tick", scalars.tick)?;
+    } else {
+        sdict.set_item("sqrt_price_x96", py.None())?;
+        sdict.set_item("liquidity", py.None())?;
+        sdict.set_item("tick", py.None())?;
+    }
     Ok(sdict)
 }

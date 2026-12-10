@@ -5,9 +5,13 @@
 //! measured execution gas — its walk census and family rows, carried on the
 //! result — at the block's base fee. [`admission_floor`] raises the operator's
 //! static `min_profit_wei` by that figure, and [`admit`] takes the decision
-//! once per candidate per seam, reporting the suppressions the GAS term caused.
-//! A candidate under the static minimum alone is the pre-existing profit window
-//! doing its job, not a gas-floor event, so it is not counted here.
+//! once per candidate per seam, naming every exclusion it makes and counting the
+//! ones the GAS term caused. A candidate under the static minimum alone is the
+//! pre-existing profit window doing its job, not a gas-floor event, so it is not
+//! COUNTED here; the row still states it, with the term that floored it and the
+//! block's base fee (`missing` when the header carried none, which a zero-wei
+//! floor never prints).
+//!
 //!
 //! # Two seams, one decision
 //!
@@ -107,19 +111,25 @@ impl AdmissionSeam {
 ///
 /// The gas term is DATA — per path (its family rows and the walk's census, both
 /// carried on the result) and per block (that block's base fee) — never a
-/// constant, and it can only raise the bar. A result the model cannot price
-/// (no base fee on the block, or no hop projection: a family with no measured
-/// coefficient row, or a hand-built result) falls back to the static minimum
-/// rather than an invented cost.
+/// constant, and it can only raise the bar.
+///
+/// Two absences are different facts. A block that carries NO base fee prices
+/// nothing, so its floor is `UNPRICEABLE_FLOOR` and no candidate clears it: the
+/// static minimum alone is a weaker gate than the operator armed, and it reads
+/// exactly like a real zero-wei fee. A result the model cannot price *given* a
+/// base fee (no hop projection: a family with no measured coefficient row, or a
+/// hand-built result) falls back to the static minimum rather than an invented
+/// cost.
 pub(crate) fn admission_floor(
     result: &SolvePathResult,
     min_profit: U256,
     base_fee_per_gas: Option<u64>,
 ) -> U256 {
-    let gas_floor = base_fee_per_gas.and_then(|base_fee| {
-        ::degenbot_pools::solve::path_gas_floor_wei(result, u128::from(base_fee))
-    });
-    gas_floor.map_or(min_profit, |gas_floor| min_profit.max(gas_floor))
+    let Some(base_fee) = base_fee_per_gas else {
+        return UNPRICEABLE_FLOOR;
+    };
+    ::degenbot_pools::solve::path_gas_floor_wei(result, u128::from(base_fee))
+        .map_or(min_profit, |gas_floor| min_profit.max(gas_floor))
 }
 
 /// Commit a finalist re-quote's MEASURED leg gas onto the result's floor
@@ -147,9 +157,10 @@ pub(crate) fn commit_measured_leg_gas(result: &mut SolvePathResult, plan: &Hooke
     }
 }
 
-/// Admit-or-floor one solved result, reporting a candidate the GAS floor
-/// excluded (a counter labelled with the seam plus a debug line naming the path,
-/// its margin, the floor, and the block's base fee — never a silent drop).
+/// Admit-or-floor one solved result, naming every candidate the floor excluded
+/// (a debug row carrying the path, its margin, the floor, the block's base fee,
+/// and the term that floored it — never a silent drop) and counting the ones the
+/// GAS term excluded at the seam the counter owns.
 ///
 /// `counted_at` says whether THIS enforcement is the decision the counter owns:
 /// `Some(seam)` counts and labels the suppression, `None` re-derives a decision
@@ -164,29 +175,73 @@ pub(crate) fn admit(
     min_profit: U256,
     base_fee_per_gas: Option<u64>,
 ) -> bool {
-    let floor = admission_floor(result, min_profit, base_fee_per_gas);
-    if result.profit > floor {
-        return true;
-    }
-    if floor > min_profit {
-        if let Some(seam) = counted_at {
-            crate::instruments::record(crate::instruments::CensusEvent::AdmissionFloored {
-                seam: seam.label(),
-            });
-        }
+    let Some(base_fee) = base_fee_per_gas else {
+        // Not a gas-floor event: the block cannot price the term at all, so the
+        // refusal is named in its own row and counted nowhere.
         op_debug!(
             domain = solver,
             path_id,
             seam = counted_at.map_or("(counted upstream)", AdmissionSeam::label),
             profit = %result.profit,
-            floor = %floor,
             min_profit = %min_profit,
-            base_fee_per_gas = base_fee_per_gas.unwrap_or(0),
-            "admission: candidate floored — its margin does not cover the path's measured \
-             execution gas at this block's base fee"
+            base_fee_per_gas = %BaseFeeField(None),
+            floor_source = "unpriced",
+            counted = false,
+            "admission: candidate refused — the block carries no base fee to price its gas at"
         );
+        return false;
+    };
+    let floor = admission_floor(result, min_profit, Some(base_fee));
+    if result.profit > floor {
+        return true;
     }
+    // Only the GAS term is the floor event the counter owns (see the module
+    // docs); the row below states which term floored the candidate, so an
+    // ordinary static-minimum suppression is still named rather than left as
+    // the silent gap between the candidate count and the admission counter.
+    let gas_floored = floor > min_profit;
+    if gas_floored {
+        if let Some(seam) = counted_at {
+            crate::instruments::record(crate::instruments::CensusEvent::AdmissionFloored {
+                seam: seam.label(),
+            });
+        }
+    }
+    op_debug!(
+        domain = solver,
+        path_id,
+        seam = counted_at.map_or("(counted upstream)", AdmissionSeam::label),
+        profit = %result.profit,
+        floor = %floor,
+        min_profit = %min_profit,
+        base_fee_per_gas = %BaseFeeField(base_fee_per_gas),
+        floor_source = if gas_floored { "gas" } else { "static-minimum" },
+        counted = gas_floored && counted_at.is_some(),
+        "admission: candidate floored at or below the bar"
+    );
     false
+}
+
+/// The floor of a candidate on a block that carries no base fee: the gas term
+/// cannot be priced, so nothing clears it. Execution on such a block is not
+/// free, and a zero-wei floor is the one reading the model may never invent.
+const UNPRICEABLE_FLOOR: U256 = U256::MAX;
+
+/// The block's base fee as the admission row states it: a header that carried no
+/// base fee prints `missing`, which a real zero-wei fee never does. The two are
+/// different decisions — a missing fee prices nothing and admits nothing, while
+/// a zero fee prices the path's measured gas at zero — and neither is readable
+/// from a `0`.
+#[derive(Clone, Copy, Debug)]
+struct BaseFeeField(Option<u64>);
+
+impl std::fmt::Display for BaseFeeField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(base_fee) => write!(f, "{base_fee}"),
+            None => f.write_str("missing"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -240,8 +295,110 @@ mod tests {
         );
         assert_eq!(
             admission_floor(&result, U256::ZERO, None),
-            U256::ZERO,
-            "no base fee on the block → the static minimum alone"
+            U256::MAX,
+            "no base fee on the block → nothing can price the gas term"
+        );
+    }
+
+    /// A block that carries no base fee prices nothing, so nothing is admitted:
+    /// the static minimum alone is a weaker gate than the operator armed, and it
+    /// is indistinguishable from a real zero-wei fee.
+    #[test]
+    fn a_block_without_a_base_fee_admits_no_candidate() {
+        let mut result = priced_result(0);
+        result.profit = U256::MAX;
+
+        assert!(
+            !admit(Some(AdmissionSeam::InlineSim), 1, &result, U256::ZERO, None),
+            "an unpriceable gas term refuses the candidate"
+        );
+        assert!(
+            admit(
+                Some(AdmissionSeam::InlineSim),
+                1,
+                &result,
+                U256::ZERO,
+                Some(BASE_FEE)
+            ),
+            "the same candidate clears a floor that CAN be priced"
+        );
+    }
+
+    /// A writer that keeps what the captured subscriber rendered.
+    #[derive(Clone, Default)]
+    struct Rendered(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Rendered {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Rendered {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Drive one refusal and return the row it rendered.
+    fn refusal_row(result: &SolvePathResult, min_profit: U256, base_fee: Option<u64>) -> String {
+        let rendered = Rendered::default();
+        let writer = rendered.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let admitted = tracing::subscriber::with_default(subscriber, || {
+            admit(None, 7, result, min_profit, base_fee)
+        });
+        assert!(!admitted, "the fixture is floored");
+        rendered.text()
+    }
+
+    /// A block whose header carried no base fee states `missing`, and a zero-wei
+    /// fee states `0`: the two floors are different decisions (the static
+    /// minimum versus gas priced at zero) and a reader cannot separate them from
+    /// an `unwrap_or(0)`.
+    #[test]
+    fn a_missing_base_fee_is_stated_apart_from_a_zero_one() {
+        let result = priced_result(0);
+        let missing = refusal_row(&result, U256::from(1u64), None);
+        assert!(
+            missing.contains("base_fee_per_gas=missing"),
+            "a fee the header never carried must not print as a number: {missing}"
+        );
+        assert!(
+            missing.contains("floor_source=\"unpriced\""),
+            "an unpriceable block is named as such, never as a static-minimum floor: {missing}"
+        );
+        assert!(
+            !missing.contains("base_fee_per_gas=0"),
+            "an absent fee never prints as a zero-wei floor: {missing}"
+        );
+
+        let zero = refusal_row(&result, U256::from(1u64), Some(0));
+        assert!(
+            zero.contains("base_fee_per_gas=0"),
+            "a real zero-wei fee is a number, not an absence: {zero}"
+        );
+        assert!(
+            !zero.contains("missing"),
+            "a zero fee never borrows the absent-fee spelling: {zero}"
+        );
+
+        let gas = refusal_row(&result, U256::ZERO, Some(BASE_FEE));
+        assert!(
+            gas.contains("base_fee_per_gas=12000000000"),
+            "the gas-floored row carries the block's own fee: {gas}"
+        );
+        assert!(
+            gas.contains("floor_source=\"gas\""),
+            "the row names the gas term when that is what floored it: {gas}"
         );
     }
 
@@ -334,7 +491,7 @@ mod tests {
 
     use crate::arb_engine::hooked_leg_requote::{
         HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegPlan, HookedLegQuote,
-        HookedLegReQuote,
+        HookedLegReQuote, LegQuoteRequest,
     };
 
     /// The frame gas a hooked leg's black-box quote reports: far above the
@@ -350,9 +507,9 @@ mod tests {
     struct MeasuredTier;
 
     impl HookedLegReQuote for MeasuredTier {
-        fn requote_leg(&self, _anchor: HookedLegAnchor, leg: &HookedLeg) -> HookedLegAnswer {
+        fn requote_leg(&self, request: LegQuoteRequest<'_>) -> HookedLegAnswer {
             HookedLegAnswer::Exact(HookedLegQuote {
-                amount_out: leg.amount_in,
+                amount_out: request.leg().amount_in,
                 gas: MEASURED_HOOK_GAS,
                 hook_fee: None,
             })
@@ -363,7 +520,7 @@ mod tests {
     struct RefusingTier;
 
     impl HookedLegReQuote for RefusingTier {
-        fn requote_leg(&self, _anchor: HookedLegAnchor, _leg: &HookedLeg) -> HookedLegAnswer {
+        fn requote_leg(&self, _request: LegQuoteRequest<'_>) -> HookedLegAnswer {
             HookedLegAnswer::Unavailable
         }
     }

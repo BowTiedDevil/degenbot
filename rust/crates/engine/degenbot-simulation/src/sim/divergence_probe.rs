@@ -69,6 +69,11 @@ pub struct DivergenceTally {
     pub divergent_pairs: u64,
     /// Distinct pool addresses that diverged on at least one slot.
     pub divergent_pools: u64,
+    /// Whether the accumulator could be read at all. A poisoned lock leaves the
+    /// counts mid-update, so this tally is NOT a measurement: it separates "no
+    /// divergence was observed" from "the accumulator was unreadable", which
+    /// four zero counts cannot.
+    pub unreadable: bool,
 }
 
 /// The internal accumulator: the public [`DivergenceTally`] (counts) + a
@@ -90,6 +95,7 @@ impl DivergenceTallyAccum {
             divergent_slots: self.divergent_slots,
             divergent_pairs: self.divergent_pairs.len() as u64,
             divergent_pools: self.divergent_pools.len() as u64,
+            unreadable: false,
         }
     }
 }
@@ -103,6 +109,20 @@ impl DivergenceTallyAccum {
 /// through [`Self::snapshot`]. A [`Clone`] shares this handle's accumulator —
 /// one block's fan-outs land in one tally — while independent handles share
 /// nothing, so a tap needs no serialization against other taps.
+/// A tally read from an accumulator whose lock is poisoned. The counts it holds
+/// may be mid-update, so they are not a measurement: reporting zero divergence
+/// there claims a clean block nobody measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TallyUnreadable;
+
+impl std::fmt::Display for TallyUnreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the divergence accumulator's lock is poisoned")
+    }
+}
+
+impl std::error::Error for TallyUnreadable {}
+
 #[derive(Debug, Default, Clone)]
 pub struct DivergenceTallyHandle {
     accum: Arc<Mutex<DivergenceTallyAccum>>,
@@ -117,15 +137,27 @@ impl DivergenceTallyHandle {
 
     /// Take a snapshot of this handle's counts (does NOT drain — the
     /// accumulator keeps counting).
+    ///
+    /// A poisoned lock marks the snapshot [`DivergenceTally::unreadable`]
+    /// instead of returning four zeros: zero divergence and "nobody could look"
+    /// are different facts, and only one of them is a clean bill of health.
     #[must_use]
     pub fn snapshot(&self) -> DivergenceTally {
-        self.accum.lock().map_or_default(|acc| acc.to_tally())
+        self.accum.lock().map_or_else(
+            |_| DivergenceTally {
+                unreadable: true,
+                ..DivergenceTally::default()
+            },
+            |acc| acc.to_tally(),
+        )
     }
 
-    /// Fold one compared slot into this handle's counts.
-    fn record(&self, address: Address, index: U256, matched: bool) {
+    /// Fold one compared slot into this handle's counts. The lock's poison is
+    /// the error [`Self::snapshot`] refuses with, so the observer that sees it
+    /// can name the drop.
+    fn record(&self, address: Address, index: U256, matched: bool) -> Result<(), TallyUnreadable> {
         let Ok(mut acc) = self.accum.lock() else {
-            return;
+            return Err(TallyUnreadable);
         };
         acc.slots_compared += 1;
         if !matched {
@@ -137,6 +169,7 @@ impl DivergenceTallyHandle {
                 .insert((address, B256::from(slot_bytes)));
             acc.divergent_pools.insert(address);
         }
+        Ok(())
     }
 }
 
@@ -150,6 +183,9 @@ fn process_tally() -> &'static DivergenceTallyHandle {
 
 /// Take a snapshot of the process-global divergence tally (does NOT drain —
 /// the production tally keeps accumulating).
+///
+/// A poisoned accumulator marks the snapshot [`DivergenceTally::unreadable`]
+/// rather than reporting zero divergence.
 #[must_use]
 pub fn divergence_tally_snapshot() -> DivergenceTally {
     process_tally().snapshot()
@@ -183,7 +219,7 @@ pub fn observe_storage_read(
     observe_storage_read_forced(oracle, address, index, rpc_value, tally);
 }
 
-/// VERIFY2 T2: on-demand form — the armed arm of the pair (a sim-failure
+/// on-demand form — the armed arm of the pair (a sim-failure
 /// re-verify or a random spot-check), carrying the same tally contract and the
 /// same pure-observation contract as `observe_storage_read` (the RPC value is
 /// returned unchanged by the caller).
@@ -205,9 +241,18 @@ pub fn observe_storage_read_forced(
         return;
     };
     let matched = tracked_fields_match(&probe, rpc_value);
-    tally
+    if let Err(unreadable) = tally
         .unwrap_or_else(|| process_tally())
-        .record(address, index, matched);
+        .record(address, index, matched)
+    {
+        tracing::warn!(
+            domain = "sim",
+            pool_addr = %format!("{address:?}"),
+            slot = %index,
+            %unreadable,
+            "the divergence accumulator is unreadable - this comparison is not counted"
+        );
+    }
     if matched {
         return;
     }
@@ -245,11 +290,12 @@ pub fn dump_divergence_summary() {
         divergent_slots = tally.divergent_slots,
         divergent_pairs = tally.divergent_pairs,
         divergent_pools = tally.divergent_pools,
+        unreadable = tally.unreadable,
         "{SIM_DIVERGENCE_LOG_PREFIX} summary"
     );
 }
 
-#[expect(clippy::expect_used, clippy::cast_sign_loss)]
+#[expect(clippy::expect_used, clippy::cast_sign_loss, clippy::panic)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +497,33 @@ mod tests {
         let counts = tally.snapshot();
         assert_eq!(counts.slots_compared, 1, "compared once");
         assert_eq!(counts.divergent_slots, 0, "matched → not flagged");
+    }
+
+    /// A poisoned accumulator is NOT a clean block: the snapshot says it could
+    /// not read, instead of four zeros that read as zero divergence.
+    #[test]
+    fn a_poisoned_accumulator_reports_unreadable_not_zero_divergence() {
+        let tally = DivergenceTallyHandle::new();
+        let poisoner = tally.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.accum.lock().expect("a fresh lock");
+            panic!("poison the accumulator while holding its lock");
+        })
+        .join();
+
+        let snapshot = tally.snapshot();
+        assert!(
+            snapshot.unreadable,
+            "the snapshot names the unreadable accumulator"
+        );
+        assert_eq!(
+            snapshot.slots_compared, 0,
+            "the counts it could not read are not reported as measurements"
+        );
+        assert!(
+            tally.record(V3_ADDR, U256::ZERO, true).is_err(),
+            "a comparison the accumulator cannot hold is a reported drop, never a silent one"
+        );
     }
 
     #[test]

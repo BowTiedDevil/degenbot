@@ -20,9 +20,7 @@
 //! a manifest whose `content_hash` disagrees with its object stays a miss.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::evm2::SpecId;
 use ::evm2_jit::eyre::{self, WrapErr};
@@ -318,36 +316,11 @@ fn to_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// Writes `bytes` to `path` through a temporary sibling and a rename.
+/// Writes `bytes` to `path` through the shared atomic-write helper, carrying
+/// this store's artifact path in any failure.
 fn write_atomic(path: &Path, bytes: &[u8]) -> eyre::Result<()> {
-    let tmp = temporary_sibling(path);
-    let write = || -> eyre::Result<()> {
-        let mut file =
-            fs::File::create(&tmp).wrap_err_with(|| format!("create {}", tmp.display()))?;
-        file.write_all(bytes)
-            .wrap_err_with(|| format!("write {}", tmp.display()))?;
-        file.sync_all()
-            .wrap_err_with(|| format!("sync {}", tmp.display()))?;
-        Ok(())
-    };
-    if let Err(err) = write() {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    fs::rename(&tmp, path).wrap_err_with(|| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} to {}", tmp.display(), path.display())
-    })
-}
-
-/// A private, unique sibling path for the atomic write.
-fn temporary_sibling(path: &Path) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let name = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    path.with_file_name(format!(".{name}.tmp-{}-{sequence}", std::process::id()))
+    super::atomic_write::write_atomic(path, bytes)
+        .wrap_err_with(|| format!("atomically write {}", path.display()))
 }
 
 /// Removes `path`, tolerating an absent file.

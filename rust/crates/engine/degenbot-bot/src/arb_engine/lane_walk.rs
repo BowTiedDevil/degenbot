@@ -10,20 +10,23 @@
 //!
 //! Direction of dependency is `lane_walk -> {solve_cycle, executor,
 //! inline_sim}`: the walk reads the cycle context, `min_profit_floor`, and
-//! the shared clamp body (`clamp_result_with_state`) from `solve_cycle`, and
-//! the lane/pipelined-sim seams from `executor`/`inline_sim`. The
-//! walk-adjacent helpers (`clamp_result_in_worker`, `inline_sim_payload`) and
-//! the walk's witness doors are defined HERE.
-use super::hooked_leg_requote::{
-    commit_plan_hook_fees, hooked_leg_facts, HookedLegAnchor, HookedLegPlan,
-};
-use super::solve_cycle::clamp_result_with_state;
+//! the shared clamp body from `solve_cycle`, and the lane/pipelined-sim seams
+//! from `executor`/`inline_sim`. The walk-adjacent helpers
+//! (`clamp_result_in_worker`, `inline_sim_payload`) and the walk's witness
+//! doors are defined HERE.
+//!
+//! The worker clamp drives the hooked-leg finalization door
+//! ([`super::hooked_leg_requote::finalize_hooked_legs_and_clamp`]) rather than
+//! spelling the hooked-leg order out: the order has ONE owner, and this file is
+//! a caller of it, not a second home.
+use super::hooked_leg_requote::{finalize_hooked_legs_and_clamp, HookedLegAnchor, HookedLegStance};
 use super::solve_cycle::SolveCycleShared;
 use super::{BlockMetadata, HashMap};
 use crate::arb_engine::executor::{ParkedObligation, SolveClamp, SolveLane, SolveOutcome};
-use crate::arb_engine::inline_sim::{PipelinedSims, SimulatedPathResult};
+use crate::arb_engine::inline_sim::{PipelinedSims, SimReceipt, SimulatedPathResult};
+use crate::bot_core::solve_anchor::SolveAnchor;
 use ::degenbot_pools::solve::{ResolvedMixedPath, SolvePathResult};
-use degenbot_core::diag;
+use degenbot_core::{diag, op_error};
 // ===========================================================================
 // the walk-adjacent helpers, moved here with the walk they serve.
 // ===========================================================================
@@ -48,28 +51,19 @@ pub(crate) fn clamp_result_in_worker(
         // No worker clamp for this bin: the merge finalizes exactly once.
         return Some(SolveClamp::Unfinalized(result));
     }
-    let pools = &ctx.pool_refs[idx].pools;
-    // ADR-090: the hooked-leg facts come off ONE short guard, the re-quote
-    // runs with the guard DROPPED (the tier prices against its own
-    // anchor-pinned scratch EVM and the node, never `BotState`), and the
-    // clamp then commits both arms under a fresh guard.
-    let anchor = HookedLegAnchor::at(ctx.solve_block, &ctx.metadata);
-    let plan = {
-        let core = ctx
-            .core
-            .read_at(degenbot_substrate::state_lock::LockSite::Solver);
-        let facts = hooked_leg_facts(&core, pools, &result.consumed_inputs);
-        drop(core);
-        HookedLegPlan::requote(facts, anchor, ctx.hooked_leg_requote.as_deref())
-    };
-    // F2: the charges the re-quote measured are recorded before the clamp
-    // commits the amounts (the worker-side twin of the merge-site door).
-    commit_plan_hook_fees(&ctx.core, &plan, anchor.block);
-    let core = ctx
-        .core
-        .read_at(degenbot_substrate::state_lock::LockSite::Solver);
-    clamp_result_with_state(&core, pid, pools, ctx.clamp_margin, &plan, result)
-        .map(SolveClamp::Finalized)
+    let stance = HookedLegStance::AtAnchor(
+        HookedLegAnchor::at(ctx.solve_block, &ctx.metadata),
+        ctx.hooked_leg_requote.as_deref(),
+    );
+    finalize_hooked_legs_and_clamp(
+        &ctx.core,
+        pid,
+        &ctx.pool_refs[idx].pools,
+        ctx.clamp_margin,
+        stance,
+        result,
+    )
+    .map(SolveClamp::Finalized)
 }
 /// The WORKER-side inline sim — resolve the per-path payload from the
 /// clamp-committed result on the SAME worker context the worker clamp opened
@@ -249,9 +243,11 @@ pub(crate) struct LaneArmPolicy {
     /// the detached arm's `DetachedArm.cycle_seq` — and the claim itself
     /// runs through the machine's one ledger door (`DetachedCycle::claim`).
     pub(crate) ledger_seq: u64,
-    /// The solve block this cycle is solving (the drain's anchor for the
-    /// carrier's `solve_block` debug assert and the merge call).
-    pub(crate) solve_block: u64,
+    /// The anchor this cycle resolved — the block the solve runs against WITH
+    /// that block's exact identity when the state view named it. It rides the
+    /// carrier whole (the drain's debug assert and the merge call read this ONE
+    /// value), so a streamed batch cannot be stamped from a second resolve.
+    pub(crate) anchor: SolveAnchor,
     /// The cycle's block metadata ('static bins cannot borrow `&metadata`,
     /// so the walk copies it and the drain reads it through the policy).
     pub(crate) metadata: BlockMetadata,
@@ -322,7 +318,9 @@ pub(crate) fn drive_lane_walk(
         if !pending.schedule_one(shared, i, parked.path_id(), result, solve_span) {
             // No sim rides this item (no hook / clamp off / under the gas floor
             // / a refused boot): the parked outcome concludes now, payload-less.
-            deliver_receipt(lane, parked, None);
+            // No receipt exists for it, which is not the same fact as a receipt
+            // whose sender dropped — that one is named at [`deliver_receipt`].
+            conclude_unsimulated(lane, parked);
             continue;
         }
 
@@ -334,19 +332,19 @@ pub(crate) fn drive_lane_walk(
             );
         }
 
-        // Fan while walking: conclude every parked outcome whose sim landed
+        // Fan while walking: conclude every parked outcome whose sim settled
         // during this iteration's solve.
-        for (parked, payload) in pending.drain_ready() {
-            deliver_receipt(lane, parked, payload);
+        for (parked, receipt) in pending.drain_ready() {
+            deliver_receipt(lane, parked, receipt);
         }
     }
 
     // Tail: join every outstanding sim and conclude its parked outcome.
     // `join_all` is total — a receipt whose sim never ran (a dead unit's
-    // dropped sender) still arrives, as a payload-less record.
+    // dropped sender) still arrives, carrying its named cause.
     if !pending.is_empty() {
-        for (parked, payload) in pending.join_all() {
-            deliver_receipt(lane, parked, payload);
+        for (parked, receipt) in pending.join_all() {
+            deliver_receipt(lane, parked, receipt);
         }
     }
 
@@ -374,15 +372,35 @@ fn park_outcome(lane: &mut SolveLane, item: SolveOutcome) -> Option<ParkedObliga
     lane.park(item).ok()
 }
 
+/// The walk's no-receipt door: an item no sim was ever scheduled for concludes
+/// now. Its record carries no payload because no sim ran — the absence is the
+/// scheduled decision's, not a lost receipt's.
+fn conclude_unsimulated(lane: &mut SolveLane, parked: ParkedObligation) {
+    let _ = lane.receipt(parked, None);
+}
+
 /// The walk's receipt door: a sim receipt concludes its parked obligation
 /// exactly once. The witness is the only way in, so the refusal this door used
 /// to assert on is the one case the type cannot express — a failure patch that
 /// concluded the path first — and the lane logs that at its own door.
-fn deliver_receipt(
-    lane: &mut SolveLane,
-    parked: ParkedObligation,
-    payload: Option<SimulatedPathResult>,
-) {
+///
+/// `Disconnected` is named HERE rather than folded into a payload-less record:
+/// an item that took no sim was never handed a receipt at all, so a receipt
+/// whose sender dropped is a sim unit that died between submit and report —
+/// the one outcome the record's payload slot cannot state.
+fn deliver_receipt(lane: &mut SolveLane, parked: ParkedObligation, receipt: SimReceipt) {
+    let payload = match receipt {
+        SimReceipt::Completed(payload) => payload.map(|boxed| *boxed),
+        SimReceipt::Disconnected => {
+            op_error!(
+                domain = solver,
+                path_id = parked.path_id(),
+                "sim receipt disconnected — the unit dropped its sender without reporting; \
+                 the parked outcome concludes un-simulated"
+            );
+            None
+        }
+    };
     let _ = lane.receipt(parked, payload);
 }
 
@@ -433,7 +451,7 @@ fn stamp_outcome(
         pid,
         clamp,
         payload,
-        solve_block: policy.solve_block,
+        anchor: policy.anchor,
         metadata: policy.metadata,
         cycle_seq: ws_ctx.cycle_seq,
         update_stamp: ws_ctx
@@ -593,7 +611,7 @@ mod lane_walk_tests {
             pid,
             clamp: SolveClamp::finalized_for_test(SolvePathResult::default()),
             payload: None,
-            solve_block: 0,
+            anchor: SolveAnchor::at(0),
             metadata: BlockMetadata::default(),
             cycle_seq: 1,
             update_stamp: Vec::new(),
@@ -626,7 +644,7 @@ mod lane_walk_tests {
             "an open path parks, and the witness names it"
         );
         if let Some(parked) = parked {
-            deliver_receipt(&mut lane, parked, None);
+            conclude_unsimulated(&mut lane, parked);
         }
         assert_eq!(lane.parked(), 0, "the receipt concluded the parked outcome");
         assert!(

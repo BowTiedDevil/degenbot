@@ -216,7 +216,7 @@ pub mod instruments {
         pub fn observe_dispatch_gas(&self, _gas: u64) {}
         /// no-op
         pub fn count_submit_outcome(&self, _outcome: &str) {}
-        /// no-op (PRG-2 registration-skip family)
+        /// no-op (registration-skip family)
         pub fn count_registration_skip(&self, _reason: &str) {}
         /// no-op
         pub fn observe_submit_latency(&self, _secs: f64) {}
@@ -296,7 +296,7 @@ pub mod instruments {
 }
 pub(crate) mod allocator_ctrl;
 pub mod arb_engine;
-/// The PRG-3 intake surface: the one intake door a driver names, in front of
+/// The intake surface: the one intake door a driver names, in front of
 /// the crate-private `arb_engine::fleet_intake` tree.
 pub mod fleet_intake {
     pub use crate::arb_engine::fleet_intake::*;

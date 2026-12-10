@@ -309,7 +309,7 @@ pub struct StageMachine {
     block_anchors: HashMap<u64, ChainAnchor>,
     /// WS-delivery completeness tracker (relevant log indices per block).
     ws_delivered: HashMap<u64, HashSet<u64>>,
-    /// [DIAG] + watchdog time anchors, injected as wall-clock ms by the driver.
+    /// DIAG + watchdog time anchors, injected as wall-clock ms by the driver.
     last_header_at_ms: u64,
     last_log_at_ms: u64,
     /// The logs-silence alarm's latch: set when the episode's single warning
@@ -463,10 +463,18 @@ impl StageMachine {
     }
 
     /// Record the exact anchor of a block no accepted header named — the
-    /// historical backfill's per-block header read. Only the anchor is written:
-    /// the backfill's metadata and solved-bookkeeping rules are unchanged.
+    /// historical backfill's per-block header read.
     pub fn record_block_anchor(&mut self, block: u64, anchor: ChainAnchor) {
         self.block_anchors.insert(block, anchor);
+    }
+
+    /// Record the metadata a block's OWN header measured, for a block the live
+    /// header path never saw — the historical backfill's per-block header read.
+    /// The deferred tombstone finalize reads it through
+    /// [`Self::block_metadata_for`]; a block with no entry finalizes with no
+    /// metadata rather than with a minted `BlockMetadata::default()`.
+    pub fn record_block_metadata(&mut self, block: u64, metadata: BlockMetadata) {
+        self.block_metadata.insert(block, metadata);
     }
 
     /// Whether a `WsEvent::Log` is relevant to any tracked pool (the driver's

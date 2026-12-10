@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::SolCall;
+use degenbot_core::errors::ProviderError;
 use degenbot_math::concentrated_liquidity::tick_math::{max_usable_tick, min_usable_tick};
 use degenbot_rpc::multicall3::{
     decode_aggregate3_results, encode_aggregate3, encode_try_aggregate, MulticallResult,
@@ -124,12 +125,108 @@ enum BatchMode {
     Sequential,
 }
 
+impl BatchMode {
+    /// The rung below this one, if the ladder has one.
+    const fn fallback(self) -> Option<Self> {
+        match self {
+            Self::Aggregate3 => Some(Self::TryAggregate),
+            Self::TryAggregate => Some(Self::Sequential),
+            Self::Sequential => None,
+        }
+    }
+}
+
+/// What a failed batch attempt says about the CONTRACT at
+/// [`MULTICALL3_ADDRESS`] — the ONE question the ladder may act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BatchAbsence {
+    /// The batch contract cannot answer this encoding: the call reverted there,
+    /// or the answer is not a batch result (an address carrying no batch
+    /// contract returns empty bytes). The ONLY class that selects a mode.
+    UnusableContract { evidence: String },
+    /// The attempt failed without saying anything about the contract.
+    Attempt { evidence: String },
+}
+
+impl BatchAbsence {
+    /// Whether this failure is a fact about the contract's CAPABILITY.
+    const fn is_capability(&self) -> bool {
+        matches!(self, Self::UnusableContract { .. })
+    }
+
+    /// The refusal text a propagated error carries.
+    fn evidence(&self) -> &str {
+        match self {
+            Self::UnusableContract { evidence } | Self::Attempt { evidence } => evidence,
+        }
+    }
+}
+
+/// The ladder's ONE transition: a capability fact selects the next rung, and
+/// anything else yields `None` so the failure propagates and NO mode is
+/// latched — an attempt's own failure says nothing about the contract.
+fn advance(attempt: BatchMode, absence: &BatchAbsence) -> Option<BatchMode> {
+    if absence.is_capability() {
+        attempt.fallback()
+    } else {
+        None
+    }
+}
+
+/// Classify a failed `eth_call` at the batch address by its typed refusal.
+///
+/// A REVERT is the capability evidence: the batch address carries code and that
+/// code rejected the selector (`aggregate3` against a Multicall2 deployment
+/// falls through to the empty revert). Every other refusal — a timeout, a rate
+/// limit, a dropped connection, an exhausted retry budget, an RPC error about
+/// the block or the state, an undecodable response — describes the ATTEMPT, so
+/// it stays [`BatchAbsence::Attempt`] and the ladder never descends on it. That
+/// catch-all IS the attempt class: it is the only honest default here because it
+/// makes no capability claim at all.
+fn batch_absence(refusal: &ProviderError) -> BatchAbsence {
+    match refusal {
+        ProviderError::ExecutionReverted { message, .. } => BatchAbsence::UnusableContract {
+            evidence: format!("execution reverted: {message}"),
+        },
+        attempt => BatchAbsence::Attempt {
+            evidence: attempt.to_string(),
+        },
+    }
+}
+
+/// One `eth_call` per sub-call, preserving order. A failed sub-call is reported
+/// per item (the lens returns empty words rather than reverting, so a failure is
+/// a real fault — surfaced, never elided).
+async fn sequential_chunk(
+    provider: &AlloyProvider,
+    chunk: &[(Address, Bytes)],
+    block: u64,
+) -> Vec<MulticallResult> {
+    let mut results = Vec::with_capacity(chunk.len());
+    for (to, data) in chunk {
+        match provider.eth_call(to, data.clone(), Some(block)).await {
+            Ok(return_data) => results.push(MulticallResult {
+                success: true,
+                return_data,
+            }),
+            Err(_) => results.push(MulticallResult {
+                success: false,
+                return_data: Bytes::new(),
+            }),
+        }
+    }
+    results
+}
+
 /// Run `calls` in batches at `block`, preserving order. The batch vehicle is a
 /// capability ladder — `aggregate3`, then Multicall2 `tryAggregate` (some nodes
 /// carry only a Multicall2 deployment at the batch address), then one
-/// `eth_call` per sub-call — chosen once per sequence and announced. A sub-call
-/// failure is reported per item (the lens returns empty words rather than
-/// reverting, so a failure is a real fault — surfaced, never elided).
+/// `eth_call` per sub-call — chosen once per sequence.
+///
+/// The ladder descends ONLY on a capability fact ([`BatchAbsence`]): a
+/// transient transport or timeout failure propagates, so a node that timed out
+/// once is never re-labelled as one without a batch contract for the rest of the
+/// sequence.
 async fn aggregate3(
     provider: &AlloyProvider,
     calls: &[(Address, Bytes)],
@@ -140,55 +237,42 @@ async fn aggregate3(
     for chunk in calls.chunks(MULTICALL3_BATCH_SIZE) {
         let mut attempt = mode.unwrap_or(BatchMode::Aggregate3);
         let results = loop {
-            match attempt {
-                BatchMode::Sequential => {
-                    let mut results = Vec::with_capacity(chunk.len());
-                    for (to, data) in chunk {
-                        match provider.eth_call(to, data.clone(), Some(block)).await {
-                            Ok(return_data) => results.push(MulticallResult {
-                                success: true,
-                                return_data,
-                            }),
-                            Err(_) => results.push(MulticallResult {
-                                success: false,
-                                return_data: Bytes::new(),
-                            }),
-                        }
-                    }
-                    break results;
-                }
-                batched => {
-                    let (label, encoder): (_, fn(&[(Address, Bytes)]) -> _) = match batched {
-                        BatchMode::Aggregate3 => ("aggregate3", encode_aggregate3),
-                        _ => ("tryAggregate", encode_try_aggregate),
-                    };
-                    let call = encoder(chunk).map_err(|e| format!("{label} encode: {e}"))?;
-                    match provider
-                        .eth_call(&MULTICALL3_ADDRESS, call, Some(block))
-                        .await
-                    {
-                        Ok(raw) => {
-                            break decode_aggregate3_results(&raw, chunk.len())
-                                .map_err(|e| format!("{label} decode: {e}"))?;
-                        }
-                        Err(_) if mode.is_none() && batched == BatchMode::Aggregate3 => {
-                            // No `aggregate3` at the batch address (a Multicall2
-                            // deployment): degrade to its twin and say so.
-                            eprintln!(
-                                "note: aggregate3 unusable at block {block}; batching via Multicall2 tryAggregate"
-                            );
-                            attempt = BatchMode::TryAggregate;
-                        }
-                        Err(_) if mode.is_none() => {
-                            eprintln!(
-                                "note: no batch contract usable at block {block}; one eth_call per sub-call"
-                            );
-                            attempt = BatchMode::Sequential;
-                        }
-                        Err(e) => return Err(format!("{label} call: {e}")),
-                    }
-                }
-            }
+            // Rung to encoding, in ONE place: a rung added to the ladder must
+            // name its own encoding or declare itself unbatched here.
+            let batch: Option<(&'static str, fn(&[(Address, Bytes)]) -> _)> = match attempt {
+                BatchMode::Aggregate3 => Some(("aggregate3", encode_aggregate3)),
+                BatchMode::TryAggregate => Some(("tryAggregate", encode_try_aggregate)),
+                BatchMode::Sequential => None,
+            };
+            let Some((label, encoder)) = batch else {
+                break sequential_chunk(provider, chunk, block).await;
+            };
+            let call = encoder(chunk).map_err(|e| format!("{label} encode: {e}"))?;
+            let absence = match provider
+                .eth_call(&MULTICALL3_ADDRESS, call, Some(block))
+                .await
+            {
+                Ok(raw) => match decode_aggregate3_results(&raw, chunk.len()) {
+                    Ok(results) => break results,
+                    // The answer is not a batch result: an address carrying no
+                    // batch contract returns empty bytes, so this is a fact
+                    // about the ADDRESS, not about this attempt.
+                    Err(refusal) => BatchAbsence::UnusableContract {
+                        evidence: refusal.to_string(),
+                    },
+                },
+                Err(refusal) => batch_absence(&refusal),
+            };
+            let Some(next) = advance(attempt, &absence) else {
+                // No capability fact (or the ladder is spent): this attempt's
+                // own failure propagates WITHOUT latching a mode.
+                return Err(format!("{label} call: {}", absence.evidence()));
+            };
+            eprintln!(
+                "note: {label} unusable at block {block} ({}); stepping down to the next batch rung",
+                absence.evidence()
+            );
+            attempt = next;
         };
         mode = Some(attempt);
         out.extend(results);
@@ -1108,5 +1192,116 @@ mod tests {
             result.is_err(),
             "a missing word answer must fail the scrape"
         );
+    }
+
+    // --- the batch ladder's capability split (WGRVKK-F03) ---
+
+    /// A REFUSAL is a fact about the contract only when the contract answered:
+    /// a revert at the batch address is the capability evidence, and every
+    /// transport/timeout class is not.
+    #[test]
+    fn only_a_contract_refusal_names_a_capability_absence() {
+        let reverted = batch_absence(&ProviderError::ExecutionReverted {
+            code: -32_000,
+            message: "execution reverted".to_owned(),
+        });
+        assert!(
+            reverted.is_capability(),
+            "a revert at the batch address is the capability evidence"
+        );
+        for attempt in [
+            ProviderError::Timeout {
+                message: "timed out".to_owned(),
+            },
+            ProviderError::RateLimited {
+                message: "rate limit exceeded".to_owned(),
+            },
+            ProviderError::ConnectionFailed {
+                message: "connection reset".to_owned(),
+            },
+            ProviderError::RetryBudgetExhausted {
+                attempt: 3,
+                elapsed_ms: 5_000,
+                budget_ms: 5_000,
+                last_error: "timed out".to_owned(),
+            },
+            ProviderError::InvalidResponse {
+                message: "bad json".to_owned(),
+            },
+            ProviderError::DecodingError {
+                message: "bad answer".to_owned(),
+            },
+            ProviderError::RpcError {
+                code: -32_000,
+                message: "header not found".to_owned(),
+            },
+        ] {
+            assert!(
+                !batch_absence(&attempt).is_capability(),
+                "{attempt} says nothing about the batch contract"
+            );
+        }
+    }
+
+    /// THE ACCEPTANCE PIN: a transient cause never selects a permanent mode.
+    /// Each class below fails one attempt, and none of them may advance the
+    /// ladder from ANY rung — so none of them can latch `tryAggregate` or
+    /// `Sequential` for the rest of the sequence.
+    #[test]
+    fn a_transient_attempt_failure_never_advances_the_batch_ladder() {
+        let transient = [
+            ProviderError::Timeout {
+                message: "timed out".to_owned(),
+            },
+            ProviderError::ConnectionFailed {
+                message: "connection reset".to_owned(),
+            },
+            ProviderError::RateLimited {
+                message: "rate limit exceeded".to_owned(),
+            },
+            ProviderError::RetryBudgetExhausted {
+                attempt: 2,
+                elapsed_ms: 5_000,
+                budget_ms: 5_000,
+                last_error: "timed out".to_owned(),
+            },
+            ProviderError::InvalidResponse {
+                message: "bad json".to_owned(),
+            },
+            ProviderError::RpcError {
+                code: -32_000,
+                message: "missing trie node".to_owned(),
+            },
+        ];
+        for rung in [
+            BatchMode::Aggregate3,
+            BatchMode::TryAggregate,
+            BatchMode::Sequential,
+        ] {
+            for refusal in &transient {
+                assert_eq!(
+                    advance(rung, &batch_absence(refusal)),
+                    None,
+                    "{rung:?} advanced on a transient failure: {refusal}"
+                );
+            }
+        }
+    }
+
+    /// And the capability fact DOES walk the ladder, which ends by propagating.
+    #[test]
+    fn a_capability_absence_selects_the_next_mode() {
+        let absent = BatchAbsence::UnusableContract {
+            evidence: "no aggregate3 at the batch address".to_owned(),
+        };
+        assert_eq!(
+            advance(BatchMode::Aggregate3, &absent),
+            Some(BatchMode::TryAggregate)
+        );
+        assert_eq!(
+            advance(BatchMode::TryAggregate, &absent),
+            Some(BatchMode::Sequential)
+        );
+        assert_eq!(advance(BatchMode::Sequential, &absent), None);
     }
 }

@@ -91,7 +91,7 @@ _CHILD = """
 import os
 import sys
 
-# Determinism (the FF-T5 addendum): the child controls its own env - pop
+# Determinism (the addendum): the child controls its own env - pop
 # the retired stance key, then apply THIS leg's profile.
 os.environ.pop("DEGENBOT_FLEET", None)
 # Hermetic ambient pins (the cc0ffcd93 lesson): the backrun node join
@@ -122,7 +122,7 @@ quota_floor = max(int(@QUOTA@ // 1), 1)
 if @PROFILE@ == "pinned":
     expected_binding = "pinned"
 else:
-    # The FF-T2 tier table: pinned >= 6 cores, serial 2-5.
+    # The tier table: pinned >= 6 cores, serial 2-5.
     expected_binding = "pinned" if quota_floor >= 6 else "serial"
 assert s["binding"] == expected_binding, (
     f"the {s['profile']!r} host (quota_floor={quota_floor}) resolves "

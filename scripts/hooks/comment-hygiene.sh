@@ -22,6 +22,14 @@
 #     intake"). A bare phase number stays out: that prose carries live
 #     algorithm semantics (the eager-vs-boundary-tail tick-bitmap phases, the
 #     pre-solve gap phases, the GIL phases).
+#   - project work-item labels: the pipeline rounds (SIMP[I]PE, SIMP[I]PE<n>),
+#     the probe rounds (VERIF[Y]<n>), a spik[e] finding citation, the
+#     PR[G]-<n> / F[F]-T<n> / L[W]-T<n> plan-and-step labels, and the [D]IAG
+#     pump-investigation tag. Each is a project label with no ordinary-prose
+#     reading, so the token itself is the anchor: a line that names one is
+#     citing the work item that introduced the rule. The tag's runtime form (the
+#     log prefix a string literal prints) is out of scope by the line test
+#     below, not by a different pattern.
 #   - concrete incident labels: a retired gr[a]b, the twin-colla[p]se repair, a
 #     gr[e]p compat marker, a cr[a]sh ordinal, and R[E]D placeholders
 #
@@ -38,6 +46,16 @@
 #     ("the mode STAYS WatchLive", "is removed when", a runtime refusal
 #     string's "used to be" clause), so a lexical matcher would have to misfire
 #     on the present to catch the past.
+#
+# Line scope: a comment line is examined, anchored by its first non-space
+# character (//, /*, a block-comment continuation, or # outside Rust and
+# Solidity). A code line is not, so a label inside a single-line string literal —
+# a log message, a metric description, an exception sentence — does not fail the
+# gate: docs/comments.md governs comments, and a string is behavior. The test is
+# line-based, not a lexer: a multiline string's content line that itself begins
+# with a comment opener IS read as a comment (the fixture pins that limit). The
+# classes a lexer would need to split a trailing comment off a code line are
+# review's, as is every band whose mere presence is not a citation.
 #
 # Scope: git's INDEX, not the working tree — the commit being certified contains
 # the index, so a brand-new staged source file is examined while another lane's
@@ -137,6 +155,16 @@ label+='|(\bepic\b[ \t]+[a-z0-9_-]*[0-9][a-z0-9_-]*)'
 label+='|(\bslice\b[ \t-]+[a-z0-9_-]*[0-9][a-z0-9_-]*)'
 label+='|(\bphase\b[ \t]+[a-z][0-9]\b)'
 label+='|(\b(?:pre|post)-epic\b)'
+# Project work-item labels. The token IS the anchor: none of these has an
+# ordinary-prose reading, so no band digit rule is needed beside it. Character
+# classes keep this detector from citing itself.
+label+='|(\bsimp[i]pe[0-9]*\b)'
+label+='|(\bverif[y][0-9]+\b)'
+label+='|(\bspik[e][ ,]+findings?\b)'
+label+='|(\bpr[g]-[0-9]+\b)'
+label+='|(\bf[f]-t[0-9]+\b)'
+label+='|(\bl[w]-t[0-9]+\b)'
+label+='|(\[[d]iag\])'
 
 # --- Run --------------------------------------------------------------------
 # One detector, two anchored passes: the case-sensitivity of a shape is part of
@@ -159,8 +187,20 @@ for status in "$cite_status" "$label_status"; do
   fi
 done
 
+# Comment lines ONLY: docs/comments.md governs comments, and a label inside a
+# string literal — a log message, a metric description, an exception sentence —
+# is behavior. The full-line test is the scope, not a lexer: a line is a comment
+# when its first non-space characters open one (//, /* or a block-comment
+# continuation, or # outside Rust and Solidity), and a code line that merely
+# carries a label is code.
 # awk dedupes a line both passes catch; there is no per-token subprocess.
-hits="$(awk '!seen[$0]++' "$tmp/cite" "$tmp/label")"
+hits="$(awk '!seen[$0]++' "$tmp/cite" "$tmp/label" | awk '
+  {
+    i = index($0, ":"); path = substr($0, 1, i - 1); rest = substr($0, i + 1)
+    j = index(rest, ":"); body = substr(rest, j + 1)
+    c = body; sub(/^[ \t]+/, "", c)
+    if (c ~ /^\/\// || c ~ /^\/\*/ || c ~ /^\*/ || (c ~ /^#/ && path !~ /\.(rs|sol)$/)) print $0
+  }')"
 
 if [ -z "$hits" ]; then
   exit 0

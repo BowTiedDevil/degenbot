@@ -8,6 +8,7 @@
 //! `registration_intake`) — and re-exports the shared
 //! seam types (mirroring the degenbot-workers placement of shared types —
 //! no pyo3 in any signature).
+use crate::bot_core::solve_anchor::SolveAnchor;
 use degenbot_core::op_error;
 pub(crate) use degenbot_workers::dispatcher::SubmitReceipt;
 use degenbot_workers::dispatcher::{BootError, SubmitError};
@@ -153,10 +154,14 @@ pub(crate) struct SolveOutcome {
     /// protocol).
     pub clamp: SolveClamp,
     pub payload: Option<SimulatedPathResult>,
-    /// The solve block the result was computed against. The in-cycle drain
-    /// asserts it equals its own cycle value (a mismatch is a wrong-arm
+    /// The block the result was computed against, WITH that block's exact
+    /// identity when the cycle's resolve named it. ONE value on purpose: the
+    /// item is the only thing a late straggler carries across the async merge,
+    /// so a height travelling without its identity would let the streaming
+    /// emission pair this solve's block with another solve's hash. The drain
+    /// asserts it equals its own cycle's anchor (a mismatch is a wrong-arm
     /// delivery — loud in debug).
-    pub solve_block: u64,
+    pub anchor: SolveAnchor,
     /// Cycle metadata for the streaming emission (Copy).
     pub metadata: BlockMetadata,
     /// Issuing cycle's solve sequence (the ledger's cross-cycle key).
@@ -708,7 +713,7 @@ mod tests {
             pid,
             clamp: SolveClamp::finalized_for_test(SolvePathResult::default()),
             payload: None,
-            solve_block: 0,
+            anchor: SolveAnchor::at(0),
             metadata: crate::arb_engine::BlockMetadata::default(),
             cycle_seq: 1,
             update_stamp: Vec::new(),

@@ -18,7 +18,7 @@ use crate::arb_engine::lane_walk::{
 use crate::arb_engine::path_lifecycle::PathSolveStatus;
 use crate::arb_engine::solver_capture::{gate_capture_from_cfg, CaptureVariant, HeavyPathCapture};
 use crate::arb_engine::workload_partition::{
-    lpt_partition, path_cost_proxy, plan_bins, sims_aware_cost, solve_bin_count,
+    lpt_partition, path_cost_proxy, sims_aware_cost, solve_bin_count,
 };
 use ::degenbot_pools::solve::{MixedPath, ResolvedMixedPath};
 use degenbot_core::diag;
@@ -118,12 +118,10 @@ pub(super) fn lpt_bins(
     // on n_workers persistent threads, per the solve_executor doc.
     // Sizing reconciliation: fleet-hosted cycles bin at the
     // fleet's STRUCTURAL seat count — pins and bins are the same
-    // number, so every bin owns a warm keyed seat across cycles.
-    // LW-T7 (Seam F): the bin fan-out goes through the typed runtime
-    // fallback decision — a capability narrower than the intended
-    // width is a NAMED-AND-LOGGED plan, never a silent narrower bin.
-    let plan = plan_bins(n_threads, n_threads);
-    let n_threads = plan.bins;
+    // number (enforced at boot by the layout's independent bin-oracle
+    // guard), so every bin owns a warm keyed seat across cycles. The
+    // count IS the fan-out: there is no narrower runtime bin arm
+    // (workload_partition's module docs carry the rule).
     // Loop-12 lab: previous-block measured walk sims refine the
     // LPT cost; the ledger's typed snapshot is taken once (single
     // lock) before binning. Loop-18: measured gate us rides the same
@@ -152,13 +150,18 @@ pub(super) fn solve_epoch(
     ctx: &mut EpochContext<'_>,
     affected_path_ids: &HashSet<u64>,
     deferred_paths: &HashSet<u64>,
-    solve_block: u64,
+    anchor: crate::bot_core::solve_anchor::SolveAnchor,
     cycle_start: std::time::Instant,
     solve_span: &tracing::Span,
 ) -> Result<SolvePhase, degenbot_workers::dispatcher::BootError> {
+    // The cycle's ONE solve identity: the block AND its exact anchor, resolved
+    // once by the epoch. Every stamp below (the shared context's solve block,
+    // the cost ledger, the lane arm policy that rides the outcome to the merge)
+    // reads THIS value, so a batch can never be stamped from a second resolve.
+    let solve_block = anchor.block();
     // The typed boot refusal is a PRE-PHASE fact: a fleet booted for another cfg
     // can neither size nor accept this epoch's bins, and the refusal belongs to
-    // the caller — this crate never kills its host process (FF-T1).
+    // the caller — this crate never kills its host process.
     let executor = crate::arb_engine::executor::global_executor()?;
     let n_threads = solve_bin_count()?;
     let solved_bins;
@@ -282,7 +285,7 @@ pub(super) fn solve_epoch(
     // accrete there; goldens are produced only by concentrated_liquidity_capture_gen).
     let capture_mixed =
         HeavyPathCapture::from_capture(&ctx.cfg.capture, CaptureVariant::HeavyMixed);
-    // SIMPIPE2 T2: pool-ref snapshot aligned to `to_solve` order (the
+    // pool-ref snapshot aligned to `to_solve` order (the
     // worker clamp's pool list) — captured under this cycle's engine
     // Mutex so it cannot interleave with a re-registration.
     // The snapshot is one Arc bump per path - path_pools
@@ -418,7 +421,7 @@ pub(super) fn solve_epoch(
                 // the keyless no-claim witness (contract 4).
                 let lane_policy = LaneArmPolicy {
                     ledger_seq: cycle_seq,
-                    solve_block,
+                    anchor,
                     metadata: cycle_metadata,
                 };
                 let stamp_ctx = WalkSubmitCtx {
@@ -476,9 +479,9 @@ pub(super) fn solve_epoch(
                 );
                 run_solve_lane(&mut lane, &SeatSurvivesPolicy, run_bin);
             };
-            // LW-T8: both arms submit through the ONE Executor
+            // both arms submit through the ONE Executor
             // token (the fleet has been the sole executor since the
-            // LW-T9 cutover). A latched divergent-boot ride refuses the token
+            // cutover). A latched divergent-boot ride refuses the token
             // before it submits.
             if let Err(err) = executor.submit(bin_idx, Box::new(spawn_job)) {
                 crate::arb_engine::fleet_solve_executor::abort_loud(

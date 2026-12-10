@@ -32,7 +32,7 @@ pub(crate) fn install_boot(
     stamp: BootStamp,
 ) -> Result<(), FleetBootMismatch> {
     crate::arb_engine::boot_stamp::record_ride(desc.boot_role, &stamp)?;
-    // FF-T5: record the resolved fleet profile ONCE (first
+    // Record the resolved fleet profile ONCE (first
     // writer wins, like the stamp itself): the process summary feeds the
     // degenbot_fleet_profile metric, and a serial-tier resolution fires
     // the production alert (never a silent narrow).
@@ -59,7 +59,7 @@ impl From<FleetBootMismatch> for BootError {
 /// a caller skipped the construction contract: LOUD abort (never a silent
 /// fallback boot of a boot nobody chose).
 ///
-/// FF-T1: the BOOT-REFUSAL arm is TYPED and STICKY — never a
+/// the BOOT-REFUSAL arm is TYPED and STICKY — never a
 /// process abort. A refused boot parks its `BootError` in the executor
 /// slot's `OnceLock`: the first caller surfaces the typed error and every
 /// later caller re-surfaces the SAME refusal. The refusal resolves
@@ -95,7 +95,7 @@ pub(crate) fn global_executor<T>(
         )]
         let stamp = courier.get().expect(desc.stamp_missing);
         boot(stamp.boot()).inspect_err(|err| {
-            // FF-T1: the BOOT-REFUSAL family is typed and sticky,
+            // the BOOT-REFUSAL family is typed and sticky,
             // never a process abort — the library must never abort the host
             // process on this arm (the 2026-09-11 CI failures: the fleet
             // budget refusal SIGABRT'd pytest-xdist workers inside the
@@ -225,7 +225,7 @@ impl<T: 'static> BootSlot<T> {
         install_boot(self.boot, self.desc, stamp)
     }
     /// Test-only: park a boot stamp WITHOUT the shared install side effects
-    /// (the FF-T1 unhostable-boot refusal fixture).
+    /// (the unhostable-boot refusal fixture).
     #[cfg(test)]
     pub(crate) fn set_boot_for_test(&self, stamp: BootStamp) {
         let _ = self.boot.set(stamp);
@@ -234,7 +234,7 @@ impl<T: 'static> BootSlot<T> {
     /// boilerplate), keyed to this slot's couriers.
     ///
     /// # Errors
-    /// FF-T1: the typed, sticky fleet boot refusal.
+    /// the typed, sticky fleet boot refusal.
     pub(crate) fn global_executor(
         &self,
         boot: fn(FleetBoot) -> Result<T, BootError>,

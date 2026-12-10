@@ -89,8 +89,12 @@ pub trait FullStateDelta: BlockDelta {
 /// journal surfaces as recoverable errors (mapped to Python `ValueError` by
 /// the `PyO3` layer, and to `NoPoolStateAvailable` by the pool companion):
 ///
-/// - `NoStatePriorToBlock`: a restore asked for state before the registration
-///   (genesis) block, which no delta can represent.
+/// - `NoStatePriorToBlock`: a restore asked for state the journal cannot
+///   rewind to. Which targets those are is family-dependent: a
+///   **genesis-anchored** journal (V2, Curve, Balancer, Aerodrome) refuses a
+///   target at or before its earliest surviving delta, while an **anchorless**
+///   V3/V4 journal refuses only an EMPTY one — a first delta at the target
+///   pops back to registration state.
 /// - `NoStateAtOrAfterBlock`: a discard asked to remove every known state, i.e.
 ///   the target is past the newest delta.
 ///
@@ -98,9 +102,10 @@ pub trait FullStateDelta: BlockDelta {
 /// them to Python exceptions without catching a panic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalError {
-    /// No pool state is known prior to the target block — the target is at or
-    /// before the registration (genesis) delta, or the journal is empty. Maps
-    /// to Python `NoPoolStateAvailable` (a `ValueError` subclass).
+    /// No pool state is known prior to the target block: a genesis-anchored
+    /// journal reports it for a target at or before its earliest surviving
+    /// delta, an anchorless V3/V4 journal only for an empty one. Maps to
+    /// Python `NoPoolStateAvailable` (a `ValueError` subclass).
     NoStatePriorToBlock { block: u64 },
     /// `discard_before_block` would remove every known state — the target is
     /// past the newest delta. Maps to Python `NoPoolStateAvailable`.
@@ -392,8 +397,12 @@ pub trait ReorgPoolState {
     ///
     /// # Errors
     ///
-    /// `NoStatePriorToBlock` if the target is at/before the registration
-    /// (genesis) delta — the pre-registration state does not exist.
+    /// `NoStatePriorToBlock` if the journal holds no state prior to the
+    /// target. Genesis-anchored families (V2, Curve, Balancer, Aerodrome)
+    /// refuse a target at or before the earliest surviving delta — the
+    /// pre-registration state does not exist. Anchorless V3/V4 refuse only an
+    /// empty journal: a first delta at the target restores to registration
+    /// state, so that target is served rather than refused.
     fn restore_before_block(&mut self, block: u64) -> Result<(), JournalError>;
 
     /// Discard deltas strictly earlier than `block` from the journal front.

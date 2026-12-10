@@ -1928,6 +1928,10 @@ impl PyBot {
 #[pymethods]
 impl PyBot {
     /// Update a V2 pool's reserves from a Sync event.
+    ///
+    /// Returns the `pool_id` the Sync moved, or `None` when the address names no
+    /// registered reserve pair: the core verb's refusal reaches the Python
+    /// caller instead of being dropped one layer down.
     #[pyo3(signature = (address, reserve0, reserve1, block_number))]
     fn update_v2_pool(
         &self,
@@ -1936,7 +1940,7 @@ impl PyBot {
         reserve0: &Bound<'_, PyAny>,
         reserve1: &Bound<'_, PyAny>,
         block_number: u64,
-    ) -> PyResult<()> {
+    ) -> PyResult<Option<u64>> {
         let addr = parse_address(address)?;
         let r0 = narrow_reserve(
             crate::conversion::alloy::extract_python_u256(reserve0)?,
@@ -1948,9 +1952,10 @@ impl PyBot {
         )?;
 
         // The write guard is core-owned ([`Bot::update_v2_pool`],
-        // LockSite::Core) under this py.detach (inversion class).
-        py.detach(|| self.bot.update_v2_pool(addr, r0, r1, block_number));
-        Ok(())
+        // LockSite::Core) under this py.detach (inversion class). A refused
+        // apply is the verb's `None`, and it is the caller's answer: dropping it
+        // here is the discard this seam exists to close.
+        Ok(py.detach(|| self.bot.update_v2_pool(addr, r0, r1, block_number)))
     }
 
     /// Calculate the output token amount for a given input amount.
@@ -3149,8 +3154,12 @@ impl PyBot {
 
     /// Get the number of deltas in the reorg journal for a V3 pool.
     ///
-    /// Returns 0 if the pool ID is not registered or is not a V3 pool.
-    fn v3_journal_len(&self, py: Python<'_>, pool_id: u64) -> usize {
+    /// `None` when this verb does not serve the id (unregistered, or not a
+    /// V3/V4 pool) and `0` for a registered pool whose journal is EMPTY. The
+    /// core read ([`Bot::v3_journal_len`]) is `Option<usize>` for exactly
+    /// that reason, so the boundary carries the distinction to Python instead
+    /// of collapsing both into one total count.
+    fn v3_journal_len(&self, py: Python<'_>, pool_id: u64) -> Option<usize> {
         // GIL hygiene: the read guard is acquired inside the core method,
         // which runs under this py.detach (inversion class).
         py.detach(|| self.bot.v3_journal_len(pool_id))
@@ -3215,10 +3224,12 @@ impl PyBot {
     /// on-chain (the core twin of `Erc20Builder.build`).
     ///
     /// `builder::build_erc20_metadata` resolves `name`/`symbol`/`decimals`
-    /// (DB row → on-chain batched read → alternate-prototype fallback →
-    /// UNKNOWN sentinels, with a DB write-back), then this adapter registers
-    /// the token into `BotState.tokens` (ADR-006) exactly like
-    /// [`Self::register_token`], and returns a thin [`PyErc20Token`] handle.
+    /// (DB row → on-chain batched read → alternate-prototype fallback, with a
+    /// DB write-back), then this adapter registers the token into
+    /// `BotState.tokens` (ADR-006) exactly like [`Self::register_token`], and
+    /// returns a thin [`PyErc20Token`] handle. A token whose `decimals` read
+    /// answered nothing is refused: a registered decimals is consumed as a
+    /// measurement, so it has no display stand-in.
     ///
     /// Args:
     ///     `address`: token contract address (hex string).
@@ -3429,8 +3440,9 @@ impl PyBot {
 
     /// Get the number of deltas in the reorg journal for a V2 pool.
     ///
-    /// Returns 0 if the pool ID is not registered.
-    fn v2_journal_len(&self, py: Python<'_>, pool_id: u64) -> usize {
+    /// `None` when this verb does not serve the id (unregistered, or not a V2
+    /// pool) and `0` for a registered pool whose journal is EMPTY.
+    fn v2_journal_len(&self, py: Python<'_>, pool_id: u64) -> Option<usize> {
         // GIL hygiene: the read guard is acquired inside the core method,
         // which runs under this py.detach (inversion class).
         py.detach(|| self.bot.v2_journal_len(pool_id))

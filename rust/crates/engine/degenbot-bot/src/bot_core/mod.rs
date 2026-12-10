@@ -158,8 +158,11 @@ pub use ::degenbot_pathfinding::PoolKind;
 // ---------------------------------------------------------------------------
 
 /// The per-chain orchestrator facade: the one entry both drivers hold, over
-/// the shared `BotState` (ADR-006 D4).
-pub use bot::Bot;
+/// the shared `BotState` (ADR-006 D4). Its reorg-journal discard verbs return
+/// [`JournalDiscardError`], so the typed refusal is a door item beside it: a
+/// `cargo add degenbot` consumer names and matches it without reaching into
+/// the private `bot` module.
+pub use bot::{Bot, JournalDiscardError};
 pub use rpc_log::build_rpc_log;
 
 // ---------------------------------------------------------------------------

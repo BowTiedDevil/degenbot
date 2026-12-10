@@ -915,9 +915,13 @@ impl SolveCycle {
         delivery: &mut DeliveryPolicy,
     ) -> Option<ClampStatus> {
         let ctx = self.epoch_context(registry, metadata);
+        // A test door stamps only the height it is handed: the identity a solve
+        // resolved travels on the lane carrier, so a test that needs the batch's
+        // exact anchor drives [`merge::merge_one_result`] with a resolved
+        // `SolveAnchor` (see `deliver`'s streaming regression).
         merge::merge_one_result(
             &ctx,
-            solve_block,
+            crate::bot_core::solve_anchor::SolveAnchor::at(solve_block),
             metadata,
             pid,
             clamp,
@@ -1130,7 +1134,7 @@ impl SolveCycle {
             &mut ctx,
             &affected_path_ids,
             &deferred_paths,
-            solve_block,
+            anchor,
             cycle_start,
             &solve_span,
         ) {
@@ -1147,6 +1151,7 @@ impl SolveCycle {
                     solved_block: solve_block,
                     census: ResolveCensus {
                         affected: affected.len() as u64,
+                        // fact-fallback: a count beyond u64 saturates to the ceiling, never to a plausible count
                         resolved: u64::try_from(affected_path_ids.len()).unwrap_or(u64::MAX),
                         same_state: same_state_total,
                         projections: projections_total,
@@ -1174,6 +1179,7 @@ impl SolveCycle {
         // batches are dispatched (debounce timer or block boundary).
         let arm = if staged == 0 {
             CycleArm::Dissolved {
+                // fact-fallback: a count beyond usize saturates to the ceiling, never to a plausible count
                 invalid: usize::try_from(invalid).unwrap_or(usize::MAX),
                 deferred_future_price: deferred,
             }
@@ -1182,6 +1188,7 @@ impl SolveCycle {
                 seq,
                 bins,
                 staged,
+                // fact-fallback: a count beyond usize saturates to the ceiling, never to a plausible count
                 invalid: usize::try_from(invalid).unwrap_or(usize::MAX),
                 deferred_future_price: deferred,
             }
@@ -1191,6 +1198,7 @@ impl SolveCycle {
             solved_block: solve_block,
             census: ResolveCensus {
                 affected: affected.len() as u64,
+                // fact-fallback: a count beyond u64 saturates to the ceiling, never to a plausible count
                 resolved: u64::try_from(affected_path_ids.len()).unwrap_or(u64::MAX),
                 same_state: same_state_total,
                 projections: projections_total,
@@ -1376,7 +1384,7 @@ impl SolveCycle {
                 resolved: None,
             });
         }
-        // PRG-4: the registered-path cap lives HERE, in the engine
+        // the registered-path cap lives HERE, in the engine
         // path registry (was the Python `MAX_REGISTERED_PATHS` counter +
         // the `DiscoveryCrawlComplete` unwind). A new registration past the
         // cap is refused with the typed benign-stop refusal — the crawl
@@ -1648,6 +1656,7 @@ impl SolveCycle {
             state_nonces: clamp_admitted.state_nonces.clone(),
             sim_block: self.cursor.coordinates().results_block,
             block_timestamp: metadata.timestamp,
+            // fact-fallback: a pre-London parent carries no base fee, and zero is the fee it charged
             parent_base_fee: metadata.base_fee_per_gas.unwrap_or(0),
             parent_gas_used: metadata.gas_used,
             parent_gas_limit: metadata.gas_limit,
@@ -1745,6 +1754,7 @@ impl SolveCycle {
     /// construction clamp exactly.
     pub(crate) fn set_admission_target_depth(&mut self, depth: usize) {
         self.admission_target_depth = u64::try_from(depth)
+            // fact-fallback: an unrepresentable depth saturates to the cap the clamp applies anyway
             .unwrap_or(detached_cycle::DETACHED_INFLIGHT_CAP)
             .clamp(1, detached_cycle::DETACHED_INFLIGHT_CAP);
     }

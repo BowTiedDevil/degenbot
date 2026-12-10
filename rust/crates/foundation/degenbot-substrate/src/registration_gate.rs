@@ -1,5 +1,4 @@
-//! Keyed registration-gate table for immutable V4 admission verdicts
-//! (PRG-2).
+//! Keyed registration-gate table for immutable V4 admission verdicts.
 //!
 //! `BotState` itself owns the gate: when `register_v4_pool` refuses a pool
 //! on an IMMUTABLE pool fact (dynamic fee, static fee exceeding the
@@ -24,7 +23,7 @@ use degenbot_decoders::v4_swap_decoder::V4PoolId;
 use degenbot_pools::{BuildFailure, RegisterRefusal};
 use hashbrown::HashMap;
 
-/// An immutable V4 admission refusal (PRG-2 gate). Mirrors the fee-fact
+/// An immutable V4 admission refusal. Mirrors the fee-fact
 /// variants of [`crate::RegisterV4PoolError`] minus the transient/wiring
 /// ones (already-registered, spec violation) which are never pool facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

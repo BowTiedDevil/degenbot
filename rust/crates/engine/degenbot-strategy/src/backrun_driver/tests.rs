@@ -2,7 +2,11 @@
 //! hosted boot, the loop lifecycle table, the bid-economics policy pins, and
 //! the quarantine rescue-routing folds.
 
-#![expect(clippy::expect_used, reason = "test assertions fail loudly")]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test assertions fail loudly"
+)]
 
 use crate::backrun::{MevblockerBackrun, ObserveReason, SubmissionSlot, TxpoolBackrun};
 use crate::frame_pipeline::predecessor_observe_reason;
@@ -170,6 +174,30 @@ async fn one_boot_product_shares_db_registry_graph_and_policy_facts() {
     assert_eq!(peer.verify_level(), VerifyLevel::Off);
 }
 
+/// A frame replays at its admission's anchor, and an anchor head that is not a
+/// block number refuses: substituting the loop's head runs the frame against a
+/// chain view the admission never saw.
+#[test]
+fn an_anchor_head_that_is_not_a_block_number_refuses() {
+    use super::driver_loop::pinned_replay_head;
+
+    assert_eq!(
+        pinned_replay_head(21_000_000, None),
+        Some(21_000_000),
+        "pool-only work replays at the loop's head"
+    );
+    assert_eq!(
+        pinned_replay_head(21_000_000, Some(20_999_000)),
+        Some(20_999_000),
+        "an admitted anchor outranks the loop's head"
+    );
+    assert_eq!(
+        pinned_replay_head(21_000_000, Some(-1)),
+        None,
+        "a negative anchor head is not the loop's head"
+    );
+}
+
 /// The stop latch is one write: a live loop's request arms the flag however
 /// many times it is asked, and the loop's own shared state reads that one fact.
 #[test]
@@ -334,6 +362,44 @@ async fn a_refused_key_file_panic_names_the_facet_and_the_file() {
     }
 }
 
+/// A signing facet whose first on-chain nonce read fails refuses the boot.
+/// Zero is not a neutral default: it claims the chain has consumed nothing, and
+/// every lane stamped from it re-issues nonces already spent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_operator_nonce_read_refuses_the_boot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let key_path = dir.path().join("operator.key");
+    std::fs::write(
+        &key_path,
+        "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    )
+    .expect("write the operator key");
+    let (boot, hub) = boot_with(
+        crate::backrun_driver::BackrunEcosystem::Mevblocker,
+        move |config| config.strategy.mevblocker_backrun.key_file = Some(key_path),
+    )
+    .await;
+
+    let refused = crate::backrun_driver::BackrunDriver::start(
+        boot,
+        hub.subscribe_head(),
+        None,
+        loop_lane(),
+        None,
+        StopLatch::new(),
+    )
+    .await;
+
+    let error = refused
+        .err()
+        .expect("a failed operator nonce read refuses the boot, never a lane at nonce zero");
+    let message = error.to_string();
+    assert!(
+        message.contains("nonce"),
+        "the refusal names the read that failed: {message}"
+    );
+}
+
 /// A submission lane the loop-end boots can carry: nothing is ever stamped
 /// through it, so the authority starts at nonce zero.
 fn loop_lane() -> Arc<
@@ -489,6 +555,44 @@ async fn the_spawn_factory_closes_the_latch_a_refused_boot_never_drains() {
     assert!(!host_latch.requested());
 }
 
+/// A V3 fork-layout probe that disagrees with the chain refuses the boot. Booting
+/// healthy over a discovery lane the wrong table shut hides the failure behind an
+/// empty registry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_layout_probe_refusal_halts_the_host_and_names_the_chain() {
+    use degenbot_substrate::driver_spawn::DriverExit;
+
+    let resources = super::BackrunBootResources::unresolved(
+        Arc::new(degenbot_config::BotConfig::default()),
+        super::BackrunBootError::V3ForkLayout {
+            chain_id: 8453,
+            reason: String::from("the sampled pool's liquidity disagrees with the stored word"),
+        },
+    );
+    let boot = resources.strategy_boot(super::BackrunEcosystem::Txpool);
+    let hub = degenbot_eventhub::Hub::new();
+    let spawn =
+        crate::backrun_driver::backrun_spawn_factory(boot, hub.subscribe_head(), loop_lane(), None);
+
+    let exit = spawn(DriverStart {
+        lane: None,
+        stop: StopLatch::new(),
+    })
+    .await;
+
+    let DriverExit::Halted(detail) = exit else {
+        panic!("a layout-probe refusal is a halt, never a running boot: {exit:?}");
+    };
+    assert!(
+        detail.contains("8453"),
+        "the halt names the chain whose fork table failed the probe: {detail}"
+    );
+    assert!(
+        detail.contains("fork layout"),
+        "the halt names the probe, not a generic boot failure: {detail}"
+    );
+}
+
 #[tokio::test]
 async fn broadcast_relays_are_private_first_with_read_provider_fallback() {
     let provider = Arc::new(
@@ -500,14 +604,19 @@ async fn broadcast_relays_are_private_first_with_read_provider_fallback() {
         MevblockerBackrun::from_config(&degenbot_config::BotConfig::default(), String::new())
             .into_config();
     assert!(
-        build_broadcast_relays(&cfg, &provider).await.is_empty(),
+        build_broadcast_relays(&cfg, &provider)
+            .await
+            .expect("an unset private endpoint configures no relay")
+            .is_empty(),
         "an unset private endpoint must leave the read-provider-only list"
     );
     cfg.submission = SubmissionSlot::Mevblocker {
         bundle_url: String::from("wss://searchers.mevblocker.io"),
         private_url: Some(String::from("http://private.local:8545")),
     };
-    let relays = build_broadcast_relays(&cfg, &provider).await;
+    let relays = build_broadcast_relays(&cfg, &provider)
+        .await
+        .expect("both configured endpoints build");
     assert_eq!(relays.len(), 2, "private endpoint + read provider");
     assert_eq!(relays[0].rpc_url(), "http://private.local:8545");
     assert!(
@@ -517,6 +626,32 @@ async fn broadcast_relays_are_private_first_with_read_provider_fallback() {
     assert!(
         !Arc::ptr_eq(&relays[0], &provider),
         "the private endpoint leads, so it is not the read provider"
+    );
+}
+
+/// A configured relay that cannot be built refuses the fan-out. Dropping it
+/// leaves the read provider as the only relay, so a private-broadcast facet
+/// publishes to the public mempool while the frame keeps bidding.
+#[tokio::test]
+async fn a_relay_that_cannot_be_built_refuses_the_fan_out() {
+    let provider = Arc::new(
+        AlloyProvider::new("http://node.local:8545", DEFAULT_MAX_RETRIES)
+            .await
+            .expect("lazy http provider"),
+    );
+    let mut cfg =
+        MevblockerBackrun::from_config(&degenbot_config::BotConfig::default(), String::new())
+            .into_config();
+    cfg.submission = SubmissionSlot::Mevblocker {
+        bundle_url: String::from("wss://searchers.mevblocker.io"),
+        private_url: Some(String::from("http://")),
+    };
+
+    let refused = build_broadcast_relays(&cfg, &provider).await;
+
+    assert!(
+        refused.is_err(),
+        "an unbootable private endpoint must refuse the bid, not degrade it to a public broadcast"
     );
 }
 
@@ -532,7 +667,9 @@ async fn peer_slot_fans_out_public_relays_with_read_provider_fallback() {
     cfg.submission = SubmissionSlot::PublicFanOut {
         relays: vec![String::from("http://relay.one:8545")],
     };
-    let relays = build_broadcast_relays(&cfg, &provider).await;
+    let relays = build_broadcast_relays(&cfg, &provider)
+        .await
+        .expect("both configured endpoints build");
     assert_eq!(relays.len(), 2, "public relay + read provider fallback");
     assert_eq!(relays[0].rpc_url(), "http://relay.one:8545");
     assert!(Arc::ptr_eq(&relays[1], &provider));

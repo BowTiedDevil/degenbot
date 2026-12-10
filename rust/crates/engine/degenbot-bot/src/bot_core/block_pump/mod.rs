@@ -336,6 +336,59 @@ mod stages;
 pub(crate) use liveness::LivenessPhase;
 pub(crate) use stages::TombstoneScope;
 
+/// The WS-delivery cross-check's verdict for one tombstoned block: the
+/// relevant on-chain log indices the live subscription never delivered
+/// (`missing` — the loud-stop case) and the delivered indices no relevant
+/// on-chain log backs (`extra`).
+pub(crate) struct WsDeliveryVerdict {
+    pub(crate) missing: Vec<u64>,
+    pub(crate) extra: Vec<u64>,
+    pub(crate) onchain: usize,
+}
+
+impl WsDeliveryVerdict {
+    /// `true` when the subscription dropped a relevant event.
+    pub(crate) fn dropped(&self) -> bool {
+        !self.missing.is_empty()
+    }
+}
+
+/// Cross-reference the delivered relevant-topic log indices against the
+/// authoritative `eth_getLogs` set for `block`.
+///
+/// The on-chain side is filtered CLIENT-SIDE by exact topic0 membership:
+/// `build_backfill_filter`'s server-side `topic[0]` OR-list over-matches on
+/// some nodes (a block with 35 exact-topic relevant logs came back as 43), and
+/// a superset would invent missing logs — false drop positives. The
+/// WS-delivered side is exact, so both sides are compared exactly.
+pub(crate) fn ws_delivery_verdict(
+    logs: &[alloy::rpc::types::Log],
+    delivered: &std::collections::HashSet<u64>,
+) -> WsDeliveryVerdict {
+    let onchain: std::collections::HashSet<u64> = logs
+        .iter()
+        .filter(|log| matches!(log.topic0(), Some(topic) if RELEVANT_TOPICS.contains(topic)))
+        .filter_map(|log| log.log_index)
+        .collect();
+    let mut missing: Vec<u64> = onchain
+        .iter()
+        .filter(|index| !delivered.contains(index))
+        .copied()
+        .collect();
+    missing.sort_unstable();
+    let mut extra: Vec<u64> = delivered
+        .iter()
+        .filter(|index| !onchain.contains(index))
+        .copied()
+        .collect();
+    extra.sort_unstable();
+    WsDeliveryVerdict {
+        missing,
+        extra,
+        onchain: onchain.len(),
+    }
+}
+
 #[cfg(any(test, feature = "test-fixtures"))]
 impl BlockPump {
     /// Test-only constructor with an injected `AlloyProvider` (typically a
@@ -391,6 +444,17 @@ impl BlockPump {
             head_source: None,
             park_gate: None,
         }
+    }
+
+    /// Opt this pump INTO the production WS-delivery completeness posture.
+    ///
+    /// The test constructor's OFF default exists only so synthetic tombstone
+    /// log streams never trip a spurious `eth_getLogs` comparison; a test that
+    /// drives the tripwire's firing path has to take the production stance, and
+    /// this is the one seam for that.
+    #[cfg(test)]
+    pub fn set_ws_completeness_for_test(&mut self, enabled: bool) {
+        self.ws_completeness_enabled = enabled;
     }
 
     /// Install the hub head-source publisher a session pump receives from its

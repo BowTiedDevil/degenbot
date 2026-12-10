@@ -1,6 +1,6 @@
 use super::{
-    op_error, op_info, op_warn, BlockMetadata, BlockPump, HashMap, Log, LogDecision, Ordering,
-    StageMachine, TombstoneScope, RELEVANT_TOPICS,
+    op_error, op_info, op_warn, ws_delivery_verdict, BlockMetadata, BlockPump, HashMap, Log,
+    LogDecision, Ordering, StageMachine, TombstoneScope,
 };
 use degenbot_substrate::concentrated_liquidity_orchestration::{
     validate_backfill_blocks, MalformedBackfillLog,
@@ -65,6 +65,10 @@ impl BlockPump {
                 .push(log.clone());
         }
 
+        // Each block's own header metadata, retained for the tombstone a later
+        // block's log names: the tombstoned block was tracked because an earlier
+        // log belonged to it, so its own iteration measured its metadata.
+        let mut metadata_by_block: HashMap<u64, degenbot_substrate::BlockMetadata> = HashMap::new();
         let mut any_processed = false;
         for block in from_block..=to_block {
             if self.shutdown.load(Ordering::Relaxed) {
@@ -72,44 +76,28 @@ impl BlockPump {
                 return Ok(());
             }
 
-            let block_logs = logs_by_block.remove(&block).unwrap_or_default();
-            self.backfill_apply_logs(fsm, block, &block_logs).await;
-            if !block_logs.is_empty() {
-                // A historical block's identity comes from the node, not from a
-                // live header: one header read resolves the exact anchor, so
-                // the solve it drives names its own block rather than a bare
-                // height (ADR-105 D1). A block whose identity cannot be
-                // resolved gets no work item — the range's applied state and
-                // cursors are untouched.
-                let anchor = self.backfill_anchor(block).await;
-                if let Some(anchor) = anchor {
-                    fsm.record_block_anchor(block, anchor);
-                } else {
-                    op_warn!(
-                        domain = pump,
-                        block,
-                        "backfill: block has no exact chain identity; its work item names the coordinate only"
-                    );
-                }
-                // The backfill solve: the Solved cycle at the block's default
-                // metadata — NO Published row (no `on_publish`): the
-                // backfill applies state without dispatching result batches
-                // (the `Backfilled` phase invariant.
-                self.drive_solve(
-                    fsm,
-                    fsm.context_for(block, BlockMetadata::default()),
-                    // No live window behind a historical block: nothing to
-                    // attach, so the solve span is an intentional root. The
-                    // anchor still rides the value, so its batch-facing
-                    // identity is exact.
-                    match anchor {
-                        Some(anchor) => {
-                            crate::telemetry::BlockLineage::unattached(block).with_anchor(anchor)
-                        }
-                        None => crate::telemetry::BlockLineage::unattached(block),
-                    },
-                    None,
-                );
+            // A block the authoritative range named but no log grouped under is
+            // ABSENT, not an empty set: the absent arm is skipped below the same
+            // way, and the difference is that nothing downstream can mistake the
+            // block for one whose logs were read and found empty.
+            let Some(block_logs) = logs_by_block.remove(&block) else {
+                continue;
+            };
+            // The block's OWN header is the only truthful metadata source for a
+            // historical block: its timestamp and base fee are measurements, and
+            // `BlockMetadata::default()` (zero time, no base fee) is a value the
+            // chain never produced. A header the node cannot answer leaves the
+            // block with no metadata, so its tombstone and its work item refuse.
+            let metadata = self.backfill_metadata(block).await;
+            if let Some(metadata) = metadata {
+                metadata_by_block.insert(block, metadata);
+            }
+            self.backfill_apply_logs(fsm, block, &block_logs, &metadata_by_block)
+                .await;
+            if self
+                .backfill_solve_block(fsm, block, &block_logs, metadata)
+                .await
+            {
                 any_processed = true;
             }
         }
@@ -132,15 +120,86 @@ impl BlockPump {
         Ok(())
     }
 
+    /// The backfill solve for one block; `false` when the block owes no work
+    /// item (no log grouped under it, or a header the node cannot answer).
+    async fn backfill_solve_block(
+        &self,
+        fsm: &mut StageMachine,
+        block: u64,
+        block_logs: &[Log],
+        metadata: Option<BlockMetadata>,
+    ) -> bool {
+        if block_logs.is_empty() {
+            return false;
+        }
+        // A historical block's identity comes from the node, not from a
+        // live header: one header read resolves the exact anchor, so
+        // the solve it drives names its own block rather than a bare
+        // height (ADR-105 D1). A block whose identity cannot be
+        // resolved gets no work item — the range's applied state and
+        // cursors are untouched.
+        let anchor = self.backfill_anchor(block).await;
+        if let Some(anchor) = anchor {
+            fsm.record_block_anchor(block, anchor);
+        } else {
+            op_warn!(
+                domain = pump,
+                block,
+                "backfill: block has no exact chain identity; its work item names the coordinate only"
+            );
+        }
+        let Some(metadata) = metadata else {
+            op_warn!(
+                domain = pump,
+                block,
+                "backfill: block header metadata unreadable — no work item rather than a zero-time, fee-less one"
+            );
+            return false;
+        };
+        // The backfill solve: the Solved cycle at the block's OWN header
+        // metadata — NO Published row (no `on_publish`): the
+        // backfill applies state without dispatching result batches
+        // (the `Backfilled` phase invariant.
+        self.drive_solve(
+            fsm,
+            fsm.context_for(block, metadata),
+            // No live window behind a historical block: nothing to
+            // attach, so the solve span is an intentional root. The
+            // anchor still rides the value, so its batch-facing
+            // identity is exact.
+            match anchor {
+                Some(anchor) => {
+                    crate::telemetry::BlockLineage::unattached(block).with_anchor(anchor)
+                }
+                None => crate::telemetry::BlockLineage::unattached(block),
+            },
+            None,
+        );
+        true
+    }
+
     /// One backfilled block's logs through the same per-block state machine a
     /// live WS log takes (ADR-008 D4, single branch); the range's cursor moves
     /// only once a log has been applied.
-    async fn backfill_apply_logs(&self, fsm: &mut StageMachine, block: u64, block_logs: &[Log]) {
+    async fn backfill_apply_logs(
+        &self,
+        fsm: &mut StageMachine,
+        block: u64,
+        block_logs: &[Log],
+        metadata_by_block: &HashMap<u64, degenbot_substrate::BlockMetadata>,
+    ) {
         for log in block_logs {
             match fsm.on_log(block, log.removed) {
                 LogDecision::TombstonePrevious(prev) => {
                     // The authoritative catch-up delivered `prev`, so its state
-                    // is final without closing the live delivery cutoff.
+                    // is final without closing the live delivery cutoff. Its
+                    // Finalized row carries the metadata `prev`'s own header
+                    // measured; a block whose header the range never measured
+                    // keeps no entry and its finalize is refused, never
+                    // stamped with another block's values.
+                    if let Some(prev_metadata) = metadata_by_block.get(&prev).copied() {
+                        fsm.record_block_metadata(prev, prev_metadata);
+                    }
                     let no_span = tracing::Span::none();
                     self.execute_tombstone(fsm, prev, TombstoneScope::StateOnly, &no_span, None)
                         .await;
@@ -173,6 +232,33 @@ impl BlockPump {
     /// The exact anchor of a block the backfill solves, resolved from the
     /// node's header (one read, no body). `None` when the node holds no block
     /// there or the header names no identity — never a zero-filled anchor.
+    /// The historical block's OWN metadata, from the header the node answers.
+    ///
+    /// `None` when the header cannot be read: the caller then refuses that
+    /// block's work item and tombstone rather than substituting a default.
+    async fn backfill_metadata(&self, block: u64) -> Option<BlockMetadata> {
+        match self.ingestor.get_block(block).await {
+            Ok(Some(header)) => Some(BlockMetadata {
+                timestamp: header.header.inner.timestamp,
+                base_fee_per_gas: header.header.inner.base_fee_per_gas,
+                gas_used: header.header.inner.gas_used,
+                gas_limit: header.header.inner.gas_limit,
+            }),
+            Ok(None) => {
+                op_warn!(
+                    domain = pump,
+                    block,
+                    "backfill: the node answered no header for this block"
+                );
+                None
+            }
+            Err(error) => {
+                op_error!(domain = pump, block, %error, "backfill: header read failed; the block has no metadata");
+                None
+            }
+        }
+    }
+
     async fn backfill_anchor(
         &self,
         block: u64,
@@ -202,8 +288,11 @@ impl BlockPump {
     /// must NOT be masked or silently corrected.
     ///
     /// Gated on `DEGENBOT_WS_COMPLETENESS` (default ON via
-    /// `bot_env_flag_default_on`; disable with `=0`; deterministically OFF in
-    /// the test constructor). When disabled it is a no-op. On an
+    /// `bot_env_flag_default_on`; disable with `=0`). The test constructor
+    /// starts OFF so synthetic tombstone streams stay quiet, and a test that
+    /// exercises the firing path opts in through
+    /// `BlockPump::set_ws_completeness_for_test`. When disabled it is a no-op.
+    /// On an
     /// `eth_getLogs` transport error (not a mismatch) it logs loudly and
     /// returns — the check cannot run, but the bot is not taken down by a
     /// transient RPC failure.
@@ -233,24 +322,8 @@ impl BlockPump {
                 return;
             }
         };
-        // Filter the fetched logs CLIENT-SIDE by exact topic0 ∈ RELEVANT_TOPICS
-        // before collecting log_index. `build_backfill_filter`'s server-side
-        // topic[0] OR-list over-matches on some nodes (returns a superset —
-        // observed: a block with 35 exact-topic relevant logs came back as 43),
-        // inflating the "missing" set and creating FALSE drop positives. The
-        // WS-delivered side is exact, so the on-chain side must be exact too
-        // for an apples-to-apples comparison.
-        let onchain: std::collections::HashSet<u64> = logs
-            .iter()
-            .filter(|l| matches!(l.topic0(), Some(t0) if RELEVANT_TOPICS.contains(t0)))
-            .filter_map(|l| l.log_index)
-            .collect();
-        let missing: Vec<u64> = onchain
-            .iter()
-            .filter(|li| !delivered_log_indices.contains(li))
-            .copied()
-            .collect();
-        if !missing.is_empty() {
+        let verdict = ws_delivery_verdict(&logs, &delivered_log_indices);
+        if verdict.dropped() {
             // LOUD immediate failure: a websocket legitimately failed to
             // deliver events — the very failure mode surfaced loudly rather
             // than masked or silently corrected. Log the full message to
@@ -261,17 +334,18 @@ impl BlockPump {
             op_error!(
                 domain = pump,
                 "LIVE WEBSOCKET LOG DROP at block {block}: {} relevant on-chain log(s) missing from WS delivery: log_index {:?}. eth_getLogs={} logs, WS delivered={} logs. The websocket/pump delivery path dropped a relevant event — ABORT. Investigate the subscription/reconnect path; do NOT silence this.",
-                missing.len(),
-                missing,
-                onchain.len(),
+                verdict.missing.len(),
+                verdict.missing,
+                verdict.onchain,
                 delivered_log_indices.len(),
             );
             crate::telemetry::record_exception(
                 crate::telemetry::error_kind::WS_COMPLETENESS,
                 format_args!(
-                    "live WS log drop at block {block}: {} of {} relevant logs missing (log_index {missing:?})",
-                    missing.len(),
-                    onchain.len()
+                    "live WS log drop at block {block}: {} of {} relevant logs missing (log_index {:?})",
+                    verdict.missing.len(),
+                    verdict.onchain,
+                    verdict.missing
                 ),
             );
             crate::telemetry::flush_before_exit();
@@ -279,20 +353,15 @@ impl BlockPump {
             {
                 eprintln!(
                     "ABORT: live websocket log drop at block {block} ({} of {} relevant logs missing); eth_getLogs vs WS divergence — see the untraced log for the log_index list.",
-                    missing.len(),
-                    onchain.len(),
+                    verdict.missing.len(),
+                    verdict.onchain,
                 );
             }
             std::process::abort();
         }
-        let extra: Vec<u64> = delivered_log_indices
-            .iter()
-            .filter(|li| !onchain.contains(li))
-            .copied()
-            .collect();
-        if !extra.is_empty() {
+        if !verdict.extra.is_empty() {
             op_warn!(domain = pump, block,
-                extras = ?extra,
+                extras = ?verdict.extra,
                 "BlockPump: WS delivered relevant logs not present in eth_getLogs"
             );
         }

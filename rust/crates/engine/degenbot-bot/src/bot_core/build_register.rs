@@ -11,7 +11,7 @@
 //!   the WHOLE build+register scope — each entry point here blocks on the
 //!   shared runtime and takes its `BotState` guard under the caller's
 //!   `py.detach`, never under a held GIL.
-//! - PRG-1: the registry-of-record pre-check answers an already-registered
+//! - the registry-of-record pre-check answers an already-registered
 //!   address BEFORE the io fetch (the pre-check lives on the shell's flight
 //!   seam per ADR-006 D4; these methods are only reached for fresh builds).
 //! - The historical Python error surfaces stay at the shell: the methods
@@ -36,7 +36,7 @@ use super::pool_ops::{
 use super::registration_ledger::{RefusalKind, RegistrationPhase};
 #[cfg(test)]
 use degenbot_core::fee::fee_ratio;
-use degenbot_pools::RegisteredPoolFamily;
+use degenbot_pools::{BuildFailure, RegisteredPoolFamily};
 
 // The facade calc ops share the pool-handle cluster's typed failure
 // ([`SwapOpError`]) and its request/`SwapRead`→result logic, so the facade and
@@ -49,6 +49,25 @@ use degenbot_pools::RegisteredPoolFamily;
 /// builder's return surface (checksummed hex strings).
 #[expect(dead_code)]
 pub type PoolBuildPayload = (u64, (String, String, String, String));
+
+/// The refusal a token build makes when its `decimals()` read answered nothing.
+///
+/// A registered token's decimals is CONSUMED as a measurement — it is the
+/// scale factor a stable pool's invariant multiplies by and a swap's amounts
+/// are converted with — so the registry of record has no truthful stand-in for
+/// an unread value. "The usual 18" used to be registered here, which made a
+/// failed read indistinguishable from a real 18-decimal token for every later
+/// reader. The failure is I/O-derived (a re-read can answer), so it classifies
+/// as transient and is never memoized as a token fact.
+fn unresolved_decimals_refusal(address: Address) -> RefusalKind {
+    RefusalKind::BuildRefused {
+        family: None,
+        phase: RegistrationPhase::Build,
+        failure: BuildFailure::Transient(format!(
+            "token {address}: no read answered decimals() — refusing to register a scale factor it never measured"
+        )),
+    }
+}
 
 impl Bot {
     /// The attached `ConstructionIo`, or the typed no-io refusal at the
@@ -95,10 +114,14 @@ impl Bot {
 
     /// Build + register an ERC-20 token: `builder::build_erc20_metadata`
     /// resolves `name`/`symbol`/`decimals` (DB row → on-chain batched read →
-    /// alternate-prototype fallback → UNKNOWN sentinels, with a DB
-    /// write-back), then the token registers into `BotState.tokens` exactly
-    /// like [`Self::register_token`]. Returns `(name, symbol, decimals)`;
-    /// the handle construction stays at the shell.
+    /// alternate-prototype fallback, with a DB write-back), then the token
+    /// registers into `BotState.tokens` exactly like
+    /// [`Self::register_token`]. Returns `(name, symbol, decimals)`; the handle
+    /// construction stays at the shell.
+    ///
+    /// A token whose `decimals` no read answered is REFUSED: the registry of
+    /// record carries decimals as a measurement, so there is no stand-in for
+    /// it (see [`builder::ResolvedMetadata::registry_triple`]).
     ///
     /// # Errors
     /// [`RefusalKind::MissingConstructionIo`] / [`RefusalKind::BuildRefused`].
@@ -110,7 +133,7 @@ impl Bot {
     ) -> Result<(String, String, u8), RefusalKind> {
         let io = self.construction_io_required(None)?;
         #[expect(clippy::cast_possible_wrap)] // ids are small; core signature is i64
-        let (name, symbol, decimals) = degenbot_core::runtime::get_runtime()
+        let resolved = degenbot_core::runtime::get_runtime()
             .block_on(builder::build_erc20_metadata(
                 &io,
                 chain_id as i64,
@@ -118,6 +141,9 @@ impl Bot {
                 block,
             ))
             .map_err(|err| RefusalKind::from_builder_error(&err, None, RegistrationPhase::Build))?;
+        let (name, symbol, decimals) = resolved
+            .registry_triple()
+            .ok_or_else(|| unresolved_decimals_refusal(address))?;
         self.state_arc()
             .write_at(LockSite::Orchestrator)
             .register_token(address, name.clone(), symbol.clone(), decimals, chain_id);
@@ -162,7 +188,10 @@ impl Bot {
                     .map_err(|err| {
                         RefusalKind::from_builder_error(&err, None, RegistrationPhase::Build)
                     })
-                    .map(|(name, symbol, decimals)| {
+                    .and_then(|resolved| {
+                        let (name, symbol, decimals) = resolved
+                            .registry_triple()
+                            .ok_or_else(|| unresolved_decimals_refusal(address))?;
                         self.state_arc()
                             .write_at(LockSite::Orchestrator)
                             .register_token(
@@ -172,7 +201,7 @@ impl Bot {
                                 decimals,
                                 chain_id,
                             );
-                        (name, symbol, decimals)
+                        Ok((name, symbol, decimals))
                     })
             })
             .collect()
@@ -268,17 +297,23 @@ impl Bot {
 
     /// Apply a V2 `Sync` event (reserves + journaling) under ONE core write
     /// guard.
+    ///
+    /// Answers the `pool_id` the Sync moved, or `None` when the address names no
+    /// registered reserve pair — the substrate door's own refusal, reported to
+    /// the caller instead of dropped: a Sync for an unregistered address and a
+    /// Sync that landed are different facts, and this verb is where the caller
+    /// can tell them apart.
+    #[must_use]
     pub fn update_v2_pool(
         &self,
         address: Address,
         reserve0: alloy::primitives::aliases::U112,
         reserve1: alloy::primitives::aliases::U112,
         block_number: u64,
-    ) {
-        let _ = self
-            .state_arc()
+    ) -> Option<u64> {
+        self.state_arc()
             .write_at(LockSite::Orchestrator)
-            .apply_sync_by_address(address, reserve0, reserve1, block_number);
+            .apply_sync_by_address(address, reserve0, reserve1, block_number)
     }
 
     /// Apply a V3 `Swap` event (scalars + reorg journal priors; no per-tick
@@ -311,6 +346,8 @@ mod tests {
     use super::super::RegisterCurvePoolParams;
     use super::*;
     use crate::bot_core::fixture_identity;
+    use alloy::primitives::Bytes;
+    use async_trait::async_trait;
     use degenbot_pools::PoolTickCoverage;
     use degenbot_pools::RegisterV2PoolParams;
     use degenbot_pools::RegisterV3PoolParams;
@@ -370,6 +407,91 @@ mod tests {
             .expect("test setup: V2 registration")
             .pool_id();
         (pool_id, address)
+    }
+
+    /// An RPC serving a DEPLOYED contract whose `name()` / `symbol()` /
+    /// `decimals()` reads all answer nothing: `get_code` is non-empty (the
+    /// contract-present guard passes) and every `eth_call` fails, which the
+    /// metadata read reports as an unanswered field.
+    struct SilentMetadataRpc;
+
+    fn unanswered_read() -> degenbot_core::errors::ProviderError {
+        degenbot_core::errors::ProviderError::ConnectionFailed {
+            message: "the metadata reads answer nothing in this unit test".to_string(),
+        }
+    }
+
+    #[async_trait]
+    impl crate::bot_core::construction_io::RpcConstruction for SilentMetadataRpc {
+        async fn get_block_number(&self) -> Result<u64, degenbot_core::errors::ProviderError> {
+            Ok(1)
+        }
+
+        async fn get_block(
+            &self,
+            _block_number: u64,
+        ) -> Result<Option<degenbot_rpc::provider::EthBlock>, degenbot_core::errors::ProviderError>
+        {
+            Ok(None)
+        }
+
+        async fn get_block_timestamp(
+            &self,
+            _block_number: u64,
+        ) -> Result<Option<u64>, degenbot_core::errors::ProviderError> {
+            Ok(None)
+        }
+
+        async fn get_code(
+            &self,
+            _address: Address,
+            _block_number: Option<u64>,
+        ) -> Result<Bytes, degenbot_core::errors::ProviderError> {
+            Ok(Bytes::from_static(&[0x60, 0x80]))
+        }
+
+        async fn get_balance(
+            &self,
+            _address: Address,
+            _block_number: Option<u64>,
+        ) -> Result<U256, degenbot_core::errors::ProviderError> {
+            Err(unanswered_read())
+        }
+
+        async fn call(
+            &self,
+            _to: Address,
+            _data: Bytes,
+            _block_number: Option<u64>,
+        ) -> Result<Bytes, degenbot_core::errors::ProviderError> {
+            Err(unanswered_read())
+        }
+    }
+
+    /// A token whose `decimals()` read answered NOTHING must be refused at the
+    /// registration door: the fabricated 18 this replaced is the scale factor a
+    /// stable pool's invariant multiplies by, so a failed read would land in the
+    /// registry of record as a measurement.
+    #[test]
+    fn a_token_whose_decimals_read_fails_registers_no_scaling_factor() {
+        let bot = Bot::new(1);
+        bot.set_construction_io(crate::bot_core::construction_io::ConstructionIo::new(
+            std::sync::Arc::new(crate::bot_core::construction_io::NoDb),
+            std::sync::Arc::new(SilentMetadataRpc),
+        ));
+        let token = Address::from([0x11u8; 20]);
+
+        let outcome = bot.build_and_register_erc20_token(1, token, None);
+        assert!(
+            outcome.is_err(),
+            "a token whose decimals() read fails must be REFUSED, never registered with a fabricated 18: {outcome:?}"
+        );
+        assert!(
+            !bot.state_arc()
+                .read_at(LockSite::Orchestrator)
+                .has_token(&token),
+            "no token carrying a sentinel decimals may reach the registry of record"
+        );
     }
 
     /// A fresh build with no `ConstructionIo` attached is refused with the
@@ -597,11 +719,15 @@ mod tests {
             .expect("pre-update computes");
         assert_eq!(before, U256::from(181u64));
 
-        bot.update_v2_pool(
-            addr,
-            U256::from(500).to::<alloy::primitives::aliases::U112>(),
-            U256::from(600).to::<alloy::primitives::aliases::U112>(),
-            20,
+        assert_eq!(
+            bot.update_v2_pool(
+                addr,
+                U256::from(500).to::<alloy::primitives::aliases::U112>(),
+                U256::from(600).to::<alloy::primitives::aliases::U112>(),
+                20,
+            ),
+            Some(pool_id),
+            "the applied Sync answers the pool it moved"
         );
 
         // After: 100 in against (500, 600) → 99.
@@ -609,6 +735,30 @@ mod tests {
             .calculate_tokens_out(pool_id, true, U256::from(100u64))
             .expect("post-update computes");
         assert_eq!(after, U256::from(99u64));
+    }
+
+    /// The Python-facing V2 Sync verb reports WHICH pool it moved, and answers
+    /// `None` for an address it could not apply to.
+    ///
+    /// The substrate door answers `Option<u64>` (an unregistered address is its
+    /// `None`); the facade returned `()` off a discarded answer, so the caller
+    /// could not tell an applied Sync from a refused one.
+    #[test]
+    fn update_v2_pool_reports_the_applied_pool_and_refuses_an_unregistered_address() {
+        let bot = Bot::new(1);
+        let (pool_id, addr) = register_v2_fixture(&bot);
+        let u112 = |value: u64| U256::from(value).to::<alloy::primitives::aliases::U112>();
+
+        assert_eq!(
+            bot.update_v2_pool(addr, u112(500), u112(600), 20),
+            Some(pool_id),
+            "an applied Sync answers the pool it moved"
+        );
+        assert_eq!(
+            bot.update_v2_pool(Address::from([0xAAu8; 20]), u112(500), u112(600), 20),
+            None,
+            "an address that is not a registered reserve pair is the refusal, not a silent no-op"
+        );
     }
 
     /// `update_v3_pool` journals the scalar priors under the core write
@@ -629,11 +779,11 @@ mod tests {
             })))
             .expect("test setup: V3 registration")
             .pool_id();
-        assert_eq!(bot.v3_journal_len(pool_id), 0);
+        assert_eq!(bot.v3_journal_len(pool_id), Some(0));
         bot.update_pool(addr, U256::from(2u128) << 96, 2_000_000, -1, 101);
         assert_eq!(
             bot.v3_journal_len(pool_id),
-            1,
+            Some(1),
             "the scalar priors journal (reorg-restore discipline)"
         );
     }

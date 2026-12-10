@@ -49,7 +49,7 @@ class TestSessionOwner:
         loop = captured["loop"]
         assert loop is not None, "the consumer must be handed the loop's collaborators"
         assert loop.pipeline is session.sim_submit_pipeline  # type: ignore[attr-defined]
-        # SIMPIPE: the "same owner" contract rides the pipeline seam — the
+        # the "same owner" contract rides the pipeline seam — the
         # session built the pipeline over itself, and the consumer enqueues on it.
         assert [stub.session for stub in pipelines.instances] == [session]
 

@@ -81,7 +81,7 @@
 //! where nothing can resolve, by
 //! `a_parked_window_takes_on_exactly_the_window_and_names_every_submission`.
 //!
-//! Units ride the EXISTING fleet intake (PRG-5 preserved): a seat picks up an
+//! Units ride the EXISTING fleet intake: a seat picks up an
 //! [`InnerWork`](crate::arb_engine::fleet_intake::InnerWork) box and drives
 //! C3's [`run_crawl_unit`] future with `bridged_block_on` — the same
 //! `runtime.block_on` shape the Python unit has, minus the GIL attach. The seat
@@ -852,7 +852,7 @@ impl std::fmt::Display for SeatHold {
 /// The production seat: the process's pooled registration intake.
 ///
 /// No new pool, no new queue: the unit body is the existing
-/// `FleetIntake::spawn` box (PRG-5 preserved), and the fleet's own bounded queue
+/// `FleetIntake::spawn` box, and the fleet's own bounded queue
 /// + duty-counted seats remain the concurrency.
 pub struct FleetSeat;
 
@@ -1170,6 +1170,13 @@ pub struct CrawlController {
     /// observation ([`CrawlController::resolve_run`]).
     run_facts: Mutex<RunFacts>,
     summary: Mutex<CrawlSummary>,
+    /// The pose moves this controller REFUSED, by event name.
+    ///
+    /// The sites that cannot hand a refusal to a caller — the receipt fold, the
+    /// sweep's own latch, the resolution edge — record it here instead of
+    /// dropping it: a refused move leaves the pose unchanged, so without this
+    /// count nothing but the pose itself witnesses that the event never landed.
+    refusals: Mutex<BTreeMap<&'static str, u64>>,
     receipts: Mutex<DeliveryChannel<CrawlReceipt>>,
     sweep_lease: tokio::sync::Mutex<()>,
     /// Wakes an operator-only run when teardown begins.
@@ -1272,6 +1279,7 @@ impl CrawlController {
             state: Mutex::new(CrawlState::Idle),
             run_facts: Mutex::new(RunFacts::default()),
             summary: Mutex::new(CrawlSummary::default()),
+            refusals: Mutex::new(BTreeMap::new()),
             receipts: Mutex::new(DeliveryChannel::detached()),
             sweep_lease: tokio::sync::Mutex::new(()),
             stop_notify: tokio::sync::Notify::new(),
@@ -1452,8 +1460,9 @@ impl CrawlController {
     /// resolution edge itself: the stream ends and the pose is terminal.
     pub fn stop(&self) {
         let mut facts = self.run_facts.lock();
-        // `Stop` never declines, so this always latches.
-        let _ = self.advance(CrawlEvent::Stop);
+        // `Stop` never declines, so this always latches; the door records the
+        // refusal anyway, so the table is the only place that decides.
+        self.apply_recording(CrawlEvent::Stop);
         self.stop_notify.notify_one();
         if facts.is_live() {
             // The run future finishes the teardown when it resolves.
@@ -1462,7 +1471,7 @@ impl CrawlController {
         // No run future can resolve here, so the stop IS the resolution edge: the
         // stream ends, and the fact says why nothing resolved.
         self.receipts.lock().close();
-        let _ = self.advance(CrawlEvent::RunFinished);
+        self.apply_recording(CrawlEvent::RunFinished);
         record_run_facts(&mut facts, RunFacts::EndedWithoutRun);
     }
 
@@ -1786,7 +1795,11 @@ impl CrawlController {
             // refuses the latch, because a full registry keeps refusing and could
             // only re-offer paths this pipeline already answered.
             if let Ok(edition) = self.source.edition() {
-                let _ = self.advance(CrawlEvent::SweepLatched { edition });
+                // A capped crawl REFUSES the latch (a full registry re-offers
+                // answered candidates only), so the refusal is recorded rather
+                // than read off a discarded answer: the pose stays un-advanced
+                // and the count says the latch never landed.
+                self.apply_recording(CrawlEvent::SweepLatched { edition });
             }
         }
         Ok(submitted)
@@ -1804,7 +1817,7 @@ impl CrawlController {
             let _ = channel.send(receipt.clone());
         }
         if matches!(receipt.outcome, RegistrationUnitOutcome::Cap) {
-            let _ = self.advance(CrawlEvent::CapReached);
+            self.apply_recording(CrawlEvent::CapReached);
         }
     }
 
@@ -1843,6 +1856,39 @@ impl CrawlController {
         Ok(next)
     }
 
+    /// Apply one event to the pose, RECORDING a refusal by name.
+    ///
+    /// The sites that have no caller to answer — the receipt fold, the sweep's
+    /// own latch, the resolution edge — take this door: a refused move leaves
+    /// the pose unchanged (the table is what says so), and the refusal is
+    /// counted under the event that was refused and voiced once per refusal, so
+    /// the crawl never reports an event it did not apply.
+    fn apply_recording(&self, event: CrawlEvent) {
+        if let Err(refusal) = self.advance(event) {
+            self.record_refusal(event, &refusal.to_string());
+        }
+    }
+
+    /// Count one refused move under the event that was refused, and voice it —
+    /// the ONE home of the recording a caller-less refusal takes.
+    fn record_refusal(&self, event: CrawlEvent, detail: &str) {
+        *self.refusals.lock().entry(event.as_str()).or_insert(0) += 1;
+        op_warn!(
+            domain = pump,
+            event = event.as_str(),
+            refusal = detail,
+            "the crawl refused a pose move: the pose is unchanged and the event did not land"
+        );
+    }
+
+    /// The pose moves this controller has REFUSED, by event name, with the count
+    /// of each: the durable accounting [`CrawlController::apply_recording`]
+    /// writes where a refusal has no caller to answer it.
+    #[must_use]
+    pub fn refused_moves(&self) -> BTreeMap<&'static str, u64> {
+        self.refusals.lock().clone()
+    }
+
     // ── the run lease and its resolution ────────────────────────────────────
 
     /// Take the run lease and mark the pipeline live under ONE lock, so a
@@ -1857,8 +1903,12 @@ impl CrawlController {
         // The pose's own refusal (a stopped or capped crawl) comes first: it is
         // the typed answer the caller expects, and it leaves the facts alone.
         self.advance(CrawlEvent::RunRequested)?;
-        // A run already live was just ruled out, so the lease is free.
-        let _ = facts.arm();
+        // A run already live was just ruled out, so the lease is free; a refusal
+        // here is the lease's own fact, recorded under the event that asked.
+        if facts.arm() {
+            return Ok(());
+        }
+        self.record_refusal(CrawlEvent::RunRequested, "the run lease is already held");
         Ok(())
     }
 
@@ -1875,7 +1925,7 @@ impl CrawlController {
     fn resolve_run(&self, offer: RunFacts) {
         let mut facts = self.run_facts.lock();
         self.receipts.lock().close();
-        let _ = self.advance(CrawlEvent::RunFinished);
+        self.apply_recording(CrawlEvent::RunFinished);
         if let Some(reason) = offer.missing() {
             // A run that never answered is worth a line of its own: the driver's
             // join names a panic, and a cancellation has no other trace at all.

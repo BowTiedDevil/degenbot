@@ -16,7 +16,7 @@ workspace = true
 # The alloy umbrella (single source, matches degenbot-rpc's convention). The
 # umbrella's `DynProvider`/`Provider`/`Ethereum` back the RPC-side cold-fetch
 # seam. `full` brings the RPC types + provider-http.
-alloy = { version = "^2.7", features = ["full"] }
+alloy = { version = "^2.8", features = ["full"] }
 # EIP-7928 block access lists — the CANONICAL decode for the opt-in BAL prefetch
 # (`sim::evm2::bal_prefetch`): the RLP types come from the same alloy family the
 # RPC layer speaks, never a hand-written parser. `rlp` is the raw
@@ -151,6 +151,19 @@ evm2-jit = ["dep:evm2-jit", "dep:evm2-jit-build", "dep:evm2-jit-runtime"]
 # `degenbot-simulation/test-harness` explicitly so the lab stays executed
 # (ADR-084 D2b/D3). The sources stay put; the feature gates compilation only.
 test-harness = []
+# The fixture surface (`src/probe_support/`) is the shared support the BAL /
+# dispatch probes and their behavior pins are built from — product-owned
+# development support with no production caller and no stability promise.
+# Behind a non-default feature for the same reason as `test-harness`: every
+# dependent (the umbrella, the cdylib, the console, a `cargo add degenbot`
+# consumer) ships the engine, the fixture driver, and the capture generator —
+# never a fixture contract with a waived panic/unwrap lint set. Integration
+# tests that drive it name this feature through `required-features`, and the
+# test/lint lanes carry it so those corpora stay EXECUTED rather than silently
+# skipped (ADR-084 D3). The sources stay put; the feature gates compilation
+# only. A consumer that genuinely needs it names it (the engine-lab tool
+# package does).
+probe-support = []
 
 [dev-dependencies]
 # sha256 for the tier-3 harness bytecode drift guard (`tier3_harness_artifacts.rs`)
@@ -215,4 +228,64 @@ required-features = ["test-harness"]
 [[test]]
 name = "spike_derivation"
 required-features = ["test-harness"]
+
+# The fixture-surface pins. `required-features` is the only way an integration
+# test can depend on a feature of the crate it tests: these targets compile
+# where a lane enables `probe-support` and are skipped elsewhere instead of
+# dying on a cfg'd-out module.
+[[test]]
+name = "bal_candidate_scaling"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_capability"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_corpus_segments"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_delta_rounds"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_delta_snapshot"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_head_lifecycle"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_head_lifecycle_probe"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_head_pipeline"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_production_relevance"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_real_read_oracle"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_retention"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_session_relevance"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bal_wall_ceiling"
+required-features = ["probe-support"]
+
+[[test]]
+name = "bot_state_storage_view"
+required-features = ["probe-support"]
 

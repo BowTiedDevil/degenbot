@@ -235,7 +235,7 @@ fn merge_slot_reads_the_boot_layout() {
 
 /// the boot geometry oracle. The Q=8 production shape (VERIFIED
 /// against the real derive: pins = floor(8) − 2 solve headroom = 6, sim =
-/// today's `SimSlots` cap 4, resolve fixed 1, the PRG-3 station 4, the merge
+/// today's `SimSlots` cap 4, resolve fixed 1, the station 4, the merge
 /// sidecar last) tiles the table contiguously.
 #[test]
 fn slot_layout_matches_the_production_q8_shape() {
@@ -431,7 +431,7 @@ fn queue_overflow_is_loud_and_counted_never_silent() {
     assert_eq!(host.overflow_count(), 1);
 }
 
-/// LW-T5 (Seam E): precedence VISIBLE at the submit surface — sims and
+/// Precedence VISIBLE at the submit surface — sims and
 /// solves submitted together (seats idle) grant ALL sims before ANY solve
 /// (dispatcher doc §4 rule 2; T6 continuations still pin to their seats).
 #[test]

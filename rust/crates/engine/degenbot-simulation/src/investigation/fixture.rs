@@ -212,12 +212,30 @@ impl PathFixture {
     /// Load + parse a captured-path fixture JSON (see `degenbot-fixture-tools`'
     /// `capture_path_fixture` binary).
     ///
+    /// A pool entry with no `liquidity_update_block` of its own is stamped with
+    /// the fixture's `target_block` — the block the capture read its states at —
+    /// so registration never receives an absent measurement.
+    ///
     /// # Errors
     ///
     /// Errors when the file is unreadable or its text is not valid fixture
     /// JSON.
     pub fn load(path: &str) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))
+        let mut fixture: Self =
+            serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
+        // A capture records ONE measurement block for the states it holds
+        // (`target_block` — the file name's block, the height every pool was
+        // read at). A pool entry without its own stamp inherits it: the stamp is
+        // then the capture's own measurement, never an absent field that
+        // registration would mint as block zero.
+        if let Some(target_block) = fixture.target_block {
+            for pool in fixture.pools.values_mut() {
+                if pool.liquidity_update_block.is_none() {
+                    pool.liquidity_update_block = Some(target_block);
+                }
+            }
+        }
+        Ok(fixture)
     }
 }

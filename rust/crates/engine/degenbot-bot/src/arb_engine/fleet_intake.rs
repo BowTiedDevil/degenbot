@@ -1,4 +1,4 @@
-//! `fleet_intake` — the PRG-3 port: the crate's ONLY public surface into the
+//! `fleet_intake` — the port: the crate's ONLY public surface into the
 //! pooled fleet intake. The port (`FleetIntake`) is the pub NAME; the
 //! executors implementing it stay crate-internal (zero exported types).
 //! No pyo3 in any signature (`executor.rs` doc rule); the unit body stays
@@ -6,7 +6,7 @@
 //! degenbot-python's closure body, never a port item. HARD RATCHET: the
 //! surface is this port + (after commit 2) 2 pub fns — add nothing.
 //!
-//! FF-T1 AMENDMENT: the two hand-outs went fallible — a refused
+//! The two hand-outs went fallible — a refused
 //! fleet boot surfaces the typed, sticky workers `BootError` instead of
 //! aborting the host process (the pyo3 leaf maps it onto the
 //! `BootRefused` exception). No new fn, no new type: the SAME two
@@ -91,7 +91,7 @@ pub trait FleetIntake: Send + Sync {
 /// that reaches this seam BEFORE any engine construction aborts LOUD.
 ///
 /// # Errors
-/// FF-T1: the typed, sticky fleet boot refusal — the sticky
+/// the typed, sticky fleet boot refusal — the sticky
 /// `BootError` the materializer parked (never a process abort).
 pub(crate) fn sim_intake() -> Result<&'static dyn FleetIntake, BootError> {
     crate::arb_engine::fleet_boot::FleetBootRegistry::process()
@@ -100,17 +100,17 @@ pub(crate) fn sim_intake() -> Result<&'static dyn FleetIntake, BootError> {
         .map(|exec| exec as &'static dyn FleetIntake)
 }
 /// The ONLY surface `degenbot-python` names: the pooled registration intake.
-/// The PRG-3 station ratchet + the `DivergenceTable` note from sim (one seam,
+/// The station ratchet + the `DivergenceTable` note from sim (one seam,
 /// two shapes) + the `ADR-013`/pyo3-free boundary: units carry `InnerWork`;
 /// `Python::attach` stays in `degenbot-python`'s closure body.
 /// Construction precondition (same as [`sim_intake`]): the fleet
 /// materializes LAZILY from the first construction's STAMPED boot — the
-/// PRG-5 probe's pre-engine `False` / post-engine `True` latch rides this
+/// probe's pre-engine `False` / post-engine `True` latch rides this
 /// exact install moment. No fallback exists: a caller that reaches this
 /// seam BEFORE any engine construction aborts LOUD.
 ///
 /// # Errors
-/// FF-T1: the typed, sticky fleet boot refusal — surfaced at
+/// the typed, sticky fleet boot refusal — surfaced at
 /// the submit seam BEFORE any unit is enqueued (never a process abort;
 /// the pyo3 leaf maps it onto the `BootRefused` exception).
 pub fn registration_intake() -> Result<&'static dyn FleetIntake, BootError> {
@@ -122,11 +122,11 @@ pub fn registration_intake() -> Result<&'static dyn FleetIntake, BootError> {
         .map(|exec| exec as &'static dyn FleetIntake)
 }
 /// Whether an engine installed the fleet registration boot descriptor (the
-/// PRG-5 gate read). A `bool` is fully public - the wrap stays legal across
+/// gate read). A `bool` is fully public - the wrap stays legal across
 /// the commit-2 module-private flip.
 #[must_use]
 pub fn registration_boot_installed() -> bool {
-    // candidate 4: the PRG-5 gate reads the registry's first-wins
+    // candidate 4: the gate reads the registry's first-wins
     // process latch, so it stays byte-equivalent with
     // `fleet_status::fleet_runtime_status().fleet_booted`.
     crate::arb_engine::fleet_boot::FleetBootRegistry::process().boot_installed()

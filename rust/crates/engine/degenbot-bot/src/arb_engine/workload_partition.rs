@@ -1,13 +1,22 @@
 //! Pure workload-analysis cluster: the solve-bin sizing seam
-//! (`solve_bin_count`), the LPT pre-balanced partition (`lpt_partition`), the
-//! named cordon-fallback seat plan (`plan_bins` + `SeatPlan` +
-//! `CordonFallbackDecision`), and the resolve-time cost proxies
-//! (`path_cost_proxy`, `sims_aware_cost`).
+//! (`solve_bin_count`), the LPT pre-balanced partition (`lpt_partition`), and
+//! the resolve-time cost proxies (`path_cost_proxy`, `sims_aware_cost`).
+//!
+//! # The bin fan-out IS the structural seat count
+//!
+//! There is no narrower runtime bin plan: the cycle bins at
+//! `solve_bin_count()` — the fleet executor's structural Solver seat count
+//! (`pins == bins`, enforced at boot by the layout's independent bin-oracle
+//! guard) or the machine-derived solve worker count when no fleet hosts it.
+//! A cordon resize re-declares the ADMISSION budget (queue bounds, shares); the
+//! boot-frozen seat table it cannot change, so a "live seats < intended bins"
+//! decision would have no input that could ever differ. The named-decision
+//! type that used to live here was deleted for exactly that reason (O7RNJD): if
+//! a live-seat/structural-seat split ever lands, this is where it goes.
 //!
 //! The binning/costing seams and their invariants live at this interface,
 //! independently of the lane walk.
 use ::degenbot_pools::solve::ResolvedMixedPath;
-use degenbot_core::op_info;
 // ---------------------------------------------------------------------------
 // LPT-pre-balanced scoped-thread partition
 // ---------------------------------------------------------------------------
@@ -66,58 +75,6 @@ pub(crate) fn lpt_partition(
     }
     bins
 }
-/// The RUNTIME lane-capability decision (LW-T7, Seam F): the cycle either
-/// runs at full structural width or takes the NAMED narrower fallback
-/// (reth `state_root_task_timeout => sequential` lesson: the fallback is a
-/// NAMED-AND-LOGGED decision, never a silent narrower bin mid-drain) — the
-/// runtime twin of LW-T4's boot-time capacity floor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CordonFallbackDecision {
-    /// Structural seats cover the intended bins.
-    FullCapacity,
-    /// The hosting capability dropped (T9 resize under cordon): the cycle
-    /// runs `running` bins (< `intended`) this block — logged at INFO.
-    Narrower {
-        /// The bins the workload intended.
-        intended: usize,
-        /// The bins the current capability hosts.
-        running: usize,
-    },
-}
-/// One cycle's planned bin fan-out (LW-T7, Seam F).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SeatPlan {
-    /// The bin count the cycle fans out over.
-    pub bins: usize,
-    /// The typed fallback decision this plan took.
-    pub decision: CordonFallbackDecision,
-}
-/// Plan this cycle's bin fan-out: a capability narrower than the intended
-/// fan-out takes the NAMED narrower fallback (typed + logged at INFO).
-#[must_use]
-pub(crate) fn plan_bins(intended_bins: usize, structural_seats: usize) -> SeatPlan {
-    if structural_seats < intended_bins {
-        op_info!(
-            domain = solver,
-            intended = intended_bins,
-            running = structural_seats,
-            "capability drop under cordon — running the NAMED \
-             narrower fallback (LW-T7; the serial arm remains a downstream decision)"
-        );
-        SeatPlan {
-            bins: structural_seats,
-            decision: CordonFallbackDecision::Narrower {
-                intended: intended_bins,
-                running: structural_seats,
-            },
-        }
-    } else {
-        SeatPlan {
-            bins: intended_bins,
-            decision: CordonFallbackDecision::FullCapacity,
-        }
-    }
-}
 #[expect(clippy::doc_markdown)]
 /// Resolve-time cost proxy for LPT binning: the total number of word-boundary
 /// prices across all concentrated liquidity hops. Correlates with walk combinatorics without
@@ -159,8 +116,8 @@ pub(crate) fn sims_aware_cost(
 #[cfg(test)]
 mod lpt_partition_tests {
     use super::*;
-    // ---- LW-T7 (Seam F): determinism, runtime fallback, promotion gate ----
-    /// LW-T7 (Seam F): LPT is bit-stable — the same input & cost fn yields
+    // ---- determinism, runtime fallback, promotion gate ----
+    /// LPT is bit-stable — the same input & cost fn yields
     /// IDENTICAL bins across 50 invocations at widely varying shape, and
     /// equal-cost ties resolve by the FIXED rule (original index order) —
     /// the expected bins are computed by an independent reading of the
@@ -198,28 +155,6 @@ mod lpt_partition_tests {
                 "invocation {invocation}: bins deviate from the documented rule"
             );
         }
-    }
-    /// LW-T7 (Seam F): a seat-capacity drop under a cordon drives a NAMED
-    /// typed runtime fallback decision (typed enum, logged at INFO) —
-    /// never silent narrower bins mid-drain (the runtime twin of LW-T4's
-    /// boot-time capacity floor).
-    #[test]
-    fn seat_drop_under_cordon_drives_a_named_typed_runtime_fallback() {
-        // Narrower capability: the plan NAMES the drop (intended → running).
-        let plan = plan_bins(6, 4);
-        assert_eq!(plan.bins, 4);
-        assert_eq!(
-            plan.decision,
-            CordonFallbackDecision::Narrower {
-                intended: 6,
-                running: 4,
-            },
-            "the fallback must be a NAMED typed decision"
-        );
-        // Full capability: no fallback, full width.
-        let full = plan_bins(6, 6);
-        assert_eq!(full.decision, CordonFallbackDecision::FullCapacity);
-        assert_eq!(full.bins, 6);
     }
     #[test]
     fn lpt_distributes_heavy_items_across_bins() {

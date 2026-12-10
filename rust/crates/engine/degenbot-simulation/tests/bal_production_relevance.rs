@@ -65,6 +65,7 @@ fn row(block: u64, reads: &[(Address, &[u64])], relevance: Option<&[Address]>) -
         relevance: relevance.map_or(RowRelevance::NotRecorded, |addresses| {
             RowRelevance::Production(addresses.to_vec())
         }),
+        fanout: None,
     }
 }
 

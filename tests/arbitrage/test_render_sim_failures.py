@@ -405,9 +405,9 @@ def test_the_fixture_dump_prints_the_solver_amounts_in_hex(
                     "emitter": "0x" + "bb" * 20,
                     "amount0": -1_000,
                     "amount1": 990,
-                    "sqrt_price_x96": 0,
-                    "liquidity": 0,
-                    "tick": 0,
+                    "sqrt_price_x96": None,
+                    "liquidity": None,
+                    "tick": None,
                 }
             ],
         }

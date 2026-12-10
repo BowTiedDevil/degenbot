@@ -1904,9 +1904,11 @@ impl PyLiquidityPool {
         })
     }
 
-    /// Number of reorg journal deltas for this registered pool.
-    fn journal_len(&self, py: Python<'_>) -> usize {
-        self.with_state(py, |core| core.pool_journal_len(self.pool_id).unwrap_or(0))
+    /// Number of reorg journal deltas for this registered pool, or `None`
+    /// when this pool carries no journal at all — an ABSENT journal, which is a
+    /// different fact from an EMPTY one (`0`).
+    fn journal_len(&self, py: Python<'_>) -> Option<usize> {
+        self.with_state(py, |core| core.pool_journal_len(self.pool_id))
     }
     #[pyo3(signature = (balances, block_number))]
     fn apply_balances(
@@ -1984,6 +1986,16 @@ impl PyLiquidityPool {
                 >(message.clone(), None, Some(&message)))
             }
             Err(RefreshError::Provider(e)) => Err(e.into()),
+            // The write side refused the row the refresh had just compared: the
+            // entry is registered, but it is not the family the dispatcher
+            // resolved, so no write landed. An engine invariant, never a
+            // Python-input refusal — reported as such instead of read as a
+            // successful (or uninteresting) refresh.
+            Err(RefreshError::ApplyRefused { op, .. }) => {
+                Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "pool {pool_id} refresh could not apply: {op} refused the row"
+                )))
+            }
             Err(RefreshError::UnknownPool(_) | RefreshError::MissingIdentity { .. }) => {
                 Err(pool_unregistered(pool_id))
             }

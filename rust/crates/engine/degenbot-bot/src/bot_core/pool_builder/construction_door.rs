@@ -331,9 +331,41 @@ impl Bot {
                             }
                         }
                     }
+                    // V4's identity is its pool KEY, not an address, so the
+                    // address guard above cannot see it. When the caller
+                    // resolved the key's four immutable fields, the key the
+                    // registry of record holds must equal them.
+                    if let PoolConstruction::V4 { overrides, .. } = &request {
+                        if let (Some(currency0), Some(currency1), Some(fee), Some(tick_spacing)) = (
+                            overrides.currency0,
+                            overrides.currency1,
+                            overrides.fee,
+                            overrides.tick_spacing,
+                        ) {
+                            let minted = parity::V4Identity {
+                                currency0,
+                                currency1,
+                                fee,
+                                tick_spacing,
+                            };
+                            if let Some(registered) =
+                                parity::registered_v4_identity(self, pool.pool_id)
+                            {
+                                if let Err(divergence) =
+                                    parity::verify_v4_identity(minted, registered)
+                                {
+                                    return ConstructionVerdict::refused(
+                                        family,
+                                        ConstructionRefusal::IdentityMismatch(Box::new(divergence)),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     // Telemetry: one Jaeger node per pool construction +
                     // registration (zero-duration span carrying the full
                     // identity).
+                    // fact-fallback: the registration span's pair is display only; an unknown pair prints zero
                     let (token0, token1) = built.pair().unwrap_or_default();
                     let _reg = tracing::info_span!(
                         "degenbot.pool.register",

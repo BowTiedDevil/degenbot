@@ -6,10 +6,10 @@
 //! standalone-Rust path gets the same registrations.
 //!
 //! Invariants preserved from the shell:
-//! - PRG-2: the keyed immutable V4 admission verdicts are consulted by the
+//! - the keyed immutable V4 admission verdicts are consulted by the
 //!   construction door's V4 get half before any RPC work, with the same typed
 //!   refusal the live registration raises.
-//! - PRG-1: the single-flight build table stays on the shell (`PyBot`);
+//! - the single-flight build table stays on the shell (`PyBot`);
 //!   these functions take what they need as parameters and never touch
 //!   flight state.
 //! - A tracked holder of the process's frozen DB cut is borrowed
@@ -858,7 +858,7 @@ mod tests {
         assert!(bot.has_pool(pool_id));
         assert_eq!(bot.pool_count(), 1);
         // The V2 genesis delta is journaled (the family contract).
-        assert_eq!(bot.v2_journal_len(pool_id), 1);
+        assert_eq!(bot.v2_journal_len(pool_id), Some(1));
     }
 
     /// A shipped `(chain, factory)` row enforces the CREATE2 address: a

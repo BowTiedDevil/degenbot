@@ -340,9 +340,14 @@ fn hit_classification_prefers_the_anchor_s_final_write_hits_over_carried_hits() 
         HitSplit {
             final_write: 5,
             carried: 5,
-            other: 2,
+            unexplained: 2,
         },
-        "every recorded read call lands in one class and the hub counter's residual is the rest: {split:?}"
+        "every recorded read call lands in one class and the hub counter's residual is its own field, never a hit class: {split:?}"
+    );
+    assert_eq!(
+        split.final_write + split.carried,
+        10,
+        "the two CLASSES are what the hits are; the residual is not one: {split:?}"
     );
 }
 
@@ -371,18 +376,21 @@ fn rows_group_into_anchors_in_file_order_and_the_universe_is_their_identities() 
             sim_ns: 1,
             reads: vec![(Address::new([0x11; 20]), vec![U256::from(1u64)])],
             relevance: RowRelevance::NotRecorded,
+            fanout: None,
         },
         Recorded {
             block: 7,
             sim_ns: 1,
             reads: vec![(Address::new([0x22; 20]), vec![U256::from(2u64)])],
             relevance: RowRelevance::NotRecorded,
+            fanout: None,
         },
         Recorded {
             block: 9,
             sim_ns: 1,
             reads: vec![(Address::new([0x11; 20]), vec![U256::from(1u64)])],
             relevance: RowRelevance::NotRecorded,
+            fanout: None,
         },
     ];
     let groups = group_by_anchor(rows.clone());
@@ -392,7 +400,7 @@ fn rows_group_into_anchors_in_file_order_and_the_universe_is_their_identities() 
             .map(|(block, rows)| (*block, rows.len()))
             .collect::<Vec<_>>(),
         vec![(7, 2), (9, 1)],
-        "consecutive rows of one anchor form one fan-out, in file order"
+        "consecutive rows of one anchor form one anchor group, in file order"
     );
     let (keys, first, last) = universe(&rows);
     assert_eq!(
@@ -416,12 +424,14 @@ fn read_call_counts_count_every_recorded_storage_read_of_an_anchor() {
             sim_ns: 1,
             reads: vec![(address, vec![U256::from(1u64), U256::from(2u64)])],
             relevance: RowRelevance::NotRecorded,
+            fanout: None,
         },
         Recorded {
             block: 7,
             sim_ns: 1,
             reads: vec![(address, vec![U256::from(1u64)])],
             relevance: RowRelevance::NotRecorded,
+            fanout: None,
         },
     ];
     let counts = read_call_counts(&rows);

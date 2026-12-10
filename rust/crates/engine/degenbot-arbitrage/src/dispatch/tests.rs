@@ -1181,9 +1181,7 @@ pub(super) fn captured_swap(amount0: i128, amount1: i128) -> crate::CapturedSwap
         family: degenbot_simulation::SwapFamily::V2,
         amount0: alloy::primitives::I256::try_from(amount0).unwrap(),
         amount1: alloy::primitives::I256::try_from(amount1).unwrap(),
-        sqrt_price_x96: U256::ZERO,
-        liquidity: U256::ZERO,
-        tick: 0,
+        state: degenbot_simulation::PostSwapState::AmountsOnly,
     }
 }
 

@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.7" }
+alloy = { version = "^2.8" }
 degenbot-core.workspace = true
 degenbot-config.workspace = true
 # ADR-070: this crate is an updater shell — it owns DB writes, so it is one of
@@ -34,7 +34,7 @@ futures-util = { version = "^0.3", default-features = false, features = ["async-
 # no-ops in default builds (hotpath's `lib_off.rs`); they turn real when any
 # crate in the graph enables `hotpath/hotpath` — the engine's feature, or the
 # console's `--features hotpath`.
-hotpath = { version = "^0.33.2", default-features = false }
+hotpath = { version = "^0.33.3", default-features = false }
 rusqlite = { version = "^0.43" }
 # The `test-harness` scripted chain's wire codec and transport service: opt-in
 # beside the module they serve, never in a shipped build.

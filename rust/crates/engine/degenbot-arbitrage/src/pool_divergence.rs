@@ -188,15 +188,18 @@ impl PoolDivergence {
 /// `Unknown`/`Drift`, are log-line taxonomy, not dispatch policy).
 ///
 /// `SolverCalc` ⟺ the failure has a non-empty `captured_swaps` list AND
-/// at least one captured swap's output (`max(amount0, amount1)` — the positive
-/// amount is the token RECEIVED by the swapper) differs from the solver's
-/// reported `hop_outputs[i]`.
+/// at least one captured swap's [`CapturedSwap::output_amount`] differs from the
+/// solver's reported `hop_outputs[i]`.
 ///
-/// The amount-direction convention: the output is
-/// the positive amount (received); for an exact-input swap exactly one of
-/// `amount0`/`amount1` is positive. A count mismatch (captured_swaps.len()
-/// != hop_outputs.len()) is NOT `SolverCalc` (defensive — classify as
-/// non-divergent, mirroring the Python `Unknown` fallback).
+/// The amount-direction convention is the family's, and
+/// [`CapturedSwap::output_amount`] is its one home: a V2/V4 swap records the
+/// swapper's sides, so the output is the POSITIVE amount; a V3 swap's amounts
+/// are the POOL's balance delta, so the output is the NEGATIVE side and the
+/// positive side is the INPUT — reading it there makes a correct V3 hop look
+/// divergent. A degenerate zero-zero swap names no output at all, so it cannot
+/// confirm a match. A count mismatch (captured_swaps.len() != hop_outputs.len())
+/// is NOT `SolverCalc` (defensive — classify as non-divergent, mirroring the
+/// Python `Unknown` fallback).
 #[must_use]
 pub fn is_solver_calc_failure(failure: &SimFailure) -> bool {
     if failure.captured_swaps.is_empty() {
@@ -354,9 +357,7 @@ mod tests {
             family,
             amount0: I256::try_from(amount0).unwrap(),
             amount1: I256::try_from(amount1).unwrap(),
-            sqrt_price_x96: U256::ZERO,
-            liquidity: U256::ZERO,
-            tick: 0,
+            state: degenbot_simulation::PostSwapState::AmountsOnly,
         }
     }
 

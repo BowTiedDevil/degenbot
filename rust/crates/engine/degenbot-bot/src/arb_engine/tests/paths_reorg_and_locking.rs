@@ -1,4 +1,5 @@
 use super::*;
+use crate::arb_engine::test_harness::metered;
 use degenbot_core::fee::fee_ratio;
 use degenbot_pools::PoolLiquidityUpdate;
 use degenbot_substrate::concentrated_liquidity_route::ApplyOutcome;
@@ -390,6 +391,7 @@ fn hop_projection_cached_until_pool_state_nonce_advances() {
     );
     assert_eq!(hop_projection_count(&engine,), 5);
 }
+
 #[test]
 fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
     // What: a V2→V2 cycle is balanced (no profit), then a Sync at block 5
@@ -407,8 +409,20 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
     // Two balanced V2 pools forming a cycle (price ≈ 1:1875).
     let pool_a = Address::from([0x11u8; 20]);
     let pool_b = Address::from([0x12u8; 20]);
-    let id_a = engine.register_v2_pool(pool_a, usdc(1_500_000), weth(800), GAMMA_03, FEE_DENOM_03);
-    let id_b = engine.register_v2_pool(pool_b, weth(800), usdc(1_500_000), GAMMA_03, FEE_DENOM_03);
+    let id_a = engine.register_v2_pool(
+        pool_a,
+        usdc(1_500_000_000_000_000_000),
+        weth(800),
+        GAMMA_03,
+        FEE_DENOM_03,
+    );
+    let id_b = engine.register_v2_pool(
+        pool_b,
+        weth(800),
+        usdc(1_500_000_000_000_000_000),
+        GAMMA_03,
+        FEE_DENOM_03,
+    );
     // Path: A (USDC→WETH) → B (WETH→USDC). Initially balanced → no profit.
     let path_id = register_path(
         &mut engine,
@@ -429,8 +443,8 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
     set_result_channel(&mut engine, tx);
     // Sanity: the balanced cycle is not profitable (an empty affected set
     // — the reorg keys below are explicit).
-    run_test_cycle(&mut engine, 4, &BlockMetadata::default(), &[]);
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    run_test_cycle(&mut engine, 4, &metered(), &[]);
+    compute_diff_and_send(&mut engine, &metered());
     let (results_before, _) = latest_results(&engine);
     assert!(
         !results_before.contains_key(&path_id),
@@ -440,12 +454,12 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
     // USDC/WETH vs B's 1875 — clears the ~0.6% round-trip fee).
     process_updates(
         &mut engine,
-        &[(pool_a, usdc(1_000_000), weth(800))],
+        &[(pool_a, usdc(1_000_000_000_000_000_000), weth(800))],
         &[],
         5,
-        &BlockMetadata::default(),
+        &metered(),
     );
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    compute_diff_and_send(&mut engine, &metered());
     let (results_after, _) = latest_results(&engine);
     assert!(
         results_after.contains_key(&path_id),
@@ -475,8 +489,8 @@ fn handle_reorg_rolls_back_v2_sync_and_expires_delivered_result() {
         .keys()
         .map(|(hop, pool)| degenbot_pools::AffectedKey::new(*hop, *pool))
         .collect();
-    run_test_cycle(&mut engine, 5, &BlockMetadata::default(), &reorg_keys);
-    compute_diff_and_send(&mut engine, &BlockMetadata::default());
+    run_test_cycle(&mut engine, 5, &metered(), &reorg_keys);
+    compute_diff_and_send(&mut engine, &metered());
     // The arb is gone.
     let (results_reorg, _) = latest_results(&engine);
     assert!(

@@ -1858,9 +1858,7 @@ mod tests {
             family: SwapFamily::V2,
             amount0: alloy::primitives::I256::try_from(-1_000_i128).unwrap(),
             amount1: alloy::primitives::I256::try_from(990_i128).unwrap(),
-            sqrt_price_x96: alloy::primitives::U256::ZERO,
-            liquidity: alloy::primitives::U256::ZERO,
-            tick: 0,
+            state: degenbot_simulation::PostSwapState::AmountsOnly,
         };
         let payload = PayloadRow {
             candidate_id: CandidateId::new(9, deployment_id()),
@@ -1923,9 +1921,13 @@ mod tests {
             family: SwapFamily::V3,
             amount0: alloy::primitives::I256::try_from(-7_i128).unwrap(),
             amount1: alloy::primitives::I256::try_from(6_i128).unwrap(),
-            sqrt_price_x96: alloy::primitives::U256::ZERO,
-            liquidity: alloy::primitives::U256::ZERO,
-            tick: 0,
+            state: degenbot_simulation::PostSwapState::Concentrated(
+                degenbot_simulation::PostSwapScalars {
+                    sqrt_price_x96: alloy::primitives::U256::ZERO,
+                    liquidity: alloy::primitives::U256::ZERO,
+                    tick: 0,
+                },
+            ),
         };
         let payload = PayloadRow {
             candidate_id: CandidateId::new(9, deployment_id()),

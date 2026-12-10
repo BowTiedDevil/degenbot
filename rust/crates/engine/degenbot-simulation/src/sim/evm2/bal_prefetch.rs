@@ -52,10 +52,16 @@ pub enum BalSkip {
     /// The anchor carries no block hash, so the exact-hash request cannot be made.
     #[error("the anchor carries no block hash, so the exact-hash BAL request cannot be made")]
     NoAnchorHash,
-    /// The block access list request failed: NEITHER representation served the
-    /// method, a transport failure, no list at that hash — any classified
-    /// provider error. A failure of the representation actually chosen is
-    /// reported as-is and never retried through the other one.
+    /// This endpoint serves NEITHER official representation: both methods are
+    /// absent, so no request of either shape can answer. The absence is the
+    /// node's disposition about the METHOD, which is a different observation
+    /// from a request of a served method that failed.
+    #[error("the endpoint serves neither block access list method: {0}")]
+    Unsupported(String),
+    /// The block access list request failed: a transport/classified provider
+    /// error, or a `null` answer (no list at that hash) — every failure of the
+    /// representation actually chosen, reported as-is and never retried through
+    /// the other one.
     #[error("the block access list request failed: {0}")]
     Rpc(String),
     /// The answer did not decode as one complete EIP-7928 list: malformed RLP
@@ -73,7 +79,8 @@ impl BalSkip {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::NoAnchorHash => "no-anchor-hash",
-            Self::Rpc(_) => "rpc",
+            Self::Unsupported(_) => "unsupported",
+            Self::Rpc(_) => "transport",
             Self::Decode(_) => "decode",
         }
     }
@@ -173,11 +180,13 @@ pub struct BalPrefetchReport {
 ///
 /// # Errors
 ///
-/// [`BalSkip::Rpc`] when the acquisition itself failed — every failure of the
-/// representation actually chosen, a `null` answer included, is the
-/// acquisition's own and is NEVER retried through the other representation —
-/// and [`BalSkip::Decode`] when the answer is not one complete list, in either
-/// representation.
+/// [`BalSkip::Unsupported`] when the node's own refusal says it does not serve
+/// the method (the negotiation already fell through the raw representation, so
+/// the JSON one's absence means NEITHER method is served), [`BalSkip::Rpc`] when
+/// the acquisition of the representation actually chosen failed — a transport
+/// or classified provider error, or a `null` answer, none of which is EVER
+/// retried through the other representation — and [`BalSkip::Decode`] when the
+/// answer is not one complete list, in either representation.
 pub async fn fetch_bal_seed(
     provider: &AlloyProvider,
     block_hash: B256,
@@ -186,7 +195,13 @@ pub async fn fetch_bal_seed(
     let response = provider
         .get_block_access_list(block_hash)
         .await
-        .map_err(|error| BalSkip::Rpc(error.to_string()))?;
+        .map_err(|error| {
+            if degenbot_rpc::provider::is_unsupported_method(&error) {
+                BalSkip::Unsupported(error.to_string())
+            } else {
+                BalSkip::Rpc(error.to_string())
+            }
+        })?;
     match response {
         BlockAccessListResponse::Raw(raw) => decode_bal_seed(&raw, plan),
         BlockAccessListResponse::Json(json) => decode_bal_seed_json(&json, plan),
@@ -262,4 +277,54 @@ fn seed_from_accounts(accounts: &[AccountChanges], plan: &BalPlan) -> BalSeed {
         }
     }
     seed
+}
+
+// The label tests drive the probe fixture surface (`ChainStub`), so they run
+// wherever that surface compiles - the same feature gate that owns it.
+#[cfg(all(test, feature = "probe-support"))]
+mod tests {
+    use super::*;
+    use crate::probe_support::chain_stub::ChainStub;
+
+    /// One exact anchor hash; nothing is scripted at it, so the answer is
+    /// whatever the fixture's failure mode is.
+    const HASH: B256 = B256::repeat_byte(0xab);
+
+    /// The transport arm names what the code OBSERVED: the request of the
+    /// representation actually chosen failed to reach the node. That is not the
+    /// same fact as an endpoint which has neither method.
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    async fn a_transport_failure_is_labelled_transport_not_rpc() {
+        let stub = ChainStub::serving();
+        stub.set_down(true);
+        let skip = fetch_bal_seed(&stub.provider(), HASH, &BalPlan::default())
+            .await
+            .expect_err("a node answering nothing cannot serve a list");
+        assert_eq!(skip.label(), "transport", "{skip:?}");
+        assert_ne!(
+            skip.label(),
+            "unsupported",
+            "a request that failed is not a method that is absent: {skip:?}"
+        );
+    }
+
+    /// An endpoint serving NEITHER official representation answers a different
+    /// question — "this node has no EIP-7928 method" — so its row may not read as
+    /// a transport failure of any request.
+    #[tokio::test]
+    #[expect(clippy::expect_used, reason = "test assertions fail loudly")]
+    async fn an_endpoint_serving_neither_method_is_labelled_unsupported() {
+        let stub = ChainStub::serving();
+        stub.set_bal_unsupported(true);
+        let skip = fetch_bal_seed(&stub.provider(), HASH, &BalPlan::default())
+            .await
+            .expect_err("neither representation is served");
+        assert_eq!(skip.label(), "unsupported", "{skip:?}");
+        assert_ne!(
+            skip.label(),
+            "transport",
+            "an absent method is not a failed request: {skip:?}"
+        );
+    }
 }

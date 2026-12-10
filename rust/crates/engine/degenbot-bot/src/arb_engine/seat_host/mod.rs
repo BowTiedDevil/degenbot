@@ -85,12 +85,12 @@
 //!   template, with the tag + noun per host (pooled: the descriptor's
 //!   `[fleet-sim]` / `[fleet-reg]`; keyed solve: its mirrored constants).
 //!
-//! # The lane interface (FF-T3 — lanes stay logical)
+//! # The lane interface (lanes stay logical)
 //!
 //! Lanes are LOGICAL: the LANEWARDEN lane vocabulary names WHO owns
 //! which receipts and ledger writes, never which thread runs them — the
 //! BINDING is the adapter that maps lanes to threads (two today: pinned,
-//! and the serial binding that lands with FF-T4). One lane interface,
+//! and the serial binding that lands). One lane interface,
 //! binding-independent by construction:
 //!
 //! - **H (reserve)** — the pump-driven host lane: the block pump feeds
@@ -134,4 +134,4 @@ pub(crate) use host::{
     abort_unrecoverable, host_loop, impl_seat_hosted, intake_close_abort, HostLoop, SeatHost,
     SeatJob, SeatRoleDesc, SERIAL_SEAT_NAME,
 };
-pub(crate) use pump::{HostDiscipline, HostMsg, SeatSink};
+pub(crate) use pump::{HostDiscipline, HostMsg, SeatRefusal, SeatSink};

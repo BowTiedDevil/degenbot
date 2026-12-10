@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.7" }
+alloy = { version = "^2.8" }
 degenbot-core.workspace = true
 degenbot-abi.workspace = true
 degenbot-rpc.workspace = true

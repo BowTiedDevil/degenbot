@@ -940,7 +940,7 @@ fn native_wrap_v4_v2_executes_with_terminal_delta() {
     // Provision: WETH seed (wrap input + V2 custody), V2 approve, t terminal read.
     h.fund(h.weth, h.executor, optimal_input * 2).unwrap();
     if let HopPool::V2(p) = &p_b {
-        h.executor_approve_pair(*p).unwrap();
+        h.approve_pair_from_fixture_caller(*p).unwrap();
     }
     let t_before = h.balance_of(t, h.executor).unwrap().to::<u128>() as i128;
     let outcome = h

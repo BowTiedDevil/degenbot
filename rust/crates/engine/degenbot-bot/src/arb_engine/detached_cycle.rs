@@ -26,14 +26,13 @@
 //!
 //! # Transition discipline
 //!
-//! One legal-transition table ([`transition`]) over the payload-free
-//! [`MergePipeState`] view + the sized [`ALL_MERGE_PIPE_STATES`] const + the
-//! conformance walk in the test module (house pattern: `degenbot-workers`
-//! `slot.rs` T1–T9 + `bot_core::stage_handlers::ALL_STAGES`). Every row is
-//! total, so the table cannot reject a cycle: a begin always opens the pipe and
+//! [`MergePipe`]'s verbs ARE the machine: `begin`/`take`/`sidecar_exited` are
+//! total (no verb can reject a cycle), and [`MergePipeState`] is only the
+//! payload-free view `pipe_state` reads. A begin always opens the pipe and
 //! issues the detached arm (the admission draw owns backpressure), and a take
 //! that finds no parked receiver hands out nothing rather than forking the
-//! drain.
+//! drain. There is no second transition table beside those verbs: the test
+//! module drives the verbs themselves.
 //!
 //! A DEAD pipe refuses nothing and aborts nothing: a later begin still hands
 //! out the dead channel's `Sender`, each enqueue's send then fails, and the
@@ -55,7 +54,7 @@
 //! _Avoid_: "detached arm plumbing", "sidecar state" (GLOSSARY.md).
 use degenbot_core::{op_debug, op_error};
 // ---------------------------------------------------------------------------
-// The machine surface — states, verbs, the total transition table
+// The machine surface — states, verbs, the transition rules
 // ---------------------------------------------------------------------------
 use super::executor::outcome_ledger::OutcomeLedger;
 use super::executor::LaneOutcome;
@@ -86,23 +85,6 @@ pub(crate) enum MergePipeState {
     /// The sidecar exited; no delivery can ever land again.
     Dead,
 }
-/// Every pipe state, in lifecycle order — the sized ALL-states const the
-/// conformance walk drives (house pattern: `stage_handlers::ALL_STAGES` /
-/// `slot.rs` `ALL_ROLES`). Adding a state without extending the table + the
-/// walk fails the test module's exhaustive match.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the ALL-states const is the conformance walk's driver — the walk is test-declared only (house discipline)"
-    )
-)]
-pub(crate) const ALL_MERGE_PIPE_STATES: [MergePipeState; 4] = [
-    MergePipeState::Unopened,
-    MergePipeState::Parked,
-    MergePipeState::Live,
-    MergePipeState::Dead,
-];
 /// THE merge pipe: the two channel halves ARE the state, so the pipe's progress
 /// is never inferred from an `Option` combination.
 ///
@@ -205,60 +187,6 @@ pub(crate) enum Disposition {
     /// The exactness fuse tripped (a duplicate `(solve_seq, pid)` delivery
     /// was refused): `duplicate_outcomes`.
     Duplicate,
-}
-/// A merge-pipe event — the complete set of events that move the pipe, one per
-/// machine verb. The machine's verbs match every variant of this event set, and
-/// the walk below is its driver (house discipline: the table const + the walk
-/// are test-declared, the behavior they pin is production's).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the event set drives the conformance walk — the walk is test-declared only (house discipline)"
-    )
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MergePipeEvent {
-    /// [`DetachedCycle::begin_cycle`]: the FIRST begin opens the channel; every
-    /// later begin reuses it (same pipe, fresh `Sender` clone).
-    Begin,
-    /// [`DetachedCycle::take_merge_rx`]: the sidecar spawner takes the parked
-    /// `Receiver` — Parked-only, so the drain can never fork.
-    Take,
-    /// [`DetachedCycle::note_sidecar_exited`]: the sidecar's terminal exit.
-    SidecarExited,
-}
-/// THE legal-transition table (house pattern:
-/// `degenbot-workers` `slot.rs::transition`). Every row is TOTAL, so the table
-/// is infallible:
-///
-/// ```text
-///                Begin      Take          SidecarExited
-/// Unopened  →  Parked     unchanged     unchanged
-/// Parked    →  unchanged  Live          unchanged
-/// Live      →  unchanged  unchanged     Dead
-/// Dead      →  unchanged  unchanged     unchanged
-/// ```
-///
-/// The no-op rows are load-bearing, not gaps: a take that finds no parked
-/// receiver (already spawned, never opened, or dead) hands out nothing rather
-/// than forking the drain, an exit reported against a pipe no sidecar ever took
-/// changes nothing, and a dead pipe refuses nothing — it only stops delivering.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the transition table is the conformance walk's driver — the walk is test-declared only (house discipline)"
-    )
-)]
-#[must_use]
-pub(crate) fn transition(from: MergePipeState, event: MergePipeEvent) -> MergePipeState {
-    match (from, event) {
-        (MergePipeState::Unopened, MergePipeEvent::Begin) => MergePipeState::Parked,
-        (MergePipeState::Parked, MergePipeEvent::Take) => MergePipeState::Live,
-        (MergePipeState::Live, MergePipeEvent::SidecarExited) => MergePipeState::Dead,
-        (state, _) => state,
-    }
 }
 /// The per-cycle begin decision: the machine-issued seq (THE ledger key half
 /// for this cycle's detached claims — the ONE `(solve_seq, pid)` key zone)
@@ -527,7 +455,7 @@ impl DetachedCycle {
 // ---------------------------------------------------------------------------
 /// The detached merge sidecar's thread name (the sidecar IS the fleet
 /// `Merge` role — the pinned T4 seat's named thread pattern; the historical
-/// legacy name retired at the LW-T9 cutover).
+/// legacy name retired at the cutover).
 #[must_use]
 pub(crate) fn merge_sidecar_thread_name() -> String {
     degenbot_workers::role::WorkerRole::Merge
@@ -536,7 +464,7 @@ pub(crate) fn merge_sidecar_thread_name() -> String {
 }
 /// The sidecar's worker-census row: the fleet `Merge` role's row (census
 /// resource `fleet_merge_slots`, exactly one pinned seat) — the only
-/// posture since the LW-T9 cutover.
+/// posture since the cutover.
 #[must_use]
 pub(crate) fn merge_sidecar_census_entry() -> degenbot_core::worker_census::WorkerCensusEntry {
     let role = degenbot_workers::role::WorkerRole::Merge;
@@ -666,7 +594,7 @@ pub(crate) fn spawn_merge_sidecar(
 ) {
     let engine_arc = std::sync::Arc::clone(engine);
     // self-register the pinned merge sidecar (the fleet
-    // Merge role — the only posture since the LW-T9 cutover).
+    // Merge role — the only posture since the cutover).
     degenbot_core::worker_census::register(merge_sidecar_census_entry());
     if let Err(err) = std::thread::Builder::new()
         .name(merge_sidecar_thread_name())
@@ -688,10 +616,18 @@ pub(crate) fn spawn_merge_sidecar(
 mod tests {
     use super::*;
     use crate::arb_engine::executor;
-    /// The sized ALL-states const is exhaustive and duplicate-free; adding a
-    /// state without extending the table + this walk fails the exhaustive match
-    /// below at compile time (house pattern: `stage_handlers::ALL_STAGES` /
-    /// `slot.rs` `ALL_ROLES`).
+    /// Every pipe state, in lifecycle order — the walk's driver, test-declared
+    /// because production reads one state at a time through
+    /// `DetachedCycle::pipe_state`. Adding a variant without extending this
+    /// table fails the exhaustive match below at compile time (house pattern:
+    /// `stage_handlers::ALL_STAGES` / `slot.rs` `ALL_ROLES`).
+    const ALL_MERGE_PIPE_STATES: [MergePipeState; 4] = [
+        MergePipeState::Unopened,
+        MergePipeState::Parked,
+        MergePipeState::Live,
+        MergePipeState::Dead,
+    ];
+    /// The ALL-states table is exhaustive and duplicate-free.
     #[test]
     fn all_merge_pipe_states_covers_every_state_exactly_once() {
         assert_eq!(ALL_MERGE_PIPE_STATES.len(), 4, "the pipe declares 4 states");
@@ -741,52 +677,67 @@ mod tests {
         assert_eq!(m.pipe_state(), MergePipeState::Dead);
         m
     }
-    /// THE CONFORMANCE WALK: every (state × event) cell lands on its table
-    /// successor, and the MACHINE's verbs answer exactly the table's successor —
-    /// the table cannot drift from the code it documents.
+    /// THE WALK: every (state × verb) cell, driven through the machine's own
+    /// verbs. Each expectation is the pipe's rule stated here, so a verb that
+    /// starts forking the drain, opening a second channel, or resurrecting a
+    /// dead pipe fails this walk.
     #[test]
-    fn conformance_walks_every_legal_transition() {
+    fn every_pipe_state_answers_every_verb_by_its_rule() {
         for state in ALL_MERGE_PIPE_STATES {
-            for event in [
-                MergePipeEvent::Begin,
-                MergePipeEvent::Take,
-                MergePipeEvent::SidecarExited,
-            ] {
-                let expected = transition(state, event);
-                let mut machine = machine_in(state);
-                match event {
-                    MergePipeEvent::Begin => {
-                        let arm = machine.begin_cycle();
-                        assert_eq!(
-                            arm.cycle_seq,
-                            machine.issued_seq(),
-                            "a begin stamps its own seq tick ({state:?})"
-                        );
-                    }
-                    MergePipeEvent::Take => {
-                        assert_eq!(
-                            machine.take_merge_rx().is_some(),
-                            state == MergePipeState::Parked,
-                            "a take hands the receiver out on the Parked row only ({state:?})"
-                        );
-                    }
-                    MergePipeEvent::SidecarExited => {
-                        assert_eq!(
-                            machine.note_sidecar_exited(),
-                            state == MergePipeState::Live,
-                            "the Dead fact is recorded on the Live → Dead row only ({state:?})"
-                        );
-                    }
-                }
-                assert_eq!(
-                    machine.pipe_state(),
-                    expected,
-                    "{state:?} + {event:?} must land on the table's successor"
-                );
-            }
+            // A begin opens the pipe ONCE; every other state keeps its own.
+            let mut machine = machine_in(state);
+            let arm = machine.begin_cycle();
+            assert_eq!(
+                arm.cycle_seq,
+                machine.issued_seq(),
+                "a begin stamps its own seq tick ({state:?})"
+            );
+            assert_eq!(
+                machine.pipe_state(),
+                if state == MergePipeState::Unopened {
+                    MergePipeState::Parked
+                } else {
+                    state
+                },
+                "a begin opens an unopened pipe and never re-forks one ({state:?})"
+            );
+
+            // A take hands the receiver out on the Parked row only.
+            let mut machine = machine_in(state);
+            assert_eq!(
+                machine.take_merge_rx().is_some(),
+                state == MergePipeState::Parked,
+                "a take hands the receiver out on the Parked row only ({state:?})"
+            );
+            assert_eq!(
+                machine.pipe_state(),
+                if state == MergePipeState::Parked {
+                    MergePipeState::Live
+                } else {
+                    state
+                },
+                "only a parked pipe becomes live ({state:?})"
+            );
+
+            // The Dead fact is recorded on the Live row only.
+            let mut machine = machine_in(state);
+            assert_eq!(
+                machine.note_sidecar_exited(),
+                state == MergePipeState::Live,
+                "the Dead fact is recorded on the Live row only ({state:?})"
+            );
+            assert_eq!(
+                machine.pipe_state(),
+                if state == MergePipeState::Live {
+                    MergePipeState::Dead
+                } else {
+                    state
+                },
+                "only a live pipe dies ({state:?})"
+            );
         }
     }
-    // ---- transition tests: the drivers, not the table ----
+    // ---- the drivers ----
     /// Repeated begin: the pipe opens once. Both cycles' senders deliver into
     /// the ONE parked receiver, so a single drain serves every cycle while the
     /// seq keeps ticking per cycle (per-item bookkeeping, orthogonal to the

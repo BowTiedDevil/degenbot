@@ -1180,3 +1180,4 @@ mod scenarios;
 mod smoke;
 mod spans_exit;
 mod watchdogs;
+mod ws_completeness;

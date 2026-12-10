@@ -37,6 +37,16 @@ Every build and test command goes through the justfile. **Never hand-type `cargo
 - Every git hook is declared once in `scripts/gates.toml`; `prek.toml`'s hook lines are rendered from it by `just gates-regen` and checked by `just gates-check` (ADR-102, a pre-commit hook). Never hand-edit a hook line — declare the gate, then regenerate.
 - Before pushing: `just pre-push` delegates to the pre-push stage; prek.toml's `stages = ["pre-push"]` entries are the one gate manifest (ADR-074). That stage is the **lint contract over the whole tree plus the tests of the packages the outgoing diff touches** (`just test-rust-affected`); the full matrix — `--workspace` tests, golden replay, maturin, pytest, the no-Python gates — belongs to CI, where its legs run as parallel jobs.
 
+## Tool output caps
+
+Tool results are bounded views, not whole files: `pi.read` clips at 2000 lines / 50KB and
+appends a continuation marker (`[Showing lines …]`, `[… more lines in file …]`) that is harness
+prose, not file content; `pi.bash` output is bounded and may truncate mid-stream. Move large text
+through files — extract with a small `python3` script to a temp path rather than shuttling it
+through tool outputs. When assembly from tool results is unavoidable: chunk with `offset`/`limit`
+under both caps, strip continuation markers, join chunk edges with exactly one trailing newline,
+then hash-compare (`sha256sum`) the assembled text against the source before relying on it.
+
 ## Python
 
 Use `uv` and `just py <cmd>`. Put standalone Python in `scripts/` rather than inline shell so linting and formatting cover it.

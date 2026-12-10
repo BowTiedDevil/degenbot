@@ -55,7 +55,7 @@ use degenbot_bot::arb_engine::{
 use degenbot_core::eip_1559::{next_base_fee, BaseFeeParams};
 use degenbot_pools::solve::SolvePathResult;
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_simulation::sim::capture::SwapFamily;
+use degenbot_simulation::sim::capture::{PostSwapScalars, PostSwapState, SwapFamily};
 use degenbot_submission::{fetch_fee_history, Dispatcher, EnqueueDecline, EnqueueOutcome};
 use tokio::sync::mpsc;
 
@@ -89,6 +89,7 @@ impl BlockClock {
             return false;
         }
         let Ok(base_fee_next) = next_base_fee(
+            // fact-fallback: a pre-London header carries no base fee, and next_base_fee still refuses
             u128::from(notification.base_fee_per_gas.unwrap_or(0)),
             u128::from(notification.gas_used),
             u128::from(notification.gas_limit),
@@ -829,6 +830,7 @@ impl SessionConsumer {
                 .clock_handles
                 .dispatcher
                 .lock()
+                // fact-fallback: a poisoned dispatcher lock is recovered; the lock guards no fact of its own
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             dispatcher.record_block_time(notification.number, notification.timestamp);
             dispatcher.advance_block(notification.number);
@@ -869,6 +871,7 @@ impl SessionConsumer {
             if !batch.removed.is_empty() {
                 let mut suppression = suppression
                     .lock()
+                    // fact-fallback: a poisoned suppression lock is recovered; the lock guards no fact of its own
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for path_id in &batch.removed {
                     suppression.discard_path(*path_id);
@@ -893,6 +896,7 @@ impl SessionConsumer {
             .clock_handles
             .dispatcher
             .lock()
+            // fact-fallback: a poisoned dispatcher lock is recovered; the lock guards no fact of its own
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         block_priority_fees_from(dispatcher.block_priority_fees())
     }
@@ -966,6 +970,7 @@ fn claim_spent(method: &str) -> SessionFailure {
 /// `u128` (the executor's threshold arithmetic is `u128`).
 #[must_use]
 pub fn raw_row(path_id: u64, result: &SolvePathResult, solve_block: u64) -> RawResult {
+    // fact-fallback: a value beyond u128 saturates to the executor's arithmetic ceiling
     let saturate = |value: &alloy::primitives::U256| u128::try_from(*value).unwrap_or(u128::MAX);
     RawResult {
         path_id,
@@ -1044,9 +1049,18 @@ fn captured_swap(row: &CapturedSwapRow) -> CapturedSwap {
         },
         amount0: row.amount0,
         amount1: row.amount1,
-        sqrt_price_x96: row.sqrt_price_x96,
-        liquidity: row.liquidity,
-        tick: row.tick,
+        // The row is the engine's flat mirror: only its family tag says whether
+        // the scalars are a measurement (V3/V4) or the mirror's own stand-in
+        // (V2, whose event states amounts only).
+        state: if row.family == InlineSwapFamily::V2 {
+            PostSwapState::AmountsOnly
+        } else {
+            PostSwapState::Concentrated(PostSwapScalars {
+                sqrt_price_x96: row.sqrt_price_x96,
+                liquidity: row.liquidity,
+                tick: row.tick,
+            })
+        },
     }
 }
 
@@ -1109,9 +1123,17 @@ fn captured_swap_row(swap: &CapturedSwap) -> CapturedSwapRow {
         },
         amount0: swap.amount0,
         amount1: swap.amount1,
-        sqrt_price_x96: swap.sqrt_price_x96,
-        liquidity: swap.liquidity,
-        tick: swap.tick,
+        // The row is flat: a family that states no post-swap state carries the
+        // row's own stand-in (the mirror redesign is the parity task's).
+        sqrt_price_x96: swap
+            .post_swap_scalars()
+            .map_or(alloy::primitives::U256::ZERO, |scalars| {
+                scalars.sqrt_price_x96
+            }),
+        liquidity: swap
+            .post_swap_scalars()
+            .map_or(alloy::primitives::U256::ZERO, |scalars| scalars.liquidity),
+        tick: swap.post_swap_scalars().map_or(0, |scalars| scalars.tick),
     }
 }
 

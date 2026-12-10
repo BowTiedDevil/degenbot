@@ -661,7 +661,7 @@ fn a_refused_candidate_merges_nothing() {
         .insert(path_id, ClampReport::for_test(stale, ClampStatus::Exact));
 
     // A caveated (hooked) result the plan cannot price exactly is the clamp's
-    // ONLY refusal.
+    // hooked-leg refusal (the length misalignment below is its other one).
     let mut caveated = overfed_result();
     caveated.caveats = degenbot_pools::Caveats::HOOKED_POOL;
     let status = engine.cycle.merge_one_result(
@@ -674,6 +674,44 @@ fn a_refused_candidate_merges_nothing() {
         &mut engine.delivery,
     );
     assert_eq!(status, None, "the clamp refused the candidate");
+    assert!(
+        !engine.cycle.results.contains_key(&path_id),
+        "a refused candidate leaves no result to deliver"
+    );
+    assert!(
+        !engine.cycle.inline_payloads.contains_key(&path_id),
+        "a refused candidate leaves no sim payload behind"
+    );
+}
+
+/// A pool/committed-input LENGTH misalignment is a structural refusal, not the
+/// `Unverified` coverage grade: the hops and the amounts no longer describe one
+/// path, so there is no executable figure — and grading it `Unverified` used to
+/// ship exactly the un-clamped figures the clamp exists to correct.
+#[test]
+fn a_pool_input_length_misalignment_refuses_the_candidate() {
+    let (mut engine, path_id, _pool_refs) = overfed_v4_engine();
+    let metadata = BlockMetadata::default();
+    let mut stale = overfed_result();
+    stale.profit = U256::from(7u64);
+    engine
+        .cycle
+        .results
+        .insert(path_id, ClampReport::for_test(stale, ClampStatus::Exact));
+
+    // ONE committed input too many: the path's pools and its amounts disagree.
+    let mut misaligned = overfed_result();
+    misaligned.consumed_inputs.push(U256::from(1_234u64));
+    let status = engine.cycle.merge_one_result(
+        42,
+        &metadata,
+        path_id,
+        SolveClamp::Unfinalized(misaligned),
+        None,
+        &engine.registry,
+        &mut engine.delivery,
+    );
+    assert_eq!(status, None, "a misalignment has no report to merge");
     assert!(
         !engine.cycle.results.contains_key(&path_id),
         "a refused candidate leaves no result to deliver"
@@ -915,5 +953,203 @@ fn inline_sim_payload_emits_worker_sim_span_with_verdict() {
         attr("sim.path").as_deref(),
         Some("worker_inline"),
         "seam discriminator distinguishes worker sims from the FFI seam"
+    );
+}
+// ─────────────────────────────────────────────────────────────────────────
+// ONR2VU (scope expansion; adversarial-review WGRVKK-FINAL-1-ACCEPT-1-S02):
+// the hooked-leg order has ONE owner
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The body of the top-level `fn <name>(` in `src`, up to its closing brace —
+/// the structural seam these tests read instead of re-deriving it by hand.
+#[expect(clippy::panic)] // a missing function IS the assertion's failure text
+fn source_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let marker = format!("fn {name}(");
+    let Some(start) = src.find(&marker) else {
+        panic!("{name} is missing — the hooked-leg order must have ONE owner");
+    };
+    let rest = &src[start..];
+    let end = rest.find("\n}\n").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// ONR2VU's hooked-leg order — read the facts under ONE short core read, DROP
+/// that lease, re-quote, record the measured charges, then clamp — is ONE
+/// function's body, and both production entries call it rather than spelling
+/// the steps out. Moving two steps inside the door fails this by name, so the
+/// third-call-site divergence the card required eliminated cannot reappear one
+/// site at a time.
+#[test]
+fn the_hooked_leg_charge_and_clamp_order_has_one_owner() {
+    const LANE_WALK: &str = include_str!("../lane_walk.rs");
+    const MERGE: &str = include_str!("../solve_cycle/merge.rs");
+    const REQUOTE: &str = include_str!("../hooked_leg_requote.rs");
+
+    // The steps no CALLER may spell out for itself.
+    const STEPS: [&str; 3] = [
+        "hooked_leg_facts(",
+        "commit_plan_hook_fees(",
+        "clamp_result_with_state(",
+    ];
+    const DOOR: &str = "finalize_hooked_legs_and_clamp(";
+
+    let walk = source_body(LANE_WALK, "clamp_result_in_worker");
+    let merge = source_body(MERGE, "clamp_concentrated_liquidity_hop_capacity");
+    for (name, entry) in [
+        ("lane_walk::clamp_result_in_worker", walk),
+        (
+            "solve_cycle::merge::clamp_concentrated_liquidity_hop_capacity",
+            merge,
+        ),
+    ] {
+        for step in STEPS {
+            assert!(
+                !entry.contains(step),
+                "{name} spells the hooked-leg sequence out ({step}) — one function owns \
+                 facts -> re-quote -> charge commit -> clamp"
+            );
+        }
+        assert!(
+            entry.contains(DOOR),
+            "{name} must route through the hooked-leg finalization door"
+        );
+    }
+
+    // THE OWNER: one body, in the one order the charges-first rule requires.
+    let door = source_body(REQUOTE, "finalize_hooked_legs_and_clamp");
+    let step = |marker: &str| -> usize {
+        door.find(marker)
+            .unwrap_or_else(|| panic!("the finalization door must contain {marker}"))
+    };
+    let facts = step("hooked_leg_facts(");
+    let dropped = step("drop(");
+    let requoted = step(".price(");
+    let committed = step("commit_plan_hook_fees(");
+    let clamped = step("clamp_result_with_state(");
+    assert!(
+        facts < dropped,
+        "the facts come off ONE short core read, and that lease is DROPPED \
+         before the re-quote makes its provider calls"
+    );
+    assert!(
+        dropped < requoted,
+        "the one-door rule: no core lease may ride the re-quote's I/O point"
+    );
+    assert!(
+        requoted < committed,
+        "the measured charges are recorded after the re-quote measured them"
+    );
+    assert!(
+        committed < clamped,
+        "the charges are recorded BEFORE the clamp commits the amounts — swapping them \
+         is the divergence this door exists to make impossible"
+    );
+}
+
+/// The clamp's sequencing input: a plan whose hook-carried charge the re-quote
+/// MEASURED is clampable only once that charge has been recorded. Handing the
+/// clamp an unrecorded plan is exactly the swapped order, and the clamp refuses
+/// it — otherwise the next cycle's search tier ranks the pool at fee 0 (the F2
+/// inversion) while the amounts it committed came from a charge nobody recorded.
+#[test]
+fn a_measured_hook_charge_is_recorded_before_the_clamp_commits_the_amounts() {
+    use crate::arb_engine::hooked_leg_requote::{
+        hooked_leg_facts, HookedLegAnchor, HookedLegAnswer, HookedLegPlan, HookedLegQuote,
+        HookedLegReQuote, LegQuoteRequest,
+    };
+    use crate::arb_engine::solve_cycle::clamp_result_with_state;
+    use ::degenbot_pools::solve::{HopGasProfile, HopType, MixedPoolRef};
+    use degenbot_pools::{Caveats, HookFeeReading, PoolTickCoverage, RegisterV4PoolParams};
+    use degenbot_substrate::state_lock::LockSite;
+
+    /// The census's biggest hook family's measured charge.
+    const MEASURED_PIPS: u32 = 14_922;
+    const MEASURED_GAS: u64 = 213_000;
+
+    /// The production tier's shape for a hook-carried pool: the leg priced
+    /// exact AND its charge measured on the same frame.
+    struct HookChargeTier;
+    impl HookedLegReQuote for HookChargeTier {
+        fn requote_leg(&self, request: LegQuoteRequest<'_>) -> HookedLegAnswer {
+            HookedLegAnswer::Exact(HookedLegQuote {
+                amount_out: request.leg().amount_in + U256::from(7u64),
+                gas: MEASURED_GAS,
+                hook_fee: Some(HookFeeReading::Measured {
+                    pips: MEASURED_PIPS,
+                }),
+            })
+        }
+    }
+
+    let engine = ArbitrageEngine::new();
+    // The census's population shape: fee 0 with an amount-modifying hook, so
+    // the hook IS the whole charge and the record is its only search input.
+    let mut hooks = [0u8; 20];
+    hooks[19] = 0x80; // BEFORE_SWAP — amount-modifying
+    let pool_id = engine
+        .register_v4_pool(&RegisterV4PoolParams {
+            pool_manager: Address::from([0x44u8; 20]),
+            pool_id: [0xabu8; 32],
+            pool_key: V4PoolKey {
+                currency0: Address::from([0x30u8; 20]),
+                currency1: Address::from([0x31u8; 20]),
+                fee: 0,
+                tick_spacing: 10,
+                hooks: Address::from(hooks),
+            },
+            sqrt_price_x96: U256::from(1u128) << 96,
+            liquidity: 1_000_000,
+            tick: 0,
+            coverage: PoolTickCoverage::Tracked,
+            ..Default::default()
+        })
+        .expect("a census-shaped hooked pool registers");
+    let anchor = HookedLegAnchor::at(100, &BlockMetadata::default());
+    let pools = [MixedPoolRef {
+        hop_type: HopType::V4,
+        pool_key: pool_id,
+        zero_for_one: true,
+    }];
+    let committed_input = U256::from(1_000u64);
+    let result = SolvePathResult {
+        optimal_input: committed_input,
+        profit: U256::from(10u64),
+        hop_outputs: vec![committed_input],
+        consumed_inputs: vec![committed_input],
+        caveats: Caveats::HOOKED_POOL,
+        gas_hops: vec![HopGasProfile::V4 { census: None }],
+        ..Default::default()
+    };
+    let plan = {
+        let core = engine.core().read_at(LockSite::Solver);
+        let facts = hooked_leg_facts(&core, &pools, &result.consumed_inputs);
+        assert_eq!(
+            facts.priced().len(),
+            1,
+            "the census-shaped pool is one hooked leg"
+        );
+        drop(core);
+        HookedLegPlan::requote(facts, anchor, Some(&HookChargeTier))
+    };
+    assert!(
+        plan.lifts_caveat(),
+        "the leg was re-quoted exact at the anchor, so nothing but the ordering can refuse"
+    );
+    assert_eq!(
+        plan.fee_readings().len(),
+        1,
+        "the re-quote measured the pool's hook-carried charge"
+    );
+
+    // NOTHING RECORDED: the clamp must refuse to commit amounts the record
+    // never saw.
+    let unrecorded = {
+        let core = engine.core().read_at(LockSite::Solver);
+        clamp_result_with_state(&core, 0, &pools, U256::from(1u64), &plan, result)
+    };
+    assert!(
+        unrecorded.is_none(),
+        "the clamp refuses a plan whose measured charge was never recorded — the \
+         charge is committed FIRST, the amounts after"
     );
 }

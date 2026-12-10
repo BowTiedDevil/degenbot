@@ -89,7 +89,7 @@ impl FleetSimExecutor {
     pub(crate) fn sim_slot_cap(&self) -> usize {
         self.sim_seats
     }
-    /// Test-facing: the resolved plan binding (FF-T4 — the tier the boot
+    /// Test-facing: the resolved plan binding (the tier the boot
     /// instantiated for this host).
     #[cfg(test)]
     pub(crate) fn host_plan_binding(&self) -> degenbot_workers::plan::Binding {
@@ -305,7 +305,7 @@ mod tests {
     /// fail-fast — never a runtime throttle storm).
     #[test]
     fn a_budget_refusal_fails_loudly_at_boot() {
-        // FF-T4: the 2-5-core tier BOOTS the serial binding
+        // the 2-5-core tier BOOTS the serial binding
         // now (the loud refusal moved below the serial floor — a
         // sub-2-core host cannot host the tier at all).
         let serial = FleetBoot {
@@ -385,7 +385,7 @@ mod tests {
 #[expect(clippy::expect_used)]
 mod fleet_sim_stance_tests {
     //! ADR-042 F4 fixtures: the inline-sim runtime on the
-    //! fleet (LW-T9: the legacy-arm half of the parity/identity matrix is
+    //! fleet (the legacy-arm half of the parity/identity matrix is
     //! deleted with the stance — every sim rides the `SimDriver` seats).
     //! Parity — `SimDriver` seats execute requests derived from the committed
     //! heavy-concentrated-liquidity capture corpus honestly (success AND failure payloads).
@@ -395,7 +395,7 @@ mod fleet_sim_stance_tests {
     use crate::arb_engine::inline_sim::PipelinedSims;
     use crate::arb_engine::inline_sim::{
         AccessListRow, CapturedSwapRow, InlineSimFailure, InlineSimRequest, InlineSimulator,
-        InlineSwapFamily, SimulatedPathResult,
+        InlineSwapFamily, SimReceipt, SimulatedPathResult,
     };
     use crate::arb_engine::solve_cycle::SolveCycleShared;
     use crate::arb_engine::BlockMetadata;
@@ -596,12 +596,15 @@ mod fleet_sim_stance_tests {
         pending
             .join_all()
             .next()
-            .map_or((true, None), |(jpid, payload)| {
+            .map_or((true, None), |(jpid, receipt)| {
                 assert_eq!(jpid, pid, "the receipt must carry its request's pid");
-                (true, payload)
+                let SimReceipt::Completed(payload) = receipt else {
+                    unreachable!("the fleet fixture's sim units always report")
+                };
+                (true, payload.map(|boxed| *boxed))
             })
     }
-    /// FLEET FIXTURE (LW-T9 single-arm): fleet `SimDriver` inline sims
+    /// FLEET FIXTURE (single-arm): fleet `SimDriver` inline sims
     /// honor the full request contract over the committed capture corpus —
     /// every request schedules, successes carry field-equal payloads, and
     /// the failure-payload contract is exercised end to end.
@@ -634,12 +637,12 @@ mod fleet_sim_stance_tests {
             "the fixture must exercise the failure-payload contract too"
         );
     }
-    /// IDENTITY FIXTURE (LW-T9 single-arm): the ONLY sim hosting
+    /// IDENTITY FIXTURE (single-arm): the ONLY sim hosting
     /// family is the fleet `SimDriver` seats (`work-fleet-sim-{n}`) and the
     /// executor's census row is registered (the `fleet_merge_slots` pattern
     /// from that work).
     ///
-    /// Pinned-tier fixture (FF-T2): the seat-shape contract binds only on a
+    /// Pinned-tier fixture: the seat-shape contract binds only on a
     /// host whose auto-resolved fleet binding is pinned (see the host-tier
     /// gate in the body). On the serial tier the sims ride
     /// `work-fleet-serial-0` by design.
@@ -650,7 +653,7 @@ mod fleet_sim_stance_tests {
     #[test]
     fn fleet_sims_run_on_simdriver_seats_with_the_census_row() {
         ensure_sim_boot_installed();
-        // Host-tier gate (FF-T2): the identity contract under test is the
+        // Host-tier gate: the identity contract under test is the
         // PINNED binding's topology (pooled `work-fleet-sim-{n}` SimDriver
         // seats + the census row). On a 2-5-core host the auto profile
         // resolves the fleet to the serial binding — sims legitimately ride

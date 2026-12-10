@@ -1,7 +1,7 @@
 //! The inline-sim hook seam ).
 //!
 //! ADR-019 D7 keeps the engine free of strategy-simulation types — so the
-//! inline simulation (SIMPIPE: run the per-path EVM sim inside the Rust
+//! inline simulation (run the per-path EVM sim inside the Rust
 //! solver sandwich instead of the post-batch Python FFI round-trip) is
 //! expressed as a **dependency inversion**: this crate defines the
 //! [`InlineSimulator`] trait + the primitive payload struct
@@ -66,7 +66,7 @@ use degenbot_pools::solve::{MixedPoolRef, SolvePathResult};
 // owns the once-per-process boot-refusal latch ).
 use super::solve_cycle::SolveCycleShared;
 use degenbot_core::op_error;
-// FF-T1: one loud line for the sticky sim-fleet boot refusal — the
+// one loud line for the sticky sim-fleet boot refusal — the
 // materializer surfaces the typed Err on EVERY dispatch; the log rides a
 // once-flag so a refused boot cannot spam the per-block cadence.
 static SIM_BOOT_REFUSAL_LOGGED: std::sync::atomic::AtomicBool =
@@ -188,7 +188,16 @@ impl InlineSwapFamily {
     }
 }
 /// Primitive mirror of `degenbot_simulation::CapturedSwap` — the swap events
-/// the sim inspector decoded. See the original doc for field semantics.
+/// the sim inspector decoded.
+///
+/// The two types cannot be merged (this crate must not depend on
+/// `degenbot-simulation`), so the tie is MECHANICAL rather than a doc claim:
+/// `degenbot-arbitrage/tests/captured_swap_mirror_parity.rs` builds one row of
+/// each from one table and asserts field parity, including the one place the
+/// spellings differ — the capture states its post-swap state as the
+/// family-tagged `PostSwapState` (absence for V2), while this row is flat and
+/// carries the projection's zero words. A field added, renamed, or re-typed on
+/// either side fails there.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CapturedSwapRow {
     /// The pool/PoolManager contract that emitted the event.
@@ -204,11 +213,15 @@ pub struct CapturedSwapRow {
     /// Amount of token1/currency1, signed in the emitting family's own
     /// perspective (see `amount0`).
     pub amount1: I256,
-    /// Post-swap `sqrtPriceX96` (V3/V4) or `U256::ZERO` (V2 `Sync`).
+    /// Post-swap `sqrtPriceX96` (V3/V4) or the flat stand-in `U256::ZERO` for
+    /// a family that states none (V2). The capture holds ABSENCE instead
+    /// (`PostSwapState::AmountsOnly`); this row's zero is the projection, and
+    /// no reader may treat it as a measured price.
     pub sqrt_price_x96: U256,
-    /// Post-swap active liquidity (V3/V4) or `U256::ZERO` (V2 `Sync`).
+    /// Post-swap active liquidity (V3/V4) or the V2 stand-in (see
+    /// `sqrt_price_x96`).
     pub liquidity: U256,
-    /// Post-swap tick (V3/V4) or `0` (V2 `Sync`).
+    /// Post-swap tick (V3/V4) or the V2 stand-in (see `sqrt_price_x96`).
     pub tick: i32,
 }
 /// Primitive mirror of `degenbot_arbitrage::RevertingFrame` — the failing
@@ -317,29 +330,61 @@ pub struct SimulatedPathResult {
 pub struct PendingSim {
     rx: std::sync::mpsc::Receiver<Option<SimulatedPathResult>>,
 }
-/// Poll verdict for a scheduled sim (the `Box` keeps variants balanced;
-/// the inner `Option` is the payload contract — `None` = sim-failed).
+/// What one scheduled sim's receipt says when it settles — THE vocabulary the
+/// poll and the join both report.
+///
+/// `Disconnected` is not `Completed(None)` by construction: a sim that RAN and
+/// produced no payload answers the payload contract with `None`, while a unit
+/// that dropped its sender before reporting answers nothing at all. Folding the
+/// two together made a dead sim unit indistinguishable from a failed sim, and
+/// left the poll reading "in flight" forever — nothing could ever arrive.
+#[derive(Debug)]
+pub(crate) enum SimReceipt {
+    /// The sim finished. The inner `Option` is the payload contract: `None`
+    /// means the sim RAN and produced no payload. (The `Box` keeps the verdict
+    /// pointer-sized on the drain's hot path.)
+    Completed(Option<Box<SimulatedPathResult>>),
+    /// The receipt's sender dropped before sending: the sim's unit died, so
+    /// there is no payload and none will arrive.
+    Disconnected,
+}
+impl SimReceipt {
+    /// The completed verdict for a receipt read.
+    fn completed(payload: Option<SimulatedPathResult>) -> Self {
+        Self::Completed(payload.map(Box::new))
+    }
+}
+/// Poll verdict for a scheduled sim.
 #[derive(Debug)]
 pub(crate) enum SimPoll {
-    /// The sim finished.
-    Ready(Option<Box<SimulatedPathResult>>),
-    /// Still in flight.
+    /// The receipt settled: this is its verdict.
+    Ready(SimReceipt),
+    /// Nothing has arrived yet and the receipt is still connected.
     InFlight,
 }
 impl PendingSim {
     pub(crate) fn new(rx: std::sync::mpsc::Receiver<Option<SimulatedPathResult>>) -> Self {
         Self { rx }
     }
-    /// Non-blocking poll (the `Box` flattens back to the payload on join).
+    /// Non-blocking poll. A dropped sender settles to
+    /// [`SimReceipt::Disconnected`] instead of reading as "in flight": a receipt
+    /// nobody will ever write to must conclude its parked outcome.
     pub(crate) fn try_result(&self) -> SimPoll {
         match self.rx.try_recv() {
-            Ok(payload) => SimPoll::Ready(payload.map(Box::new)),
-            Err(_) => SimPoll::InFlight,
+            Ok(payload) => SimPoll::Ready(SimReceipt::completed(payload)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => SimPoll::InFlight,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                SimPoll::Ready(SimReceipt::Disconnected)
+            }
         }
     }
-    /// Blocking join (bin-tail collection).
-    pub(crate) fn result(self) -> Option<SimulatedPathResult> {
-        self.rx.recv().ok().flatten()
+    /// Blocking join (bin-tail collection): the receipt's verdict, with a
+    /// dropped sender reported as [`SimReceipt::Disconnected`].
+    pub(crate) fn result(self) -> SimReceipt {
+        match self.rx.recv() {
+            Ok(payload) => SimReceipt::completed(payload),
+            Err(std::sync::mpsc::RecvError) => SimReceipt::Disconnected,
+        }
     }
 }
 /// The hook the outer driver installs (ADR-019 D7 dependency inversion).
@@ -389,6 +434,7 @@ pub(crate) fn build_inline_sim_request(
         state_nonces: std::clone::Clone::clone(&result.state_nonces),
         sim_block: ctx.solve_block,
         block_timestamp: ctx.metadata.timestamp,
+        // fact-fallback: a pre-London parent carries no base fee, and zero is the fee it charged
         parent_base_fee: ctx.metadata.base_fee_per_gas.unwrap_or(0),
         parent_gas_used: ctx.metadata.gas_used,
         parent_gas_limit: ctx.metadata.gas_limit,
@@ -554,19 +600,19 @@ impl PipelinedSims {
             );
             let _ = tx.send(payload);
         };
-        // ADR-042 F4 (LW-T9, sole posture): the fleet is the sole executor
+        // ADR-042 F4 (sole posture): the fleet is the sole executor
         // of inline sims — the request rides a pooled SimDriver unit
         // (dispatch lane 2: queued sims drain before new Solver intake;
         // cordon floors the sim intake and never cancels in-flight sims).
         // The seat pool is the budget's sim slot cap — the fleet-side bound
         // that replaced the SimSlots semaphore. Receipts ride the SAME
         // per-request channel, so the poll/join contract is untouched.
-        // ADR-042 F4 (LW-T9): submit through the pooled-executor seam — arb_engine
+        // ADR-042 F4: submit through the pooled-executor seam — arb_engine
         // hosts TWO executor traits since the unified executor port: Executor (solve, bin-indexed)
         // and FleetIntake (pooled sim/intake, fire-and-dispatch). Pooled SimDriver
         // unit, lane-2 dispatch precedence; receipts stay on the caller's
         // per-request channel (unchanged contract).
-        // FF-T1: a refused fleet boot surfaces the TYPED, sticky
+        // a refused fleet boot surfaces the TYPED, sticky
         // BootError here — never a process abort, and never a submit into a
         // pipe that will not be drained. The walker's existing “no sim can
         // ever land” arm (the same one a missing hook/clamp takes above)
@@ -591,20 +637,19 @@ impl PipelinedSims {
         ));
         true
     }
-    /// Non-blocking sweep: hand back every sim that finished while the bin
-    /// kept walking, each with the witness its receipt will consume. Every
-    /// parked witness surfaces exactly once.
+    /// Non-blocking sweep: hand back every sim that settled while the bin kept
+    /// walking, each with the witness its receipt will consume. Every parked
+    /// witness surfaces exactly once — a receipt whose sender dropped settles
+    /// here as [`SimReceipt::Disconnected`] rather than staying parked on a
+    /// write that can never arrive.
     pub(crate) fn drain_ready(
         &mut self,
-    ) -> Vec<(
-        crate::arb_engine::executor::ParkedObligation,
-        Option<crate::arb_engine::inline_sim::SimulatedPathResult>,
-    )> {
+    ) -> Vec<(crate::arb_engine::executor::ParkedObligation, SimReceipt)> {
         let mut ready = Vec::new();
         let mut still = Vec::with_capacity(self.pending.len());
         for (parked, ps) in self.pending.drain(..) {
             match ps.try_result() {
-                SimPoll::Ready(payload) => ready.push((parked, payload.map(|b| *b))),
+                SimPoll::Ready(receipt) => ready.push((parked, receipt)),
                 SimPoll::InFlight => still.push((parked, ps)),
             }
         }
@@ -613,16 +658,11 @@ impl PipelinedSims {
     }
     /// Bin-tail join: block for every outstanding sim. Order preserved, and
     /// every parked witness comes back exactly once — the receipt read is
-    /// total, so a sim whose unit died still yields its witness (a
-    /// payload-less receipt).
+    /// total, so a sim whose unit died still yields its witness, carrying the
+    /// [`SimReceipt::Disconnected`] cause rather than a payload-less `None`.
     pub(crate) fn join_all(
         self,
-    ) -> impl Iterator<
-        Item = (
-            crate::arb_engine::executor::ParkedObligation,
-            Option<crate::arb_engine::inline_sim::SimulatedPathResult>,
-        ),
-    > {
+    ) -> impl Iterator<Item = (crate::arb_engine::executor::ParkedObligation, SimReceipt)> {
         self.pending
             .into_iter()
             .map(|(parked, p)| (parked, p.result()))
@@ -637,6 +677,7 @@ mod inline_sim_tests {
     use crate::arb_engine::admission_floor::AdmissionSeam;
     use crate::arb_engine::lifecycle::register_path;
     use crate::arb_engine::solve_cycle::SolveCycleShared;
+    use crate::arb_engine::test_harness::metered;
     use alloy::primitives::U256;
     use degenbot_pools::solve::{HopType, PoolHop};
     use degenbot_pools::RegisterV4PoolParams;
@@ -777,12 +818,7 @@ mod inline_sim_tests {
         engine.cycle.inline_sim = Some(sim.clone());
         let got = engine
             .cycle
-            .inline_simulate(
-                path_id,
-                &engine.registry,
-                &admitted(),
-                &BlockMetadata::default(),
-            )
+            .inline_simulate(path_id, &engine.registry, &admitted(), &metered())
             .expect("hook returns the payload");
         // The request the engine built: hops in path order, engine-native
         // primitives only.
@@ -1072,8 +1108,8 @@ mod inline_sim_tests {
                 SolvePathResult::default(),
             ),
             payload: None,
-            solve_block: 42,
-            metadata: BlockMetadata::default(),
+            anchor: crate::bot_core::solve_anchor::SolveAnchor::at(42),
+            metadata: metered(),
             cycle_seq: 1,
             update_stamp: Vec::new(),
             solve_span: tracing::Span::none(),
@@ -1101,7 +1137,8 @@ mod inline_sim_tests {
 
         let joined: Vec<_> = pending.join_all().collect();
         assert_eq!(joined.len(), 2, "every in-flight sim comes back");
-        for (parked, payload) in joined {
+        for (parked, receipt) in joined {
+            let payload = completed_payload(receipt);
             assert!(payload.is_some(), "the hook answered every admitted sim");
             assert!(
                 lane.receipt(parked, payload).is_ok(),
@@ -1122,6 +1159,78 @@ mod inline_sim_tests {
         assert_eq!(pids, vec![7, 8], "one record per submitted path");
         assert_eq!(sim.requests.lock().len(), 2, "one sim per parked path");
     }
+    /// A sim unit that dies before it can report (its sender drops un-sent) is
+    /// a NAMED disconnect on BOTH doors. The two collapses this pins: the poll
+    /// said "still in flight" forever (nothing would ever arrive, so a drained
+    /// row could never conclude), and the join answered a payload-less `None` —
+    /// the same value a sim that RAN and failed returns, so a dead unit was
+    /// indistinguishable from a failed sim.
+    #[test]
+    fn a_dropped_sender_is_a_named_disconnect_on_both_the_poll_and_the_join() {
+        // The poll: a dead receipt is never "in flight".
+        let (tx, rx) = std::sync::mpsc::channel::<Option<SimulatedPathResult>>();
+        drop(tx);
+        let polled = PendingSim::new(rx).try_result();
+        assert!(
+            matches!(polled, SimPoll::Ready(SimReceipt::Disconnected)),
+            "a dead receipt is a named disconnect, never 'still in flight' — nothing will ever \
+             arrive; got {polled:?}"
+        );
+
+        // The drain: the dead receipt leaves the pipeline (concluded once)
+        // instead of staying parked on a receipt that can never arrive.
+        let mut pending = PipelinedSims::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Option<SimulatedPathResult>>();
+        drop(tx);
+        pending.pending.push((
+            crate::arb_engine::executor::ParkedObligation::of_path(11),
+            PendingSim::new(rx),
+        ));
+        let drained = pending.drain_ready();
+        assert_eq!(
+            drained.len(),
+            1,
+            "a dead receipt concludes instead of staying parked"
+        );
+        assert_eq!(drained[0].0.path_id(), 11);
+        assert!(
+            matches!(drained[0].1, SimReceipt::Disconnected),
+            "the drain hands back the named cause; got {:?}",
+            drained[0].1
+        );
+        assert!(
+            pending.is_empty(),
+            "no parked outcome survives a dead receipt"
+        );
+
+        // The tail join: the same cause, never a bare 'None'.
+        let mut pending = PipelinedSims::default();
+        let (tx, rx) = std::sync::mpsc::channel::<Option<SimulatedPathResult>>();
+        drop(tx);
+        pending.pending.push((
+            crate::arb_engine::executor::ParkedObligation::of_path(12),
+            PendingSim::new(rx),
+        ));
+        let joined: Vec<_> = pending.join_all().collect();
+        assert_eq!(joined.len(), 1, "the join is total");
+        assert_eq!(joined[0].0.path_id(), 12);
+        assert!(
+            matches!(joined[0].1, SimReceipt::Disconnected),
+            "the tail join must surface the disconnected cause, not a payload-less None; got {:?}",
+            joined[0].1
+        );
+    }
+
+    /// The payload a COMPLETED receipt carries. The fixture's sim units always
+    /// report, so a disconnected receipt here is a broken fixture, not an outcome.
+    #[expect(clippy::panic)]
+    fn completed_payload(receipt: SimReceipt) -> Option<SimulatedPathResult> {
+        match receipt {
+            SimReceipt::Completed(payload) => payload.map(|boxed| *boxed),
+            SimReceipt::Disconnected => panic!("the fixture's sim units always report"),
+        }
+    }
+
     /// A clamp-committed result carrying the census the floor prices: `hops`
     /// flat V2 legs and the given margin.
     fn priced_result(hops: usize, profit: U256) -> SolvePathResult {
@@ -1194,6 +1303,7 @@ mod inline_sim_tests {
     /// the admitted candidate keeps the untouched contract (one receipt, the
     /// request's own pid, a payload).
     #[test]
+    #[expect(clippy::expect_used)]
     fn an_above_floor_candidate_still_schedules() {
         install_sim_boot();
         let sim = recording_sim();
@@ -1215,12 +1325,12 @@ mod inline_sim_tests {
         assert!(!pending.is_empty(), "the admitted sim is in flight");
         let joined: Vec<_> = pending.join_all().collect();
         assert_eq!(joined.len(), 1, "one receipt per admitted candidate");
-        assert_eq!(
-            joined[0].0.path_id(),
-            8,
-            "the receipt carries its request's pid"
+        let (parked, receipt) = joined.into_iter().next().expect("one receipt");
+        assert_eq!(parked.path_id(), 8, "the receipt carries its request's pid");
+        assert!(
+            completed_payload(receipt).is_some(),
+            "the admitted sim returned a payload"
         );
-        assert!(joined[0].1.is_some(), "the admitted sim returned a payload");
         assert_eq!(
             sim.requests.lock().len(),
             1,
@@ -1320,12 +1430,7 @@ mod inline_sim_tests {
         assert!(
             engine
                 .cycle
-                .inline_simulate(
-                    path_id,
-                    &engine.registry,
-                    &admitted(),
-                    &BlockMetadata::default(),
-                )
+                .inline_simulate(path_id, &engine.registry, &admitted(), &metered(),)
                 .is_none(),
             "no hook installed → None"
         );
@@ -1337,12 +1442,7 @@ mod inline_sim_tests {
         assert!(
             engine2
                 .cycle
-                .inline_simulate(
-                    99_999,
-                    &engine2.registry,
-                    &admitted(),
-                    &BlockMetadata::default(),
-                )
+                .inline_simulate(99_999, &engine2.registry, &admitted(), &metered(),)
                 .is_none(),
             "unknown path → None (no request built)"
         );

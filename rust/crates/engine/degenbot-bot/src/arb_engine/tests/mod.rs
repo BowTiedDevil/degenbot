@@ -119,11 +119,30 @@ fn refused_registration(
     }
 }
 
+/// The admission stance a `BotConfig` with `solve.admission_shed = false`
+/// packs — how a fixture states the TAKE-ALL arm.
+///
+/// The stance is the config field's, never the build's: the engine used to force
+/// shedding off in test builds, which left the shedding path with no
+/// in-crate coverage. A fixture that needs take-all asks for it here, and the
+/// production default stays reachable (`retune.rs` drives both arms from a
+/// config).
+fn take_all_admission() -> bool {
+    let loader = degenbot_config::BotConfigLoader::new()
+        .without_env()
+        .with_cli("solve.admission_shed", "false");
+    let cfg = loader.load().expect("the local config must load").config;
+    crate::arb_engine::EngineRetune::from_config(&cfg).solve_admission
+}
+
 /// Common scaffolding: a 3-path V2→V2 engine (same live-corpus-shaped
 /// fixtures as the streaming test), with the slow path's hook injectable
 /// per test.
 fn detached_fixture(delay_ms: u64) -> (ArbitrageEngine, Vec<u64>, Vec<u64>) {
     let mut engine = ArbitrageEngine::new();
+    // The ledger fixtures draw every key they seed, so they take the take-all
+    // stance — as the config field, not as an artifact of the test build.
+    engine.cycle.set_solve_admission(take_all_admission());
     let mut pool_ids = Vec::new();
     let mut path_ids = Vec::new();
     for i in 0u8..3 {

@@ -27,7 +27,7 @@
 # degenbot-order-index envelope, whose 8 envelope_invariant units run under
 # `just test-rust-nextest -p degenbot-order-index`). `degenbot-db/writer` is
 # reached through `sql-ledger`, which forwards to it.
-gated_features := "degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-pools/telemetry,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-db/sql-ledger,degenbot-solver-lab/capture-fixtures,degenbot-solver-lab/cache-lab,degenbot-rpc/cassette-artifacts"
+gated_features := "degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-pools/telemetry,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-simulation/probe-support,degenbot-arbitrage/probe-support,degenbot-db/sql-ledger,degenbot-solver-lab/capture-fixtures,degenbot-solver-lab/cache-lab,degenbot-rpc/cassette-artifacts"
 
 # Justfile for degenbot development
 # https://github.com/casey/just
@@ -252,6 +252,60 @@ test-rust-dev: check-toolchain test-standalone
     # Cargo shares process-global signal and tracing state across test workers;
     # nextest supplies the process isolation these tests require by default.
     cargo test --locked --manifest-path rust/Cargo.toml --workspace --features {{ gated_features }} -- --test-threads=1
+
+# The fixture surface (`probe_support`) is a NON-DEFAULT feature of both engine
+# crates: a default build compiles none of it and links none of its deps, so
+# nothing that ships can lean on a fixture contract or its waived lint set.
+# Checked PER PACKAGE on purpose — a workspace build unifies features, so a
+# consumer that names the feature (the engine-lab tool package) would otherwise
+# smuggle it into this proof.
+probe-surface-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd rust
+    fail=0
+    # Both crates declare the feature (a control: a check that cannot fire is
+    # not a check) and declare it OUTSIDE `default`; and the module declaration
+    # is what carries the gate.
+    meta_file="$(mktemp)"
+    cargo metadata --no-deps --format-version 1 >"$meta_file"
+    # one-line assert: the feature exists AND is not in `default`
+    probe_feature_ok='import json, sys; pkg = next(p for p in json.load(open(sys.argv[2]))["packages"] if p["name"] == sys.argv[1]); f = pkg["features"]; assert "probe-support" in f, pkg["name"] + " declares no probe-support feature"; assert "probe-support" not in f.get("default", []), pkg["name"] + " enables probe-support by default"'
+    for pkg in degenbot-simulation degenbot-arbitrage; do
+        if ! python3 -c "$probe_feature_ok" "$pkg" "$meta_file"; then
+            echo "ERROR: $pkg does not declare a non-default probe-support feature" >&2
+            fail=1
+        fi
+        if ! grep -A2 -F '#[cfg(feature = "probe-support")]' \
+            "crates/engine/$pkg/src/lib.rs" | grep -qF 'pub mod probe_support;'; then
+            echo "ERROR: $pkg declares probe_support without the feature gate" >&2
+            fail=1
+        fi
+    done
+    # degenbot-arbitrage's OWN fixture edges are optional and enabled only by
+    # the feature. (Transitive presence proves nothing here: alloy brings
+    # serde_json and degenbot-simulation brings alloy-eip7928 in every build, so
+    # "absent from cargo tree" would be a false claim and a check that cannot
+    # distinguish a working gate from a typo. What the card asks for is that
+    # THIS crate's fixture surface — and its own edges to those crates — are
+    # feature-gated.)
+    probe_edges_ok='import json, sys; pkg = next(p for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "degenbot-arbitrage"); deps = {d["name"]: d for d in pkg["dependencies"] if not d.get("kind")}; feat = pkg["features"]["probe-support"]; missing = [n for n in sys.argv[2:] if "dep:" + n not in feat]; assert not missing, "probe-support does not pull " + str(missing); leaked = [n for n in sys.argv[2:] if n in deps and not deps[n]["optional"]]; assert not leaked, "these fixture edges are not optional: " + str(leaked)'
+    if ! python3 -c "$probe_edges_ok" "$meta_file" serde_json tower alloy-eip7928; then
+        echo "ERROR: degenbot-arbitrage has a fixture edge outside probe-support" >&2
+        fail=1
+    fi
+    rm -f "$meta_file"
+    # Both build legs compile. The default leg is the SHIPPED library (what a
+    # dependent compiles) with the feature off; the crate's own lib-test target
+    # is a fixture consumer like the engine-lab package, so it rides the lane
+    # features (`gated_features`) exactly as the `test-harness` lab does.
+    cargo check --locked -p degenbot-simulation -p degenbot-arbitrage \
+        --lib --no-default-features
+    cargo check --locked -p degenbot-simulation -p degenbot-arbitrage \
+        --all-targets \
+        --features degenbot-simulation/probe-support,degenbot-arbitrage/probe-support
+    exit "$fail"
+
 
 # Reproduce CI's test-binary build exactly (ci.yml sets these two globally):
 # a crate-private fn's LAYOUT can depend on profile flags -- the ADR-071 D3

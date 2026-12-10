@@ -236,9 +236,9 @@ class TestSimFailureDetail:
             "emitter": "0x" + "cc" * 20,
             "amount0": -1_000,
             "amount1": 3_000,
-            "sqrt_price_x96": 0,
-            "liquidity": 0,
-            "tick": 0,
+            "sqrt_price_x96": None,
+            "liquidity": None,
+            "tick": None,
         }
         payload = inline_sim_payload(
             path_id,

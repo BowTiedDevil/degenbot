@@ -4,10 +4,12 @@
 //! Machine-direct free functions over the epoch's [`EpochContext`]: the merge
 //! runs on the detached-merge sidecar (and inline for the test harness), so
 //! the bodies take the epoch workspace the spine builds rather than the whole
-//! cycle. The clamp is the ONE body shared with the worker-side clamp
-//! (`lane_walk::clamp_result_in_worker`), so it takes the core handle and the
-//! margin explicitly — the `&self` accessor on [`super::SolveCycle`] is the
-//! only caller with no context to hand.
+//! cycle. The clamp is the ONE body both entries drive, so it takes the core
+//! handle and the margin explicitly — the `&self` accessor on
+//! [`super::SolveCycle`] is the only caller with no context to hand. The ORDER
+//! around it (facts -> re-quote with the lease dropped -> charge commit ->
+//! clamp) has one home too, and it is not here:
+//! [`super::super::hooked_leg_requote::finalize_hooked_legs_and_clamp`].
 
 use super::deliver;
 use super::{describe_path_cached_with, EpochContext};
@@ -15,7 +17,8 @@ use crate::arb_engine::delivery_policy::DeliveryPolicy;
 use crate::arb_engine::detached_cycle::{self, LaneDrainCounts};
 use crate::arb_engine::executor::{LaneOutcome, SolveClamp, SolveOutcome};
 use crate::arb_engine::hooked_leg_requote::{
-    commit_plan_hook_fees, hooked_leg_facts, HookedLegAnchor, HookedLegPlan, HookedLegReQuote,
+    finalize_hooked_legs_and_clamp, HookedLegAnchor, HookedLegPlan, HookedLegReQuote,
+    HookedLegStance,
 };
 use crate::arb_engine::inline_sim::SimulatedPathResult;
 use crate::arb_engine::lane_walk::LaneArmPolicy;
@@ -25,7 +28,7 @@ use alloy::primitives::{I256, U256};
 use degenbot_core::{diag, op_error, op_info};
 use degenbot_pools::v4_simulate_swap;
 use degenbot_pools::{v3_simulate_swap, Caveats, V3PoolState};
-use degenbot_substrate::state_lock::{LockSite, StateLock};
+use degenbot_substrate::state_lock::StateLock;
 use degenbot_substrate::{BlockMetadata, BotState};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -34,8 +37,9 @@ use std::sync::Arc;
 // the concentrated-liquidity-hop clamp and its profit recompute, moved off the
 // deleted `ArbitrageEngine` twins onto their real owner. `SolveCycle::
 // clamp_concentrated_liquidity_hop_capacity` and the worker-side `lane_walk::clamp_result_in_
-// worker` both drive the same `clamp_result_with_state`; there is exactly
-// one clamp body (ADR-046 "no inherent twins").
+// worker` both drive the same `clamp_result_with_state` through the same
+// finalization door; there is exactly one clamp body (ADR-046 "no inherent
+// twins") and exactly one owner of the order around it.
 // ===========================================================================
 /// The clamp shared by the merge-site gate and the worker-side clamp — the
 /// pool list is a parameter so the WORKER can drive the
@@ -141,11 +145,21 @@ pub(crate) fn clamp_result_with_state(
     plan: &HookedLegPlan,
     mut result: SolvePathResult,
 ) -> Option<ClampReport> {
-    // A hooked leg the plan could not price exactly is a REFUSAL, not a
-    // clamp: there is no executable figure to commit, so there is no report
-    // to carry a corrected one either. The caller drops the candidate (the
-    // delivery window then expires the path) instead of merging a fiction.
-    // This is the ONLY `None` this body returns.
+    // THREE refusals return `None` from this body, and none is a clamp: a
+    // pool/committed-input length misalignment, a hooked leg the plan could not
+    // price exactly, and a measured hook charge that never reached the search
+    // tier's record. Each leaves no executable figure to commit, so there is no
+    // report to carry a corrected one either; the caller drops the candidate
+    // (the delivery window then expires the path) instead of merging a fiction.
+    //
+    // The misalignment is checked FIRST: a path can carry it beside either other
+    // defect, and the structural refusal is the one the misalignment counter
+    // exists to make visible — an arm that returns before the counter would hide
+    // it. Index misalignment is a re-registration or a stale `path_resolved`,
+    // not a coverage grade (`Unverified` means "a family this seam cannot twin";
+    // grading it that way shipped the un-clamped figures).
+    refuse_misaligned(pools, &result, path_id)?;
+    charge_recorded_or_refuse(plan, path_id)?;
     if result.caveats.contains(Caveats::HOOKED_POOL) && !plan.lifts_caveat() {
         op_info!(
             domain = solver,
@@ -155,22 +169,12 @@ pub(crate) fn clamp_result_with_state(
         );
         return None;
     }
-    // ADR-090 H3 → the admission floor: a hooked leg the finalist re-quote
-    // priced exact at the anchor commits its MEASURED frame gas onto this
-    // result's floor profiles. The clamp IS the re-quote's commit point, so the
-    // commit rides it and reaches BOTH floor seams (the inline gate and the
-    // delivery window price this same result). A refused re-quote writes
-    // nothing and the hookless row stands. No hop projections, nothing to
-    // write: an unpriceable result stays unpriced.
+    // ADR-090 H3 → the admission floor: an exact leg commits its MEASURED frame
+    // gas onto this result's floor profiles, so the figure reaches BOTH floor
+    // seams (the inline gate and the delivery window price this same result). A
+    // refused re-quote writes nothing and the hookless row stands.
     crate::arb_engine::admission_floor::commit_measured_leg_gas(&mut result, plan);
 
-    if pools.len() != result.consumed_inputs.len() {
-        // Index misalignment — never clamp a wrong hop, and verify nothing.
-        return Some(ClampReport {
-            result,
-            status: ClampStatus::Unverified,
-        });
-    }
     let mut status = ClampStatus::Exact;
     for (i, pool_ref) in pools.iter().enumerate() {
         let requested = result.consumed_inputs[i];
@@ -259,13 +263,11 @@ pub(crate) fn clamp_result_with_state(
             }
         }
     }
-    // BUG-B FIX (path-142603 `no-profit` crash): the solver's `profit` is
-    // computed on its RAW (over-predicted) hop outputs; the concentrated liquidity clamp above
-    // realigns execution to the twin but was not feeding back a recomputed
-    // profit, so an actually-unprofitable path stayed `> min_profit` and was
-    // dispatched → executed to a loss → `no-profit` abort. Recompute the
-    // selection profit from the clamped values (see `recompute_clamped_profit`);
-    // a post-clamp loss saturates to 0 and is dropped.
+    // The solver's `profit` is computed on its RAW hop outputs; the clamp above
+    // realigns execution to the twin, so the selection profit is recomputed from
+    // the clamped values (see `recompute_clamped_profit`) — a post-clamp loss
+    // saturates to 0 and the candidate is dropped rather than dispatched to a
+    // loss.
     if let Some(recomputed) = recompute_clamped_profit(&result) {
         let profit_before = result.profit;
         if recomputed != profit_before {
@@ -280,10 +282,9 @@ pub(crate) fn clamp_result_with_state(
         }
     }
     // ADR-090 §4: the caveat lifts off a quote whose every hooked leg was
-    // re-quoted exact at the anchor — the figure is the chain's answer, so
-    // the search-tier approximation no longer describes it (settlement risk
-    // stays the verification frame's domain). One approximate leg keeps the
-    // whole path flagged.
+    // re-quoted exact at the anchor — the figure is the chain's answer, so the
+    // approximation no longer describes it (settlement risk stays the
+    // verification frame's domain). One approximate leg keeps the path flagged.
     if plan.lifts_caveat() && result.caveats.contains(Caveats::HOOKED_POOL) {
         result.caveats = result.caveats.without(Caveats::HOOKED_POOL);
         op_info!(
@@ -294,6 +295,45 @@ pub(crate) fn clamp_result_with_state(
         );
     }
     Some(ClampReport { result, status })
+}
+
+/// The clamp's structural gate: the pool list and the committed inputs must
+/// describe ONE path (hops and amounts). Counts the refusal before returning, so
+/// a misalignment is never silent.
+fn refuse_misaligned(pools: &[MixedPoolRef], result: &SolvePathResult, path_id: u64) -> Option<()> {
+    if pools.len() == result.consumed_inputs.len() {
+        return Some(());
+    }
+    crate::instruments::record(crate::instruments::CensusEvent::SolverClampMisaligned);
+    op_error!(
+        domain = solver,
+        path_id,
+        pools = pools.len(),
+        committed_inputs = result.consumed_inputs.len(),
+        "pool/committed-input length misalignment — candidate refused, nothing clamped"
+    );
+    None
+}
+
+/// The clamp's charges-first gate (ADR-090 F2): a plan carrying a hook-carried
+/// reading must already be in the search tier's record. Clamping it first
+/// commits amounts priced by a charge the next cycle's walk would read as
+/// "fee 0, take it" — the F2 inversion. The finalization door
+/// ([`super::super::hooked_leg_requote::finalize_hooked_legs_and_clamp`])
+/// records before it clamps, so production never reaches this arm; it is the
+/// sequence's tripwire, not a fallback.
+fn charge_recorded_or_refuse(plan: &HookedLegPlan, path_id: u64) -> Option<()> {
+    if !plan.requires_charge_commit() || plan.charge_recording_block().is_some() {
+        return Some(());
+    }
+    op_error!(
+        domain = solver,
+        path_id,
+        hooked_legs = plan.hooked_legs(),
+        "measured hook charge not recorded before the clamp — candidate refused, \
+         nothing committed"
+    );
+    None
 }
 
 /// The byte-exact V4 white-box twin for one hop's committed input — the
@@ -484,7 +524,7 @@ pub(crate) fn recompute_clamped_profit(result: &SolvePathResult) -> Option<U256>
 #[expect(clippy::too_many_arguments)] // the epoch's whole per-result input set
 pub(super) fn merge_one_result(
     ctx: &EpochContext<'_>,
-    solve_block: u64,
+    anchor: crate::bot_core::solve_anchor::SolveAnchor,
     metadata: &BlockMetadata,
     pid: u64,
     clamp: SolveClamp,
@@ -492,6 +532,7 @@ pub(super) fn merge_one_result(
     registry: &PathRegistry,
     delivery: &mut DeliveryPolicy,
 ) -> Option<ClampStatus> {
+    let solve_block = anchor.block();
     let Some(report) = finalize_clamp(ctx, solve_block, metadata, pid, clamp, registry) else {
         refuse_merged_candidate(ctx, pid);
         return None;
@@ -510,7 +551,7 @@ pub(super) fn merge_one_result(
             "profitable solve"
         );
     });
-    deliver::deliver_merged_result(ctx, delivery, solve_block, metadata, pid, &report, payload);
+    deliver::deliver_merged_result(ctx, delivery, anchor, metadata, pid, &report, payload);
     // The report is the stored row: its status rides with the figures, so no
     // consumer can see a clamped amount whose verification was dropped.
     ctx.results.insert(pid, report);
@@ -583,7 +624,7 @@ pub(super) fn merge_detached_item(
         // (nothing is claimed — contract 4's no-claim witness).
         let policy = LaneArmPolicy {
             ledger_seq: 0,
-            solve_block: 0,
+            anchor: crate::bot_core::solve_anchor::SolveAnchor::at(0),
             metadata: BlockMetadata::default(),
         };
         let mut counts = LaneDrainCounts::default();
@@ -680,7 +721,7 @@ pub(super) fn merge_detached_item(
     let (log_pid, log_seq) = (solved.pid, solved.cycle_seq);
     let policy = LaneArmPolicy {
         ledger_seq: solved.cycle_seq,
-        solve_block: solved.solve_block,
+        anchor: solved.anchor,
         metadata: solved.metadata,
     };
     let mut counts = LaneDrainCounts::default();
@@ -742,8 +783,8 @@ pub(super) fn drain_lane_outcomes(
                     continue;
                 }
                 debug_assert_eq!(
-                    o.solve_block, policy.solve_block,
-                    "carrier/drain solve_block mismatch — wrong-arm delivery"
+                    o.anchor, policy.anchor,
+                    "carrier/drain solve anchor mismatch — wrong-arm delivery"
                 );
                 let SolveOutcome { clamp, payload, .. } = o;
                 if !clamp.result().solver_pool_states.is_empty() {
@@ -758,7 +799,7 @@ pub(super) fn drain_lane_outcomes(
                 // its one outcome (the claim above).
                 let _merged = merge_one_result(
                     ctx,
-                    policy.solve_block,
+                    o.anchor,
                     &policy.metadata,
                     pid,
                     clamp,
@@ -795,9 +836,11 @@ pub(super) fn drain_lane_outcomes(
     }
 }
 
-/// The merge-site clamp door: read the path's pool refs and the live state
-/// under one short core read, then drive the ONE clamp body. `None` is the
-/// clamp's refusal (or an unknown path): no report, nothing to commit.
+/// The merge-site clamp door: resolve the path's pool refs, then hand the
+/// candidate to the ONE hooked-leg finalization door — which owns the order
+/// (facts, re-quote with the lease dropped, charge commit, clamp) for this
+/// entry and the solve worker's alike. `None` is the clamp's refusal (or an
+/// unknown path): no report, nothing to commit.
 pub(super) fn clamp_concentrated_liquidity_hop_capacity(
     core: &Arc<StateLock<BotState>>,
     clamp_margin: U256,
@@ -809,29 +852,9 @@ pub(super) fn clamp_concentrated_liquidity_hop_capacity(
     let Some(path) = registry.get(path_id) else {
         return None; // Unknown path → no executable figures to commit
     };
-    // ADR-090: the hooked-leg facts come off ONE short guard, the re-quote
-    // itself runs with the guard DROPPED (the tier prices against its own
-    // anchor-pinned scratch EVM and the node — never `BotState`), and the
-    // clamp then commits both arms under a fresh guard.
-    let (plan, anchor_block) = {
-        let core = core.read_at(LockSite::Solver);
-        let facts = hooked_leg_facts(&core, &path.pools, &result.consumed_inputs);
-        drop(core);
-        match requote {
-            Some((anchor, tier)) => (
-                HookedLegPlan::requote(facts, anchor, Some(tier)),
-                Some(anchor.block),
-            ),
-            None => (HookedLegPlan::approximate(facts), None),
-        }
+    let stance = match requote {
+        Some((anchor, tier)) => HookedLegStance::AtAnchor(anchor, Some(tier)),
+        None => HookedLegStance::NoAnchor,
     };
-    // ADR-090 H3 + F2: the charges the re-quote MEASURED are recorded before
-    // the clamp commits the amounts, so the next cycle's hop projection ranks
-    // this pool at what it charges — or excludes the direction the chain
-    // refuses. A plan with no hook-carried leg takes no write guard.
-    if let Some(block) = anchor_block {
-        commit_plan_hook_fees(core, &plan, block);
-    }
-    let core = core.read_at(LockSite::Solver);
-    clamp_result_with_state(&core, path_id, &path.pools, clamp_margin, &plan, result)
+    finalize_hooked_legs_and_clamp(core, path_id, &path.pools, clamp_margin, stance, result)
 }

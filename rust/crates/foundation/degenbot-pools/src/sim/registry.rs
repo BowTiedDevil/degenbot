@@ -37,7 +37,7 @@ pub enum PoolEntry {
 /// The ONE family tag: which structural family a registration concerns.
 ///
 /// It serves two readers, and there is deliberately only one type for both —
-/// the address-keyed registration readers (PRG-1 registry unification) return
+/// the address-keyed registration readers (registry unification) return
 /// it so a `PyO3` build adapter can fast-path onto the registered entry of
 /// record, and the registration-refusal vocabulary
 /// ([`RegisterRefusal`](crate::sim::registration_refusal::RegisterRefusal)) rides

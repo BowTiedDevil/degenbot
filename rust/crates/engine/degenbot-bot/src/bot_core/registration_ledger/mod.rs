@@ -1143,10 +1143,61 @@ mod tests {
         ));
     }
 
+    /// A builder failure paired with the typed arm it must keep.
+    type BuilderFailureCase = (PoolBuilderError, fn(&BuildFailure) -> bool);
+
+    /// The skip class: a builder failure that is an I/O, decode, or assembly
+    /// fact keeps its own typed arm (the facts the shell's builder-error
+    /// rendering interpolates) and stays retryable on the build-refusal
+    /// taxonomy. The spec refusal is the exception — it is a pool fact, and
+    /// `builder_mapper_carries_the_typed_refusal`'s loop cannot assert both
+    /// classes at once.
+    fn builder_failure_cases() -> [BuilderFailureCase; 7] {
+        [
+            (
+                PoolBuilderError::Rpc(ProviderError::Timeout {
+                    message: "blip".to_owned(),
+                }),
+                |failure| matches!(failure, BuildFailure::Rpc(_)),
+            ),
+            (
+                PoolBuilderError::Decoding {
+                    message: "bad bytes".to_owned(),
+                },
+                |failure| matches!(failure, BuildFailure::Decoding(_)),
+            ),
+            (
+                PoolBuilderError::Db(DbError::Decode("bad row".to_owned())),
+                |failure| matches!(failure, BuildFailure::Db(_)),
+            ),
+            (
+                PoolBuilderError::MissingIdentity {
+                    message: "incomplete key".to_owned(),
+                },
+                |failure| matches!(failure, BuildFailure::MissingIdentity(_)),
+            ),
+            (
+                PoolBuilderError::TickAssembly(TickMapAssemblyError::Chain(
+                    TickWordFetchError::FetchFailed,
+                )),
+                |failure| matches!(failure, BuildFailure::TickAssembly(_)),
+            ),
+            (
+                PoolBuilderError::TickAssembly(TickMapAssemblyError::ChainUnavailable),
+                |failure| matches!(failure, BuildFailure::TickAssembly(_)),
+            ),
+            (
+                PoolBuilderError::TickAssembly(TickMapAssemblyError::Db(DbError::Decode(
+                    "bad row".to_owned(),
+                ))),
+                |failure| matches!(failure, BuildFailure::TickAssembly(_)),
+            ),
+        ]
+    }
+
     #[test]
     #[expect(clippy::expect_used)] // the mapper's carried failure payload is asserted present
     fn builder_mapper_carries_the_typed_refusal() {
-        type BuilderFailureCase = (PoolBuilderError, fn(&BuildFailure) -> bool);
         let address = sample_address(0x44);
         let build = RegistrationPhase::Build;
 
@@ -1193,54 +1244,7 @@ mod tests {
             }
         ));
 
-        // The skip class: every other builder failure keeps its own typed
-        // arm (the facts the shell's builder-error rendering interpolates)
-        // and stays retryable on the build-refusal taxonomy.
-        let cases: [BuilderFailureCase; 8] = [
-            (
-                PoolBuilderError::Rpc(ProviderError::Timeout {
-                    message: "blip".to_owned(),
-                }),
-                |failure| matches!(failure, BuildFailure::Rpc(_)),
-            ),
-            (
-                PoolBuilderError::Spec(SpecRefusal::CurveBrokenPool),
-                |failure| matches!(failure, BuildFailure::Spec(SpecRefusal::CurveBrokenPool)),
-            ),
-            (
-                PoolBuilderError::Decoding {
-                    message: "bad bytes".to_owned(),
-                },
-                |failure| matches!(failure, BuildFailure::Decoding(_)),
-            ),
-            (
-                PoolBuilderError::Db(DbError::Decode("bad row".to_owned())),
-                |failure| matches!(failure, BuildFailure::Db(_)),
-            ),
-            (
-                PoolBuilderError::MissingIdentity {
-                    message: "incomplete key".to_owned(),
-                },
-                |failure| matches!(failure, BuildFailure::MissingIdentity(_)),
-            ),
-            (
-                PoolBuilderError::TickAssembly(TickMapAssemblyError::Chain(
-                    TickWordFetchError::FetchFailed,
-                )),
-                |failure| matches!(failure, BuildFailure::TickAssembly(_)),
-            ),
-            (
-                PoolBuilderError::TickAssembly(TickMapAssemblyError::ChainUnavailable),
-                |failure| matches!(failure, BuildFailure::TickAssembly(_)),
-            ),
-            (
-                PoolBuilderError::TickAssembly(TickMapAssemblyError::Db(DbError::Decode(
-                    "bad row".to_owned(),
-                ))),
-                |failure| matches!(failure, BuildFailure::TickAssembly(_)),
-            ),
-        ];
-        for (err, expected) in cases {
+        for (err, expected) in builder_failure_cases() {
             let kind = RefusalKind::from_builder_error(&err, Some(RegisteredPoolFamily::V3), build);
             assert_tags(&kind, Some(RegisteredPoolFamily::V3), build);
             let failure = build_failure(&kind).expect("a builder failure is carried");
@@ -1250,6 +1254,25 @@ mod tests {
                 "a builder I/O failure stays retryable: {err:?}"
             );
         }
+
+        // The spec refusal keeps its typed arm AND classifies as the STABLE
+        // class: the builder refused the pool itself, so re-building it against
+        // the same block answers the same way and the crawl memoizes it.
+        let spec = RefusalKind::from_builder_error(
+            &PoolBuilderError::Spec(SpecRefusal::CurveBrokenPool),
+            Some(RegisteredPoolFamily::V3),
+            build,
+        );
+        assert_tags(&spec, Some(RegisteredPoolFamily::V3), build);
+        let spec_failure = build_failure(&spec).expect("a builder failure is carried");
+        assert!(matches!(
+            spec_failure,
+            BuildFailure::Spec(SpecRefusal::CurveBrokenPool)
+        ));
+        assert!(
+            BuildRefusal::classify(spec_failure, PoolKind::V3, None).stable,
+            "a spec refusal is a pool fact, never retried"
+        );
     }
 
     /// The two fee refusals are stable pool facts: a preset that declares no
@@ -1486,7 +1509,7 @@ mod tests {
             (BuildFailure::HighFee, true),
             (BuildFailure::Fee("no preset fee".to_owned()), true),
             (BuildFailure::Rpc("blip".to_owned()), false),
-            (BuildFailure::Spec(SpecRefusal::V2Reserve), false),
+            (BuildFailure::Spec(SpecRefusal::V2Reserve), true),
             (BuildFailure::Decoding("bad bytes".to_owned()), false),
             (BuildFailure::Db("bad row".to_owned()), false),
             (

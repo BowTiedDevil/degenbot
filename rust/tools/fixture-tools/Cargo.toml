@@ -111,7 +111,7 @@ hashbrown.workspace = true
 # unify to it anyway), and it is the honest one to write: the generators use `alloy::primitives`
 # (addresses/words/keccak), the `b256!`/`I256` aliases, and `alloy::transports` for the
 # recording seam's `boxed()` chain.
-alloy = { version = "^2.7", features = ["full"] }
+alloy = { version = "^2.8", features = ["full"] }
 # The forward recording seam's transport decorator is a `tower::Service` over
 # alloy's JSON-RPC packets (the same shape `RecordingTransport` is), declared at
 # the version the RPC foundation already carries.

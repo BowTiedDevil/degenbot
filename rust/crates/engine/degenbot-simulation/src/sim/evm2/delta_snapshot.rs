@@ -39,9 +39,9 @@
 //!
 //! # Parity obligations, and what this does not touch
 //!
-//! The transition is the control's, item for item: the exact-hash lineage
-//! classification (the control's own `classify_link`, shared verbatim so the
-//! two can never disagree), the child BAL fetched and fully decoded before anything links
+//! The transition is the shared one (`sim::evm2::carry_forward`),
+//! item for item: the exact-hash lineage classification, the child BAL fetched
+//! and fully decoded before anything links
 //! (a missing, unsupported, RPC-failed, or malformed list yields a cold child
 //! that serves no parent values), the write policy (a write to a known key
 //! overwrites whatever `relevance` says; an unknown write seeds only when its
@@ -197,13 +197,18 @@ use parking_lot::Mutex;
 
 use degenbot_rpc::provider::{AccountRead, AlloyProvider};
 
+use super::carry_forward::{
+    self, apply_final_writes, AppliedWrites, Built, CarryStorage, WriteDisposition, WriteFacts,
+    WriteTarget,
+};
 use super::read_hub::{
-    classify_link, CarryOutcome, PreparedBal, ReadFuture, ReadHub, ReadHubError, ReadHubStats,
-    RoundReport,
+    CarryOutcome, PreparedBal, ReadFuture, ReadHub, ReadHubError, ReadHubStats, RoundReport,
 };
 use super::storage_view::StorageView;
 
 use crate::sim::storage_memo::ReadAnchor;
+
+pub use super::carry_forward::RelevanceSet;
 
 /// One storage read identity: one word of one account at a generation's
 /// anchor.
@@ -481,110 +486,87 @@ pub struct CompactionReport {
     pub elapsed: Duration,
 }
 
-/// What one application of a child's final writes did.
-struct AppliedWrites {
-    /// The identities applied, in BAL order.
-    applied: Vec<(Address, U256)>,
+/// The generation's own maps as the write policy's target: what the chain below
+/// still answers decides an overwrite, and applying a write lands in the
+/// generation's values plus its recency record.
+///
+/// A write is never candidate use: an overwrite carries the entry's old recency
+/// record forward, and only a seeding write stamps a birth. Under retention an
+/// expired entry IS unknown: the write re-seeds under the relevance rule and
+/// births a fresh window.
+struct DeltaWrites<'a> {
+    /// This generation's own values — the delta being built.
+    values: &'a mut HashMap<Slot, StorageValue>,
 
-    /// How many applied writes took the SERVED-key overwrite path. Under
-    /// retention a write to an expired-but-held identity re-seeds instead
-    /// (module docs) and is counted in neither `overwritten` nor `new_keys`.
-    overwritten: usize,
+    /// Recency records for the identities these values cover.
+    used: &'a mut HashMap<Slot, u64>,
 
-    /// Unknown-slot writes left unknown: address outside the relevance set.
-    skipped: usize,
+    /// The chain the values sit over.
+    base: &'a DeltaSnapshot,
 
-    /// Applied writes to identities no ancestor chain holds.
+    /// The reading generation's block — the birth stamp a seed takes.
+    now: u64,
+
+    /// What the policy serves at `now`.
+    retention: Retention,
+
+    /// Identities these writes added to the chain below: values the base does not
+    /// hold.
     new_keys: usize,
 }
 
-/// The identities one head's unknown-slot writes may SEED, as MEMBERSHIP.
-///
-/// The write policy asks one question per BAL write — "is this write's address
-/// relevant?" — and answers it with a hash probe, never a scan: a live head's
-/// list carries on the order of 1.4 k writes and the session's set is bounded by
-/// the whole path registry, so a linear `contains` would spend 10⁶–10⁷ address
-/// comparisons on the apply path.
-///
-/// Two construction forms, ONE behaviour (pinned by
-/// `the_set_and_slice_relevance_inputs_produce_an_identical_report`):
-///
-/// - [`Self::from_slice`] converts a caller's address list once, before any
-///   write is examined — a per-fan-out derivation
-///   ([`path_relevance_addresses`](crate::sim::prefetch::path_relevance_addresses)),
-///   and the synchronous [`DeltaSnapshotCache::advance_bal`] callers;
-/// - [`Self::from_set`] hands over a membership the caller already materialized
-///   — the session's apply-time relevance, derived once per registry revision
-///   (see [`HeadRelevanceSource`](super::bal_heads::HeadRelevanceSource)).
-///
-/// Relevance only ever gates SEEDING an unknown key: a write to a key the
-/// generation still serves overwrites whatever the set says, and a skipped
-/// write's read takes the ordinary dynamic path at the reader's own anchor. A
-/// WIDER set therefore costs memory, never a value.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RelevanceSet {
-    addresses: HashSet<Address>,
-}
+impl WriteTarget for DeltaWrites<'_> {
+    fn facts(&mut self, key: Slot) -> WriteFacts {
+        let held = self.values.contains_key(&key) || self.base.holds(&key);
 
-impl RelevanceSet {
-    /// The membership `addresses` names — duplicates collapse, order is
-    /// irrelevant (nothing downstream reads a sequence).
-    #[must_use]
-    pub fn from_slice(addresses: &[Address]) -> Self {
-        Self {
-            addresses: addresses.iter().copied().collect(),
+        let served = self.values.contains_key(&key)
+            || self.base.get(&key, self.now, self.retention).is_some();
+
+        WriteFacts { served, held }
+    }
+
+    fn apply(
+        &mut self,
+        key: Slot,
+        value: StorageValue,
+        disposition: WriteDisposition,
+        facts: WriteFacts,
+    ) {
+        let last_used = if disposition == WriteDisposition::Overwrite {
+            self.used
+                .get(&key)
+                .copied()
+                .or_else(|| self.base.freshest_use(&key))
+                .unwrap_or(self.now)
+        } else {
+            self.now
+        };
+
+        self.values.insert(key, value);
+
+        self.used.insert(key, last_used);
+
+        if disposition == WriteDisposition::Seed && !facts.held {
+            self.new_keys = self.new_keys.saturating_add(1);
         }
-    }
-
-    /// A membership the caller already materialized.
-    #[must_use]
-    pub fn from_set(addresses: HashSet<Address>) -> Self {
-        Self { addresses }
-    }
-
-    /// Whether `address`'s unknown slots may seed.
-    #[must_use]
-    pub fn contains(&self, address: &Address) -> bool {
-        self.addresses.contains(address)
-    }
-
-    /// How many identities the set names.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.addresses.len()
-    }
-
-    /// Whether the set names nothing — a session with no registered path and no
-    /// settled identity (§4.5 of the design), which seeds nothing of its own.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.addresses.is_empty()
     }
 }
 
-impl FromIterator<Address> for RelevanceSet {
-    fn from_iter<I: IntoIterator<Item = Address>>(addresses: I) -> Self {
-        Self {
-            addresses: addresses.into_iter().collect(),
-        }
-    }
+/// One application's product: the generation's own maps, the applied-write
+/// record, and how many identities its delta added to the chain below.
+struct Seeded {
+    values: HashMap<Slot, StorageValue>,
+
+    used: HashMap<Slot, u64>,
+
+    applied: AppliedWrites,
+
+    new_keys: usize,
 }
 
 /// Apply the child BAL's final writes to a fresh delta over `base` under the
-/// carry's write policy: a write to a slot the snapshot still serves
-/// OVERWRITES it whatever `relevance` says (a stale carried value outliving
-/// the block that changed it is the one outcome the carry must never produce,
-/// a zero or deletion final included), and a write to an UNKNOWN slot seeds
-/// only when its address is in `relevance` — an irrelevant unknown write stays
-/// unknown (counted, never hidden) so a later read takes the dynamic path.
-/// Under retention an expired entry IS unknown (see the module docs): the
-/// write re-seeds under the same relevance rule and births a fresh window.
-///
-/// `relevance` is MEMBERSHIP ([`RelevanceSet`]): the per-write question is one
-/// hash probe, whatever shape the caller's own derivation had.
-///
-/// A write is never candidate use: an overwrite carries the entry's old
-/// recency record forward, and only a seeding write stamps a birth.
+/// carry's write policy ([`apply_final_writes`]), reporting the generation's own
+/// maps and what its delta added to the chain below.
 fn seed_final_writes(
     writes: &[(Address, U256, U256)],
 
@@ -595,61 +577,32 @@ fn seed_final_writes(
     now: u64,
 
     retention: Retention,
-) -> (
-    HashMap<Slot, StorageValue>,
-    HashMap<Slot, u64>,
-    AppliedWrites,
-) {
+) -> Seeded {
     let mut values = HashMap::new();
 
     let mut used = HashMap::new();
 
-    let mut applied_writes = AppliedWrites {
-        applied: Vec::new(),
-
-        overwritten: 0,
-
-        skipped: 0,
-
-        new_keys: 0,
-    };
-
-    for &(address, slot, value) in writes {
-        let key = (address, slot);
-
-        let held = values.contains_key(&key) || base.holds(&key);
-
-        let served = values.contains_key(&key) || base.get(&key, now, retention).is_some();
-
-        if !served && !relevance.contains(&address) {
-            applied_writes.skipped = applied_writes.skipped.saturating_add(1);
-
-            continue;
-        }
-
-        let last_used = if served {
-            used.get(&key)
-                .copied()
-                .or_else(|| base.freshest_use(&key))
-                .unwrap_or(now)
-        } else {
-            now
+    let (applied, new_keys) = {
+        let mut target = DeltaWrites {
+            values: &mut values,
+            used: &mut used,
+            base,
+            now,
+            retention,
+            new_keys: 0,
         };
 
-        values.insert(key, value);
+        let applied = apply_final_writes(writes, relevance, &mut target);
 
-        used.insert(key, last_used);
+        (applied, target.new_keys)
+    };
 
-        if served {
-            applied_writes.overwritten = applied_writes.overwritten.saturating_add(1);
-        } else if !held {
-            applied_writes.new_keys = applied_writes.new_keys.saturating_add(1);
-        }
-
-        applied_writes.applied.push(key);
+    Seeded {
+        values,
+        used,
+        applied,
+        new_keys,
     }
-
-    (values, used, applied_writes)
 }
 
 /// One generation's state: its own values over the chain below them.
@@ -1339,17 +1292,17 @@ impl DeltaSnapshotCache {
     }
 
     /// The opt-in parent-linked carry-forward over the delta chain: install
-    /// `child` as the current generation linking the settled parent chain,
-    /// with EVERY final write of the child's exact-hash canonical block access
-    /// list applied to the child's own delta.
+    /// `child` as the current generation linking the settled parent chain, with
+    /// EVERY final write of the child's exact-hash canonical block access list
+    /// applied to the child's own delta.
     ///
-    /// The transition is the control's `advance_bal`, item for item: the link
-    /// is exact (the installed anchor exactly one block below the child with
-    /// the child's actual parent hash), the child BAL is fetched and fully
-    /// decoded before anything links (a skip yields a cold child that serves
-    /// no parent values), the write policy is the control's (update served
-    /// keys, seed only relevant new ones — under retention an expired entry is
-    /// new), and a same-anchor call is idempotent and repeats no BAL work.
+    /// The transition — idempotence, the exact lineage classification, the carry,
+    /// the write policy, the relevance membership, and the reported outcome — is
+    /// `carry_forward`'s, the ONE owner the control
+    /// ([`ReadHubCache::advance_bal`](super::read_hub::ReadHubCache::advance_bal))
+    /// consumes too. What this owner supplies is its representation: the parent's
+    /// sealed node as the child's base, and the child's writes seeded into the
+    /// generation's own delta.
     pub async fn advance_bal(
         &self,
 
@@ -1360,7 +1313,7 @@ impl DeltaSnapshotCache {
         relevance: &[Address],
     ) -> (Arc<DeltaHub>, DeltaReport) {
         // Idempotence precedes any RPC: the same child anchor repeats no BAL
-        // work, and no lock guard crosses the fetch.
+        // work.
         if let Some(hub) = self.installed_hub(child) {
             let report = DeltaReport::already_current(Duration::ZERO, &hub);
             return (hub, report);
@@ -1387,22 +1340,17 @@ impl DeltaSnapshotCache {
     /// a reader never does.
     #[must_use]
     pub fn installed_hub(&self, anchor: ReadAnchor) -> Option<Arc<DeltaHub>> {
-        let current = self.current.lock();
-
-        current
-            .as_ref()
-            .filter(|(installed, _)| *installed == anchor)
-            .map(|(_, hub)| Arc::clone(hub))
+        carry_forward::installed_at(self.current.lock().as_ref(), anchor)
     }
 
     /// Apply a prepared child BAL to `child` — the transition
-    /// [`Self::advance_bal`] performs with its fetch and decode already done,
-    /// item for item: the same exact lineage classification, the same sealed
-    /// parent chain linked only when the lineage matched and the list decoded,
-    /// the same write policy and the same relevance MEMBERSHIP
-    /// ([`RelevanceSet`]: one hash probe per write), the same
-    /// retention/compaction transition, and the same idempotent same-anchor
-    /// report.
+    /// [`Self::advance_bal`] performs with its fetch and decode already done, run
+    /// by the ONE owner both snapshot representations consume
+    /// ([`carry_forward::advance`]): the same idempotent same-anchor report, the
+    /// same exact lineage classification, the same sealed parent chain linked
+    /// only when the lineage matched and the list decoded, the same write policy
+    /// and the same relevance MEMBERSHIP ([`RelevanceSet`]: one hash probe per
+    /// write), and the same retention/compaction transition.
     ///
     /// `prepared` must have been prepared at `child`'s own anchor: the
     /// [`BalHeadDriver`] enforces that exact-hash fence before calling here. The
@@ -1416,129 +1364,125 @@ impl DeltaSnapshotCache {
         relevance: &RelevanceSet,
         prepared: &PreparedBal,
     ) -> (Arc<DeltaHub>, DeltaReport) {
-        let final_writes = prepared.final_writes();
-
-        let bal = prepared.skip().cloned();
-
-        let bal_latency = prepared.latency();
-
-        // Link, seal, and install under one lock hold, so the lineage check
-        // and the anchor move are one transition — and the link seals the same
-        // installed parent the check validated.
         let mut current = self.current.lock();
 
-        if let Some((installed, hub)) = current.as_ref() {
-            if *installed == child {
-                let report = DeltaReport::already_current(bal_latency, hub);
-                return (Arc::clone(hub), report);
-            }
-        }
-
-        let lineage = classify_link(
-            current.as_ref().map(|(anchor, _)| anchor),
+        let (hub, record) = carry_forward::advance(
+            self,
+            &mut current,
             child,
             child_parent_hash,
-        );
-
-        let linked = lineage.is_none() && bal.is_none();
-
-        let mut carried_values = 0;
-
-        let mut link_time = Duration::ZERO;
-
-        let mut compaction = None;
-
-        let mut base = None;
-
-        if linked {
-            if let Some((_, parent_hub)) = current.as_ref() {
-                let link_started = Instant::now();
-
-                let (sealed, folded) = parent_hub.seal(self.max_depth, self.retention);
-
-                let seal_elapsed = link_started.elapsed();
-
-                carried_values = sealed.entries();
-
-                link_time = seal_elapsed.saturating_sub(
-                    folded
-                        .as_ref()
-                        .map_or(Duration::ZERO, |report| report.elapsed),
-                );
-
-                compaction = folded;
-
-                base = Some(sealed);
-            }
-        }
-
-        let base = base.unwrap_or_else(|| Arc::new(DeltaSnapshot::root()));
-
-        let (values, used, applied) = seed_final_writes(
-            final_writes,
             relevance,
-            &base,
-            child.number(),
-            self.retention,
+            prepared.list(),
         );
 
-        let hub = Arc::new(DeltaHub::generation(
-            &self.provider,
-            child,
-            self.retention,
-            GenState {
-                values,
+        let report = DeltaReport {
+            outcome: record.outcome,
 
-                used,
+            writes: record.applied.applied,
 
-                node: base,
+            writes_overwritten: record.applied.overwritten,
 
-                sealed: false,
+            writes_skipped: record.applied.skipped,
 
-                new_keys: applied.new_keys,
-            },
-        ));
+            bal_latency: record.bal_latency,
 
-        let outcome = if linked {
-            CarryOutcome::Carried { carried_values }
-        } else {
-            CarryOutcome::Cold { lineage, bal }
+            link_time: record.carry_time,
+
+            compaction: record.detail,
+
+            held: hub.snapshot_len(),
+
+            live: hub.live_len(),
         };
 
-        // The installed generation's sizes, read before the handle is handed back:
-        // an identity count of what the chain holds and what it still serves.
-        let (held, live) = (hub.snapshot_len(), hub.live_len());
-
-        *current = Some((child, Arc::clone(&hub)));
-
-        (
-            hub,
-            DeltaReport {
-                outcome,
-
-                writes: applied.applied,
-
-                writes_overwritten: applied.overwritten,
-
-                writes_skipped: applied.skipped,
-
-                bal_latency,
-
-                link_time,
-
-                compaction,
-
-                held,
-
-                live,
-            },
-        )
+        (hub, report)
     }
 
     /// The installed anchor (`Option::None` before the first `for_anchor`).
     #[must_use]
     pub fn anchor(&self) -> Option<ReadAnchor> {
         self.current.lock().as_ref().map(|(anchor, _)| *anchor)
+    }
+}
+
+impl CarryStorage for DeltaSnapshotCache {
+    type Frame = DeltaHub;
+
+    /// The compaction fold the link paid, when one was due.
+    type Detail = Option<CompactionReport>;
+
+    /// The delta chain's half of the transition: seal the parent generation into
+    /// the child's base (folding when one more link would pass the walk bound),
+    /// then seed the child's final writes into its own delta.
+    fn build(
+        &self,
+        anchor: ReadAnchor,
+        parent: Option<&DeltaHub>,
+        final_writes: &[(Address, U256, U256)],
+        relevance: &RelevanceSet,
+    ) -> Built<DeltaHub, Option<CompactionReport>> {
+        let mut carried_values = 0;
+
+        let mut carry_time = Duration::ZERO;
+
+        let mut compaction = None;
+
+        let mut base = None;
+
+        if let Some(parent) = parent {
+            let link_started = Instant::now();
+
+            let (sealed, folded) = parent.seal(self.max_depth, self.retention);
+
+            let seal_elapsed = link_started.elapsed();
+
+            carried_values = sealed.entries();
+
+            carry_time = seal_elapsed.saturating_sub(
+                folded
+                    .as_ref()
+                    .map_or(Duration::ZERO, |report| report.elapsed),
+            );
+
+            compaction = folded;
+
+            base = Some(sealed);
+        }
+
+        let base = base.unwrap_or_else(|| Arc::new(DeltaSnapshot::root()));
+
+        let seeded = seed_final_writes(
+            final_writes,
+            relevance,
+            &base,
+            anchor.number(),
+            self.retention,
+        );
+
+        let hub = DeltaHub::generation(
+            &self.provider,
+            anchor,
+            self.retention,
+            GenState {
+                values: seeded.values,
+
+                used: seeded.used,
+
+                node: base,
+
+                sealed: false,
+
+                new_keys: seeded.new_keys,
+            },
+        );
+
+        Built {
+            frame: hub,
+            carried_values,
+            carry_time,
+            applied: seeded.applied,
+            detail: compaction,
+        }
     }
 }
 

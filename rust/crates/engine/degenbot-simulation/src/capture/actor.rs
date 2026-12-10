@@ -331,7 +331,7 @@ fn assemble_actor_runtime(
     emit_return_word(&mut code, fallback_word);
     // Branch bodies.
     for (index, branch) in branches.iter().enumerate() {
-        debug_assert_eq!(code.len(), body_starts[index]);
+        super::layout_refusal("actor branch body", body_starts[index], code.len())?;
         let blobs_before = blob_base
             + branches[..index]
                 .iter()
@@ -339,7 +339,7 @@ fn assemble_actor_runtime(
                 .sum::<usize>();
         emit_body(&mut code, &branch.logs, &branch.return_word, blobs_before)?;
     }
-    debug_assert_eq!(code.len(), blob_base);
+    super::layout_refusal("actor blob base", blob_base, code.len())?;
     append_blobs(&mut code, branches.iter().flat_map(|b| b.logs.iter()));
     Ok(code)
 }
@@ -368,7 +368,7 @@ fn creation_code_for(runtime: &[u8]) -> Result<Vec<u8>, String> {
     push2(&mut code, runtime_len);
     push2(&mut code, 0);
     code.push(RETURN);
-    debug_assert_eq!(code.len(), CREATION_HEADER_LEN);
+    super::layout_refusal("creation header", CREATION_HEADER_LEN, code.len())?;
     code.extend_from_slice(runtime);
     Ok(code)
 }
@@ -499,7 +499,7 @@ fn assemble_argument_actor_runtime(
     );
     code.push(JUMPI);
     emit_return_word(&mut code, fallback_word);
-    debug_assert_eq!(code.len(), lane_start);
+    super::layout_refusal("argument-lane start", lane_start, code.len())?;
     // The lane dispatches on calldata[4..36] — the argument word — held below
     // the tests: every body and the lane's fallback `POP` it.
     code.push(JUMPDEST);
@@ -519,7 +519,7 @@ fn assemble_argument_actor_runtime(
     code.push(POP);
     emit_return_word(&mut code, fallback_word);
     for (index, answer) in answers.iter().enumerate() {
-        debug_assert_eq!(code.len(), body_starts[index]);
+        super::layout_refusal("answer body", body_starts[index], code.len())?;
         let blobs_before = blob_base
             + answers[..index]
                 .iter()
@@ -527,7 +527,7 @@ fn assemble_argument_actor_runtime(
                 .sum::<usize>();
         emit_body(&mut code, &answer.logs, &answer.return_word, blobs_before)?;
     }
-    debug_assert_eq!(code.len(), blob_base);
+    super::layout_refusal("answer blob base", blob_base, code.len())?;
     append_blobs(&mut code, answers.iter().flat_map(|a| a.logs.iter()));
     Ok(code)
 }

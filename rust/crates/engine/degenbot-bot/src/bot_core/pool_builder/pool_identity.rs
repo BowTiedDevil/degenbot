@@ -154,6 +154,13 @@ pub enum PoolIdentityError {
         /// The two disagreeing facts.
         detail: String,
     },
+    /// The chain id does not fit the DB seam's `i64` key, so there is no key to
+    /// query: refused rather than narrowed to a sentinel that reads as "no row".
+    #[error("chain id {chain_id} does not fit the pool-row key")]
+    ChainIdUnrepresentable {
+        /// The chain id that does not fit.
+        chain_id: u64,
+    },
     /// A transport/RPC failure while resolving. A broken RPC must never
     /// degrade a pool to a family or to unknown.
     #[error("pool identity read failed: {0}")]
@@ -617,7 +624,8 @@ pub async fn fetch_balancer_factory(
 ///
 /// Returns [`PoolIdentityError`] — the typed refusals
 /// ([`PoolIdentityError::UnknownDbKind`], [`PoolIdentityError::UnknownIdentity`],
-/// [`PoolIdentityError::Unsupported`], [`PoolIdentityError::Contradictory`])
+/// [`PoolIdentityError::Unsupported`], [`PoolIdentityError::Contradictory`],
+/// [`PoolIdentityError::ChainIdUnrepresentable`])
 /// and the transport classes ([`PoolIdentityError::Io`],
 /// [`PoolIdentityError::Db`]). None of the arms is ever a classification.
 pub async fn resolve_pool_identity(
@@ -629,10 +637,10 @@ pub async fn resolve_pool_identity(
     //    present row OWNS the answer. The fetches are typed: a missing row
     //    falls through to the chain arms, but a DB failure refuses (a
     //    transport failure must never let the chain classify).
-    if let Some(row) = io
-        .fetch_pool_row(chain_id_as_i64(chain_id), address)
-        .await?
-    {
+    let Some(chain_key) = chain_id_as_i64(chain_id) else {
+        return Err(PoolIdentityError::ChainIdUnrepresentable { chain_id });
+    };
+    if let Some(row) = io.fetch_pool_row(chain_key, address).await? {
         let mut identity =
             identity_for_kind(&row.kind).ok_or_else(|| PoolIdentityError::UnknownDbKind {
                 kind: row.kind.clone(),
@@ -727,8 +735,34 @@ pub async fn resolve_pool_identity(
 }
 
 /// The chain-id narrowing the DB seam's `i64` keys need.
-fn chain_id_as_i64(chain_id: u64) -> i64 {
-    i64::try_from(chain_id).unwrap_or(i64::MAX)
+///
+/// `None` when the id does not fit: minting `i64::MAX` made a REAL-LOOKING key the
+/// query then answered "no row" for, so the resolver could not tell an
+/// unrepresentable chain from a chain with no persisted row, and fell through to
+/// chain probing.
+pub(crate) fn chain_id_as_i64(chain_id: u64) -> Option<i64> {
+    i64::try_from(chain_id).ok()
+}
+
+#[cfg(test)]
+mod chain_key_tests {
+    use super::chain_id_as_i64;
+
+    /// A chain id the pool-row key cannot hold is ABSENT, never narrowed to
+    /// `i64::MAX`: that minted a real-looking key the query answered "no row"
+    /// for, so an unrepresentable chain was indistinguishable from a chain with
+    /// nothing persisted and the resolver fell through to chain probing.
+    #[test]
+    fn an_unrepresentable_chain_id_has_no_key() {
+        assert_eq!(chain_id_as_i64(1), Some(1));
+        assert_eq!(chain_id_as_i64(1_111_551_111), Some(1_111_551_111));
+        assert_eq!(chain_id_as_i64(i64::MAX as u64), Some(i64::MAX));
+        assert_eq!(
+            chain_id_as_i64(u64::MAX),
+            None,
+            "no sentinel key: an unrepresentable chain has no row to ask for"
+        );
+    }
 }
 
 /// The positive-probe arm: V3 (`slot0`) → V2 (`getReserves`) → Balancer

@@ -191,6 +191,12 @@ pub mod identity;
 /// scaling probe drive, and the controlled same-head dispatch-scaling benchmark
 /// over it. `#[doc(hidden)]`: fixture surface with no stability promise,
 /// consumed by this crate's integration tests and the engine-lab probes.
+///
+/// Behind the non-default `probe-support` feature: the shipped strategy derives
+/// candidates and dispatches them, so a default build compiles none of this and
+/// links none of its fixture deps (`serde_json`, `tower`, `alloy-eip7928`). A
+/// dependent that needs the fixtures names the feature.
+#[cfg(feature = "probe-support")]
 #[doc(hidden)]
 pub mod probe_support;
 
@@ -290,4 +296,4 @@ pub use simulator::{
 // type: `SimFailure.captured_swaps` (the revert path) and the survivor's
 // capture both carry it, so the step-5 classifier reads decoded swap amounts
 // instead of the `diagnostic.rs` onchain recompute.
-pub use degenbot_simulation::sim::capture::CapturedSwap;
+pub use degenbot_simulation::sim::capture::{CapturedSwap, PostSwapScalars, PostSwapState};

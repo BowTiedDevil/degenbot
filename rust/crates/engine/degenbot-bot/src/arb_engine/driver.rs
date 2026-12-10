@@ -1993,14 +1993,14 @@ mod tests {
         );
     }
 
-    fn block(number: u64) -> SessionEvent {
-        SessionEvent::Block(BlockNotification {
+    fn block(number: u64) -> BlockNotification {
+        BlockNotification {
             number,
             timestamp: 0,
             base_fee_per_gas: None,
             gas_used: 0,
             gas_limit: 0,
-        })
+        }
     }
 
     fn next_block(stream: &mut SessionStream) -> Option<u64> {
@@ -2023,7 +2023,7 @@ mod tests {
             ChannelPhase::Open,
             "the engine's producer is attached before any claim"
         );
-        driver.stages().session_event_source().send(block(12));
+        driver.stages().session_event_source().send_block(block(12));
         let (mut stream, _claim) = driver.claim_consumer().expect("the hand-off").split();
         assert_eq!(
             next_block(&mut stream),
@@ -2043,7 +2043,7 @@ mod tests {
             driver.claim_consumer(),
             Err(ClaimRefusal::AlreadyClaimed)
         ));
-        driver.stages().session_event_source().send(block(21));
+        driver.stages().session_event_source().send_block(block(21));
         assert_eq!(
             next_block(&mut stream),
             Some(21),

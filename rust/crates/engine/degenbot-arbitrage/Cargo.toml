@@ -56,16 +56,19 @@ degenbot-core.workspace = true
 # `INITIAL_EXECUTE_GAS` pins (the same constant evm2's `Version::tx_gas_limit_cap`
 # installs at Osaka). `rpc-client` + `json-rpc` are the probe support's scripted
 # transport (`alloy::rpc::client`, `alloy::rpc::json_rpc`, `alloy::transports`).
-alloy = { version = "^2.7", features = ["eips", "rpc-client", "json-rpc"] }
+alloy = { version = "^2.8", features = ["eips", "rpc-client", "json-rpc"] }
 # `probe_support`'s scripted dispatch chain: the JSON its transport serves, the
-# `tower::Service` seam that transport implements, the multi-thread runtime the
-# scripted legs enter, and the raw EIP-7928 list bytes the scaling corpus serves
-# its heads. The support is library code (not `cfg(test)`), so these are plain
-# edges — the same shape the simulation crate's `probe_support` compiles with.
-serde_json = { version = "^1.0" }
-tower = { version = "0.5", default-features = false }
+# `tower::Service` seam that transport implements, and the raw EIP-7928 list
+# bytes the scaling corpus serves its heads. Fixture-only edges: they ride the
+# non-default `probe-support` feature, so a shipped build of this strategy
+# links none of them. The crate's own test modules link the same crates as
+# dev-dependencies (below), which a `cargo test` build always carries.
+serde_json = { version = "^1.0", optional = true }
+tower = { version = "0.5", default-features = false, optional = true }
 tokio = { version = "^1.54", features = ["rt", "rt-multi-thread", "sync", "time"] }
-alloy-eip7928 = { version = "0.4.13", features = ["rlp"] }
+# The scaling corpus's raw EIP-7928 list bytes — fixture-only, like the two
+# crates above.
+alloy-eip7928 = { version = "0.4.13", features = ["rlp"], optional = true }
 parking_lot = "^0.13"
 tracing = { version = "^0.1" }
 # The net-profit order index — used (feature `order-index`) to make the pre-sim
@@ -85,12 +88,39 @@ order-index = ["dep:degenbot-order-index"]
 # ADR-107 D10 certification lane: compiles the bot's real Prometheus instrument
 # set so the all-targets-declined replay can scrape the production pipeline.
 otel-replay = ["degenbot-bot/otel"]
+# The fixture surface (`src/probe_support/`): the scripted dispatch chain the
+# dispatch suites and the scaling probe drive, plus its corpus deps. Non-default
+# for the reason in the crate docs — the shipped strategy derives candidates and
+# dispatches them; it does not serve fixtures. Integration tests that drive it
+# name this feature through `required-features`, and a consumer that genuinely
+# needs it names it (the engine-lab tool package does).
+# `degenbot-simulation/probe-support` rides along: this crate's dispatch probes
+# read the simulation crate's fixture surface (`recorded_corpus`, the scripted
+# chain), and cargo resolves each crate's features independently — a lane that
+# selects only this package would otherwise compile the probes against a
+# crate whose fixture module is off.
+probe-support = [
+    "dep:serde_json",
+    "dep:tower",
+    "dep:alloy-eip7928",
+    "degenbot-simulation/probe-support",
+]
 
+# The fixture-surface pins compile only with `probe-support`, so `cargo test`
+# without it skips them instead of dying on a cfg'd-out module.
+[[test]]
+name = "bal_dispatch_scaling"
+required-features = ["probe-support"]
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.23", features = ["registry", "ansi"] }
+# The crate's own dispatch test modules read the scripted chain's JSON and its
+# `tower` transport; dev edges are unconditional so a plain `cargo test` carries
+# them even with the `probe-support` feature off.
+serde_json = { version = "^1.0" }
+tower = { version = "0.5", default-features = false }
 # multi-thread flavor for the `BlockingAsyncDb` ambient-runtime requirement
 tokio = { version = "^1.54", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 degenbot-rpc = { workspace = true, features = ["test-utils"] }
 # the dispatch unit suite's delaying transport
-alloy-json-rpc = "2.7.0"
+alloy-json-rpc = "2.8.0"

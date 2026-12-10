@@ -4,9 +4,9 @@
 //! `Halt`), then read back output + logs.
 //!
 //! A step the fixture REQUIRES to succeed — the harness deploy, a getter, the
-//! envelope itself — reports a [`HarnessFailed`] beside the verdict, never as
-//! one: a refused deploy or a rejected envelope is a broken fixture, not an EVM
-//! outcome, so it can never be read as a halted swap.
+//! envelope itself, the pool-state seed — reports a [`HarnessFailed`] beside the
+//! verdict, never as one: a refused deploy or a rejected envelope is a broken
+//! fixture, not an EVM outcome, so it can never be read as a halted swap.
 //!
 //! This is the genuinely reusable spine the tier-3 on-chain pool oracles and any
 //! **individual user investigation harness** share. It knows nothing about
@@ -144,6 +144,9 @@ pub enum SetupStep {
         /// The 4-byte selector the call carried.
         selector: [u8; 4],
     },
+    /// The pool-state seed — the driver writes the reconstructed state into
+    /// storage directly, so no call names this step.
+    Seed,
 }
 
 impl std::fmt::Display for SetupStep {
@@ -156,6 +159,7 @@ impl std::fmt::Display for SetupStep {
                 "a required call ({})",
                 alloy::primitives::hex::encode_prefixed(selector)
             ),
+            Self::Seed => write!(f, "the pool-state seed"),
         }
     }
 }
@@ -179,6 +183,15 @@ pub enum SetupError {
         /// How many bytes it answered.
         len: usize,
     },
+    /// The seed cannot write a bitmap word the pool's `int16` word index cannot
+    /// express: the tick names a word position outside the pool's own domain,
+    /// so no word holds it and the seed refuses rather than choosing one.
+    UnrepresentableBitmapWord {
+        /// The tick whose compressed word position overflowed `i16`.
+        tick: i32,
+        /// The word position the tick names.
+        word_position: i64,
+    },
 }
 
 impl std::fmt::Display for SetupError {
@@ -193,6 +206,14 @@ impl std::fmt::Display for SetupError {
             Self::ShortAnswer { len } => write!(
                 f,
                 "the answer carried {len} bytes where the value it names needs 32"
+            ),
+            Self::UnrepresentableBitmapWord {
+                tick,
+                word_position,
+            } => write!(
+                f,
+                "the seeded tick {tick} names bitmap word {word_position}, which the pool's \
+                 int16 word index cannot express"
             ),
         }
     }
@@ -217,6 +238,15 @@ impl HarnessFailed {
     /// The failure of `step` with `cause`.
     const fn new(step: SetupStep, cause: SetupError) -> Self {
         Self { step, cause }
+    }
+
+    /// A refusal the pool-state seed itself makes: the reconstructed state names
+    /// something the fixture cannot write.
+    pub const fn seeding(cause: SetupError) -> Self {
+        Self {
+            step: SetupStep::Seed,
+            cause,
+        }
     }
 }
 

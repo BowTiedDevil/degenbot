@@ -271,13 +271,12 @@ where
     // Every pin answer is handled here, and only `Pinned` — with the very map
     // it minted — may continue to the required step-2.
     let (tick_data, pinned_block) = match (pin, minted) {
-        (PostDrainPin::Pinned { clock, .. }, Some((tick_data, pinned_block))) => {
-            debug_assert_eq!(
-                clock, pinned_block,
-                "the pin stamps the map with its own liquidity clock"
-            );
-            (tick_data, pinned_block)
-        }
+        // The pin's clock IS the pair's block: the pair is minted under the
+        // same hold that stamps it, so there is one stamp, not two to compare.
+        // Reading the map's block here instead would mint a second authority
+        // for the same fact (and a release build had no guard against them
+        // disagreeing).
+        (PostDrainPin::Pinned { clock, .. }, Some((tick_data, _))) => (tick_data, clock),
         // An INCOMPLETE drain is neither verifiable nor promotable: the pin
         // stored no pair (dropping any stale one), so return WITHOUT step-2 and
         // WITHOUT `set_live`. The pin has already parked the pool in

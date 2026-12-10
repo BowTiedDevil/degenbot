@@ -26,7 +26,7 @@ pub use capital::{
     CapitalAsset, CapitalLayouts, CapitalOverride, CapitalOverridePlan, CapitalPath,
     CapitalPlanError, CapitalTarget, ClaimLayout, Erc20Layout, ProbeCapital,
 };
-pub use capture::{CapturedSwap, SwapFamily};
+pub use capture::{CapturedSwap, PostSwapScalars, PostSwapState, SwapFamily};
 pub use frame_replay::{
     BaseFeeSource, FrameRpcCounter, PredStatus, ReplayFrameError, ReplayableTx, ScratchBlock,
     SequenceReplayError,

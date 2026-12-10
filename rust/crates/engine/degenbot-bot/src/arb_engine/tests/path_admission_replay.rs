@@ -671,7 +671,12 @@ fn path_admission_replay_body() {
         .iter()
         .map(|&(hop, pool_id)| AffectedKey::new(hop, pool_id))
         .collect();
-    let metadata = BlockMetadata::default();
+    // The replay block is priceable: an unpriced block is refused at admission
+    // (the fixture states a readable base fee instead of a fabricated absence).
+    let metadata = BlockMetadata {
+        base_fee_per_gas: Some(1_000_000_000),
+        ..BlockMetadata::default()
+    };
     let _outcome = run_test_cycle(&mut corpus.engine, REPLAY_BLOCK, &metadata, &affected);
     let (results, solved_block) = latest_results(&corpus.engine);
     out.push(format!("solved_block={solved_block}"));

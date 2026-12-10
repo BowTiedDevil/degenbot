@@ -183,6 +183,29 @@ pub enum BackrunBootError {
     /// refusal's own actionable text.
     #[error("Aave state admission refused at startup: {0}")]
     AaveAdmission(crate::aave_state::AaveBootRefusal),
+
+    /// The signing facet's first on-chain operator nonce read failed. Zero is
+    /// not a neutral seed: it claims the chain has consumed nothing, and every
+    /// lane stamped from it re-issues nonces already spent.
+    #[error("operator nonce read failed at boot for chain {chain_id}: {reason}")]
+    OperatorNonce {
+        /// The chain the join signs against.
+        chain_id: u64,
+        /// The provider's own refusal.
+        reason: String,
+    },
+
+    /// The V3 fork-layout probe read the chain and the fork table disagrees
+    /// with it. Every V3 edge the registry carries is then staged with the
+    /// wrong slots, so the boot refuses instead of booting a healthy driver
+    /// whose discovery lane is shut by a table it cannot serve.
+    #[error("v3 fork layout probe refused chain {chain_id}: {reason}")]
+    V3ForkLayout {
+        /// The chain whose fork table failed the probe.
+        chain_id: u64,
+        /// The probe's own refusal.
+        reason: String,
+    },
 }
 
 /// The driver's node join: the resolved chain-node HTTP endpoint and the provider
@@ -651,9 +674,14 @@ async fn load_chain_roster(
                 Ok((mut ix, catalog)) => {
                     if let Err(probe) = ix.verify_sampled_layouts(&join.provider).await {
                         tracing::error!(
+                            chain_id,
                             probe = %probe,
-                            "V3 fork layout probe FAILED - lane disabled until the fork table is fixed"
+                            "V3 fork layout probe FAILED - lane refused until the fork table is fixed"
                         );
+                        boot_error = Some(BackrunBootError::V3ForkLayout {
+                            chain_id,
+                            reason: probe,
+                        });
                     } else {
                         tracing::info!(
                             "v3 fork layout probe: sampled layouts agree with the chain"
@@ -666,23 +694,7 @@ async fn load_chain_roster(
                             edges = next_registry.index().len(),
                             "connector index loaded"
                         );
-                        if config.strategy.mevblocker_backrun.rank_evidence
-                            || config.strategy.txpool_backrun.rank_evidence
-                        {
-                            match degenbot_substrate::connector_index::deep_pair_ranking_evidence(
-                                next_registry.index(),
-                                &catalog,
-                            )
-                            .await
-                            {
-                                Ok(()) => tracing::info!(
-                                    "rank evidence: deep USDC/WETH pair tops the ranking"
-                                ),
-                                Err(error) => {
-                                    tracing::warn!(evidence = %error, "rank evidence FAILED");
-                                }
-                            }
-                        }
+                        report_rank_evidence(next_registry.index(), &catalog, config).await;
                         match connector_held_read(db_path, chain_id) {
                             Ok(held) => {
                                 registry = next_registry;
@@ -726,6 +738,25 @@ async fn load_chain_roster(
         connector_held,
         token_catalog,
         boot_error,
+    }
+}
+
+/// Report whether the deep `USDC`/`WETH` pair tops the loaded index's ranking,
+/// when either backrun facet asked for rank evidence. Evidence is diagnostic
+/// only: a failure logs and the loaded index stands.
+async fn report_rank_evidence(
+    index: &V2ConnectorIndex,
+    catalog: &TokenCatalog,
+    config: &degenbot_config::BotConfig,
+) {
+    if !(config.strategy.mevblocker_backrun.rank_evidence
+        || config.strategy.txpool_backrun.rank_evidence)
+    {
+        return;
+    }
+    match degenbot_substrate::connector_index::deep_pair_ranking_evidence(index, catalog).await {
+        Ok(()) => tracing::info!("rank evidence: deep USDC/WETH pair tops the ranking"),
+        Err(error) => tracing::warn!(evidence = %error, "rank evidence FAILED"),
     }
 }
 

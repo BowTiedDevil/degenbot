@@ -16,7 +16,7 @@ use crate::conversion::alloy::{extract_python_i256, extract_python_u256};
 use crate::prelude::*;
 use crate::simulation::render::path_info_to_py_dict;
 use crate::submission::params::{decode_hex_one_prefix, decode_hex_one_prefix_b256};
-use degenbot_arbitrage::CapturedSwap;
+use degenbot_arbitrage::{CapturedSwap, PostSwapScalars, PostSwapState};
 use degenbot_batch_executor::assembly::{merge_payload_results, AssemblyError, PayloadArm};
 use degenbot_batch_executor::record::FailureDetail;
 use degenbot_batch_executor::row::{PayloadFailure, PayloadRow};
@@ -353,17 +353,27 @@ fn captured_swap_from_dict(row: &Bound<'_, PyAny>) -> PyResult<CapturedSwap> {
         row.get_item(key)?
             .ok_or_else(|| PyValueError::new_err(format!("captured swap missing '{key}'")))
     };
-    let tick: i32 = field("tick")?
-        .extract()
-        .map_err(|_| PyValueError::new_err("captured swap 'tick' must be an int"))?;
+    // The render arm writes NULL scalars for a family that states none, so a
+    // V2 row carries no post-swap state rather than three zeros; a V3/V4 row's
+    // scalars are a measurement and must be present.
+    let state = if family == SwapFamily::V2 {
+        PostSwapState::AmountsOnly
+    } else {
+        let tick: i32 = field("tick")?
+            .extract()
+            .map_err(|_| PyValueError::new_err("captured swap 'tick' must be an int"))?;
+        PostSwapState::Concentrated(PostSwapScalars {
+            sqrt_price_x96: extract_python_u256(&field("sqrt_price_x96")?)?,
+            liquidity: extract_python_u256(&field("liquidity")?)?,
+            tick,
+        })
+    };
     Ok(CapturedSwap {
         emitter,
         family,
         amount0: extract_python_i256(&field("amount0")?)?,
         amount1: extract_python_i256(&field("amount1")?)?,
-        sqrt_price_x96: extract_python_u256(&field("sqrt_price_x96")?)?,
-        liquidity: extract_python_u256(&field("liquidity")?)?,
-        tick,
+        state,
     })
 }
 

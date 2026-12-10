@@ -12,4 +12,4 @@ pub use call_trace::{
     CallFrame, CallTrace, CaptureDrain, Closed, FrameBracket, FrameCall, FrameOutcome, FrameStack,
     HaltReason, UnmatchedBracket,
 };
-pub use swap_event::{CapturedSwap, SwapFamily};
+pub use swap_event::{CapturedSwap, PostSwapScalars, PostSwapState, SwapFamily};

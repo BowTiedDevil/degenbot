@@ -511,7 +511,7 @@ struct RawRecord {
     #[serde(default)]
     name: Option<String>,
     /// The JSON `pool_type` label (`"uniswap-v2"`, `"pancakeswap-v3"`,
-    /// …). Needed by the concentrated liquidity slot-layout discriminator (VERIFY2 T4): its
+    /// …). Needed by the concentrated liquidity slot-layout discriminator: its
     /// V2 rows collapse to `"uniswap-v2"`-style slugs, so the slug carries
     /// the V2-vs-V3 distinction the `name` label alone cannot.
     #[serde(default)]

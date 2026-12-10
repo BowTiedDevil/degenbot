@@ -1,4 +1,4 @@
-//! LW-T9 hard cutover : the fleet stance is GONE — the worker
+//! hard cutover: the fleet stance is GONE — the worker
 //! fleet is the only behavior. Standalone integration-test binary: the
 //! process-global holder is safe here (nobody else installs first).
 //!

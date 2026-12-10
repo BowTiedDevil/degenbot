@@ -21,11 +21,13 @@
 //!    `impl StageHandlers` block, which lives in this file's test build) is a
 //!    compile error. `cargo test -p degenbot-bot` therefore fails until the
 //!    stub supports the new hook.
-//! 2. **Exhaustive order table.** [`legal_successors`] matches over [`Stage`]
-//!    without a wildcard and [`ALL_STAGES`] is a sized `const`: adding a
-//!    stage variant without declaring its position in the cycle is a compile
-//!    error too. The conformance harness then asserts every stage in
-//!    [`ALL_STAGES`] is observed end-to-end.
+//! 2. **Exhaustive order table (test-only).** [`legal_successors`] matches over
+//!    [`Stage`] without a wildcard and [`ALL_STAGES`] is a sized `const`: adding
+//!    a stage variant without declaring its position in the cycle is a compile
+//!    error in the test build, where the conformance harness asserts every
+//!    stage in [`ALL_STAGES`] is observed end-to-end. Both are `cfg(test)`:
+//!    production drives the hooks through the pump and never reads this table,
+//!    so shipping the table would be a gate no release build consults.
 //!
 //! ## Input surface
 //!
@@ -86,7 +88,7 @@ pub enum Stage {
 
 /// Every stage hook, in cycle order. The conformance harness asserts an
 /// implementer observes each of these across the scripted lifecycle.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg(test)]
 pub const ALL_STAGES: [Stage; 8] = [
     Stage::StreamingComplete,
     Stage::Resolve,
@@ -125,7 +127,7 @@ impl fmt::Display for Stage {
 /// variant without declaring its successors does not compile — half of the
 /// compile-fails-if-incomplete property.
 #[must_use]
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg(test)]
 pub const fn legal_successors(previous: Option<Stage>) -> &'static [Stage] {
     match previous {
         None | Some(Stage::Rewind) => &[Stage::StreamingComplete],
@@ -463,19 +465,20 @@ impl std::error::Error for StageError {}
 /// I6 bookkeeping: at most one rewind in flight; a second request fails
 /// fast instead of interleaving reorg episodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg(test)]
 pub struct RewindTracker {
     /// The open rewind's target epoch, if one is in flight.
     in_flight: Option<Epoch>,
 }
 
+#[cfg(test)]
 impl RewindTracker {
     /// Record that a rewind to `to_epoch` has been requested. Fails fast if
     /// a rewind is already in flight (invariant I6).
     ///
     /// # Errors
     /// [`DoubleRewind`] when a rewind is already in flight.
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg(test)]
     pub fn open(&mut self, to_epoch: Epoch) -> Result<Epoch, DoubleRewind> {
         if let Some(in_flight) = self.in_flight {
             return Err(DoubleRewind {
@@ -488,14 +491,14 @@ impl RewindTracker {
     }
 
     /// Complete the in-flight rewind; returns its target epoch.
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg(test)]
     pub fn settle(&mut self) -> Option<Epoch> {
         self.in_flight.take()
     }
 
     /// Is a rewind currently in flight?
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg(test)]
     pub const fn is_in_flight(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -504,7 +507,7 @@ impl RewindTracker {
 /// A second rewind was requested while one was in flight — I6 forbids it
 /// and the request must fail fast, never queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg(test)]
 pub struct DoubleRewind {
     /// The rewind already in flight.
     pub in_flight: Epoch,
@@ -512,6 +515,7 @@ pub struct DoubleRewind {
     pub requested: Epoch,
 }
 
+#[cfg(test)]
 impl fmt::Display for DoubleRewind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -526,6 +530,7 @@ impl fmt::Display for DoubleRewind {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for DoubleRewind {}
 
 // ----------------------------------------------------------------------

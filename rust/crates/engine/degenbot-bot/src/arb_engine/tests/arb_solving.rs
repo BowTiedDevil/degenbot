@@ -497,19 +497,7 @@ fn quiet_pool_frozen_far_behind_is_solved_not_deferred() {
         let _ = core.apply_sync_by_pool_id(v2_a, usdc(1_500_000), weth(800), 498);
         let _ = core.apply_sync_by_pool_id(v2_b, weth(800), usdc(1_600_000), 498);
     }
-    engine.cycle.run_epoch(
-        crate::arb_engine::test_harness::cycle_ticket(
-            &crate::arb_engine::tests::test_keys::affected_keys(
-                &HashSet::from([v2_a, v2_b]),
-                &HashSet::new(),
-                &HashSet::new(),
-            ),
-        ),
-        500,
-        &BlockMetadata::default(),
-        &engine.registry,
-        &mut engine.delivery,
-    );
+    run_epoch_over_pair(&mut engine, [v2_a, v2_b]);
     let (fresh, _) = latest_results(&engine);
     assert!(
         fresh.contains_key(&path_id),
@@ -525,10 +513,21 @@ fn quiet_pool_frozen_far_behind_is_solved_not_deferred() {
         let _ = core.apply_sync_by_pool_id(v2_a, usdc(1_500_000), weth(800), 10);
         let _ = core.apply_sync_by_pool_id(v2_b, weth(800), usdc(1_600_000), 10);
     }
+    run_epoch_over_pair(&mut engine, [v2_a, v2_b]);
+    let (stale_results, block) = latest_results(&engine);
+    assert_eq!(block, 500, "solve block anchors at max(drain, head) = 500");
+    assert!(
+        stale_results.contains_key(&path_id),
+        "a quiet pool frozen far behind the solve block is current, not stale — \
+             must be solved, not deferred"
+    );
+}
+/// One solve epoch at block 500 over `pair`'s affected keys.
+fn run_epoch_over_pair(engine: &mut ArbitrageEngine, pair: [u64; 2]) {
     engine.cycle.run_epoch(
         crate::arb_engine::test_harness::cycle_ticket(
             &crate::arb_engine::tests::test_keys::affected_keys(
-                &HashSet::from([v2_a, v2_b]),
+                &HashSet::from(pair),
                 &HashSet::new(),
                 &HashSet::new(),
             ),
@@ -538,14 +537,8 @@ fn quiet_pool_frozen_far_behind_is_solved_not_deferred() {
         &engine.registry,
         &mut engine.delivery,
     );
-    let (stale_results, block) = latest_results(&engine);
-    assert_eq!(block, 500, "solve block anchors at max(drain, head) = 500");
-    assert!(
-        stale_results.contains_key(&path_id),
-        "a quiet pool frozen far behind the solve block is current, not stale — \
-             must be solved, not deferred"
-    );
 }
+
 /// With the bounded-window gate removed, no
 /// `update_block` age defers a path. Never-updated pools and pools far past
 /// the old 10-block window are all SOLVED — they are quiet-but-current, not
@@ -553,19 +546,33 @@ fn quiet_pool_frozen_far_behind_is_solved_not_deferred() {
 #[test]
 fn no_update_block_age_defers_a_quiet_path() {
     let mut engine = ArbitrageEngine::new();
-    let v2_a = engine.register_v2_pool(
+    // The stamp is a TYPED value at the write door: these pools were never
+    // read at a resolved block, so they carry NeverAdvanced — the fact whose
+    // stored 0 every reader treats as never-stale. A pool read at a real
+    // block carries At(block) instead; the two are different values here even
+    // where the state's u64 can only spell the first one.
+    let never_advanced = crate::bot_core::refresh::UpdateBlock::NeverAdvanced;
+    assert_eq!(
+        never_advanced.stamp(),
+        0,
+        "the never-advanced stamp is the 0 every reader keys on"
+    );
+    assert_eq!(never_advanced.block(), None, "no block was ever read");
+    let v2_a = engine.register_v2_pool_stamped(
         Address::from([0x13u8; 20]),
         usdc(1_500_000),
         weth(800),
         GAMMA_03,
         FEE_DENOM_03,
+        never_advanced,
     );
-    let v2_b = engine.register_v2_pool(
+    let v2_b = engine.register_v2_pool_stamped(
         Address::from([0x14u8; 20]),
         weth(800),
         usdc(1_600_000),
         GAMMA_03,
         FEE_DENOM_03,
+        never_advanced,
     );
     let path_id = register_path(
         &mut engine,
@@ -583,19 +590,7 @@ fn no_update_block_age_defers_a_quiet_path() {
     .unwrap();
     // Never-advanced pools (`update_block == 0`) at a far solve block are
     // NOT deferred — the ADR-021 verifier diffs them at the solve block.
-    engine.cycle.run_epoch(
-        crate::arb_engine::test_harness::cycle_ticket(
-            &crate::arb_engine::tests::test_keys::affected_keys(
-                &HashSet::from([v2_a, v2_b]),
-                &HashSet::new(),
-                &HashSet::new(),
-            ),
-        ),
-        500,
-        &BlockMetadata::default(),
-        &engine.registry,
-        &mut engine.delivery,
-    );
+    run_epoch_over_pair(&mut engine, [v2_a, v2_b]);
     let (r0, _) = latest_results(&engine);
     assert!(
         r0.contains_key(&path_id),
@@ -609,19 +604,7 @@ fn no_update_block_age_defers_a_quiet_path() {
         let _ = core.apply_sync_by_pool_id(v2_a, usdc(1_500_000), weth(800), 490);
         let _ = core.apply_sync_by_pool_id(v2_b, weth(800), usdc(1_600_000), 490);
     }
-    engine.cycle.run_epoch(
-        crate::arb_engine::test_harness::cycle_ticket(
-            &crate::arb_engine::tests::test_keys::affected_keys(
-                &HashSet::from([v2_a, v2_b]),
-                &HashSet::new(),
-                &HashSet::new(),
-            ),
-        ),
-        500,
-        &BlockMetadata::default(),
-        &engine.registry,
-        &mut engine.delivery,
-    );
+    run_epoch_over_pair(&mut engine, [v2_a, v2_b]);
     let (r1, _) = latest_results(&engine);
     assert!(
         r1.contains_key(&path_id),
@@ -635,19 +618,7 @@ fn no_update_block_age_defers_a_quiet_path() {
         let _ = core.apply_sync_by_pool_id(v2_a, usdc(1_500_000), weth(800), 489);
         let _ = core.apply_sync_by_pool_id(v2_b, weth(800), usdc(1_600_000), 489);
     }
-    engine.cycle.run_epoch(
-        crate::arb_engine::test_harness::cycle_ticket(
-            &crate::arb_engine::tests::test_keys::affected_keys(
-                &HashSet::from([v2_a, v2_b]),
-                &HashSet::new(),
-                &HashSet::new(),
-            ),
-        ),
-        500,
-        &BlockMetadata::default(),
-        &engine.registry,
-        &mut engine.delivery,
-    );
+    run_epoch_over_pair(&mut engine, [v2_a, v2_b]);
     let (r2, _) = latest_results(&engine);
     assert!(
         r2.contains_key(&path_id),
@@ -1343,8 +1314,8 @@ fn clamp_concentrated_liquidity_hop_capacity_noop_within_capacity() {
 )]
 fn hooked_v4_leg_stages_the_black_box_figure_or_the_approximation() {
     use crate::arb_engine::hooked_leg_requote::{
-        hooked_leg_facts, HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegPlan,
-        HookedLegQuote, HookedLegReQuote, HookedLegStage,
+        hooked_leg_facts, HookedLegAnchor, HookedLegAnswer, HookedLegPlan, HookedLegQuote,
+        HookedLegReQuote, HookedLegStage, LegQuoteRequest,
     };
     use crate::arb_engine::solve_cycle::clamp_result_with_state;
     use ::degenbot_pools::solve::HopGasProfile;
@@ -1358,9 +1329,9 @@ fn hooked_v4_leg_stages_the_black_box_figure_or_the_approximation() {
     /// can produce — with a fixed measured frame gas.
     struct ExactBy(u64);
     impl HookedLegReQuote for ExactBy {
-        fn requote_leg(&self, _anchor: HookedLegAnchor, leg: &HookedLeg) -> HookedLegAnswer {
+        fn requote_leg(&self, request: LegQuoteRequest<'_>) -> HookedLegAnswer {
             HookedLegAnswer::Exact(HookedLegQuote {
-                amount_out: leg.amount_in + U256::from(self.0),
+                amount_out: request.leg().amount_in + U256::from(self.0),
                 gas: QUOTE_GAS,
                 hook_fee: None,
             })
@@ -1567,8 +1538,8 @@ fn hooked_v4_leg_stages_the_black_box_figure_or_the_approximation() {
 // ─────────────────────────────────────────────────────────────────────────
 
 use crate::arb_engine::hooked_leg_requote::{
-    commit_hook_fees, hooked_leg_facts, HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegPlan,
-    HookedLegQuote, HookedLegReQuote, HookedLegStage,
+    commit_hook_fees, hooked_leg_facts, HookedLegAnchor, HookedLegAnswer, HookedLegPlan,
+    HookedLegQuote, HookedLegReQuote, HookedLegStage, LegQuoteRequest,
 };
 use degenbot_substrate::TickInfo;
 
@@ -1586,7 +1557,7 @@ struct CensusTier {
 }
 
 impl HookedLegReQuote for CensusTier {
-    fn requote_leg(&self, _anchor: HookedLegAnchor, leg: &HookedLeg) -> HookedLegAnswer {
+    fn requote_leg(&self, request: LegQuoteRequest<'_>) -> HookedLegAnswer {
         // The production shape: a refusal means the chain will not price the
         // leg at all, so there is no output to report — the refusal itself is
         // the fact.
@@ -1594,7 +1565,7 @@ impl HookedLegReQuote for CensusTier {
             degenbot_pools::HookFeeReading::Refused => HookedLegAnswer::Refused,
             degenbot_pools::HookFeeReading::Measured { pips } => {
                 HookedLegAnswer::Exact(HookedLegQuote {
-                    amount_out: leg.amount_in,
+                    amount_out: request.leg().amount_in,
                     gas: CENSUS_QUOTE_GAS,
                     hook_fee: Some(degenbot_pools::HookFeeReading::Measured { pips }),
                 })

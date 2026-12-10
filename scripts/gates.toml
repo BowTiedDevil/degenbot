@@ -244,6 +244,27 @@ pass_filenames = false
 ci_job = "python"
 ci_probe = "tests/test_hex_strip_decode_gate.py::test_the_committed_tree_is_clean"
 
+[[gate]]
+id = "fact-minting-fallback"
+name = "Fact-minting fabricated default"
+stage = "pre-commit"
+entry = "scripts/hooks/fact_minting_fallback_gate.py"
+scope = "tree"
+docs = "10. The fact-minting fabricated default"
+data = ["scripts/hooks/fact-minting-zone.txt"]
+probe = [
+  "tests/test_fact_minting_fallback_gate.py::test_a_fabricating_fallback_in_a_fact_minting_module_fails_the_gate",
+  "tests/test_fact_minting_fallback_gate.py::test_an_annotated_honest_default_passes",
+  "tests/test_fact_minting_fallback_gate.py::test_a_site_outside_the_zone_is_unrestricted",
+  "tests/test_fact_minting_fallback_gate.py::test_a_marker_does_not_reach_across_a_completed_statement",
+  "tests/test_fact_minting_fallback_gate.py::test_the_zone_still_holds_every_defect_history_module",
+  "tests/test_fact_minting_fallback_gate.py::test_the_committed_tree_is_clean",
+]
+files = '\.rs$|^scripts/hooks/fact_minting_fallback_gate\.py$|^scripts/hooks/fact-minting-zone\.txt$|^tests/test_fact_minting_fallback_gate\.py$'
+pass_filenames = false
+ci_job = "python"
+ci_probe = "tests/test_fact_minting_fallback_gate.py::test_the_committed_tree_is_clean"
+
 # --- commit-msg --------------------------------------------------------------
 
 [[gate]]

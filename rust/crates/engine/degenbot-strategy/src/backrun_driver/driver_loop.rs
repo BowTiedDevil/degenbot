@@ -146,6 +146,18 @@ pub(super) fn outcome_for(reason: ObserveReason) -> FrameOutcome {
     }
 }
 
+/// The head a frame replays against: an Aave-dependent frame runs against its
+/// admission's own anchor, pool-only work against the loop's head.
+///
+/// `None` is an anchor head that is not a block number. Substituting the loop's
+/// head there runs the frame against a chain view its admission never saw.
+pub(super) fn pinned_replay_head(loop_head: u64, anchor_head: Option<i64>) -> Option<u64> {
+    match anchor_head {
+        None => Some(loop_head),
+        Some(pinned) => u64::try_from(pinned).ok(),
+    }
+}
+
 /// How a rescued frame's re-entry ended, for journal routing.
 ///
 /// A resolve is written only for a terminal pass; a transient replay failure
@@ -362,9 +374,21 @@ pub(super) async fn run_frame(
     };
     // The work unit's anchor: the pin's own chain head for an Aave-dependent
     // frame (its admission's anchor), the loop's head for pool-only work.
-    let head = aave_state.as_ref().map_or(head, |pin| {
-        u64::try_from(pin.anchor().chain_head()).unwrap_or(head)
-    });
+    let Some(head) = pinned_replay_head(
+        head,
+        aave_state.as_ref().map(|pin| pin.anchor().chain_head()),
+    ) else {
+        trace_jsonl(
+            ObserveReason::ReplayUnavailable.as_str(),
+            serde_json::json!({
+                "tx": format!("0x{:x}", ev.hash),
+                "detail": "the admitted anchor's head is not a block number",
+                "pin_head": aave_state.as_ref().map(|pin| pin.anchor().chain_head()),
+            }),
+        );
+        record_frame_decision(ev.hash, "observe", Some(ObserveReason::ReplayUnavailable));
+        return FrameOutcome::ReplayUnavailable;
+    };
     // Decode-stage reject: a frame whose gas field reads zero can never
     // pass the EVM's pre-checks (`CallGasCostMoreThanGasLimit` fires
     // structurally) — dropping here keeps the pipeline histogram
@@ -1204,12 +1228,19 @@ impl BackrunDriver {
         let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(replay_head)));
         // Seed the authority from the chain's next nonce for the operator
         // account: the driver's first stamp must never re-issue a nonce the
-        // chain has already consumed.
-        let operator_nonce = provider
-            .get_transaction_count(&signer.as_ref().map_or_default(TxSigner::address), None)
-            .await
-            .unwrap_or_default();
-        nonce_lane.authority().observe_confirmed(operator_nonce);
+        // chain has already consumed. A facet that loaded no signer stamps no
+        // nonce, so it has nothing to seed; a signing facet whose read fails
+        // refuses the boot, because zero claims the chain has consumed nothing.
+        if let Some(signer) = signer.as_ref() {
+            let operator_nonce = provider
+                .get_transaction_count(&signer.address(), None)
+                .await
+                .map_err(|error| BackrunBootError::OperatorNonce {
+                    chain_id,
+                    reason: error.to_string(),
+                })?;
+            nonce_lane.authority().observe_confirmed(operator_nonce);
+        }
 
         tracing::info!(
             bid_mode = cfg.bid_mode_legal(),

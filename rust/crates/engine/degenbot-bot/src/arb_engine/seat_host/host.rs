@@ -5,7 +5,9 @@
 //! `impl_seat_hosted!` per-role surface.
 
 use super::admission::{intake_backstop, intake_no_progress_ticks, GrantContract, NoProgressGuard};
-use super::pump::{FaultResolution, HostDiscipline, HostMsg, HostPump, SeatSink};
+use super::pump::{
+    FaultResolution, HostDiscipline, HostMsg, HostPump, SeatPanicCensus, SeatRefusal, SeatSink,
+};
 use crate::arb_engine::boot_stamp::BootRole;
 use crate::arb_engine::fleet_intake::InnerWork;
 use crate::arb_engine::fleet_wake;
@@ -55,7 +57,7 @@ pub(crate) struct SeatRoleDesc {
     /// from (`sim_slot_cap` / `pool_state_updater_slots`).
     pub seats: fn(&FleetBudget) -> usize,
 }
-/// The serial binding's named cycle seat (FF-T4): the ONE thread that
+/// The serial binding's named cycle seat: the ONE thread that
 /// runs the role's granted units in grant order on a 2-5 core host.
 pub(crate) const SERIAL_SEAT_NAME: &str = "work-fleet-serial-0";
 /// One granted unit handed to a seat (ADR-079 D3): one job shape across
@@ -71,8 +73,8 @@ pub(crate) struct SeatJob {
     /// The host-tracked unit id (the seat panic log names it).
     pub(crate) unit: u64,
     /// The work payload (`Send + 'static`). Takes the seat's `LaneCtx`
-    /// (LW-T2): the job's own keyed context when one rides, the detached
-    /// stub when absent (LW-T8 landed: the executors submit through ONE
+    /// the job's own keyed context when one rides, the detached
+    /// stub when absent (the executors submit through ONE
     /// seam). NO pyo3 type crosses this seam — `Python::attach` stays at
     /// the pyo3 leaf.
     pub(crate) work: Box<dyn FnOnce(&LaneCtx) + Send>,
@@ -166,9 +168,10 @@ pub(crate) struct PooledSink {
     queue: Arc<WorkQueue>,
 }
 impl SeatSink for PooledSink {
-    fn deliver(&self, _host: &mut FleetHost, grant: Grant, unit: Unit) {
+    fn deliver(&self, _host: &mut FleetHost, grant: Grant, unit: Unit) -> Result<(), SeatRefusal> {
         self.queue
             .push(SeatJob::pooled(grant.slot, grant.unit, unit.work));
+        Ok(())
     }
 }
 /// The pooled hosts' discipline: the descriptor owns the tag + noun, so
@@ -205,7 +208,7 @@ pub(crate) struct SeatHost {
     /// The waker-fan-out token (T3): deregistered on drop.
     waker: u64,
     unit_seq: AtomicU64,
-    /// The resolved lane-to-thread binding (FF-T4 — test-facing
+    /// The resolved lane-to-thread binding (test-facing
     /// assertions; the host itself moved into the host thread).
     #[cfg(test)]
     binding: degenbot_workers::plan::Binding,
@@ -233,19 +236,19 @@ impl SeatHost {
         fault: Option<std::sync::Arc<crate::arb_engine::fleet_intake::IntakeFaultWatch>>,
     ) -> Result<Self, BootError> {
         let host = FleetHost::boot(boot)?;
-        // FF-T3: the LANE-TO-THREAD BINDING SEAM — one lane
+        // the LANE-TO-THREAD BINDING SEAM — one lane
         // interface, the binding is the adapter that maps lanes to
         // threads (the second adapter at the Executor seam; the
         // two-adapter rule makes the seam real). The PINNED binding
         // preserves today's topology exactly (the pooled WorkQueue seat
         // model over the ONE HostPump); the serial binding — a SeatSink
         // + ONE grant lane over the SAME HostPump, not a new lane
-        // interface — lands with FF-T4: until then the arm refuses
+        // interface — lands; until then the arm refuses
         // here with the plan's typed pending refusal (never a silent
         // narrow).
         match host.plan().binding {
             degenbot_workers::plan::Binding::Pinned => Ok(Self::boot_pinned(desc, host, fault)),
-            // FF-T4: the serial arm BOOTS — one named cycle
+            // the serial arm BOOTS — one named cycle
             // thread (`work-fleet-serial-0`) runs the role's FSM slots in
             // grant order over the SAME queue and HostPump (§10
             // never-drop unchanged; the layout seats stay the FSM's
@@ -257,7 +260,7 @@ impl SeatHost {
     /// The PINNED binding's instantiation (today's topology, verbatim:
     /// the pooled seat threads over the shared `WorkQueue`, the host thread
     /// running the ONE `HostPump` triple). Behavior-identical by
-    /// construction — the parity corpus (the LW-T7 golden replay +
+    /// construction — the parity corpus (the golden replay +
     /// the executor suites) is the regression harness.
     fn boot_pinned(
         desc: &'static SeatRoleDesc,
@@ -333,7 +336,7 @@ impl SeatHost {
             seats,
         }
     }
-    /// The SERIAL binding's instantiation (FF-T4): the SAME pooled
+    /// The SERIAL binding's instantiation: the SAME pooled
     /// queue, host loop, and FSM slots — but ONE named cycle thread
     /// (`work-fleet-serial-0`, the serial seat) runs every granted unit
     /// in grant order: the role's lane rides the cycle lane's time
@@ -414,7 +417,7 @@ impl SeatHost {
     pub(crate) fn seat_count(&self) -> usize {
         self.seats
     }
-    /// Test-facing: the resolved plan binding (FF-T4 — the executors'
+    /// Test-facing: the resolved plan binding (the executors'
     /// tests assert the tier the boot instantiated).
     #[cfg(test)]
     pub(crate) fn plan_binding(&self) -> degenbot_workers::plan::Binding {
@@ -466,7 +469,12 @@ fn seat_loop(desc: &'static SeatRoleDesc, work: &WorkQueue, done: &mpsc::Sender<
         // A pooled job's context is ABSENT (ADR-079 D3) — the detached stub.
         let ctx = job.ctx.unwrap_or_else(LaneCtx::detached);
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| (job.work)(&ctx)));
-        if outcome.is_err() {
+        // A panicked unit is NOT a completion: the seat reports it as its own
+        // failure so the host retires the slot instead of applying the row a
+        // finished unit takes (T5 run → idle, T3 run → warm re-pin).
+        let report = if let Ok(()) = outcome {
+            HostMsg::SeatDone { seat: job.slot }
+        } else {
             op_error!(
                 domain = solver,
                 seat = job.slot,
@@ -475,8 +483,9 @@ fn seat_loop(desc: &'static SeatRoleDesc, work: &WorkQueue, done: &mpsc::Sender<
                 desc.abort_tag,
                 desc.noun
             );
-        }
-        if done.send(HostMsg::SeatDone { seat: job.slot }).is_err() {
+            HostMsg::SeatPanicked { seat: job.slot }
+        };
+        if done.send(report).is_err() {
             // The host is gone (executor dropped — tests): the seat retires.
             break;
         }
@@ -522,6 +531,7 @@ pub(crate) fn host_loop(rx: mpsc::Receiver<HostMsg>, mut host: FleetHost, fold: 
     let mut backlog = VecDeque::new();
     let mut no_progress = NoProgressGuard::new(intake_no_progress_ticks());
     let mut resolution = FaultResolution::new(fault.is_some());
+    let mut panics = SeatPanicCensus::new();
     HostPump {
         host: &mut host,
         backlog: &mut backlog,
@@ -534,6 +544,7 @@ pub(crate) fn host_loop(rx: mpsc::Receiver<HostMsg>, mut host: FleetHost, fold: 
         no_progress: &mut no_progress,
         fault,
         resolution: &mut resolution,
+        panics: &mut panics,
         #[cfg(test)]
         ticks: None,
     }
@@ -604,6 +615,65 @@ macro_rules! impl_seat_hosted {
     };
 }
 pub(crate) use impl_seat_hosted;
+
+#[cfg(test)]
+#[expect(
+    clippy::panic,
+    reason = "the panicking unit body is the test's subject"
+)]
+mod seat_completion_tests {
+    //! The seat's completion edge: what a seat reports when its unit PANICKED.
+    //!
+    //! `SeatDone` applies the slot's own completion row (T5 pooled → idle, T3
+    //! Solver → warm re-pin), so a panicked unit reported through it is a unit
+    //! that never finished reading as finished — the panicked-unit-to-idle
+    //! transition the fleet contract forbids.
+
+    use degenbot_workers::budget::FleetBudget;
+    use degenbot_workers::dispatcher::GrantKind;
+    use degenbot_workers::role::WorkerRole;
+
+    use super::super::pump::HostMsg;
+    use super::{seat_loop, SeatJob, SeatRoleDesc, WorkQueue};
+    use crate::arb_engine::boot_stamp::BootRole;
+
+    /// A registration-shaped descriptor: the seat loop only reads its roles,
+    /// tags, and nouns.
+    fn desc() -> &'static SeatRoleDesc {
+        Box::leak(Box::new(SeatRoleDesc {
+            role: WorkerRole::PoolStateUpdater,
+            grant: GrantKind::PoolStateUpdate,
+            boot_role: BootRole::Registration,
+            abort_tag: "[fleet-reg]",
+            noun: "intake",
+            host_thread: "work-fleet-poolupd-host",
+            stamp_missing: "seat completion test",
+            seats: |_: &FleetBudget| 1,
+        }))
+    }
+
+    /// A panicked unit is reported as a SEAT FAILURE, never as a completion.
+    #[test]
+    fn a_panicked_seat_reports_a_failure_never_a_seat_done() {
+        let work = WorkQueue::new();
+        work.push(SeatJob::pooled(
+            7,
+            11,
+            Box::new(|_ctx| panic!("the unit body panics")),
+        ));
+        // Retire the pool so the seat returns once the job is spent.
+        work.close();
+        let (done, reports) = std::sync::mpsc::channel();
+        seat_loop(desc(), &work, &done);
+        drop(done);
+        let msgs: Vec<HostMsg> = reports.try_iter().collect();
+        assert_eq!(msgs.len(), 1, "one job, one report");
+        assert!(
+            !matches!(msgs[0], HostMsg::SeatDone { .. }),
+            "a panicked unit must never report a completion"
+        );
+    }
+}
 
 #[cfg(test)]
 mod loop_home_tests {
@@ -719,7 +789,7 @@ mod loop_home_tests {
             "the keyed context rides as data on the job"
         );
         // Seat-side resolution: the pooled job's absent context takes the
-        // detached stub (LW-T8 — pooled seats hand the detached stub); the
+        // detached stub (pooled seats hand the detached stub); the
         // keyed job's context is the exact ctx it was given, never a
         // silent swap.
         let resolved = pooled.ctx.unwrap_or_else(LaneCtx::detached);

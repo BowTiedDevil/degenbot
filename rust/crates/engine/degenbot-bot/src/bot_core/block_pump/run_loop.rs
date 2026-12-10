@@ -6,6 +6,37 @@ use super::{
 };
 
 use super::liveness::LoopLiveness;
+
+/// The height a delivered log applies at: the log's OWN block, and nothing
+/// otherwise.
+///
+/// A subscription log always carries one; a log without a block number is a
+/// delivery fault. Re-stamping it at the FSM's current height would apply one
+/// block's state change at another — the height is `Option` here precisely so
+/// the caller must decide, instead of receiving a plausible number it cannot
+/// tell from a measurement.
+const fn applied_height(log_block: Option<u64>) -> Option<u64> {
+    log_block
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::applied_height;
+
+    /// A delivered log applies at ITS OWN height, and a height-less log is
+    /// absent — never re-stamped at the pump's current block, which would apply
+    /// one block's state change at another (the FSM, the dispatch trace and the
+    /// late-forward classification all read the stamp back).
+    #[test]
+    fn a_log_without_a_block_number_has_no_height() {
+        assert_eq!(applied_height(Some(21_000_123)), Some(21_000_123));
+        assert_eq!(
+            applied_height(None),
+            None,
+            "a log with no block number is a delivery fault, not the current height"
+        );
+    }
+}
 // `Arc` is used by the exit guard (a `PumpControl` handle) and by the
 // `hotpath`-gated cooperative timed-exit block (`Arc::clone(&self.shutdown)`).
 use super::Arc;
@@ -219,7 +250,7 @@ impl BlockPump {
         let _exit_guard = PumpExitGuard {
             control: Arc::clone(&self.control),
         };
-        // [DIAG] newHeads-stall investigation: track header arrivals so the
+        // DIAG newHeads-stall investigation: track header arrivals so the
         // log shows, in production, whether `BlockHeader` events actually stop
         // arriving (subscription silent) vs. arrive but the arm doesn't fire
         // (pump not polling / bug). Remove once the freeze root cause is
@@ -411,7 +442,7 @@ impl BlockPump {
         // `current_metadata`, so the result batch that finalizes N must carry
         // N's OWN metadata, retrieved here.
 
-        // [DIAG] newHeads-stall counters — owned by the `PumpTelemetry` seam
+        // DIAG newHeads-stall counters — owned by the `PumpTelemetry` seam
         // (`diag_header_count`/`diag_log_count`/`last_header_at`/stats all live
         // inside it; the driver just calls `on_header`/`on_log`/`maybe_stats`).
         let mut telemetry = crate::bot_core::pump_telemetry::PumpTelemetry::new();
@@ -983,7 +1014,7 @@ impl BlockPump {
                     // carries the same span across ITS await via Instrument.
                     {
                         let _ctx = new_block_span.enter();
-                        // [DIAG] newHeads-liveness: HEADER count, gap, and 20s stall
+                        // DIAG newHeads-liveness: HEADER count, gap, and 20s stall
                         // warning → one call on the telemetry seam.
                         telemetry.on_header(number);
                         // block-cadence sample for the runtime
@@ -1193,7 +1224,17 @@ impl BlockPump {
                         continue;
                     }
 
-                    let log_block = log.block_number.unwrap_or(fsm.current_block());
+                    // A log applies at its OWN height. A delivered log with no
+                    // block number is a delivery fault, not an observation at the
+                    // FSM's current height: applying it there would stamp one
+                    // block's state change onto another.
+                    let Some(log_block) = applied_height(log.block_number) else {
+                        op_warn!(
+                            domain = pump,
+                            "pump: a delivered log carries no block number — skipped, never applied at the current height"
+                        );
+                        continue;
+                    };
                     // Pre-solve gap marks: a relevant delivered log. First-log
                     // marks the WS delivery latency phase; last-log feeds the
                     // settle wait at the settle point.
@@ -1599,7 +1640,7 @@ impl BlockPump {
                     // through the sink so the next `finalize_block` sees it.
                     self.control.record_logs_this_block();
 
-                    // [DIAG] count logs + emit periodic stats so we can see,
+                    // DIAG count logs + emit periodic stats so we can see,
                     // during a freeze, that the pump IS polling logs while
                     // headers are gone. This is the liveness signal the loop
                     // otherwise lacks — owned by the `PumpTelemetry` seam.

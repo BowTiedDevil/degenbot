@@ -1386,11 +1386,24 @@ pub(crate) fn classify_construction_refusal(
             // class even when it crosses from the write door: a hooked pool is a
             // STABLE pool fact that carries its own counter, not a generic skip.
             RegisterRefusal::Admission { failure, .. } => failure.clone(),
-            // A raced registration self-heals on the next offer (the door folds
-            // `AlreadyRegistered` itself, so this arm is a re-read miss), and a
-            // spec violation is re-offered as the same retryable failure.
-            RegisterRefusal::AlreadyRegistered { .. } | RegisterRefusal::SpecViolation { .. } => {
+            // A raced registration self-heals on the next offer: the door folds
+            // `AlreadyRegistered` itself, so this arm is a re-read miss and the
+            // skip stays retryable.
+            RegisterRefusal::AlreadyRegistered { .. } => {
                 BuildFailure::Transient(format!("pool registration refused: {reason:?}"))
+            }
+            // An out-of-spec field is a PERMANENT pool fact — the same block
+            // answers the same way — and neither the raced-registration class nor
+            // a generic transient fits it. The register refusal carries the class
+            // itself, so the skip is built from it: a counted build skip that
+            // memoizes, with the refusal's own rendering as its detail.
+            RegisterRefusal::SpecViolation { detail } => {
+                return HopRefusal::Skip(BuildRefusal {
+                    outcome: RegistrationOutcome::build_refused_for(hop.kind()),
+                    stable: true,
+                    counts_as_skip: true,
+                    detail: Some(detail.clone()),
+                });
             }
         },
     };
@@ -1517,6 +1530,49 @@ mod tests {
     //! optional signature.
 
     use super::*;
+
+    /// A register-phase refusal's retry class is the register phase's OWN fact:
+    /// an out-of-spec field re-reads the same way (permanent, memoized), while a
+    /// raced duplicate self-heals. The crawl's classifier carries that fact
+    /// instead of re-spelling both as retryable build failures.
+    #[test]
+    #[expect(clippy::panic, reason = "test assertions fail loudly")]
+    fn the_register_refusals_carry_their_own_retry_class() {
+        let hop = DiscoveredHop::V2 {
+            address: Address::from([0x11u8; 20]),
+        };
+        let classified = |reason: RegisterRefusal| match classify_construction_refusal(
+            &ConstructionRefusal::Registration(reason),
+            hop,
+        ) {
+            HopRefusal::Skip(build) => build,
+            HopRefusal::Abort(kind) => panic!("expected a classified skip, got {kind}"),
+        };
+
+        let spec = classified(RegisterRefusal::SpecViolation {
+            detail: "reserve0=2^256-1 out of uint112".to_owned(),
+        });
+        assert!(
+            spec.stable,
+            "a spec violation is a permanent pool fact: the same block answers the same way"
+        );
+        assert!(
+            spec.detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("reserve0")),
+            "the refusal's own rendering rides the skip, never a re-spelled class"
+        );
+
+        let raced = classified(RegisterRefusal::AlreadyRegistered {
+            address: Some(Address::from([0x22u8; 20])),
+            pool_key: None,
+            detail: "race".to_owned(),
+        });
+        assert!(
+            !raced.stable,
+            "a raced registration self-heals on the next offer"
+        );
+    }
 
     /// The eligibility stage's answer: the gate hands the admitted state on, or
     /// the receipt terminates the unit.

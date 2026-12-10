@@ -14,22 +14,46 @@
 
 use alloy::primitives::{I256, U256};
 
+use degenbot_math::v2::{HopSwapError, IntHopState};
 use degenbot_pools::{v3_simulate_swap, SimulateSwapError, V3PoolState, V3SwapOutcome};
 use degenbot_pools::{v4_simulate_swap, V4PoolState};
 
 /// V2 exact-in `getAmountOut` with `gamma_num`/`fee_denom` fee (Sushi/Uni
-/// `997/1000` by default). Byte-identical to the tier-3 `V2SwapOracleHarness`
-/// (the tier-3 V2 oracle pins `engine_out + 1` reverting with `UniswapV2: K`).
+/// `997/1000` by default) — delegated to the primitive that owns the V2 boundary
+/// rules, [`IntHopState::swap`]: checked `uint256` arithmetic (the on-chain
+/// `SafeMath` revert), a zero denominator answering `0`, and floor division.
+/// A local restatement is how this seam drifted from the owner in the first
+/// place.
+///
+/// # Errors
+///
+/// [`HopSwapError::Overflow`] when a `uint256` intermediate overflows — the
+/// condition the pair's `getAmountOut` reverts on.
+pub fn v2_swap_amount_out(
+    amount_in: U256,
+    reserve_in: U256,
+    reserve_out: U256,
+    fee: (u64, u64),
+) -> Result<U256, HopSwapError> {
+    let (gamma_num, fee_denom) = fee;
+    IntHopState::new(reserve_in, reserve_out, gamma_num, fee_denom).swap(amount_in)
+}
+
+/// [`v2_swap_amount_out`] for the per-hop oracle check, whose reserves come from
+/// the captured pair (`uint112`) and whose fee is below `1e4`: the primitive's
+/// `uint256` overflow cannot arise there, so this seam answers the output and
+/// refuses loudly rather than reporting a wrapped amount.
+///
+/// Byte-identical to the tier-3 `V2SwapOracleHarness` (the tier-3 V2 oracle pins
+/// `engine_out + 1` reverting with `UniswapV2: K`).
 pub fn v2_get_amount_out(
     amount_in: U256,
     reserve_in: U256,
     reserve_out: U256,
     fee: (u64, u64),
 ) -> U256 {
-    let (gamma_num, fee_denom) = fee;
-    let numerator = amount_in * U256::from(gamma_num) * reserve_out;
-    let denominator = reserve_in * U256::from(fee_denom) + amount_in * U256::from(gamma_num);
-    numerator / denominator
+    v2_swap_amount_out(amount_in, reserve_in, reserve_out, fee)
+        .expect("a uint112-bounded V2 pair cannot overflow uint256")
 }
 
 /// The exact-in output token amount for a concentrated liquidity swap outcome: the currency that is

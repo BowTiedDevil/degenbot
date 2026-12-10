@@ -35,7 +35,7 @@ degenbot-math = { workspace = true }
 # Capture rows carry `U256` decimals and JSON documents: both replays parse them
 # and the generator emits them, so both edges are plain ones on the same rule as
 # `degenbot-pools` above.
-alloy = { version = "^2.7" }
+alloy = { version = "^2.8" }
 serde = { version = "^1.0", features = ["derive"] }
 serde_json = { version = "^1.0" }
 
@@ -70,7 +70,7 @@ alloy-primitives = { version = "^1.7", default-features = false, features = ["st
 # itself is in every tree that reaches `degenbot-pools`; it is optional here so
 # only the `hotpath` lane *enables* real measurement. It is the pool profiling
 # crate, NOT the bot's Prometheus exporter.
-hotpath = { version = "^0.33.2", default-features = false, optional = true }
+hotpath = { version = "^0.33.3", default-features = false, optional = true }
 
 [features]
 default = []

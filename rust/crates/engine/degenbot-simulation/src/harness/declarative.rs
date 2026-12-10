@@ -51,7 +51,7 @@
 //! posture that declares it. Pool liquidity, WETH backing, and the V2 pair
 //! approvals are fixture SETUP (how the fake pools can pay and pull), never
 //! executor capital, and they stay in `Harness::{add_pool, add_v3_pool,
-//! add_v4_pool, executor_approve_pair}`.
+//! add_v4_pool, approve_pair_from_fixture_caller}`.
 //!
 //! A call site is therefore a statement about capital, not plumbing: a row
 //! either seeds the holding it means to test ([`Harness::run_chain`], the
@@ -83,6 +83,9 @@ use crate::sim::capital::{
     CapitalAsset, CapitalLayouts, CapitalOverridePlan, CapitalPath, CapitalPlanError,
     CapitalTarget, ProbeCapital,
 };
+
+use crate::investigation::hop_oracle::v2_swap_amount_out;
+use degenbot_math::v2::HopSwapError;
 
 use super::{v3_amount_out, ExecOutcome, Harness, V2Pool, V3Pool, V4Pool};
 
@@ -118,19 +121,37 @@ impl HopPool {
         }
     }
 
-    /// The V2 constant-product exact-out for `input_in` of a token into the
-    /// pool at the seeded reserves — identical to `IntHopState::swap`
-    /// (0.3% fee, `in*997/r` rounding down), inlined to avoid a lib-level dep
-    /// on `degenbot-v2-math` (which the harness tests use via dev-deps).
-    fn v2_amt_out(r_in: u128, r_out: u128, input_in: u128) -> u128 {
-        let amp = U256::from(input_in) * U256::from(997u64);
-        let num = amp * U256::from(r_out);
-        let den = U256::from(r_in) * U256::from(1000u64) + amp;
-        (num / den).to::<u128>()
+    /// The V2 constant-product exact-in for `input_in` of a token into the pool
+    /// at the seeded reserves — the SAME seam the per-hop oracle check reads
+    /// ([`v2_swap_amount_out`], the `degenbot-math` `IntHopState` primitive),
+    /// so the harness cannot carry a second statement of the boundary rules.
+    ///
+    /// # Errors
+    ///
+    /// [`HopSwapError::Overflow`] when a `uint256` intermediate overflows (the
+    /// on-chain `SafeMath` revert), or when the answer widens past the harness's
+    /// `u128` amounts.
+    fn v2_amt_out(
+        r_in: u128,
+        r_out: u128,
+        input_in: u128,
+        fee: (u64, u64),
+    ) -> Result<u128, HopSwapError> {
+        let out = v2_swap_amount_out(
+            U256::from(input_in),
+            U256::from(r_in),
+            U256::from(r_out),
+            fee,
+        )?;
+        u128::try_from(out).map_err(|_| HopSwapError::Overflow)
     }
 
     /// The pool's output for `input_in` of `src` into `dst` — the same math
     /// the harness already proves (V2 constant-product, V3/V4 `v3_amount_out`).
+    ///
+    /// A V2 pool's reserves are the pair's on-chain `uint112` balances, so the
+    /// shared seam's `uint256` overflow refusal cannot arise here (0.3% fee).
+    #[expect(clippy::expect_used)]
     fn amount_out(&self, src: Address, dst: Address, input_in: u128) -> u128 {
         match self {
             HopPool::V2(p) => {
@@ -144,7 +165,8 @@ impl HopPool {
                 } else {
                     p.reserve1
                 };
-                Self::v2_amt_out(r_in, r_out, input_in)
+                Self::v2_amt_out(r_in, r_out, input_in, (997, 1000))
+                    .expect("a uint112-bounded V2 pair cannot overflow uint256")
             }
             HopPool::V3(p) => {
                 v3_amount_out(p.sqrt_price, p.liquidity, input_in, self.zfo(src), p.fee)
@@ -806,7 +828,7 @@ impl Harness {
     ) -> Result<(), ChainError> {
         for hop in hops {
             if let HopPool::V2(pool) = &hop.pool {
-                self.executor_approve_pair(*pool)
+                self.approve_pair_from_fixture_caller(*pool)
                     .map_err(ChainError::Setup)?;
             }
         }
@@ -1221,5 +1243,85 @@ mod tests {
             assert_eq!(projected.use_v4_batch, baseline.use_v4_batch);
             assert_eq!(projected.bribe, baseline.bribe);
         }
+    }
+
+    /// The harness's V2 amount math and the investigation oracle seam are ONE
+    /// primitive (`degenbot_math::v2::IntHopState`): over the crate's transcribed
+    /// vector table both answer what the owner answers, and on the two inputs the
+    /// owner's arithmetic has to deliberate over — a zero denominator and a
+    /// `uint256`-overflowing intermediate — both carry its answer instead of a
+    /// second set of boundary rules.
+    #[test]
+    fn v2_amount_math_seams_agree_with_the_math_crates_vectors_and_refusals() {
+        use degenbot_math::v2::{v2_swap_exact_in, EXACT_IN_VECTORS};
+
+        let u = |amount: u128| U256::from(amount);
+        for &(r_in, r_out, amount_in, fee_numer, fee_denom, expected) in EXACT_IN_VECTORS {
+            let owner = v2_swap_exact_in(u(r_in), u(r_out), u(amount_in), fee_numer, fee_denom)
+                .expect("a uint112-bounded vector");
+            assert_eq!(
+                owner,
+                u(expected),
+                "owner(r_in={r_in}, r_out={r_out}, amount_in={amount_in}, fee={fee_numer}/{fee_denom})"
+            );
+            let fee = (fee_denom - fee_numer, fee_denom);
+            assert_eq!(
+                crate::investigation::hop_oracle::v2_swap_amount_out(
+                    u(amount_in),
+                    u(r_in),
+                    u(r_out),
+                    fee
+                ),
+                Ok(owner),
+                "the oracle seam restates the vector(r_in={r_in}, r_out={r_out})"
+            );
+            assert_eq!(
+                HopPool::v2_amt_out(r_in, r_out, amount_in, fee),
+                Ok(expected),
+                "the harness seam restates the vector(r_in={r_in}, r_out={r_out})"
+            );
+        }
+
+        // A zero denominator is `0` for the owner, so it is `0` for both seams —
+        // the reference arithmetic never divides.
+        assert_eq!(
+            v2_swap_exact_in(U256::ZERO, u(5), U256::ZERO, 3, 1000),
+            Ok(U256::ZERO)
+        );
+        assert_eq!(
+            crate::investigation::hop_oracle::v2_swap_amount_out(
+                U256::ZERO,
+                U256::ZERO,
+                u(5),
+                (997, 1000)
+            ),
+            Ok(U256::ZERO),
+            "the oracle seam carries the owner's zero-denominator answer"
+        );
+        assert_eq!(
+            HopPool::v2_amt_out(0, 5, 0, (997, 1000)),
+            Ok(0),
+            "the harness seam carries the owner's zero-denominator answer"
+        );
+
+        // A `uint256`-overflowing intermediate is the on-chain `SafeMath` revert:
+        // a typed refusal from every seam, never a wrapped amount.
+        assert_eq!(
+            v2_swap_exact_in(U256::MAX, U256::MAX, U256::MAX, 3, 1000),
+            Err(HopSwapError::Overflow)
+        );
+        assert_eq!(
+            crate::investigation::hop_oracle::v2_swap_amount_out(
+                U256::MAX,
+                U256::MAX,
+                U256::MAX,
+                (997, 1000)
+            ),
+            Err(HopSwapError::Overflow)
+        );
+        assert_eq!(
+            HopPool::v2_amt_out(u128::MAX, u128::MAX, u128::MAX, (997, 1000)),
+            Err(HopSwapError::Overflow)
+        );
     }
 }

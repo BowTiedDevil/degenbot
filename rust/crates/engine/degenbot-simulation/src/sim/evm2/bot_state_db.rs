@@ -46,7 +46,7 @@ where
     /// generation serves the same shape. Either way the view belongs to one
     /// anchor, and the owner recreates it on every block advance.
     pub storage_view: Option<Arc<dyn StorageView + 'bot>>,
-    /// The per-sim on-demand divergence-probe arm (VERIFY2 T2 — sim-failure
+    /// The per-sim on-demand divergence-probe arm (a sim-failure
     /// re-verify or a random spot-check), skipping the env gate.
     pub divergence_probe: bool,
     /// The divergence tally the observations accumulate into. `None` — the

@@ -442,12 +442,14 @@ impl Harness {
         Ok(native_balance_of(&mut self.evm, who))
     }
 
-    /// Have the executor approve `pool` for both of its tokens to `max`
-    /// (so the pair's `swap` `transferFrom(executor, …)` can pull).
-    pub fn executor_approve_pair(&mut self, pool: V2Pool) -> Result<(), String> {
+    /// Approve `pool` for both of its tokens to `max` from the fixture's one
+    /// caller — the setup a real `transferFrom(executor, …)` would need. The
+    /// name states the caller, not an actor: see
+    /// [`Self::call_from_fixture_caller`].
+    pub fn approve_pair_from_fixture_caller(&mut self, pool: V2Pool) -> Result<(), String> {
         for t in [pool.token0, pool.token1] {
             let data = approve_data(pool.pair, U256::MAX);
-            self.call_as_executor(t, &data, 200_000)?;
+            self.call_from_fixture_caller(t, &data, 200_000)?;
         }
         Ok(())
     }
@@ -462,15 +464,15 @@ impl Harness {
         )?)
     }
 
-    /// Send a raw call on the executor's behalf (e.g. `approve` on a token so
-    /// the pairs can `transferFrom` the executor).
+    /// Send a raw call from the fixture's one dedicated caller (e.g. `approve`
+    /// on a token, the setup a `transferFrom` pull would need).
     ///
-    /// The fixture driver sequences **every** transaction from its one
-    /// dedicated caller, so this is [`Self::call`] under a call-site name that
-    /// states the intent. The caller's identity is immaterial to a verdict: the
-    /// stub `Pair` derives a swap's input from its reserve/balance delta rather
-    /// than a `transferFrom` pull, so no harness path reads an allowance.
-    pub fn call_as_executor(
+    /// The fixture driver sequences **every** transaction from that caller, so
+    /// this is [`Self::call`]; the verb names the caller rather than an actor
+    /// that never executes. Identity is immaterial to a verdict anyway: the stub
+    /// `Pair` derives a swap's input from its reserve/balance delta rather than
+    /// a `transferFrom` pull, so no harness path reads an allowance.
+    pub fn call_from_fixture_caller(
         &mut self,
         to: Address,
         data: &[u8],

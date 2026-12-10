@@ -213,6 +213,9 @@ struct Armed {
 /// The session's canonical-head pipeline (see the module docs).
 pub struct BalHeadPipeline {
     spawn: HeadSpawn,
+    /// Heads `on_canonical_head` could not deliver because no driver was armed:
+    /// an installed-but-unarmed sink is a NAMED refusal, not a silent no-op.
+    unarmed_heads_dropped: AtomicU64,
     /// The session's apply-time relevance, as the revision-keyed materialization
     /// every head shares. Swappable at construction time ([`Self::install_relevance`])
     /// because the cache that mints the pipeline is not the composition that
@@ -244,6 +247,7 @@ impl BalHeadPipeline {
                 derivations: AtomicU64::new(0),
             })),
             armed: Mutex::new(None),
+            unarmed_heads_dropped: AtomicU64::new(0),
         })
     }
 
@@ -263,6 +267,13 @@ impl BalHeadPipeline {
             materialized: Mutex::new(None),
             derivations: AtomicU64::new(0),
         });
+    }
+
+    /// Heads this sink could not deliver because no driver was armed — the
+    /// named counter `on_canonical_head`'s unarmed refusal lands under.
+    #[must_use]
+    pub fn unarmed_heads_dropped(&self) -> u64 {
+        self.unarmed_heads_dropped.load(Ordering::Relaxed)
     }
 
     /// How many times the pipeline materialized the session's relevance — the
@@ -354,7 +365,12 @@ impl BalHeadPipeline {
 
 impl CanonicalHeadSink for BalHeadPipeline {
     fn on_canonical_head(&self, head: ChainAnchor) {
-        let _ = self.deliver_head(head);
+        // The unarmed arm is a refusal, not a no-op: a session that installed the
+        // sink and never armed it requests nothing, and "nothing was armed" must
+        // not read as "delivered and prepared".
+        if self.deliver_head(head).is_none() {
+            self.unarmed_heads_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -384,8 +400,9 @@ impl std::fmt::Debug for BalHeadPipeline {
 ///   `parent-hash-mismatch`), which is what separates "the session's first head"
 ///   from "the pump skipped a block" from "a reorg rewind" in a live capture;
 /// - `bal` names the exact [`BalSkip`](crate::sim::evm2::bal_prefetch::BalSkip)
-///   (`no-anchor-hash`, `rpc`, `decode`), which separates an unsupported endpoint
-///   from a malformed list;
+///   (`no-anchor-hash`, `unsupported`, `transport`, `decode`), which separates an
+///   endpoint that serves neither official method from a request of a served
+///   method that failed, and both from a malformed list;
 /// - `prepare_us` is the head's BAL fetch and full decode (`DeltaReport::bal_latency`),
 ///   and `apply_us` is the apply transition's own wall (`DeltaReport::link_time`:
 ///   the parent seal, the link and the write pass, compaction excluded). Together
@@ -515,6 +532,24 @@ mod tests {
         })
     }
 
+    /// An UNARMED sink's head delivery is a NAMED refusal, not a silent no-op:
+    /// the installed-sink-never-armed posture must stay distinguishable from a
+    /// delivered head, and every dropped head is counted.
+    #[test]
+    fn an_unarmed_sink_counts_every_head_it_could_not_deliver() {
+        let pipeline =
+            BalHeadPipeline::with_spawn_and_relevance(Arc::new(drop), Arc::new(NoRelevance));
+        assert!(!pipeline.is_armed(), "a fresh pipeline is unarmed");
+        assert_eq!(pipeline.unarmed_heads_dropped(), 0);
+        CanonicalHeadSink::on_canonical_head(&*pipeline, head());
+        CanonicalHeadSink::on_canonical_head(&*pipeline, head());
+        assert_eq!(
+            pipeline.unarmed_heads_dropped(),
+            2,
+            "every head the sink could not deliver is counted by name"
+        );
+    }
+
     /// The head row names the lineage refusal the cold selection label collapses,
     /// on the transition that produced it, together with the prepare and apply
     /// walls — the two facts a live capture needs after the fact (gaps 2 and 4 of
@@ -595,16 +630,18 @@ mod tests {
         assert_eq!(
             [
                 BalSkip::NoAnchorHash.label(),
-                BalSkip::Rpc("unsupported".into()).label(),
+                BalSkip::Unsupported("neither method".into()).label(),
+                BalSkip::Rpc("connection reset".into()).label(),
                 BalSkip::Decode("short".into()).label(),
             ],
-            ["no-anchor-hash", "rpc", "decode"]
+            ["no-anchor-hash", "unsupported", "transport", "decode"],
+            "an absent method, a failed request and a malformed list are three facts"
         );
         let row = head_row(
             head(),
             &HeadOutcome::Settled(report(CarryOutcome::Cold {
                 lineage: None,
-                bal: Some(BalSkip::Rpc("unsupported".into())),
+                bal: Some(BalSkip::Rpc("connection reset".into())),
             })),
         )
         .expect("a settled head leaves a row");
@@ -612,7 +649,10 @@ mod tests {
             row.contains(r#""refusal":null"#),
             "the lineage matched: {row}"
         );
-        assert!(row.contains(r#""bal":"rpc""#), "the skip cause: {row}");
+        assert!(
+            row.contains(r#""bal":"transport""#),
+            "the skip cause names the failed request: {row}"
+        );
     }
 
     /// A carried head's row says so and carries the parent-value count; a

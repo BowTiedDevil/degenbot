@@ -173,7 +173,7 @@ pub struct ConcentratedLiquidityOrchestration {
     /// `pool_managers` DB row); the solver-state verifier reads it via
     /// [`ConcentratedLiquidityOrchestration::state_view_for`].
     pub(crate) v4_state_views: HashMap<Address, Address>,
-    /// PRG-2: the keyed registration-gate - immutable V4
+    /// the keyed registration-gate - immutable V4
     /// admission verdicts (dynamic fee / fee-exceeds-encoder-limit) recorded
     /// by [`BotState::register_v4_pool`] refusals and consulted pre-RPC by the
     /// `PyO3` build path. Bounded by refused pools, not candidates.
@@ -906,7 +906,7 @@ impl ConcentratedLiquidityOrchestration {
         sb::validate_tick_spacing(params.tick_spacing)
             .map_err(RegisterV3PoolError::SpecViolation)?;
 
-        // [diag] registration-seed probe: log every V3 pool's seed scalar state
+        // diag registration-seed probe: log every V3 pool's seed scalar state
         // (update_block + sqrtPriceX96 + tick) so a solver-state mismatch can be
         // traced to its seed. Always-on DEBUG on the `state` domain (the
         // the register-seed probe gate is retired). A pool seeded with an
@@ -1695,7 +1695,7 @@ impl ConcentratedLiquidityOrchestration {
     pub(crate) fn state_view_for(&self, pool_manager: Address) -> Option<Address> {
         self.v4_state_views.get(&pool_manager).copied()
     }
-    /// The immutable admission verdict recorded for a pool, if any (PRG-2).
+    /// The immutable admission verdict recorded for a pool, if any.
     /// The construction door's V4 get half consults this BEFORE any RPC work
     /// on the registration path.
     #[must_use]

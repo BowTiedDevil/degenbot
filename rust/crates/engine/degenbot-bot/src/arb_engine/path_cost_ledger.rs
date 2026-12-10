@@ -224,18 +224,20 @@ impl PathCostLedger {
         let (pieces, sims) = (ws.pieces, ws.sims);
 
         // The next cycle's LPT cost: this block's measured sims and gate
-        // micros (the walk no longer writes them itself).
+        // micros (the walk no longer writes them itself). An unrepresentable
+        // count is the MOST expensive reading, never the cheapest: a zero cost
+        // bins an over-large walk as free.
         self.history.record(
             pid,
-            PathCost::new(u64::try_from(sims).unwrap_or(0), gate_us),
+            PathCost::new(u64::try_from(sims).unwrap_or(u64::MAX), gate_us),
         );
 
         self.retain_slowest(PathTimeRecord {
             micros,
-            pieces: u64::try_from(pieces).unwrap_or(0),
-            sims: u64::try_from(sims).unwrap_or(0),
-            word_steps: u64::try_from(ws.word_steps).unwrap_or(0),
-            refine_sims: u64::try_from(ws.refine_sims).unwrap_or(0),
+            pieces: u64::try_from(pieces).unwrap_or(u64::MAX),
+            sims: u64::try_from(sims).unwrap_or(u64::MAX),
+            word_steps: u64::try_from(ws.word_steps).unwrap_or(u64::MAX),
+            refine_sims: u64::try_from(ws.refine_sims).unwrap_or(u64::MAX),
             gate_us,
             gate_derive_us: u64::try_from(gs.derive_ns / 1_000).unwrap_or(u64::MAX),
             gate_compose_us: u64::try_from(gs.compose_ns / 1_000).unwrap_or(u64::MAX),
@@ -253,8 +255,8 @@ impl PathCostLedger {
                 pid,
                 self.solve_block,
                 u64::try_from(micros).unwrap_or(u64::MAX),
-                u64::try_from(sims).unwrap_or(0),
-                u64::try_from(pieces).unwrap_or(0),
+                u64::try_from(sims).unwrap_or(u64::MAX),
+                u64::try_from(pieces).unwrap_or(u64::MAX),
                 outcome.result.as_ref(),
                 resolved,
             );

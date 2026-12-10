@@ -411,8 +411,9 @@ impl PyBotIo {
     ///
     /// Errors:
     /// - `PyValueError` — a typed identity refusal (an unknown DB kind, an
-    ///   unknown identity, an unsupported or contradictory identity); the
-    ///   caller wraps as `DegenbotValueError`.
+    ///   unknown identity, an unsupported or contradictory identity, or a
+    ///   chain id the pool-row key cannot hold); the caller wraps as
+    ///   `DegenbotValueError`.
     /// - `PyRuntimeError` / `DbError` — a transport or database failure,
     ///   which is never a classification.
     #[pyo3(signature = (chain_id, address))]
@@ -436,7 +437,8 @@ impl PyBotIo {
                 PoolIdentityError::UnknownDbKind { .. }
                 | PoolIdentityError::UnknownIdentity { .. }
                 | PoolIdentityError::Unsupported { .. }
-                | PoolIdentityError::Contradictory { .. } => {
+                | PoolIdentityError::Contradictory { .. }
+                | PoolIdentityError::ChainIdUnrepresentable { .. } => {
                     pyo3::exceptions::PyValueError::new_err(err.to_string())
                 }
                 PoolIdentityError::Db(inner) => crate::db::db_err_to_py(&inner),

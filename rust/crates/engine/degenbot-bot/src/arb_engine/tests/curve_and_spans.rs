@@ -1,4 +1,5 @@
 use super::*;
+use crate::arb_engine::test_harness::metered;
 use degenbot_pools::{
     DVariant, LendingRateStyle, MetapoolRateStyle, MetapoolUnderlyingStyle, SwapStyle, YDVariant,
     YVariant,
@@ -1309,6 +1310,7 @@ fn tokio_executor_merges_fast_paths_while_slow_path_solves() {
 /// -entry batch — a fast path's batch must arrive on the channel while the
 /// slow path is still solving. RED before the per-result emission: the
 /// debounce path sends nothing until `send_result_batch`.
+
 #[test]
 #[expect(clippy::too_many_lines)]
 fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
@@ -1325,7 +1327,7 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
     for i in 0u8..3 {
         let fwd = engine.register_v2_pool(
             Address::from([0x70 + i; 20]),
-            usdc(1_500_000),
+            usdc(1_500_000_000_000_000_000),
             weth(800),
             GAMMA_03,
             FEE_DENOM_03,
@@ -1333,7 +1335,7 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
         let back = engine.register_v2_pool(
             Address::from([0x80 + i; 20]),
             weth(800),
-            usdc(1_600_000),
+            usdc(1_600_000_000_000_000_000),
             GAMMA_03,
             FEE_DENOM_03,
         );
@@ -1387,7 +1389,7 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
                 ),
             ),
             100,
-            &BlockMetadata::default(),
+            &metered(),
             &engine.registry,
             &mut engine.delivery,
         );

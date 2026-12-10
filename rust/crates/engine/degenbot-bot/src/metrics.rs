@@ -125,19 +125,35 @@ fn install_metric_series_self_metric(provider: &SdkMeterProvider) {
         .build();
 }
 
+/// The marker a failed render's body carries: a Prometheus COMMENT line naming
+/// the refusal, so a scrape reads a STATED absence instead of the empty
+/// exposition a healthy registry with no series also produces.
+const RENDER_FAILED: &str = "# degenbot metrics render failed: ";
+
 /// Render a registry to the Prometheus text exposition format (what
-/// `/metrics` serves and Grafana scrapes). Empty string if the encoder fails —
-/// the registry only produces families it built itself, so this is defensive,
-/// not a real path.
+/// `/metrics` serves and Grafana scrapes), naming a refusal in the body.
+///
+/// The encoder only sees families this crate built, so a refusal is defensive
+/// rather than a live path — but the body still states it instead of serving the
+/// empty string that scrapes identically to "this bot has no series".
 #[must_use]
 pub fn render(registry: &prometheus::Registry) -> String {
+    render_exposition(registry).unwrap_or_else(|reason| format!("{RENDER_FAILED}{reason}\n"))
+}
+
+/// The exposition, or the encoder's / UTF-8 refusal's reason.
+///
+/// # Errors
+///
+/// The encoder error's rendering, or the byte buffer's UTF-8 failure.
+fn render_exposition(registry: &prometheus::Registry) -> Result<String, String> {
     use prometheus::Encoder as _;
     let encoder = prometheus::TextEncoder::new();
     let mut buf = Vec::new();
-    if encoder.encode(&registry.gather(), &mut buf).is_err() {
-        return String::new();
-    }
-    let text = String::from_utf8(buf).unwrap_or_default();
+    encoder
+        .encode(&registry.gather(), &mut buf)
+        .map_err(|err| err.to_string())?;
+    let text = String::from_utf8(buf).map_err(|err| err.to_string())?;
     // ADR-043 §9: refresh the series-count self-metric from the scrape we just
     // rendered (sample lines are everything that is not a `#` comment).
     let series = text
@@ -145,7 +161,22 @@ pub fn render(registry: &prometheus::Registry) -> String {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .count() as u64;
     SERIES_COUNT.store(series, Ordering::Relaxed);
-    text
+    Ok(text)
+}
+
+/// The HTTP response for one `/metrics` scrape: `200` with the exposition, or
+/// `500` when the render refused — never an empty `200`, which a scraper cannot
+/// tell from a healthy registry with no series.
+fn metrics_response(payload: &str) -> String {
+    let (status, body) = match payload.strip_prefix(RENDER_FAILED) {
+        Some(reason) => ("500 Internal Server Error", reason),
+        None => ("200 OK", payload),
+    };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
 }
 
 /// Serve `/metrics` until `stop` is set: one accept loop of blocking I/O on
@@ -171,12 +202,7 @@ pub fn serve_on_listener(
             continue;
         };
         if path == "/metrics" {
-            let payload = body();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                payload.len(),
-                payload
-            );
+            let response = metrics_response(&body());
             let _ = stream.write_all(response.as_bytes());
         } else {
             let _ = stream.write_all(
@@ -864,6 +890,30 @@ mod tests {
         assert!(
             pipeline.meter().is_none(),
             "a stopped pipeline grants no meter"
+        );
+    }
+
+    /// One dispatchability-shaped rule for the scrape: a refused render is a
+    /// `500` naming the refusal, never a `200` with an empty body (which a
+    /// scraper reads as "this bot has no series").
+    #[test]
+    fn a_refused_render_answers_500_naming_the_refusal() {
+        let ok = metrics_response("# HELP degenbot_up 1\ndegenbot_up 1\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "got: {ok}");
+        assert!(ok.contains("degenbot_up 1"));
+
+        let refused = metrics_response(&format!("{RENDER_FAILED}encoder refused"));
+        assert!(
+            refused.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "got: {refused}"
+        );
+        assert!(
+            refused.contains("encoder refused"),
+            "the refusal is named in the body: {refused}"
+        );
+        assert!(
+            !metrics_response("").starts_with("HTTP/1.1 500"),
+            "an empty exposition from a healthy registry is still a 200"
         );
     }
 }

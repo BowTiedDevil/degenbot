@@ -139,7 +139,7 @@ pub fn fot_suspected_token_from_reverting_frame(
 /// hop's input token + POOL KEY. Returns `None` when the failure is not
 /// `SolverCalc`-class or the mismatching hop isn't found.
 ///
-/// **DEAD CODE for the FoT case** (spike finding F4): V2 FoT
+/// **DEAD CODE for the FoT case**: V2 FoT
 /// tokens revert at the root frame (the pool's own `UniswapV2: K` revert)
 /// BEFORE any `Swap` event fires, so `captured_swaps` is always empty for
 /// V2 FoT failures. This arm is kept for a potential non-reverting
@@ -868,9 +868,7 @@ mod tests {
             // exact-input: amount0 negative (paid), amount1 positive (received).
             amount0: I256::try_from(-1000).unwrap(),
             amount1: I256::try_from(out).unwrap(),
-            sqrt_price_x96: U256::ZERO,
-            liquidity: U256::ZERO,
-            tick: 0,
+            state: degenbot_simulation::PostSwapState::AmountsOnly,
         }
     }
 

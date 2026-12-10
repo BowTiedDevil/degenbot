@@ -46,7 +46,7 @@ use degenbot_arbitrage::{
 use degenbot_bot::arb_engine::{
     AccessListRow, CapturedSwapRow, HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegQuote,
     HookedLegReQuote, InlineRevertingFrame, InlineSimFailure, InlineSimRequest, InlineSimulator,
-    InlineSwapFamily, SimulatedPathResult,
+    InlineSwapFamily, LegQuoteRequest, SimulatedPathResult,
 };
 use degenbot_execution::CandidateId;
 use degenbot_rpc::provider::AlloyProvider;
@@ -164,9 +164,16 @@ fn captured_swap_rows(swaps: &[degenbot_arbitrage::CapturedSwap]) -> Vec<Capture
             },
             amount0: s.amount0,
             amount1: s.amount1,
-            sqrt_price_x96: s.sqrt_price_x96,
-            liquidity: s.liquidity,
-            tick: s.tick,
+            // The mirror row is flat; a family that states no post-swap state
+            // carries the row's own stand-in (its redesign is the mirror-parity
+            // task's, not this conversion's).
+            sqrt_price_x96: s
+                .post_swap_scalars()
+                .map_or(U256::ZERO, |scalars| scalars.sqrt_price_x96),
+            liquidity: s
+                .post_swap_scalars()
+                .map_or(U256::ZERO, |scalars| scalars.liquidity),
+            tick: s.post_swap_scalars().map_or(0, |scalars| scalars.tick),
         })
         .collect()
 }
@@ -800,11 +807,11 @@ impl InlineSimulator for InlineSimHook {
 /// Price one hooked V4 leg on an anchor-pinned scratch EVM — the blocking
 /// body the tier drives on the hook's own runtime.
 ///
-/// The DB is the chain's, not `BotState`'s: the tier runs from the clamp,
-/// which holds the core read guard, so it must never touch engine state
-/// (module rule on [`HookedLegReQuote`]). A Quoter leg only needs the anchor's
-/// own storage, and the layered `CacheDB` IS the per-anchor memo — a second
-/// quote at the same anchor reads no slot twice.
+/// The DB is the chain's, not `BotState`'s: the tier is handed one
+/// [`LegQuoteRequest`] — the anchor and the leg — and nothing in it reaches
+/// engine state. A Quoter leg only needs the anchor's own storage, and the
+/// layered `CacheDB` IS the per-anchor memo — a second quote at the same anchor
+/// reads no slot twice.
 fn quote_leg_at_anchor(
     provider: &AlloyProvider,
     warm_cache: &Arc<RwLock<WarmCodeCacheInner>>,
@@ -983,18 +990,19 @@ where
 }
 
 impl HookedLegReQuote for InlineSimHook {
-    fn requote_leg(&self, anchor: HookedLegAnchor, leg: &HookedLeg) -> HookedLegAnswer {
+    fn requote_leg(&self, request: LegQuoteRequest<'_>) -> HookedLegAnswer {
+        let anchor = request.anchor();
         let provider = Arc::clone(&self.provider);
         let warm_cache = Arc::clone(&self.warm_cache);
         let memo = self.memo_for_block(anchor.block);
-        let leg = leg.clone();
+        let leg = request.leg().clone();
         // The sync quote BLOCKS on the anchor-pinned DB (the evm2 sync DB
         // bridge, `BlockingAsyncDb`, bridges the async provider via
         // `block_in_place`), so it runs on the runtime's BLOCKING pool — the
         // same thread/runtime matrix `simulate_path` documents. Being polled by
         // this runtime's worker is what installs the ambient handle
         // `BlockingAsyncDb::new` captures; the quote itself reads no engine
-        // state (the module rule on [`HookedLegReQuote`]).
+        // state (the [`LegQuoteRequest`] it prices from carries none).
         let quote = async move {
             match tokio::task::spawn_blocking(move || {
                 quote_leg_at_anchor(&provider, &warm_cache, &memo, anchor, &leg)
@@ -1152,9 +1160,13 @@ mod tests {
             family: super::SwapFamily::V3,
             amount0: alloy::primitives::I256::try_from(-1_000_i128).expect("fits i256"),
             amount1: alloy::primitives::I256::try_from(997_i128).expect("fits i256"),
-            sqrt_price_x96: super::U256::from(12_345_u64),
-            liquidity: super::U256::from(7_u64),
-            tick: -7,
+            state: degenbot_simulation::PostSwapState::Concentrated(
+                degenbot_simulation::PostSwapScalars {
+                    sqrt_price_x96: super::U256::from(12_345_u64),
+                    liquidity: super::U256::from(7_u64),
+                    tick: -7,
+                },
+            ),
         };
         let rows = super::captured_swap_rows(std::slice::from_ref(&swap));
         assert_eq!(rows.len(), 1);
@@ -1162,9 +1174,9 @@ mod tests {
         assert_eq!(rows[0].emitter, swap.emitter);
         assert_eq!(rows[0].amount0, swap.amount0);
         assert_eq!(rows[0].amount1, swap.amount1);
-        assert_eq!(rows[0].sqrt_price_x96, swap.sqrt_price_x96);
-        assert_eq!(rows[0].liquidity, swap.liquidity);
-        assert_eq!(rows[0].tick, swap.tick);
+        assert_eq!(rows[0].sqrt_price_x96, super::U256::from(12_345_u64));
+        assert_eq!(rows[0].liquidity, super::U256::from(7_u64));
+        assert_eq!(rows[0].tick, -7);
         // An empty capture stays empty (the no-op shape's evidence).
         assert_eq!(
             super::captured_swap_rows(&[]),

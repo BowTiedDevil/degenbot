@@ -51,8 +51,8 @@ use alloy::primitives::{Address, B256, I256, U256};
 use ::evm2::evm::{CacheDB, Database, Db};
 
 use degenbot_bot::arb_engine::{
-    hooked_leg_facts, HookedLeg, HookedLegAnchor, HookedLegAnswer, HookedLegPlan, HookedLegQuote,
-    HookedLegReQuote,
+    hooked_leg_facts, HookedLegAnchor, HookedLegAnswer, HookedLegPlan, HookedLegQuote,
+    HookedLegReQuote, LegQuoteRequest,
 };
 use degenbot_pools::solve::{HopType, MixedPoolRef};
 use degenbot_pools::{v4_pool_id, v4_simulate_swap, V3PoolState, V4PoolKey};
@@ -83,7 +83,8 @@ struct ScratchTier<'a> {
 }
 
 impl HookedLegReQuote for ScratchTier<'_> {
-    fn requote_leg(&self, _anchor: HookedLegAnchor, leg: &HookedLeg) -> HookedLegAnswer {
+    fn requote_leg(&self, request: LegQuoteRequest<'_>) -> HookedLegAnswer {
+        let leg = request.leg();
         let mut guard = self.inner.lock().unwrap();
         let (quoter, scratch) = &mut *guard;
         let v4_leg = V4Leg::canonical(leg.pool_key.clone(), leg.zero_for_one);

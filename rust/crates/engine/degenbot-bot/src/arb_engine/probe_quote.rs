@@ -300,6 +300,7 @@ impl ProbeQuoteTransport for AlloyProvider {
                 })?;
         Ok(ProbeBlockContext {
             block,
+            // fact-fallback: a pre-London header carries no base fee, and zero is the fee it charged
             base_fee_next: u128::from(block_data.header.inner.base_fee_per_gas.unwrap_or(0)),
             timestamp: block_data.header.inner.timestamp,
         })
@@ -657,6 +658,7 @@ mod tests {
                 .answers
                 .get(&(to, data.to_vec()))
                 .cloned()
+                // fact-fallback: a missing canned answer is the scripted transport's refusal, not a value
                 .unwrap_or_else(|| {
                     Err(ProviderError::ExecutionReverted {
                         code: -32000,

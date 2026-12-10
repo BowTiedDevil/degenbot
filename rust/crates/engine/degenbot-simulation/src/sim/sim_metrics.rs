@@ -1,4 +1,4 @@
-//! SIMPIPE T1 lab instrumentation — cold-fetch + handle-build counters.
+//! lab instrumentation — cold-fetch + handle-build counters.
 //!
 //! Counting seams:
 //! - [`WarmCodeCache`](super::evm2::warm_code_cache::WarmCodeCache) forwards —

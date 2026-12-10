@@ -1,11 +1,11 @@
 //! Pure-Rust [`CurveDataProvider`] implementation over an RPC double.
 //!
 //! The concrete RPC implementation of the `CurveDataProvider` trait (defined
-//! in the `pyo3`-free `degenbot-pools` crate) — a port of the Python
-//! `CurveDataProviderImpl` (`curve/data_provider_impl.py`). It issues the
-//! off-chain, per-block on-chain reads a Curve pool's calc needs (virtual
-//! price, lending rates, crypto `D`/`gamma`/`price_scale`, admin balances,
-//! redemption price) over an [`RpcConstruction`] / [`ConstructionIo`]. It is
+//! in the `pyo3`-free `degenbot-pools` crate). It issues the off-chain,
+//! per-block on-chain reads a Curve pool's calc needs (virtual price, lending
+//! rates, crypto `D`/`gamma`/`price_scale`, admin balances, redemption price)
+//! over an [`RpcConstruction`] / [`ConstructionIo`]; the getter set and its
+//! decimal/rate conventions below ARE the specification. It is
 //! the layer-2 stored trait object (ADR-005): a standalone `cargo add
 //! degenbot` consumer constructs it (no Python) and both the Python companion
 //! and any Rust calc read through it.

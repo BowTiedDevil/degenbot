@@ -583,7 +583,7 @@ fn run_catch_up_arm(
     let io_before = io_write_bytes();
     let peak_base = reset_peak();
     let started = Instant::now();
-    let baseline = run_aave_catch_up(
+    let done = run_aave_catch_up(
         &db,
         writer,
         CatchUpSpec {
@@ -599,6 +599,12 @@ fn run_catch_up_arm(
         },
     )
     .map_err(|refusal| format!("the catch-up refused: {}", refusal.error()))?;
+    // A catch-up whose own policy stopped it below the watermark minted no
+    // baseline, so there is no run to follow and nothing to measure — the same
+    // distinction the runner draws before it builds the follow engine.
+    let Some(baseline) = done.baseline() else {
+        return Ok(None);
+    };
     let wall = started.elapsed();
     let files_after = Files::of(path);
     let io_total = io_write_bytes().saturating_sub(io_before);

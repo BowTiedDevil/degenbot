@@ -11,9 +11,11 @@
 //!
 //! The backend opens the durable AOT artifact store under the configured
 //! `persistence.state_dir`, so a later process's first frame already executes
-//! the artifact a prep run persisted. A store that cannot be opened or
-//! linked costs the process its persisted artifacts, never its JIT: the
-//! holder falls back to a store-less backend.
+//! the artifact a prep run persisted. A store that cannot be opened or linked
+//! costs that attempt its persisted artifacts, never the process its JIT: the
+//! holder serves a store-less backend, and the ladder in [`armed::HolderSlot`]
+//! re-opens the store on a later attempt, because a damaged or unmounted cache
+//! directory is repaired out of band and says nothing about the next minute.
 //!
 //! # Compile mode: the worker pool
 //!
@@ -67,7 +69,7 @@
 //! A backend whose generation changed — or whose counters restarted — between
 //! two samples reports that interval as absent, never as a zero delta and never
 //! as a measurement. The generation is stamped where the backend is created
-//! (`holder_with_store`), so the epoch is a fact about the swap this code owns;
+//! (`attempt_holder`), so the epoch is a fact about the swap this code owns;
 //! a counter rewind is only the fallback signal for a restart it does not.
 
 use std::sync::Arc;
@@ -76,16 +78,17 @@ use ::evm2::evm::InterpreterRunner;
 use ::evm2::BaseEvmTypes;
 
 /// The process-shared interpreter runner for production sequence EVMs, or
-/// `None` when the JIT is unavailable or unconfigured. Initialized once from
-/// the resolved config: `simulation.sim_jit` arms it (worker-pool compile
-/// mode). Every call reports the backend's counters into the metrics census as
-/// a side effect.
+/// `None` when the JIT is unavailable or unconfigured. `simulation.sim_jit`
+/// arms it once from the resolved config (worker-pool compile mode); a failed
+/// artifact-store attempt is retried rather than latched, so a store-less
+/// backend is never a process-permanent capability. Every call reports the
+/// backend's counters into the metrics census as a side effect.
 #[must_use]
 pub fn shared_runner() -> Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>> {
     #[cfg(feature = "evm2-jit")]
     {
         let holder = armed::holder()?;
-        armed::sample_into_census(holder);
+        armed::sample_into_census(&holder);
         Some(Arc::clone(&holder.runner))
     }
     #[cfg(not(feature = "evm2-jit"))]
@@ -112,7 +115,7 @@ pub fn backend_stats() -> Option<::evm2_jit::runtime::RuntimeStatsSnapshot> {
 #[cfg(feature = "evm2-jit")]
 pub fn sample_telemetry() {
     if let Some(holder) = armed::holder() {
-        armed::sample_into_census(holder);
+        armed::sample_into_census(&holder);
     }
 }
 
@@ -130,6 +133,7 @@ pub fn production_tuning() -> ::evm2_jit::runtime::RuntimeTuning {
 mod armed {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use ::evm2::evm::InterpreterRunner;
     use ::evm2::BaseEvmTypes;
@@ -295,34 +299,183 @@ mod armed {
         pub(super) last_sample: Mutex<Option<LastSample>>,
     }
 
-    static HOLDER: OnceLock<Option<Arc<Holder>>> = OnceLock::new();
-
-    /// The process-shared holder, initialized once from the resolved config.
-    pub(super) fn holder() -> Option<&'static Arc<Holder>> {
-        HOLDER.get_or_init(init).as_ref()
-    }
-
-    fn init() -> Option<Arc<Holder>> {
-        if !degenbot_config::holder::config().simulation.sim_jit {
-            return None;
-        }
-        holder_with_store(durable_store())
-    }
-
-    /// Builds the holder over `store`, or store-less when the backend refuses
-    /// it.
+    /// The process-shared holder slot: the serving holder plus the store ladder
+    /// that decides when the durable store is tried again.
     ///
-    /// `None` only when the JIT itself cannot start: a store the backend
-    /// refuses to preload (an unlinkable object, an unreadable directory) must
-    /// not cost the process its JIT — the retry is exactly the store-less
-    /// backend, where every miss compiles or interprets as before.
-    pub(super) fn holder_with_store(store: Option<Arc<dyn ArtifactStore>>) -> Option<Arc<Holder>> {
+    /// `simulation.sim_jit` is resolved once, because a config switch is a
+    /// boot-time decision; a store attempt is not, because its failure names
+    /// nothing about the process's future.
+    static SLOT: OnceLock<Option<Mutex<HolderSlot>>> = OnceLock::new();
+
+    /// The holder this process serves, attempting the durable store when the
+    /// ladder admits an attempt.
+    pub(super) fn holder() -> Option<Arc<Holder>> {
+        let slot = SLOT.get_or_init(arm).as_ref()?;
+        let mut slot = match slot.lock() {
+            Ok(slot) => slot,
+            // The slot carries the holder and the retry clock only, so a
+            // poisoned lock still serves — and still recovers.
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.acquire(Instant::now(), durable_store)
+    }
+
+    /// Whether `simulation.sim_jit` arms the JIT in this process.
+    fn arm() -> Option<Mutex<HolderSlot>> {
+        if degenbot_config::holder::config().simulation.sim_jit {
+            Some(Mutex::new(HolderSlot::new()))
+        } else {
+            None
+        }
+    }
+
+    /// The holder currently serving this process, and what the last durable
+    /// store attempt concluded.
+    pub(super) struct HolderSlot {
+        holder: Option<Arc<Holder>>,
+        /// The last store attempt's conclusion — the ladder's own state.
+        pub(super) store: StoreAttempt,
+        /// Failed attempts in the current streak, for the warning's text.
+        failures: u32,
+    }
+
+    /// What one durable-store attempt concluded, and when the next one is
+    /// admitted.
+    ///
+    /// The store is a cache of persisted artifacts and every miss already
+    /// compiles or interprets, so no attempt can cost the process its JIT: the
+    /// fallback is a store-less holder. What a failed attempt must never do is
+    /// decide the CAPABILITY — a damaged, unmounted or unreadable directory is
+    /// repaired out of band, so this ladder keeps trying instead of
+    /// remembering. A latch is the masked failure: one transient incident would
+    /// make every later frame of the process recompile what a persisted
+    /// artifact already covers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum StoreAttempt {
+        /// No attempt yet: the first [`HolderSlot::acquire`] makes one.
+        Unmade,
+        /// The serving holder preloaded the durable store; nothing to retry.
+        Durable,
+        /// The attempt at `failed_at` got no durable store, so the holder
+        /// serving until the next admitted attempt is the store-less fallback.
+        StoreLess {
+            /// When the attempt failed, sized against [`STORE_RETRY_COOLDOWN`]
+            /// for the next admitted attempt.
+            failed_at: Instant,
+        },
+    }
+
+    /// How long a store-less holder serves before the next open attempt.
+    ///
+    /// An attempt is a directory scan plus a link of every persisted artifact,
+    /// so it cannot ride every [`holder`] call (that is once per per-epoch
+    /// handle) — and it does not have to: the store only ever saves compile
+    /// time, so recovering within a minute is indistinguishable from recovering
+    /// on the first frame after the fault clears.
+    pub(super) const STORE_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
+    impl HolderSlot {
+        pub(super) fn new() -> Self {
+            Self {
+                holder: None,
+                store: StoreAttempt::Unmade,
+                failures: 0,
+            }
+        }
+
+        /// The holder to serve at `now`, attempting the durable store only when
+        /// the ladder admits an attempt.
+        ///
+        /// `open` is the attempt itself (production: [`durable_store`]),
+        /// injected so the ladder is testable without a filesystem.
+        pub(super) fn acquire(
+            &mut self,
+            now: Instant,
+            open: impl FnOnce() -> Option<Arc<dyn ArtifactStore>>,
+        ) -> Option<Arc<Holder>> {
+            if self.attempt_due(now) {
+                match attempt_holder(open()) {
+                    Some(built) => {
+                        self.holder = Some(Arc::clone(&built.holder));
+                        self.store = match built.store {
+                            StoreCapability::Durable => StoreAttempt::Durable,
+                            StoreCapability::StoreLess => self.record_failure(now),
+                        };
+                    }
+                    // The JIT itself could not start. That cause names no
+                    // permanent conclusion either (a failed thread spawn is
+                    // usually resource pressure), so the next admitted attempt
+                    // tries again instead of latching a runner-less process.
+                    None => self.store = self.record_failure(now),
+                }
+            }
+            self.holder.clone()
+        }
+
+        /// Whether the ladder admits a store attempt at `now`.
+        fn attempt_due(&self, now: Instant) -> bool {
+            match self.store {
+                StoreAttempt::Unmade => true,
+                StoreAttempt::Durable => false,
+                StoreAttempt::StoreLess { failed_at } => {
+                    now.saturating_duration_since(failed_at) >= STORE_RETRY_COOLDOWN
+                }
+            }
+        }
+
+        /// Counts one failed attempt and names it, then hands back the retryable
+        /// conclusion it licenses.
+        fn record_failure(&mut self, now: Instant) -> StoreAttempt {
+            use degenbot_core::op_warn;
+
+            self.failures = self.failures.saturating_add(1);
+            op_warn!(
+                domain = sim,
+                attempt = self.failures,
+                retry_after_secs = STORE_RETRY_COOLDOWN.as_secs(),
+                "the durable AOT artifact store is unavailable; serving a store-less JIT and \
+                 re-opening the store on a later attempt",
+            );
+            StoreAttempt::StoreLess { failed_at: now }
+        }
+    }
+
+    /// One holder built from one store attempt, with what that attempt got.
+    pub(super) struct Built {
+        pub(super) holder: Arc<Holder>,
+        /// Whether the backend preloaded the store this attempt handed it.
+        pub(super) store: StoreCapability,
+    }
+
+    /// Whether a built holder's backend preloaded the durable store.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum StoreCapability {
+        /// The backend preloaded the store: persisted artifacts are live.
+        Durable,
+        /// No store was handed in, or the backend refused the one it was: the
+        /// build is the store-less fallback for THIS attempt.
+        StoreLess,
+    }
+
+    /// Builds one holder from one store attempt.
+    ///
+    /// `None` only when the JIT itself cannot start. A store the backend refuses
+    /// to preload (an unlinkable object, an unreadable directory) must not cost
+    /// the process its JIT: the build falls back to a store-less backend and
+    /// reports the capability the fallback serves.
+    pub(super) fn attempt_holder(store: Option<Arc<dyn ArtifactStore>>) -> Option<Built> {
         use degenbot_core::op_warn;
 
-        let had_store = store.is_some();
+        let handed = store.is_some();
+        let mut capability = if handed {
+            StoreCapability::Durable
+        } else {
+            StoreCapability::StoreLess
+        };
         let backend = match JitBackend::new(backend_config(store)) {
             Ok(backend) => backend,
-            Err(error) if had_store => {
+            Err(error) if handed => {
+                capability = StoreCapability::StoreLess;
                 op_warn!(
                     domain = sim,
                     error = %error,
@@ -335,12 +488,15 @@ mod armed {
         let runner: Arc<dyn InterpreterRunner<BaseEvmTypes>> = Arc::new(
             ::evm2_jit::evm2_evm::JitInterpreterRunner::new(backend.clone()),
         );
-        Some(Arc::new(Holder {
-            backend,
-            runner,
-            epoch: next_backend_epoch(),
-            last_sample: Mutex::new(None),
-        }))
+        Some(Built {
+            holder: Arc::new(Holder {
+                backend,
+                runner,
+                epoch: next_backend_epoch(),
+                last_sample: Mutex::new(None),
+            }),
+            store: capability,
+        })
     }
 
     /// The production runner's backend config: worker-pool compile mode over
@@ -620,12 +776,147 @@ mod tests {
 
     #[test]
     fn a_broken_store_costs_the_artifacts_not_the_jit() {
-        let holder = super::armed::holder_with_store(Some(Arc::new(BrokenStore)));
-        assert!(
-            holder.is_some(),
+        let built = super::armed::attempt_holder(Some(Arc::new(BrokenStore))).expect(
             "a store the backend cannot preload must fall back to a store-less backend, \
-             never to no runner"
+             never to no runner",
         );
+        assert_eq!(
+            built.store,
+            super::armed::StoreCapability::StoreLess,
+            "the fallback names the capability it serves, so the ladder can retry it"
+        );
+    }
+
+    /// A store the backend accepts and finds empty — the "the fault cleared"
+    /// half of the store ladder's tests.
+    struct EmptyStore;
+
+    impl ArtifactStore for EmptyStore {
+        fn load_all(&self) -> eyre::Result<Vec<(ArtifactKey, StoredArtifact)>> {
+            Ok(Vec::new())
+        }
+
+        fn load(&self, _key: &ArtifactKey) -> eyre::Result<Option<StoredArtifact>> {
+            Ok(None)
+        }
+
+        fn store(
+            &self,
+            _key: &ArtifactKey,
+            _manifest: &ArtifactManifest,
+            _object_bytes: &[u8],
+        ) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        fn delete(&self, _key: &ArtifactKey) -> eyre::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&self) -> eyre::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn healthy_store() -> Arc<dyn ArtifactStore> {
+        Arc::new(EmptyStore)
+    }
+
+    /// The store-less holder — the shape every backend-only test drives.
+    fn store_less_holder() -> Arc<super::armed::Holder> {
+        super::armed::attempt_holder(None)
+            .expect("the store-less backend starts")
+            .holder
+    }
+
+    /// The store ladder's contract: an unusable store is a fact about ONE
+    /// attempt, never a capability the process concludes.
+    ///
+    /// An unmounted, damaged or unreadable artifact directory is repaired out of
+    /// band, so an attempt that failed must leave the process able to open the
+    /// store later. A process-permanent store-less latch is the masked failure:
+    /// one incident, and every frame of the process's life interprets or
+    /// compiles what a persisted artifact already covers.
+    #[test]
+    fn a_transient_store_failure_recovers_on_the_next_attempt_and_never_latches_store_less() {
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        use super::armed::{HolderSlot, StoreAttempt, STORE_RETRY_COOLDOWN};
+
+        let mut slot = HolderSlot::new();
+        let now = Instant::now();
+        let opens = Cell::new(0_u32);
+        let fail_open = || {
+            opens.set(opens.get() + 1);
+            None
+        };
+        let open_healthy = || {
+            opens.set(opens.get() + 1);
+            Some(healthy_store())
+        };
+
+        // Attempt 1: the store does not open — the transient cause.
+        let store_less = slot
+            .acquire(now, fail_open)
+            .expect("a store that does not open must not cost the process its JIT");
+        assert_eq!(
+            slot.store,
+            StoreAttempt::StoreLess { failed_at: now },
+            "a failed attempt is recorded as retryable, never as the process's capability"
+        );
+        assert_eq!(opens.get(), 1);
+
+        // The hot path (`holder()` once per per-epoch handle) serves the
+        // fallback without re-opening the store on every call.
+        let served = slot
+            .acquire(now, open_healthy)
+            .expect("the store-less fallback keeps serving");
+        assert_eq!(opens.get(), 1, "no attempt is admitted before the cooldown");
+        assert!(
+            Arc::ptr_eq(&store_less, &served),
+            "the same fallback holder serves the cooldown out"
+        );
+
+        // The next admitted attempt opens the store the repair restored.
+        let recovered = slot
+            .acquire(now + STORE_RETRY_COOLDOWN, open_healthy)
+            .expect("the recovered holder serves");
+        assert_eq!(opens.get(), 2);
+        assert_eq!(
+            slot.store,
+            StoreAttempt::Durable,
+            "the recovered attempt's durable store is the process's capability now"
+        );
+        assert!(
+            !Arc::ptr_eq(&store_less, &recovered),
+            "recovery builds a holder over the store; it never re-serves the store-less one"
+        );
+    }
+
+    /// The backend can refuse a store it opened (an unlinkable object, a
+    /// mismatched manifest): the fallback names THIS attempt's artifact set, so
+    /// it rides the same ladder instead of latching store-less.
+    #[test]
+    fn a_refused_store_preload_is_retried_rather_than_latched() {
+        use std::time::Instant;
+
+        use super::armed::{HolderSlot, StoreAttempt, STORE_RETRY_COOLDOWN};
+
+        let mut slot = HolderSlot::new();
+        let now = Instant::now();
+
+        slot.acquire(now, || Some(Arc::new(BrokenStore)))
+            .expect("a store the backend refuses to preload must not cost the process its JIT");
+        assert_eq!(
+            slot.store,
+            StoreAttempt::StoreLess { failed_at: now },
+            "a refused preload is this attempt's conclusion, not the process's capability"
+        );
+
+        slot.acquire(now + STORE_RETRY_COOLDOWN, || Some(healthy_store()))
+            .expect("the recovered holder serves");
+        assert_eq!(slot.store, StoreAttempt::Durable);
     }
 
     /// The production backend starts in worker-pool mode: the config says
@@ -715,7 +1006,7 @@ mod tests {
     /// lands in the snapshot the metrics sampler turns into deltas.
     #[test]
     fn the_holder_exposes_the_backend_compile_telemetry() {
-        let holder = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let holder = store_less_holder();
         holder
             .backend
             .compile_jit_sync(lookup_request())
@@ -743,7 +1034,7 @@ mod tests {
     fn a_backend_reset_between_samples_is_absent_not_a_zero_delta() {
         use super::armed::{interval_sample, IntervalSample, LastSample};
 
-        let busy = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let busy = store_less_holder();
         busy.backend
             .compile_jit_sync(lookup_request())
             .expect("a one-opcode program compiles");
@@ -752,7 +1043,7 @@ mod tests {
             stats: busy.backend.stats(),
         };
 
-        let fresh = super::armed::holder_with_store(None).expect("a fresh backend starts");
+        let fresh = store_less_holder();
         let after = fresh.backend.stats();
         assert!(
             previous.stats.compilations_succeeded > after.compilations_succeeded,
@@ -797,7 +1088,7 @@ mod tests {
     fn the_counter_read_happens_under_the_sampler_lock() {
         use super::armed::{sample_with, IntervalSample, LastSample};
 
-        let holder = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let holder = store_less_holder();
         let base = holder.backend.stats();
         // The baseline first, so the measured interval below is the movement
         // after it.
@@ -852,7 +1143,7 @@ mod tests {
         use super::armed::{sample_with, IntervalSample};
 
         const MOVES: u64 = 64;
-        let holder = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let holder = store_less_holder();
         let base = holder.backend.stats();
         // The zero baseline: the counters as they stand.
         let _ = sample_with(&holder, |_| base);
@@ -915,7 +1206,7 @@ mod tests {
     fn a_replacement_backend_that_caught_up_is_indeterminate_not_measured() {
         use super::armed::{interval_sample, next_backend_epoch, IntervalSample, LastSample};
 
-        let busy = super::armed::holder_with_store(None).expect("the store-less backend starts");
+        let busy = store_less_holder();
         busy.backend
             .compile_jit_sync(lookup_request())
             .expect("a one-opcode program compiles");

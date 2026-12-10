@@ -1299,6 +1299,22 @@ pub fn encode_capture_swap(
     )
 }
 
+/// Refuse assembly whose emitted length disagrees with the layout the
+/// assembler announced — compiled into every build, so a release build cannot
+/// emit silently wrong bytecode where a `debug_assert` would have looked away.
+///
+/// # Errors
+///
+/// Returns the disagreement, naming which layout position drifted.
+pub(crate) fn layout_refusal(what: &str, announced: usize, emitted: usize) -> Result<(), String> {
+    if announced == emitted {
+        return Ok(());
+    }
+    Err(format!(
+        "capture bytecode layout: {what} announced at {announced}, emitted {emitted}"
+    ))
+}
+
 /// Hand-assembled initcode that emits ONE real `LOGn` (topics + data) during
 /// its own deployment frame, then stops — the contract-agnostic way frames
 /// carry short / non-minimal hex DATA fields (the cassette precision-rule
@@ -1355,7 +1371,7 @@ pub fn log_emitter_initcode(topics: &[B256], data: &[u8]) -> Result<Vec<u8>, Str
     code.push(0x00); // offset (top)
     code.push(0xa0 + u8::try_from(topics.len()).map_err(|_| "topic count overflow".to_string())?); // LOGn
     code.push(0x00); // STOP
-    debug_assert_eq!(code.len(), header_len);
+    layout_refusal("log emitter header", header_len, code.len())?;
     code.extend_from_slice(data);
     Ok(code)
 }
@@ -1379,6 +1395,18 @@ mod tests {
         assert_eq!(hex_quantity(1), "0x1"); // the odd-digit quantity
         assert_eq!(hex_quantity(4_660), "0x1234");
         assert_eq!(hex_quantity(117_300_739), "0x6fdde03");
+    }
+
+    /// The layout refusal is compiled into EVERY build (never a
+    /// `debug_assert`): an off-by-one announcement is refused with the
+    /// disagreement named, so a release build cannot emit silently wrong
+    /// capture bytecode.
+    #[test]
+    fn an_off_by_one_bytecode_layout_is_refused_in_every_build() {
+        assert!(layout_refusal("branch body", 42, 42).is_ok());
+        let err = layout_refusal("branch body", 42, 43).expect_err("off-by-one refused");
+        assert!(err.contains("announced at 42"), "{err}");
+        assert!(err.contains("emitted 43"), "{err}");
     }
 
     #[test]

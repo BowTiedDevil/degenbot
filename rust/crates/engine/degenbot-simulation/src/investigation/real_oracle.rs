@@ -30,7 +30,7 @@ use std::path::PathBuf;
 
 use hashbrown::{HashMap, HashSet};
 
-use crate::oracle::{self, HarnessFailed, TxSpec, Verdict};
+use crate::oracle::{self, HarnessFailed, SetupError, TxSpec, Verdict};
 use alloy::primitives::{aliases::I256, Address, Bytes, U160, U256};
 use degenbot_pools::{
     encode_v4_liquidity_slot, encode_v4_slot0, encode_v4_tick_info_slot, v4_liquidity_slot,
@@ -89,13 +89,20 @@ fn compute_v4_word_from_raw(
 /// reconstructed `V4PoolState`. The pool key's currencies are the harness's
 /// deployed mock token addresses (read back via getters) so the derived poolId
 /// matches the one the harness's `swap` will actually touch.
+///
+/// # Errors
+///
+/// A [`HarnessFailed`] naming the seed step when a seeded tick's compressed
+/// word position does not fit the pool's `int16` word index: no bitmap word
+/// holds that tick, so the seed refuses instead of choosing a word for it. The
+/// refusal happens before any slot is written.
 pub fn seed_v4_pool_storage(
     evm: &mut oracle::FixtureEvm,
     manager: Address,
     pool_key: &V4PoolKey,
     state: &V4PoolState,
     fee: u32,
-) {
+) -> Result<(), HarnessFailed> {
     let pool_id = v4_pool_id(pool_key);
     let base = v4_pool_state_base_slot(pool_id);
 
@@ -122,7 +129,16 @@ pub fn seed_v4_pool_storage(
     let mut word_positions: HashSet<i16> = HashSet::new();
     for &tick in state.tick_data.keys() {
         let compressed = tick.div_euclid(pool_key.tick_spacing);
-        let word_pos = i16::try_from(compressed >> 8).unwrap_or(0);
+        // A tick outside the pool's own range has no bitmap word. Word 0 is a
+        // real word, so seeding it would anchor bits the pool never set — and a
+        // position the pool's `int16` index cannot express is a state this
+        // fixture cannot write at all, so the seed refuses.
+        let word_pos = i16::try_from(compressed >> 8).map_err(|_| {
+            HarnessFailed::seeding(SetupError::UnrepresentableBitmapWord {
+                tick,
+                word_position: i64::from(compressed >> 8),
+            })
+        })?;
         word_positions.insert(word_pos);
     }
     for word_pos in word_positions {
@@ -132,6 +148,7 @@ pub fn seed_v4_pool_storage(
         ));
     }
     oracle::seed_slots(evm, manager, &slots);
+    Ok(())
 }
 
 /// ABI-encode the V4 harness `swap(bool,int256,uint160)` call.
@@ -267,9 +284,9 @@ fn harness_addresses(
 ///
 /// # Errors
 ///
-/// A [`HarnessFailed`] when the fixture cannot be set up — the harness deploy
-/// or the `PoolManager` it constructs. A swap the EVM refuses is a [`Verdict`],
-/// not an error.
+/// A [`HarnessFailed`] when the fixture cannot be set up — the harness deploy,
+/// the `PoolManager` it constructs, or a state whose tick names a bitmap word
+/// the pool cannot hold. A swap the EVM refuses is a [`Verdict`], not an error.
 pub fn drive_real_v4_swap(
     state: &V4PoolState,
     fee: u32,
@@ -303,7 +320,7 @@ pub fn drive_real_v4_swap(
         tick_spacing,
         hooks: Address::ZERO,
     };
-    seed_v4_pool_storage(&mut evm, manager, &pool_key, state, fee);
+    seed_v4_pool_storage(&mut evm, manager, &pool_key, state, fee)?;
 
     // Drive the swap at the given gas budget.
     let data = Bytes::from(encode_v4_swap_call(
@@ -339,9 +356,13 @@ pub fn drive_real_v4_swap(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_balance_delta, deploy_harness, harness_addresses};
+    use super::{decode_balance_delta, deploy_harness, harness_addresses, seed_v4_pool_storage};
     use crate::oracle;
-    use alloy::primitives::{Address, Bytes, U256};
+    use alloy::primitives::{aliases::U128, Address, Bytes, U256};
+    use degenbot_pools::{
+        v4_pool_id, v4_pool_state_base_slot, v4_slot0_slot, RegisterV4PoolParams, TickInfo,
+        V4PoolKey, V4PoolState,
+    };
 
     /// Pack a `(amount0, amount1)` pair the way a `PoolManager` returns it: each
     /// amount a 128-bit two's-complement word, amount0 in the high half.
@@ -462,6 +483,87 @@ mod tests {
         assert!(
             matches!(empty.cause, oracle::SetupError::ShortAnswer { len: 0 }),
             "an empty answer names its short word: {empty:?}"
+        );
+    }
+
+    /// The seed's bitmap-word step REFUSES a tick whose compressed word position
+    /// does not fit the pool's `int16` word index: a state the fixture cannot
+    /// express is a setup refusal, not a panic and not a substitute word (the
+    /// fabricated-word-zero arm this replaced).
+    #[test]
+    fn an_out_of_range_v4_bitmap_word_is_refused_not_panicked() {
+        // Spacing 10, so word = (tick.div_euclid(10)) >> 8: this tick names a
+        // word position far outside `i16`'s range.
+        const OUT_OF_DOMAIN_TICK: i32 = i32::MAX;
+
+        let pool_key = V4PoolKey {
+            currency0: Address::repeat_byte(0x11),
+            currency1: Address::repeat_byte(0x22),
+            fee: 3_000,
+            tick_spacing: 10,
+            hooks: Address::ZERO,
+        };
+        let manager = Address::repeat_byte(0x33);
+        let (_identity, mut state) = V4PoolState::from_params(
+            RegisterV4PoolParams {
+                pool_manager: manager,
+                pool_key: pool_key.clone(),
+                ..Default::default()
+            },
+            8,
+        );
+        state.tick_data.insert(
+            OUT_OF_DOMAIN_TICK,
+            TickInfo {
+                liquidity_gross: U128::from(1_000u64),
+                liquidity_net: 1_000,
+                block: 0,
+            },
+        );
+
+        let compressed = OUT_OF_DOMAIN_TICK.div_euclid(pool_key.tick_spacing);
+        let mut evm = oracle::new_fixture_evm();
+        let refused = seed_v4_pool_storage(&mut evm, manager, &pool_key, &state, 3_000)
+            .expect_err("an out-of-i16 word position is a state the seed cannot express");
+        assert_eq!(
+            refused.step,
+            oracle::SetupStep::Seed,
+            "the refusal names the seed step: {refused:?}"
+        );
+        assert_eq!(
+            refused.cause,
+            oracle::SetupError::UnrepresentableBitmapWord {
+                tick: OUT_OF_DOMAIN_TICK,
+                word_position: i64::from(compressed >> 8),
+            },
+            "the refusal names the offending tick and the word it wanted: {refused:?}"
+        );
+
+        // A refused seed writes nothing: the pool's slot0 stays unset rather
+        // than the fixture annotating a word the pool never had.
+        let slot0 = v4_slot0_slot(v4_pool_state_base_slot(v4_pool_id(&pool_key)));
+        assert_eq!(
+            oracle::storage_word(&evm, manager, slot0),
+            U256::ZERO,
+            "a refused seed writes no slot"
+        );
+
+        // Not vacuous: the same seam seeds a well-formed state of the same pool.
+        let (_identity, in_domain) = V4PoolState::from_params(
+            RegisterV4PoolParams {
+                pool_manager: manager,
+                pool_key: pool_key.clone(),
+                ..Default::default()
+            },
+            8,
+        );
+        let mut healthy = oracle::new_fixture_evm();
+        seed_v4_pool_storage(&mut healthy, manager, &pool_key, &in_domain, 3_000)
+            .expect("an in-domain state seeds");
+        assert_ne!(
+            oracle::storage_word(&healthy, manager, slot0),
+            U256::ZERO,
+            "the accepted seed writes the pool's slot0"
         );
     }
 }

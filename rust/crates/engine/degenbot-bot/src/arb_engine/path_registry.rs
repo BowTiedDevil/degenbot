@@ -42,7 +42,7 @@ use degenbot_executor::compose_capability::ComposeCapabilityRefusal;
 use degenbot_substrate::session_registry::{PathIdentity, PathObject};
 use hashbrown::HashMap;
 use std::sync::Arc;
-/// Typed refusal from `ArbitrageEngine::register_path` (PRG-4 — was a
+/// Typed refusal from `ArbitrageEngine::register_path` (was a
 /// bare `String`).
 ///
 /// Moved here from `lifecycle` by ADR-045; re-exported at the old
@@ -62,7 +62,7 @@ pub enum PathRegistrationError {
     /// malformed path), [`Self::RegistryFull`] (capacity), and a target's
     /// post-solve decline (which never mutates registration).
     UnsupportedCapability(ComposeCapabilityRefusal),
-    /// PRG-4: the registered-path cap is reached. A BENIGN stop signal, not
+    /// the registered-path cap is reached. A BENIGN stop signal, not
     /// an error condition — the crawl catches it and stops discovery (it
     /// replaces the Python `DiscoveryCrawlComplete` pre-count unwind).
     RegistryFull {
@@ -151,7 +151,7 @@ pub(crate) struct PathRegistry {
     next_path_id: u64,
     /// Registered-path capacity; `None` = unlimited.
     path_cap: Option<usize>,
-    /// Dedup hits counted engine-side (PRG-4).
+    /// Dedup hits counted engine-side.
     path_dedups: u64,
     /// The identity clock: bumped by `commit` and by a `remove` that drops a
     /// path, and by nothing else (see the module docs). A consumer keys its

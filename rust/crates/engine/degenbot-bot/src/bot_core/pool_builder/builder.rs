@@ -15,6 +15,8 @@
 //! umbrella (Tier-0 slice in `examples/standalone_consumer.rs`).
 
 use hashbrown::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use alloy::primitives::aliases::{I24, U24};
@@ -22,6 +24,7 @@ use alloy::primitives::{Address, Bytes, B256, I256, U256};
 use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::fee::{FeeRatio, FeeSpec, V2Fee, V2FeeRefusal};
+use degenbot_core::op_warn;
 use degenbot_db::error::DbError;
 use degenbot_db::rows::Erc20TokenRow;
 use degenbot_db::snapshot::TickMapDb;
@@ -51,6 +54,7 @@ use degenbot_uniswap::dex_identity::{self, DexIdentity, DexVariant};
 use super::curve_choreography;
 use super::parity;
 use super::parity::IdentityStanding;
+use super::pool_identity::chain_id_as_i64;
 use crate::bot_core::construction_io::{ConstructionIo, PacedRead};
 use crate::bot_core::curve_data_provider_impl::RpcCurveDataProvider;
 use degenbot_pools::PoolTickCoverage;
@@ -93,6 +97,14 @@ pub enum PoolBuilderError {
     Db(#[from] DbError),
     #[error("V4 identity incomplete: {message}")]
     MissingIdentity { message: String },
+    /// The chain id does not fit the DB seam's `i64` pool-manager key, so no
+    /// manager row can be asked for: refused rather than narrowed to a sentinel
+    /// that a later reader takes for a real chain.
+    #[error("chain id {chain_id} does not fit the pool-manager key")]
+    ChainIdUnrepresentable {
+        /// The chain id that does not fit.
+        chain_id: u64,
+    },
     /// A V2 deployment's preset declares NO fee (the per-pool marker): its fee
     /// is read by that deployment's own door, so a constant-product
     /// registration has nothing truthful to register here.
@@ -134,12 +146,21 @@ pub enum PoolBuilderError {
     UnverifiedInitHash(#[from] degenbot_uniswap::deployments::UnverifiedInitHash),
 }
 
-/// Sentinels returned when an ERC-20 metadata field cannot be resolved,
-/// mirroring `erc20.py::UNKNOWN_NAME/UNKNOWN_SYMBOL/UNKNOWN_DECIMALS` (the
-/// canonical Python display constants) so the core twin is byte-identical.
+/// The registration stamp for a read resolved at `block`: the block the reads
+/// actually used, typed at the write door — never a fabricated `0`.
+fn update_block_stamp(block: u64) -> u64 {
+    crate::bot_core::refresh::UpdateBlock::read_at(block).stamp()
+}
+
+/// The DISPLAY placeholders an unanswered `name()` / `symbol()` renders as,
+/// mirroring `erc20.py::UNKNOWN_NAME/UNKNOWN_SYMBOL` (the canonical Python
+/// display constants). They announce an absence; they are not measurements.
+///
+/// There is deliberately NO decimals twin: `decimals` is not display metadata
+/// but the scale factor a pool's amounts are converted with, so an unread
+/// value has no truthful stand-in and no read may mint one.
 const UNKNOWN_NAME: &str = "Unknown Token";
 const UNKNOWN_SYMBOL: &str = "UNKNOWN";
-const UNKNOWN_DECIMALS: u8 = 18;
 
 /// Fetch ERC-20 `name()` / `symbol()` / `decimals()` for MANY tokens in ONE
 /// Multicall3 `aggregate3` call — the shared read (`degenbot_rpc::erc20`)
@@ -162,8 +183,60 @@ pub async fn fetch_erc20_metadata_batch(
         .collect()
 }
 
+/// One token's metadata exactly as its reads ANSWERED it: each field is
+/// `Some` only where a DB row, the eager batched read, or the
+/// alternate-prototype fallback answered, and `None` where nothing did.
+///
+/// This carrier is the fix for the fabricated triple it replaced
+/// (`name.unwrap_or_else(UNKNOWN_NAME)`, `decimals.unwrap_or(18)`): a failed
+/// read no longer renders as a placeholder that later readers take for a
+/// measurement. What a `None` becomes is the caller's policy, applied at the
+/// registry door that owns it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedMetadata {
+    /// The `name()` answer, when a read answered.
+    pub name: Option<String>,
+    /// The `symbol()` answer, when a read answered.
+    pub symbol: Option<String>,
+    /// The `decimals()` answer, when a read answered.
+    pub decimals: Option<u8>,
+}
+
+impl ResolvedMetadata {
+    /// The `(name, symbol, decimals)` triple the token registry of record may
+    /// hold: the read's name and symbol (an unanswered one renders as the
+    /// announced display placeholder) and the READ decimals.
+    ///
+    /// `None` when `decimals` was never read. A registered token's decimals is
+    /// consumed as a measurement — it is the scale factor a stable pool's
+    /// invariant multiplies by and a swap's amounts are converted with — so
+    /// "the usual 18" would make a failed read indistinguishable from a real
+    /// 18-decimal token for every later reader. The caller refuses instead.
+    #[must_use]
+    pub fn registry_triple(self) -> Option<(String, String, u8)> {
+        let decimals = self.decimals?;
+        // fact-fallback: an unanswered name renders as the announced display placeholder
+        let name = self.name.unwrap_or_else(|| UNKNOWN_NAME.to_owned());
+        // fact-fallback: an unanswered symbol renders as the announced display placeholder
+        let symbol = self.symbol.unwrap_or_else(|| UNKNOWN_SYMBOL.to_owned());
+        Some((name, symbol, decimals))
+    }
+}
+
+impl From<(String, String, u8)> for ResolvedMetadata {
+    /// A wholly answered triple (the complete DB row, or the complete eager
+    /// read): every field is a reading.
+    fn from((name, symbol, decimals): (String, String, u8)) -> Self {
+        Self {
+            name: Some(name),
+            symbol: Some(symbol),
+            decimals: Some(decimals),
+        }
+    }
+}
+
 /// One token's built metadata, or the typed failure for that token alone.
-pub type MetadataOutcome = Result<(String, String, u8), PoolBuilderError>;
+pub type MetadataOutcome = Result<ResolvedMetadata, PoolBuilderError>;
 
 /// Resolve ERC-20 token metadata DB-first, then on-chain, with the
 /// alternate-prototype + UNKNOWN fallbacks — the core twin of
@@ -176,12 +249,12 @@ pub type MetadataOutcome = Result<(String, String, u8), PoolBuilderError>;
 ///    (`get_code` non-empty), then run the all-or-nothing lower-spelling read
 ///    (`degenbot_rpc::erc20`, `LowerOnly`) and backfill missing fields.
 /// 3. Any field still missing falls back to the alternate prototype reads
-///    (`name()/NAME()`, `symbol()/SYMBOL()`, `decimals()/DECIMALS()`), else the
-///    UNKNOWN sentinels.
+///    (`name()/NAME()`, `symbol()/SYMBOL()`, `decimals()/DECIMALS()`); a field
+///    no read answered stays ABSENT (`None`), never a fabricated value.
 /// 4. When the DB row existed but was fully blank, write the resolved values
 ///    back best-effort.
 ///
-/// Returns `(name, symbol, decimals)`. This is a pure read fn over
+/// Returns the [`ResolvedMetadata`] its reads answered. This is a pure read fn over
 /// [`ConstructionIo`] (no `BotState`) so a standalone `cargo add degenbot`
 /// consumer can reach it via the umbrella; it does NOT itself register the
 /// token — the `PyBot.build_erc20_token` seam calls this then
@@ -191,7 +264,9 @@ pub type MetadataOutcome = Result<(String, String, u8), PoolBuilderError>;
 ///
 /// Returns [`PoolBuilderError::Rpc`] on an RPC failure, [`PoolBuilderError::Db`]
 /// on a DB read failure, and [`PoolBuilderError::Decoding`] when no contract is
-/// deployed at `address`. A metadata write-back failure is ignored.
+/// deployed at `address`. A refused metadata write-back does NOT fail the
+/// resolution: the resolved values are returned and the refusal is counted by
+/// name ([`metadata_write_back_refusals`]) and logged.
 ///
 /// # Panics
 ///
@@ -201,11 +276,11 @@ pub async fn build_erc20_metadata(
     chain_id: i64,
     address: Address,
     block: Option<u64>,
-) -> Result<(String, String, u8), PoolBuilderError> {
+) -> Result<ResolvedMetadata, PoolBuilderError> {
     // 1. DB-first: a fully populated row answers without any network read.
     let db_row = io.fetch_erc20_token(chain_id, address).await?;
     if let Some(triple) = db_row.as_ref().and_then(complete_row) {
-        return Ok(triple);
+        return Ok(ResolvedMetadata::from(triple));
     }
 
     // 2. Contract-present guard, then the eager lower-spelling read (the
@@ -240,7 +315,8 @@ pub async fn build_erc20_metadata(
 ///    eager lower-spelling reads ride ONE `aggregate3`
 ///    ([`erc20::read_batch`], [`erc20::MetadataShape::LowerOnly`]) instead of
 ///    one round trip each.
-/// 3. Per-token alternate-prototype fallback + UNKNOWN sentinels.
+/// 3. Per-token alternate-prototype fallback; a field no read answered stays
+///    absent.
 /// 4. Per-token write-back of a fully blank DB row.
 ///
 /// # Errors
@@ -253,7 +329,7 @@ pub async fn build_erc20_metadata_batch(
     chain_id: i64,
     addresses: &[Address],
     block: Option<u64>,
-) -> Vec<Result<(String, String, u8), PoolBuilderError>> {
+) -> Vec<MetadataOutcome> {
     // 1. DB-first, in input order. `None` = the token needs network metadata.
     let mut db_rows: Vec<Option<Erc20TokenRow>> = Vec::with_capacity(addresses.len());
     let mut out: Vec<Option<MetadataOutcome>> = Vec::with_capacity(addresses.len());
@@ -261,7 +337,7 @@ pub async fn build_erc20_metadata_batch(
         match io.fetch_erc20_token(chain_id, address).await {
             Ok(row) => {
                 let complete_row = row.as_ref().and_then(complete_row);
-                out.push(complete_row.map(Ok));
+                out.push(complete_row.map(|triple| Ok(ResolvedMetadata::from(triple))));
                 db_rows.push(row);
             }
             Err(err) => {
@@ -287,9 +363,9 @@ pub async fn build_erc20_metadata_batch(
         }
     }
 
-    // 3-4. The shared per-token tail: the contract guard, the fallback, the
-    //      sentinels, and the write-back — one token at a time, so a failure
-    //      lands on that token's slot alone.
+    // 3-4. The shared per-token tail: the contract guard, the fallback, and
+    //      the write-back — one token at a time, so a failure lands on that
+    //      token's slot alone.
     for (index, &address) in addresses.iter().enumerate() {
         if out[index].is_some() {
             continue;
@@ -315,6 +391,7 @@ pub async fn build_erc20_metadata_batch(
     // not a policy.
     out.into_iter()
         .map(|slot| {
+            // fact-fallback: every slot is resolved above; this arm is unreachable shape, and it refuses
             slot.unwrap_or(Err(PoolBuilderError::Decoding {
                 message: "metadata resolution produced no result".to_owned(),
             }))
@@ -332,35 +409,88 @@ fn complete(meta: erc20::TokenMetadata) -> Option<(String, String, u64)> {
     }
 }
 
+#[cfg(test)]
+mod metadata_tests {
+    use super::{complete_row, Erc20TokenRow};
+    use alloy::primitives::Address;
+
+    fn row(name: Option<&str>, symbol: Option<&str>, decimals: Option<i64>) -> Erc20TokenRow {
+        Erc20TokenRow {
+            id: 1,
+            chain: 1,
+            address: Address::from([0x11u8; 20]),
+            name: name.map(str::to_owned),
+            symbol: symbol.map(str::to_owned),
+            decimals,
+        }
+    }
+
+    /// A row answers the triple only when every field is a READING. A decimals
+    /// value the `u8` width cannot hold is ABSENT — it used to narrow to the
+    /// display sentinel `18`, which is the scale factor a stable pool's
+    /// invariant multiplies by and then persists as a measurement.
+    #[test]
+    fn a_db_row_whose_decimals_do_not_fit_is_absent_not_eighteen() {
+        assert_eq!(
+            complete_row(&row(Some("Dai"), Some("DAI"), Some(18))),
+            Some(("Dai".to_owned(), "DAI".to_owned(), 18))
+        );
+        assert_eq!(
+            complete_row(&row(Some("Dai"), Some("DAI"), Some(1_000))),
+            None,
+            "an unrepresentable decimals value is absent, never the sentinel 18"
+        );
+        assert_eq!(
+            complete_row(&row(Some("Dai"), Some("DAI"), None)),
+            None,
+            "a missing field sends the token to the network leg"
+        );
+    }
+}
+
 /// A fully populated DB row as the same triple, or `None` when any field is
 /// missing (which is what sends the token to the network leg).
 fn complete_row(row: &Erc20TokenRow) -> Option<(String, String, u8)> {
     match (&row.name, &row.symbol, row.decimals) {
-        (Some(name), Some(symbol), Some(decimals)) => Some((
-            name.clone(),
-            symbol.clone(),
-            u8::try_from(decimals).unwrap_or(UNKNOWN_DECIMALS),
-        )),
+        (Some(name), Some(symbol), Some(decimals)) => {
+            Some((name.clone(), symbol.clone(), u8::try_from(decimals).ok()?))
+        }
         _ => None,
     }
+}
+
+/// ERC-20 metadata write-backs the DB has refused.
+///
+/// The write-back persists a resolved triple for a blank DB row; a refusal
+/// leaves the row blank (the caller still gets the resolved values), so the
+/// counter is the only observation an operator or a caller can see. A dropped
+/// result made "persisted" and "refused" one answer.
+static METADATA_WRITE_BACK_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// How many ERC-20 metadata write-backs the DB has refused this process — the
+/// name [`fill_missing_metadata`]'s refusal lands under.
+#[must_use]
+pub fn metadata_write_back_refusals() -> u64 {
+    METADATA_WRITE_BACK_REFUSALS.load(Ordering::Relaxed)
 }
 
 /// The per-token tail both construction shapes share: apply the eager triple
 /// (when the shape's eager leg answered whole) to the fields the DB row left
 /// missing, then the alternate-prototype fallback over whatever is still
-/// missing, then the UNKNOWN sentinels, then the blank-row write-back.
+/// missing, then the blank-row write-back. A field no read answered comes back
+/// ABSENT — this tail fabricates no value for it.
 async fn fill_missing_metadata(
     io: &ConstructionIo,
     chain_id: i64,
     address: Address,
     db_row: Option<&Erc20TokenRow>,
     eager: Option<(String, String, u64)>,
-) -> (String, String, u8) {
+) -> ResolvedMetadata {
     let mut name = db_row.and_then(|r| r.name.clone());
     let mut symbol = db_row.and_then(|r| r.symbol.clone());
     let mut decimals = db_row
         .and_then(|r| r.decimals)
-        .map(|dec| u8::try_from(dec).unwrap_or(UNKNOWN_DECIMALS));
+        .and_then(|dec| u8::try_from(dec).ok());
 
     if let Some((n, s, d)) = eager {
         if name.is_none() {
@@ -370,7 +500,7 @@ async fn fill_missing_metadata(
             symbol = Some(s);
         }
         if decimals.is_none() {
-            decimals = Some(u8::try_from(d).unwrap_or(UNKNOWN_DECIMALS));
+            decimals = u8::try_from(d).ok();
         }
     }
 
@@ -389,43 +519,53 @@ async fn fill_missing_metadata(
         None,
     )
     .await;
+    // The fallback's answers land where it answered; the fields it also could
+    // not answer stay `None`.
     if name.is_none() {
-        name = Some(fallback.name.unwrap_or_else(|| UNKNOWN_NAME.to_string()));
+        name = fallback.name;
     }
     if symbol.is_none() {
-        symbol = Some(
-            fallback
-                .symbol
-                .unwrap_or_else(|| UNKNOWN_SYMBOL.to_string()),
-        );
+        symbol = fallback.symbol;
     }
     if decimals.is_none() {
-        decimals = Some(
-            fallback
-                .decimals
-                .and_then(|d| u8::try_from(d).ok())
-                .unwrap_or(UNKNOWN_DECIMALS),
-        );
+        decimals = fallback.decimals.and_then(|d| u8::try_from(d).ok());
     }
-    let name = name.unwrap_or_else(|| UNKNOWN_NAME.to_string());
-    let symbol = symbol.unwrap_or_else(|| UNKNOWN_SYMBOL.to_string());
-    let decimals = decimals.unwrap_or(UNKNOWN_DECIMALS);
 
-    // Write back when the DB row existed but was fully blank.
-    if db_row.is_some_and(|r| r.name.is_none() && r.symbol.is_none() && r.decimals.is_none()) {
+    // Write back when the DB row existed but was fully blank — and only the
+    // fields a read ANSWERED: persisting an absence would mint it as a measured
+    // fact for every later reader (the decimals also scale a stable pool's
+    // invariant), so unanswered fields stay blank.
+    if db_row.is_some_and(|r| r.name.is_none() && r.symbol.is_none() && r.decimals.is_none())
+        && (name.is_some() || symbol.is_some() || decimals.is_some())
+    {
         let addr_hex = address_to_checksum_string(&address);
-        let _ = io
+        if let Err(error) = io
             .update_erc20_token_metadata(
                 chain_id,
                 &addr_hex,
-                Some(&name),
-                Some(&symbol),
-                Some(i64::from(decimals)),
+                name.as_deref(),
+                symbol.as_deref(),
+                decimals.map(i64::from),
             )
-            .await;
+            .await
+        {
+            METADATA_WRITE_BACK_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            op_warn!(
+                domain = state,
+                chain = chain_id,
+                token = %addr_hex,
+                refusals = metadata_write_back_refusals(),
+                %error,
+                "ERC-20 metadata write-back refused; the resolved values are used but the DB row stays blank"
+            );
+        }
     }
 
-    (name, symbol, decimals)
+    ResolvedMetadata {
+        name,
+        symbol,
+        decimals,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,23 +679,41 @@ pub(crate) async fn fetch_v3_immutable_data(
     })
 }
 
+/// A `slot0` tick wider than the `i32` the pool state stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot0TickWidth {
+    /// The tick the read answered.
+    pub(crate) tick: I256,
+}
+
+impl fmt::Display for Slot0TickWidth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "slot0 tick {} does not fit the stored tick width",
+            self.tick
+        )
+    }
+}
+
 /// Narrow a `slot0` tick — `int24` on the wire, carried as `I256` — to the `i32`
-/// the tick map is keyed by.
+/// the pool state stores.
 ///
-/// The read already validates the field's `int24` width, so every tick it
-/// produces narrows; the checked conversion is what keeps a value that does not
-/// fit (a hand-built [`Slot0Prefix`], a future width) a construction refusal
-/// instead of an `unwrap_or(0)` that would register the pool at a fabricated
-/// tick.
+/// The read already validates the field's `int24` width, so every tick a pool
+/// answers narrows; the checked conversion is what keeps a value that does not
+/// fit (a hand-built [`Slot0Prefix`], a future width) a named refusal instead of
+/// an `unwrap_or(0)` that would seed or refresh the pool at a fabricated tick.
+///
+/// ONE home for both readers — construction ([`build_v3`] / [`build_v4`]) and
+/// refresh (`bot_core::refresh`) — so one rule decides what a tick the state
+/// cannot hold means, and each caller adds only the context it owns (the
+/// contract, or the pool id).
 ///
 /// # Errors
 ///
-/// [`PoolBuilderError::Decoding`] naming the contract when `tick` does not fit
-/// `i32`.
-fn narrow_slot0_tick(source: Address, tick: I256) -> Result<i32, PoolBuilderError> {
-    i32::try_from(tick).map_err(|_| PoolBuilderError::Decoding {
-        message: format!("{source} slot0 tick {tick} does not fit the stored tick width"),
-    })
+/// [`Slot0TickWidth`] when `tick` does not fit the stored `i32` width.
+pub(crate) fn narrow_slot0_tick(tick: I256) -> Result<i32, Slot0TickWidth> {
+    i32::try_from(tick).map_err(|_| Slot0TickWidth { tick })
 }
 
 /// Camelot V2 pool fee configuration read from the pool (ADR-005).
@@ -815,10 +973,14 @@ pub(crate) async fn build_v2_with_factory(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<Built<RegisterV2PoolParams>, PoolBuilderError> {
-    let imm = fetch_v2_immutable_data(io, &address, resolved_factory, block).await?;
-    let v2 = V2Reserves::read(io, address, block).await?;
+    // Resolve ONCE: every read below and the registration stamp name the same
+    // block, and a caller who resolved none reads at the head it is stamped
+    // with — never the `0` every reader treats as never-advanced.
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    let imm = fetch_v2_immutable_data(io, &address, resolved_factory, Some(block)).await?;
+    let v2 = V2Reserves::read(io, address, Some(block)).await?;
     let (r0, r1) = (v2.reserve0, v2.reserve1);
-    let id = resolve_v2_dex(io, address, imm.factory, block)
+    let id = resolve_v2_dex(io, address, imm.factory, Some(block))
         .await?
         .ok_or(PoolBuilderError::UnknownVariant {
             factory: imm.factory,
@@ -846,7 +1008,7 @@ pub(crate) async fn build_v2_with_factory(
     // are one fact about a Camelot pool, and the construction read memo serves
     // the resolver's identical read for free.
     let (fee_token0, fee_token1) = if stable_swap {
-        let camelot = fetch_camelot_state(io, &address, block).await?;
+        let camelot = fetch_camelot_state(io, &address, Some(block)).await?;
         let fees = camelot_stable_fee(address, &camelot)?;
         (fees.token0, fees.token1)
     } else {
@@ -873,7 +1035,7 @@ pub(crate) async fn build_v2_with_factory(
             factory: imm.factory,
             deployer,
             init_hash,
-            update_block: block.unwrap_or(0),
+            update_block: update_block_stamp(block),
             variant: id.variant,
             stable_swap,
         },
@@ -919,10 +1081,11 @@ pub(crate) async fn build_aerodrome_v2_with_factory(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<Built<RegisterAerodromeV2PoolParams>, PoolBuilderError> {
-    let imm = fetch_v2_immutable_data(io, &address, resolved_factory, block).await?;
-    let v2 = V2Reserves::read(io, address, block).await?;
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    let imm = fetch_v2_immutable_data(io, &address, resolved_factory, Some(block)).await?;
+    let v2 = V2Reserves::read(io, address, Some(block)).await?;
     let (r0, r1) = (v2.reserve0, v2.reserve1);
-    let common = fetch_aerodrome_stable_and_fee(io, &address, &imm.factory, block).await?;
+    let common = fetch_aerodrome_stable_and_fee(io, &address, &imm.factory, Some(block)).await?;
 
     let id = if common.stable {
         dex_identity::AERODROME_V2_STABLE
@@ -948,13 +1111,13 @@ pub(crate) async fn build_aerodrome_v2_with_factory(
     // The Solidly stable invariant needs the `10**decimals` scale factors;
     // fetch the ERC-20 decimal counts for both tokens (unused by volatile
     // pools but always carried on the identity).
-    let decimals0 = decimals_of(io, imm.token0, block)
+    let decimals0 = decimals_of(io, imm.token0, Some(block))
         .await?
         .try_into()
         .map_err(|_| PoolBuilderError::Decoding {
             message: "token0 decimals overflow u8 while building Aerodrome V2 pool".into(),
         })?;
-    let decimals1 = decimals_of(io, imm.token1, block)
+    let decimals1 = decimals_of(io, imm.token1, Some(block))
         .await?
         .try_into()
         .map_err(|_| PoolBuilderError::Decoding {
@@ -979,7 +1142,7 @@ pub(crate) async fn build_aerodrome_v2_with_factory(
             token1_decimals: decimals1,
             reserve0,
             reserve1,
-            update_block: block.unwrap_or(0),
+            update_block: update_block_stamp(block),
         },
         standing,
     })
@@ -1154,18 +1317,19 @@ pub async fn build_balancer_weighted(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<RegisterBalancerWeightedPoolParams, PoolBuilderError> {
-    if !balancer_swap_enabled(io, address, block).await? {
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    if !balancer_swap_enabled(io, address, Some(block)).await? {
         return Err(PoolBuilderError::Spec(SpecRefusal::BalancerBrokenPool));
     }
 
-    let pool_id = BalancerPoolId::read(io, address, block).await?;
+    let pool_id = BalancerPoolId::read(io, address, Some(block)).await?;
     let vault_tokens = io
         .read(
             vault,
             IBalancerVault::getPoolTokensCall {
                 poolId: pool_id.0.into(),
             },
-            block,
+            Some(block),
         )
         .await?;
     let (tokens, balances) = (vault_tokens.tokens, vault_tokens.balances);
@@ -1182,18 +1346,26 @@ pub async fn build_balancer_weighted(
     }
 
     let fee = io
-        .read(address, IBalancerPool::getSwapFeePercentageCall {}, block)
+        .read(
+            address,
+            IBalancerPool::getSwapFeePercentageCall {},
+            Some(block),
+        )
         .await?;
     let weights = io
-        .read(address, IBalancerPool::getNormalizedWeightsCall {}, block)
+        .read(
+            address,
+            IBalancerPool::getNormalizedWeightsCall {},
+            Some(block),
+        )
         .await?;
 
-    let bytecode = io.get_code(address, block).await?;
+    let bytecode = io.get_code(address, Some(block)).await?;
     let pow_version = detect_pow_version(&bytecode);
 
     let mut scaling_factors = Vec::with_capacity(tokens.len());
     for token in &tokens {
-        scaling_factors.push(balancer_scaling_factor(io, *token, block).await?);
+        scaling_factors.push(balancer_scaling_factor(io, *token, Some(block)).await?);
     }
 
     Ok(RegisterBalancerWeightedPoolParams {
@@ -1206,7 +1378,7 @@ pub async fn build_balancer_weighted(
         swap_fee: fee.to::<u128>(),
         pow_version,
         balances,
-        update_block: block.unwrap_or(0),
+        update_block: update_block_stamp(block),
     })
 }
 
@@ -1239,46 +1411,52 @@ pub async fn build_balancer_stable(
     block: Option<u64>,
     invariant_version_override: Option<u8>,
 ) -> Result<RegisterBalancerStablePoolParams, PoolBuilderError> {
-    if !balancer_swap_enabled(io, address, block).await? {
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    if !balancer_swap_enabled(io, address, Some(block)).await? {
         return Err(PoolBuilderError::Spec(SpecRefusal::BalancerBrokenPool));
     }
 
-    let pool_id = BalancerPoolId::read(io, address, block).await?;
+    let pool_id = BalancerPoolId::read(io, address, Some(block)).await?;
     let vault_tokens = io
         .read(
             vault,
             IBalancerVault::getPoolTokensCall {
                 poolId: pool_id.0.into(),
             },
-            block,
+            Some(block),
         )
         .await?;
     let (tokens, balances) = (vault_tokens.tokens, vault_tokens.balances);
     let fee = io
-        .read(address, IBalancerPool::getSwapFeePercentageCall {}, block)
+        .read(
+            address,
+            IBalancerPool::getSwapFeePercentageCall {},
+            Some(block),
+        )
         .await?;
     let amp = io
         .read(
             address,
             IBalancerPool::getAmplificationParameterCall {},
-            block,
+            Some(block),
         )
         .await?
         .value;
 
     let bpt_idx = tokens.iter().position(|t| *t == address);
+    // fact-fallback: an absent override derives the version from the pool's own token set
     let invariant_version =
         invariant_version_override.unwrap_or(derive_invariant_version(bpt_idx.is_some()));
     let mut base_sf = Vec::with_capacity(tokens.len());
     for token in &tokens {
-        base_sf.push(balancer_scaling_factor(io, *token, block).await?);
+        base_sf.push(balancer_scaling_factor(io, *token, Some(block)).await?);
     }
 
     // getRateProviders reverts for WeightedPool2Tokens / MetaStablePools —
     // degrade to an empty list: a pool that exposes no rate providers is a
     // static-rate pool, not a failure.
     let providers = match io
-        .read(address, IBalancerPool::getRateProvidersCall {}, block)
+        .read(address, IBalancerPool::getRateProvidersCall {}, Some(block))
         .await
     {
         Ok(p) => p,
@@ -1305,7 +1483,7 @@ pub async fn build_balancer_stable(
                 // fault, so it refuses by name instead of surfacing as an RPC
                 // error.
                 match io
-                    .read(*provider, IBalancerPool::getRateCall {}, block)
+                    .read(*provider, IBalancerPool::getRateCall {}, Some(block))
                     .await
                 {
                     Ok(rate) => rate,
@@ -1336,7 +1514,7 @@ pub async fn build_balancer_stable(
         bpt_idx,
         invariant_version,
         balances,
-        update_block: block.unwrap_or(0),
+        update_block: update_block_stamp(block),
         rate_provider: None,
     })
 }
@@ -1562,6 +1740,7 @@ pub(crate) async fn bootstrap_tick_map(
     // empty word. Treating a decode failure as empty would register a Sparse
     // pool whose current word the provider never actually served.
     match fetch_tick_word_via(io, key, word_i16, block).await? {
+        // fact-fallback: a fetched word carries the bitmap it was fetched by; a zero word is None
         Some(fetched) => Ok((fetched.ticks, fetched.bitmap.unwrap_or(U256::ZERO))),
         None => Ok((HashMap::new(), U256::ZERO)),
     }
@@ -1715,8 +1894,12 @@ pub async fn build_curve_pool(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<RegisterCurvePoolParams, PoolBuilderError> {
-    let coins = curve_choreography::discover_curve_coins(io, address, block).await;
-    let params = curve_choreography::fetch_curve_pool_params(io, address, block)
+    // Resolve ONCE: every read below and the registration stamp name the same
+    // block, and a caller who resolved none reads at the head it is stamped
+    // with — never the `0` every reader treats as never-advanced.
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    let coins = curve_choreography::discover_curve_coins(io, address, Some(block)).await;
+    let params = curve_choreography::fetch_curve_pool_params(io, address, Some(block))
         .await
         .map_err(required_read)?;
 
@@ -1726,16 +1909,16 @@ pub async fn build_curve_pool(
     if params.a_coefficient == 0 {
         return Err(PoolBuilderError::Spec(SpecRefusal::CurveBrokenPool));
     }
-    let ramping = curve_choreography::detect_curve_a_ramping(io, address, block).await;
-    let crypto = curve_choreography::detect_curve_crypto_params(io, address, block).await;
+    let ramping = curve_choreography::detect_curve_a_ramping(io, address, Some(block)).await;
+    let crypto = curve_choreography::detect_curve_crypto_params(io, address, Some(block)).await;
     let lp_token =
-        curve_choreography::find_curve_lp_token(io, address, registry_addresses, block).await;
+        curve_choreography::find_curve_lp_token(io, address, registry_addresses, Some(block)).await;
     let metapool = curve_choreography::detect_curve_metapool(
         io,
         address,
         &coins.token_addresses,
         registry_addresses,
-        block,
+        Some(block),
     )
     .await;
 
@@ -1775,7 +1958,7 @@ pub async fn build_curve_pool(
             token_decimals.push(facts.decimals);
             continue;
         }
-        match fetch_erc20_decimals(io, *token, block).await {
+        match fetch_erc20_decimals(io, *token, Some(block)).await {
             Ok(decimals) => token_decimals.push(decimals),
             Err(PoolBuilderError::Rpc(ProviderError::ExecutionReverted { .. })) => {
                 return Err(PoolBuilderError::Spec(
@@ -1797,7 +1980,7 @@ pub async fn build_curve_pool(
             io,
             address,
             U256::from(10u64).pow(U256::from(token_decimals[0])),
-            block,
+            Some(block),
         )
         .await?
     {
@@ -1808,18 +1991,17 @@ pub async fn build_curve_pool(
         io,
         &coins.token_addresses,
         &token_decimals,
-        block,
+        Some(block),
     )
     .await;
 
     let strategies = resolve_curve_strategy_discriminants(address);
 
-    let block_num = block.unwrap_or(0);
-    let create_timestamp = io
-        .get_block_timestamp(block_num)
-        .await?
-        // `None` only when the RPC double can't resolve the block.
-        .unwrap_or(0);
+    // A block whose timestamp no read answers stays ABSENT: the `unwrap_or(0)`
+    // that stood here minted the unix epoch, a real timestamp the A-ramp
+    // interpolation then computed a ramp position from. `None` reaches the swap
+    // math as "no ramp start" and resolves the pool's fixed A.
+    let create_timestamp = io.get_block_timestamp(block).await?;
 
     let one_e18 = U256::from(10u64).pow(U256::from(18u64));
     // Rust-owned derivation : the single source of truth shared
@@ -1839,6 +2021,7 @@ pub async fn build_curve_pool(
     let provider_pms = lending
         .precision_multipliers
         .clone()
+        // fact-fallback: an absent lending config is the documented all-ones precision table
         .unwrap_or_else(|| default_pms.clone());
     let provider_rate_multipliers: Vec<U256> =
         provider_pms.iter().map(|pm| *pm * one_e18).collect();
@@ -1863,7 +2046,7 @@ pub async fn build_curve_pool(
         admin_fee: params.admin_fee,
         rate_multipliers,
         balances: coins.balances,
-        update_block: block_num,
+        update_block: update_block_stamp(block),
         // The address resolution already answered typed axes, and the params
         // carry those same types: no byte round trip between the resolver and
         // the identity.
@@ -1877,7 +2060,7 @@ pub async fn build_curve_pool(
         future_a_coefficient: ramping.future_a,
         initial_a_coefficient_time: ramping.initial_a_time,
         future_a_coefficient_time: ramping.future_a_time,
-        create_timestamp: Some(create_timestamp),
+        create_timestamp,
         fee_gamma: crypto.fee_gamma,
         mid_fee: crypto.mid_fee,
         offpeg_fee_multiplier: crypto.offpeg_fee_multiplier,
@@ -1960,15 +2143,21 @@ pub(crate) async fn build_v3_with_factory(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<Built<RegisterV3PoolParams>, PoolBuilderError> {
-    let imm = fetch_v3_immutable_data(io, &address, resolved_factory, block).await?;
-    let slot0 = Slot0Prefix::read(io, address, block).await?;
+    // Resolve ONCE, and read at the resolved block: the price clock this build
+    // stamps is the block its slot0/liquidity reads actually used, never the
+    // `0` every reader treats as never-advanced.
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    let imm = fetch_v3_immutable_data(io, &address, resolved_factory, Some(block)).await?;
+    let slot0 = Slot0Prefix::read(io, address, Some(block)).await?;
     let liquidity = io
-        .read(address, IUniswapV3Pool::liquidityCall {}, block)
+        .read(address, IUniswapV3Pool::liquidityCall {}, Some(block))
         .await?;
     let (sqrt_price_x96, tick_i, liquidity) =
         (slot0.sqrt_price_x96, slot0.tick, U256::from(liquidity));
-    let tick = narrow_slot0_tick(address, tick_i)?;
-    let update_block = block.unwrap_or(0);
+    let tick = narrow_slot0_tick(tick_i).map_err(|err| PoolBuilderError::Decoding {
+        message: format!("{address} {err}"),
+    })?;
+    let update_block = update_block_stamp(block);
 
     let seed =
         assemble_db_or_chain_v3(db, io, address, tick, imm.tick_spacing, update_block).await?;
@@ -1987,6 +2176,7 @@ pub(crate) async fn build_v3_with_factory(
         db.and_then(|d| d.fetch_liquidity_update_block(address).ok().flatten())
             .and_then(|b| u64::try_from(b).ok())
             .filter(|b| *b > 0)
+            // fact-fallback: an absent DB liquidity clock falls back to the fresh head block, not a fake one
             .unwrap_or(update_block)
     } else {
         update_block
@@ -2116,14 +2306,16 @@ pub async fn build_v4(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<V4BuildResult, PoolBuilderError> {
-    let slot0 = V4Slot0::read(io, id.state_view, id.pool_id, block).await?;
+    // Resolve ONCE and read at the resolved block (the V3 builder's twin).
+    let block = crate::bot_core::refresh::resolve_block(io, block).await?;
+    let slot0 = V4Slot0::read(io, id.state_view, id.pool_id, Some(block)).await?;
     let liquidity_u = io
         .read(
             id.state_view,
             IUniswapV4StateView::getLiquidityCall {
                 poolId: id.pool_id.into(),
             },
-            block,
+            Some(block),
         )
         .await?;
     let (sqrt_price_x96, tick_i, protocol_fee_u, lp_fee_u) = (
@@ -2135,8 +2327,10 @@ pub async fn build_v4(
     let liquidity_u = U256::from(liquidity_u);
     let protocol_fee = protocol_fee_u.to::<u32>();
     let lp_fee = lp_fee_u.to::<u32>();
-    let tick = narrow_slot0_tick(id.state_view, tick_i)?;
-    let update_block = block.unwrap_or(0);
+    let tick = narrow_slot0_tick(tick_i).map_err(|err| PoolBuilderError::Decoding {
+        message: format!("{} {err}", id.state_view),
+    })?;
+    let update_block = update_block_stamp(block);
 
     let seed = assemble_db_or_chain_v4(
         db,
@@ -2162,6 +2356,7 @@ pub async fn build_v4(
         })
         .and_then(|b| u64::try_from(b).ok())
         .filter(|b| *b > 0)
+        // fact-fallback: an absent DB liquidity clock falls back to the fresh head block, not a fake one
         .unwrap_or(update_block)
     } else {
         update_block
@@ -2237,8 +2432,10 @@ pub struct V4PoolBuildOverrides {
 ///
 /// # Errors
 ///
-/// Returns [`PoolBuilderError::MissingIdentity`] when no DB identity is found
-/// and one or more required overrides are absent.
+/// Returns [`PoolBuilderError::ChainIdUnrepresentable`] when `chain_id` does not
+/// fit the DB seam's `i64` key (there is no manager row to ask for), and
+/// [`PoolBuilderError::MissingIdentity`] when no DB identity is found and one
+/// or more required overrides are absent.
 ///
 /// # Panics
 ///
@@ -2255,10 +2452,17 @@ pub async fn resolve_v4_identity(
 ) -> Result<V4PoolBuildIdentity, PoolBuilderError> {
     // DB two-step: manager → V4 row → per-FK token rows. Any error or partial
     // row is a skip (fall through to the override path), never a hard failure.
+    // The manager row is keyed by `(chain, address)`. An id the key cannot hold
+    // has no row to ask for: narrowing it to a sentinel minted a REAL-LOOKING
+    // key, so an unrepresentable chain read as a chain with no persisted row and
+    // could select a wrong-chain manager.
+    let Some(chain_key) = chain_id_as_i64(chain_id) else {
+        return Err(PoolBuilderError::ChainIdUnrepresentable { chain_id });
+    };
     let pool_hash_hex = format!("0x{}", alloy::hex::encode(pool_id));
     let db_identity: Option<V4PoolBuildIdentity> = (async {
         let manager_row = io
-            .fetch_pool_manager(i64::try_from(chain_id).unwrap_or(0), pool_manager)
+            .fetch_pool_manager(chain_key, pool_manager)
             .await
             .ok()??;
         let v4_row = io.fetch_v4_pool_by_pool_hash(&pool_hash_hex).await.ok()??;
@@ -2317,6 +2521,7 @@ pub async fn resolve_v4_identity(
         currency1,
         fee: overrides.fee.expect("checked present"),
         tick_spacing: overrides.tick_spacing.expect("checked present"),
+        // fact-fallback: the override path's absent hook is the no-hook key; the DB path carries it
         hook_address: overrides.hook_address.unwrap_or_default(),
     })
 }

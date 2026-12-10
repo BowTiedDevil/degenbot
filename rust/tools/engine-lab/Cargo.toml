@@ -27,7 +27,10 @@ workspace = true
 # descriptors the encoding consumes are all direct edges rather than arrivals
 # through a re-export.
 degenbot-core.workspace = true
-degenbot-simulation.workspace = true
+# The BAL instruments read the simulation crate's fixture surface, which is a
+# non-default feature of that crate: this tool package is the consumer that
+# names it (`probe-support`).
+degenbot-simulation = { workspace = true, features = ["probe-support"] }
 degenbot-executor.workspace = true
 degenbot-execution.workspace = true
 
@@ -36,7 +39,7 @@ degenbot-execution.workspace = true
 # live probe's runtime/identity support are the product-owned
 # `degenbot_arbitrage::probe_support`, consumed directly by the binaries like
 # the simulation probe support the other BAL instruments read.
-degenbot-arbitrage.workspace = true
+degenbot-arbitrage = { workspace = true, features = ["probe-support"] }
 
 # The EVM the corpus is built and measured on: `Evm`/`InMemoryDB`, the block
 # env, the ethereum tx registry, and `Version`/`ExecutionConfig`. The engine's
@@ -48,7 +51,7 @@ evm2.workspace = true
 # The alloy umbrella, matching the simulation edge: the corpus frames are typed
 # `TxEip1559` recovered envelopes (`alloy::consensus`), the fixture stubs are
 # `sol!` interfaces, and the probe compares `Address`/`B256` sets.
-alloy = { version = "^2.7", features = ["full"] }
+alloy = { version = "^2.8", features = ["full"] }
 
 # The typed RPC provider the cold-miss probe's snapshot-backed stand-in node
 # serves (`AlloyProvider::from_provider`). Plain, not `test-utils`: the offline
@@ -90,7 +93,7 @@ degenbot-substrate = { workspace = true, optional = true }
 # Same version posture as `degenbot-bot`'s own hotpath edge: macros resolve
 # with `default-features = false` (no-op stubs) and the exporter/threads/tokio
 # features unify through `degenbot-bot/hotpath-prometheus` in this lane.
-hotpath = { version = "^0.33.2", default-features = false, optional = true }
+hotpath = { version = "^0.33.3", default-features = false, optional = true }
 
 [features]
 default = []

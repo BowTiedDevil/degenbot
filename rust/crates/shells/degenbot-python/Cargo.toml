@@ -24,7 +24,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 degenbot-config.workspace = true
-alloy = { version = "^2.7", features = ["full", "transport-throttle"] }
+alloy = { version = "^2.8", features = ["full", "transport-throttle"] }
 # The workspace dependency enables the `pyo3` feature so `From<Error> for PyErr`
 # conversions from core are available at this binding layer.
 degenbot-rpc = { workspace = true, optional = true }
@@ -128,7 +128,7 @@ auto-initialize = ["pyo3/auto-initialize"]
 # `pyo3-introspection` in lockstep with the `pyo3` pin: a pyo3 bump
 # implies a generator bump and a fresh stub diff.
 experimental-inspect = ["pyo3/experimental-inspect"]
-# FF-T1: `bot` also names degenbot-workers — the intake seam maps
+# `bot` also names degenbot-workers — the intake seam maps
 # the workers' typed BootError family onto the BootRefused exception at
 # the pyo3 leaf (the simulation feature already pulled the dep; bot-only
 # builds now name the type too).

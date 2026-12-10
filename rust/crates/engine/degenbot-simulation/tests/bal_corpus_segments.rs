@@ -55,6 +55,7 @@ fn row(block: u64, reads: &[(u8, &[u64])]) -> Recorded {
             })
             .collect(),
         relevance: RowRelevance::NotRecorded,
+        fanout: None,
     }
 }
 

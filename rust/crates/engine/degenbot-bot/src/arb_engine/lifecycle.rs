@@ -66,7 +66,7 @@ pub(crate) fn install_engine_stances(
     // registry. Sim installs BEFORE registration, so the registry's
     // first-wins canonical process boot is sim's (same descriptor value as
     // registration's — the boot is shared). ADR-042 F4: the SimDriver seat
-    // pool shares the boot descriptor; PRG-3: registration shares it too
+    // pool shares the boot descriptor; registration shares it too
     // (duty-counted PoolStateUpdater slots, Deferrable cordon class).
     let registry = crate::arb_engine::fleet_boot::FleetBootRegistry::process();
     let pooled = registry
@@ -92,7 +92,7 @@ pub(crate) fn install_engine_stances(
     // trajectory); no installer store remains here.
     pooled
 }
-/// PRG-4: `PathRegistrationError` moved to
+/// `PathRegistrationError` moved to
 /// [`super::path_registry`] (ADR-045); re-exported here at its old
 /// path so the `PyO3` mapper (`degenbot-python`) and white-box tests compile
 /// unchanged.
@@ -260,13 +260,13 @@ pub(crate) fn v4_pool_count(engine: &ArbitrageEngine) -> usize {
 pub(crate) fn path_count(engine: &ArbitrageEngine) -> usize {
     engine.registry.len()
 }
-/// PRG-4: the engine path registry owns the registered-path cap (was
+/// the engine path registry owns the registered-path cap (was
 /// the Python `MAX_REGISTERED_PATHS` counter). `None` = unlimited. The
 /// `PyO3` driver sets it once at boot from the typed config value.
 pub(crate) fn set_path_cap(engine: &mut ArbitrageEngine, cap: Option<usize>) {
     engine.registry.set_cap(cap);
 }
-/// PRG-4: dedup hits counted engine-side — a duplicate registration returns
+/// dedup hits counted engine-side — a duplicate registration returns
 /// the existing id and never surfaces to the driver as a skip, so the `dup`
 /// telemetry needs this witness.
 #[must_use]

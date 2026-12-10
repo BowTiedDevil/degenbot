@@ -79,6 +79,11 @@ pub mod investigation;
 /// the relevance pairing, and the candidate-scaling model. `#[doc(hidden)]`:
 /// fixture surface with no stability promise, consumed by this crate's
 /// integration tests and the engine-lab probes.
+///
+/// Behind the non-default `probe-support` feature: no shipped caller exists, so
+/// a default build compiles none of it and a dependent that needs the fixtures
+/// names the feature.
+#[cfg(feature = "probe-support")]
 #[doc(hidden)]
 pub mod probe_support;
 
@@ -92,7 +97,9 @@ pub use oracle::{
 // the strategy crate (`degenbot-arbitrage`) + the PyO3 wrapper. The
 // strategy value types (`SimResult`, `SimulateContext`, `FailBuckets`, …)
 // now live in `degenbot-arbitrage`.
-pub use sim::capture::{CallFrame, CallTrace, CapturedSwap, FrameOutcome, SwapFamily};
+pub use sim::capture::{
+    CallFrame, CallTrace, CapturedSwap, FrameOutcome, PostSwapScalars, PostSwapState, SwapFamily,
+};
 pub use sim::evm2::bot_state_db::BotStateDb;
 pub use sim::evm2::frame_replay::{Evm2CountingFrameDb, Evm2ReplayOutcome, Evm2ScratchEvm};
 pub use sim::evm2::handle::{Evm2BlockSimHandle, Evm2ProductionBlockDb, Evm2ScratchDb};

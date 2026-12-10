@@ -59,9 +59,8 @@ pub const DEFAULT_RESERVE_CPUS: u64 = 1;
 pub const MIN_SOLVER_CPUS: u64 = 2;
 /// Today's `SimSlots` cap, preserved as the `SimDriver` slot cap (worker-fleet.md §5).
 pub const DEFAULT_SIM_SLOT_CAP: usize = 4;
-/// The registration intake station's `PoolStateUpdater` slot cap (PRG-3,
-/// ADR-042 F2: the registration crawl's pool-build consumers hosted as
-/// keyed deferrable units). I/O-dominant by construction (RPC-bound
+/// The registration intake station's `PoolStateUpdater` slot cap: the registration
+/// crawl's pool-build consumers hosted as keyed deferrable units (ADR-042 F2). I/O-dominant by construction (RPC-bound
 /// builds), so the billing follows the `SimDriver` model exactly.
 pub const DEFAULT_POOL_STATE_UPDATER_SLOTS: usize = 4;
 

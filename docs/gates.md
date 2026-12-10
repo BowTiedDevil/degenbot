@@ -147,6 +147,7 @@ is a command; where the repair is an edit, it names the file and the rule.
 | Tool catalog | Add or repair the row in `rust/tools/README.md`, then re-run `just check-tool-catalog` |
 | Environment surface | Route the read through `degenbot-config` (the schema key, or a resolver), or add an enumerated, justified entry to `PYTHON_ALLOWLIST` in `scripts/env_surface.py`; for a `DEGENBOT_*` inventory finding, declare the key in `SCHEMA` or classify it in `schema_completeness.rs`'s documented sets |
 | Hex strip-then-decode | Read hex through `degenbot_core::hex_utils` (`strip_hex_prefix`, `decode_hex`, `parse_hex_body`, `parse_hex_digits`, `parse_hex_quantity`) instead of a hand-rolled strip in front of a tolerant decoder; a reader that must spell the shape gets a row, with its reason, in `scripts/hex-strip-decode-exceptions.txt` |
+| Fact-minting fabricated default | Return the absence to the caller and let the registry door refuse instead of inventing a domain value; an honest default carries one `// fact-fallback: <why this is not a measurement>` line at the site, and a module at the boundary belongs in `scripts/hooks/fact-minting-zone.txt` with its reason |
 | Parity ledger | Reconcile `docs/architecture/rust-settlement-bot-parity.md` with the boot oracle |
 | Executor release ratchet | `python3 scripts/executor_release_ratchet.py generate`, only while adding a release |
 | Retirement-tripwire ratchet | Delete the artifact, or label it with the D2 marker naming the present code it watches (a Markdown revival ban is outside the scan — review owns it) |
@@ -170,6 +171,7 @@ it survives by keeping its document true, or it is deleted (ADR-087).
 | Pools root surface | The tautological V2 reserve validator (`validate_v2_reserve` refused a value the type already bounds) left the surface in the change that retired it (census header) |
 | Pools and solve doors | The stale direction caught the solve census's own seven rows — no external reference named any of them any more, because the tree reaches the door items directly — so the census retired and the solve door now reports bypasses without one |
 | Tool catalog | **None recorded** — keeps `rust/tools/README.md` complete; 53 of the last 200 commits touch it |
+| Fact-minting fabricated default | **None recorded** — the gate's first run found 29 sites in the zone and every one was honest (display placeholders, saturating conversions, pre-London zero base fees, poisoned-lock recovery), so each carries its reason at the site; the population is the boundary the fabricated-metadata, epoch-timestamp, default-decimals and zero-clock defects landed on |
 | Hex strip-then-decode | A test loader in `degenbot-submission` no census listed (`tests/builder_relay.rs`: a lowercase `0x` strip handed to `alloy::hex::decode`, which strips a second one), found on the gate's first run beside the eighteen census sites the same sweep closed (2026-12-08) |
 
 The three unrecorded rows are the repository's highest-churn bookkeeping, and
@@ -938,6 +940,72 @@ than a range.
 `tests/test_hex_strip_decode_gate.py` holds the probes: the committed tree is
 clean, each shape reds on a planted source, the two shapes that are NOT this
 family stay green, a comment mention stays green, and a stale allowance fails.
+
+---
+
+## 10. The fact-minting fabricated default
+
+**Failure class.** A fallible read whose absence becomes a plausible domain value
+at a fact-minting boundary: a chain id that becomes `0`, a block timestamp that
+becomes `Some(0)`, token decimals that become `18`, a liquidity clock that
+becomes `0`. The invented value is indistinguishable from a measurement to every
+later reader, so a failed read prices a pool, an epoch or a swap against a number
+no node ever answered. `scripts/hooks/fact_minting_fallback_gate.py` watches that
+boundary.
+
+**Why the boundary and not the combinator.** The tree carries roughly 1,900
+`unwrap_or` / `unwrap_or_else` / `unwrap_or_default` sites (about 1,200 outside
+tests) and only a dozen of them were genuinely fabricating. The rest are honest:
+a counter's first block, a config value's documented default, a lazy constructor,
+a display placeholder. A blanket `clippy::disallowed_methods` ban would churn all
+of them and would only launder the defect into `map_or`, so the compiled lint
+contract stays as it is and this gate constrains WHERE fabrication is possible.
+
+**The zone.** `scripts/hooks/fact-minting-zone.txt` names the modules that
+register facts, mint pool keys, or price inputs: one
+`path<TAB>file|tree<TAB>reason` row each, the reason stating why the defect
+history puts it at the boundary — the pool builder and V4 identity resolution,
+the token-registry door, replay reconstruction and fixture stamping, and the
+fee/price contexts (the probe quote, the inline simulation request, the solve
+hook-anchor path, the hooked-leg anchor, and the batch executor's block clock). A
+module outside the zone is unrestricted, so the honest sites everywhere else stay
+untouched.
+
+**The allowance.** Inside the zone a fallback carries one reason line at the site:
+
+```rust
+// fact-fallback: a pre-London header carries no base fee, and zero is the fee it charged
+base_fee_next: u128::from(header.base_fee_per_gas.unwrap_or(0)),
+```
+
+The marker annotates the nearest fallback below it in the same non-blank block — a
+trailing comment annotates its own line, and a blank line or a completed statement
+ends its reach — so the allowance is per SITE. A second fallback in the same
+statement needs its own marker, and a marker that annotates nothing fails the run:
+an annotation cannot rot into a blanket waiver and cannot be added "just in case".
+There is no second list to keep in sync, because the reason lives where the
+default does.
+
+**Scope and blind spots, stated.** Comments and string literals are blanked
+before a fallback is looked for, so the defect's own prose never trips the gate —
+these doc comments name `unwrap_or(0)` at length. The scan is lexical: it sees the
+three combinators and not `map_or`, `and_then`, a `?` with a default, or a match
+arm that invents the same value, all of which are review's. A module that starts
+minting facts without a zone row is invisible until the row lands, and that row
+plus the site's marker are the whole review surface.
+
+**Repair.** Return the absence to the caller and let the registry door refuse —
+the `ResolvedMetadata` shape, where `None` travels and the door owns the policy —
+or record the one-line reason. A module that becomes a fact-minting boundary
+belongs in the zone file with its reason.
+
+`tests/test_fact_minting_fallback_gate.py` holds the probes: a bare fallback in
+a zone module reds and names its line, an annotated one is green in both
+spellings, the identical source is silent outside the zone, each of the three
+spellings reds on its own, a marker stops at a completed statement, a stale or
+reasonless marker fails, comments and string literals stay green, the zone list
+cannot be shrunk below the defect-history modules, the zone fails closed when it
+is empty, unjustified or names nothing, and the committed tree is clean.
 
 ---
 

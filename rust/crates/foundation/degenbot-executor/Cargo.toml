@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.7" }
+alloy = { version = "^2.8" }
 degenbot-abi.workspace = true
 degenbot-core.workspace = true
 # The neutral opportunity descriptors (`PathInfo` / `HopInfo` / the family hop

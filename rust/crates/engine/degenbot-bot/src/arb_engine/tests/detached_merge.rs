@@ -1,4 +1,5 @@
 use super::*;
+use crate::arb_engine::test_harness::metered;
 
 // -------------------------------------------------------------------
 // detached enqueue + sidecar merge
@@ -37,7 +38,7 @@ fn detached_cycle_returns_at_enqueue_end_and_sidecar_merges() {
     handle.run_solve_cycle(
         crate::arb_engine::test_harness::cycle_ticket(&affected_keys_v2),
         100,
-        &BlockMetadata::default(),
+        &metered(),
     );
     parked.await_entered(DEADLOCK_GUARD);
     assert!(
@@ -88,12 +89,7 @@ fn detached_straggler_with_stale_update_stamp_is_dropped() {
         .iter()
         .map(|&p| degenbot_pools::AffectedKey::new(HopType::V2, p))
         .collect();
-    run_test_cycle(
-        &mut engine,
-        100,
-        &BlockMetadata::default(),
-        &affected_keys_v2,
-    );
+    run_test_cycle(&mut engine, 100, &metered(), &affected_keys_v2);
     let stale_pid = path_ids[0];
     let fresh_pid = path_ids[1];
     assert!(
@@ -124,8 +120,8 @@ fn detached_straggler_with_stale_update_stamp_is_dropped() {
                 // status included.
                 clamp: crate::arb_engine::executor::SolveClamp::Finalized(result),
                 cycle_seq: STRAGGLER_SEQ,
-                solve_block: 100,
-                metadata: BlockMetadata::default(),
+                anchor: crate::bot_core::solve_anchor::SolveAnchor::at(100),
+                metadata: metered(),
                 pid,
                 update_stamp: stamp,
                 solve_span: tracing::Span::none(),
@@ -188,12 +184,7 @@ fn detached_duplicate_straggler_trips_the_exactness_fuse() {
         .iter()
         .map(|&p| degenbot_pools::AffectedKey::new(HopType::V2, p))
         .collect();
-    run_test_cycle(
-        &mut engine,
-        100,
-        &BlockMetadata::default(),
-        &affected_keys_v2,
-    );
+    run_test_cycle(&mut engine, 100, &metered(), &affected_keys_v2);
     let pid = path_ids[0];
     let applied_before = engine
         .cycle
@@ -208,8 +199,8 @@ fn detached_duplicate_straggler_trips_the_exactness_fuse() {
                 payload: None,
                 clamp: crate::arb_engine::executor::SolveClamp::Finalized(result),
                 cycle_seq: STRAGGLER_SEQ,
-                solve_block: 100,
-                metadata: BlockMetadata::default(),
+                anchor: crate::bot_core::solve_anchor::SolveAnchor::at(100),
+                metadata: metered(),
                 pid,
                 update_stamp: fresh_stamp.clone(),
                 solve_span: tracing::Span::none(),
@@ -248,12 +239,7 @@ fn deregister_removes_status_and_update_snapshot() {
         .iter()
         .map(|&p| degenbot_pools::AffectedKey::new(HopType::V2, p))
         .collect();
-    run_test_cycle(
-        &mut engine,
-        100,
-        &BlockMetadata::default(),
-        &affected_keys_v2,
-    );
+    run_test_cycle(&mut engine, 100, &metered(), &affected_keys_v2);
     let pid = path_ids[0];
     assert!(engine.cycle.resolved_update_snapshot.contains_key(&pid));
     assert!(engine.cycle.path_status.contains_key(&pid));
@@ -271,12 +257,7 @@ fn detached_straggler_after_deregister_is_dropped() {
         .iter()
         .map(|&p| degenbot_pools::AffectedKey::new(HopType::V2, p))
         .collect();
-    run_test_cycle(
-        &mut engine,
-        100,
-        &BlockMetadata::default(),
-        &affected_keys_v2,
-    );
+    run_test_cycle(&mut engine, 100, &metered(), &affected_keys_v2);
     let pid = path_ids[0];
     let fresh_stamp = engine.cycle.resolved_update_snapshot[&pid].clone();
     let fresh_result = engine.cycle.results.get(&pid).unwrap().clone();
@@ -289,8 +270,8 @@ fn detached_straggler_after_deregister_is_dropped() {
                 payload: None,
                 clamp: crate::arb_engine::executor::SolveClamp::Finalized(fresh_result),
                 cycle_seq: 1,
-                solve_block: 100,
-                metadata: BlockMetadata::default(),
+                anchor: crate::bot_core::solve_anchor::SolveAnchor::at(100),
+                metadata: metered(),
                 pid,
                 update_stamp: fresh_stamp,
                 solve_span: tracing::Span::none(),
@@ -362,8 +343,8 @@ fn detached_merge_event_parents_under_the_carried_solve_span() {
                         },
                     ),
                     cycle_seq: 1,
-                    solve_block: 42,
-                    metadata: BlockMetadata::default(),
+                    anchor: crate::bot_core::solve_anchor::SolveAnchor::at(42),
+                    metadata: metered(),
                     pid: 0xDEAD,
                     update_stamp: Vec::new(),
                     solve_span: tracing::Span::current(),
@@ -585,7 +566,7 @@ async fn detached_stragglers_do_not_block_inline_stage_work() {
         delta.record_affected(HopType::V2, p, 0u64);
     }
     let stages = crate::arb_engine::EngineStages::new(std::sync::Arc::clone(&engine), delta);
-    let meta = BlockMetadata::default();
+    let meta = metered();
     // The affected keys the dissolved coordinator would have taken from
     // the epoch ledger before driving the engine's solve.
     let affected_keys_v2: Vec<degenbot_pools::AffectedKey> = pool_ids

@@ -618,10 +618,15 @@ class TestV2ReorgJournal:
         core.update_v2_pool(self.POOL_ADDR, 2500, 750, 10)
         assert core.v2_journal_len(pool_id) == 2  # still 2 (genesis + block-10)
 
-    def test_journal_len_unknown_pool_returns_zero(self):
-        """v2_journal_len returns 0 for unknown pool ID."""
+    def test_v2_journal_len_is_absent_for_an_unregistered_pool(self):
+        """An id the V2 verb does not serve reports ABSENT, never 0.
+
+        A journal of unknown length is not an empty journal: returning 0 for
+        both made an unregistered pool indistinguishable from one with nothing
+        journaled.
+        """
         core = Bot()
-        assert core.v2_journal_len(999) == 0
+        assert core.v2_journal_len(999) is None
 
 
 class TestV3PoolState:
@@ -794,18 +799,33 @@ class TestV3PoolState:
         core.update_v3_pool(self.POOL_ADDR, self.SQRT_PRICE_X96 + 2000, 3000000, 20, 42)
         assert core.v3_journal_len(pool_id) == 1  # Still 1, not 2
 
-    def test_v3_journal_len_unknown_pool_returns_zero(self):
-        """v3_journal_len returns 0 for unknown pool ID."""
+    def test_v3_journal_len_is_absent_for_an_unregistered_pool(self):
+        """An id the V3 verb does not serve reports ABSENT, never 0."""
         core = Bot()
-        assert core.v3_journal_len(999) == 0
+        assert core.v3_journal_len(999) is None
 
-    def test_v2_journal_methods_on_v3_pool_return_zero(self):
-        """V2 journal methods correctly return 0/None for V3 pools."""
+    def test_journal_len_distinguishes_absent_from_an_empty_journal(self):
+        """A registered pool's empty journal is 0; an absent one is None.
+
+        The contract is absent-vs-empty, not one total count: a newly
+        registered V3 pool journals nothing (0), while the same read for an id
+        this session never registered is None.
+        """
         core, pool_id = self._make_core_with_v3_pool()
-        assert core.v2_journal_len(pool_id) == 0
+        assert core.v3_journal_len(pool_id) == 0
+        assert core.v3_journal_len(999) is None
 
-    def test_v3_journal_methods_on_v2_pool_return_zero(self):
-        """V3 journal methods correctly return 0/None for V2 pools."""
+        pool = core.get_pool(pool_id)
+        assert pool is not None
+        assert pool.journal_len() == 0
+
+    def test_v2_journal_len_is_absent_for_a_v3_pool(self):
+        """The V2 verb does not serve a V3 id: absent, not an empty journal."""
+        core, pool_id = self._make_core_with_v3_pool()
+        assert core.v2_journal_len(pool_id) is None
+
+    def test_v3_journal_len_is_absent_for_a_v2_pool(self):
+        """The V3 verb does not serve a V2 id: absent, not an empty journal."""
         core = Bot()
         pool_id, _ = core.register_v2_pool(
             address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -819,7 +839,7 @@ class TestV3PoolState:
             fee_denom1=1000,
             factory=self.FACTORY_ADDR,
         )
-        assert core.v3_journal_len(pool_id) == 0
+        assert core.v3_journal_len(pool_id) is None
 
 
 class TestDexIdentityPresets:

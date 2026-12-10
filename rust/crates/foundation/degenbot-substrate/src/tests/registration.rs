@@ -829,7 +829,7 @@ fn unregister_v2_pool_returns_true_then_re_register_allocates_fresh_id() {
 }
 
 // -----------------------------------------------------------------------
-// PRG-1 registry unification: BotState is the registry of record.
+// registry unification: BotState is the registry of record.
 // `registered_pool_by_address` answers the PyO3 build adapters' pre-check
 // with the family-tagged entry, so a duplicate build resolves to the
 // registered handle instead of replaying the builder into an

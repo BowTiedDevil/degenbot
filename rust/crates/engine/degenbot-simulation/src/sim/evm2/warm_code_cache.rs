@@ -126,7 +126,7 @@ pub const WARM_CODE_CACHE_TTL_BLOCKS: u64 = 10_000;
 /// `degenbot.dispatch.storage{mode,reason}` — `mode` is `delta` or `legacy`,
 /// and `reason` is the closed cold set (`abandoned`, `superseded`,
 /// `undelivered`, `lineage-refused`, `bal-unreadable`, `settled`,
-/// `lineage-unreadable`) or `none`. `abandoned` means the head's preparation
+/// `lineage-unreadable`, `runtime-unavailable`) or `none`. `abandoned` means the head's preparation
 /// ended without reaching a BAL verdict — or none ever claimed it — and the
 /// fan-out used the legacy lane. A head whose preparation is genuinely in
 /// flight is never a fallback label: a fan-out at that exact head waits for
@@ -183,6 +183,12 @@ pub enum StorageSelectionOutcome {
     Cold(&'static str),
     /// The head's lineage could not be read, so no head was delivered.
     LineageUnreadable,
+    /// The opt-in is ON, but no ambient runtime could drive the selection, so no
+    /// head could answer. A different observation from
+    /// [`Self::LineageUnreadable`] (a head `eth_getBlockByNumber` refused) and
+    /// from [`Self::Disabled`] (no opt-in at all): nothing was read here, and the
+    /// label must not claim otherwise.
+    RuntimeUnavailable,
 }
 
 impl StorageSelectionOutcome {
@@ -191,7 +197,9 @@ impl StorageSelectionOutcome {
     pub const fn mode(&self) -> &'static str {
         match self {
             Self::Ready => "delta",
-            Self::Disabled | Self::Cold(_) | Self::LineageUnreadable => "legacy",
+            Self::Disabled | Self::Cold(_) | Self::LineageUnreadable | Self::RuntimeUnavailable => {
+                "legacy"
+            }
         }
     }
 
@@ -203,6 +211,7 @@ impl StorageSelectionOutcome {
             Self::Disabled | Self::Ready => None,
             Self::Cold(reason) => Some(reason),
             Self::LineageUnreadable => Some("lineage-unreadable"),
+            Self::RuntimeUnavailable => Some("runtime-unavailable"),
         }
     }
 }
@@ -233,8 +242,11 @@ impl DispatchStorageSelection {
 
     /// The selection a fan-out degrades to when no ambient runtime can drive
     /// [`select_dispatch_storage`]: the caller's exact read anchor and the
-    /// honest label — `Disabled` when the opt-in is off, `LineageUnreadable`
-    /// when it is on (no head driver could be reached, so no head could answer).
+    /// honest label — `Disabled` when the opt-in is off, `RuntimeUnavailable`
+    /// when it is on. With the opt-in on, what happened is that no runtime could
+    /// drive the selection at all; no head was asked and none refused, so the row
+    /// may not borrow `lineage-unreadable` (a lineage read that was tried and
+    /// failed).
     #[must_use]
     pub fn degraded(delta_dispatch_off: bool, anchor: ReadAnchor) -> Self {
         Self {
@@ -243,7 +255,7 @@ impl DispatchStorageSelection {
             outcome: if delta_dispatch_off {
                 StorageSelectionOutcome::Disabled
             } else {
-                StorageSelectionOutcome::LineageUnreadable
+                StorageSelectionOutcome::RuntimeUnavailable
             },
             wait: Duration::ZERO,
         }
@@ -1013,6 +1025,34 @@ mod tests {
             None,
             "arming delivers no head and fetches nothing"
         );
+    }
+
+    /// A degrade states the observation that produced it: the opt-in is ON and no
+    /// ambient runtime could drive the selection, so nothing was read. The row
+    /// must not borrow `lineage-unreadable` — that would claim a head's lineage
+    /// read was attempted and refused.
+    #[test]
+    fn a_degraded_selection_names_the_missing_runtime_not_an_unread_lineage() {
+        let anchor = ReadAnchor::identified(100, B256::new([0xaa; 32]));
+
+        let on = DispatchStorageSelection::degraded(false, anchor);
+        assert_eq!(on.anchor, anchor, "the caller's exact anchor survives");
+        assert_eq!(on.outcome.mode(), "legacy");
+        assert_eq!(
+            on.outcome.reason(),
+            Some("runtime-unavailable"),
+            "the label names what was observed: no runtime drove the selection"
+        );
+        assert_ne!(
+            on.outcome,
+            StorageSelectionOutcome::LineageUnreadable,
+            "nobody read a lineage, so no row may say one was unreadable"
+        );
+        assert!(!on.is_delta());
+
+        let off = DispatchStorageSelection::degraded(true, anchor);
+        assert_eq!(off.outcome, StorageSelectionOutcome::Disabled);
+        assert_eq!(off.outcome.reason(), None, "no fallback happened");
     }
 
     /// The production selection is a QUERY at the exact solve anchor: the anchor

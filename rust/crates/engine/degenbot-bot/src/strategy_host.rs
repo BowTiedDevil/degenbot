@@ -40,8 +40,10 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use degenbot_core::op_warn;
 use degenbot_eventhub::Hub;
 use indexmap::IndexMap;
 use tokio::sync::mpsc::UnboundedSender;
@@ -728,8 +730,12 @@ pub struct StrategyHost {
     /// reconciler is attached, which keeps the host usable by pure-bot
     /// consumers that never submit.
     reconciler: Option<Arc<dyn HeadReconciler>>,
-    /// Per-strategy notice sinks. A head update delivers each notice only to
-    /// the strategy that owns the affected record.
+    /// Per-strategy notice sinks, keyed by the strategy the notices belong to.
+    /// A head update delivers each notice only to its owner. The entry leaves
+    /// the set when the strategy halts or is disabled — its lane is gone and
+    /// its reservations are released — and when a send finds the receiver
+    /// closed, since a closed channel is a latched fact, not a subscriber to
+    /// retry.
     head_sinks: parking_lot::Mutex<IndexMap<StrategyId, UnboundedSender<HeadNotice>>>,
 }
 
@@ -754,6 +760,21 @@ impl<T> HostHub<T> {
     pub fn into_parts(self) -> (Arc<Hub>, T) {
         (self.hub, self.attachment)
     }
+}
+
+/// Head notices the host could not deliver to a strategy's sink.
+///
+/// Delivery is best-effort and the returned notices are the authority, so this
+/// counter is the only observation of a notice no receiver drained; the closed
+/// sender is dropped with the refusal, since a closed channel is a latched
+/// fact rather than a subscriber to retry.
+static HEAD_NOTICE_DELIVERY_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// How many head notices this process could not deliver to a strategy's sink —
+/// the name [`StrategyHost::on_head`]'s per-sink refusals land under.
+#[must_use]
+pub fn head_notice_delivery_refusals() -> u64 {
+    HEAD_NOTICE_DELIVERY_REFUSALS.load(Ordering::Relaxed)
 }
 
 impl StrategyHost {
@@ -819,6 +840,10 @@ impl StrategyHost {
 
     /// Subscribe a registered strategy to its head notices.
     ///
+    /// A subscription lasts until the strategy halts or is disabled, or until
+    /// a head notice finds the receiver closed; a caller that keeps a receiver
+    /// across those verbs re-subscribes.
+    ///
     /// # Errors
     ///
     /// [`HostError::UnknownStrategy`] for a name the host never registered.
@@ -832,6 +857,12 @@ impl StrategyHost {
         }
         self.head_sinks.lock().insert(id.clone(), sink);
         Ok(())
+    }
+
+    /// Whether a strategy currently holds a head sink.
+    #[must_use]
+    pub fn is_subscribed(&self, id: &StrategyId) -> bool {
+        self.head_sinks.lock().contains_key(id)
     }
 
     /// Whether any strategy holds a lease/broadcast or any reconciled
@@ -857,13 +888,15 @@ impl StrategyHost {
     /// The reorg-safe refresh is the only head entry point: a backward move
     /// restores reorged broadcasts and revokes leases stamped inside the
     /// rewound window, while a forward move lands confirmed broadcasts. The
-    /// returned notices are the same values delivered to the sinks, so an
+    /// returned notices are every value the sinks were offered, so an
     /// in-process caller can act without subscribing.
     ///
     /// One writer, two consumers: the authority writes every nonce-lifespan
-    /// fact, this method is the sole construction and delivery site for head
-    /// notices, and the return value and the per-strategy sinks carry the
-    /// identical values.
+    /// fact, and this method is the sole construction and delivery site for
+    /// head notices. The return value is the complete record; a per-strategy
+    /// sink is a best-effort copy of it, so a refused send is named under
+    /// [`head_notice_delivery_refusals`] and its closed sink dropped instead of
+    /// being silently charged to every later head.
     #[must_use]
     pub fn on_head(&self, confirmed: u64) -> Vec<HeadNotice> {
         let advisories = self.nonce.set_confirmed_reorg(confirmed);
@@ -883,13 +916,31 @@ impl StrategyHost {
         if let Some(reconciler) = &self.reconciler {
             notices.extend(reconciler.reconcile_head(confirmed, &outstanding));
         }
+        let mut closed: Vec<StrategyId> = Vec::new();
         {
-            let sinks = self.head_sinks.lock();
+            let mut sinks = self.head_sinks.lock();
             for notice in &notices {
-                if let Some(sink) = sinks.get(&notice.strategy) {
-                    let _ = sink.send(notice.clone());
+                let Some(sink) = sinks.get(&notice.strategy) else {
+                    continue;
+                };
+                if sink.send(notice.clone()).is_err() {
+                    HEAD_NOTICE_DELIVERY_REFUSALS.fetch_add(1, Ordering::Relaxed);
+                    if !closed.contains(&notice.strategy) {
+                        closed.push(notice.strategy.clone());
+                    }
                 }
             }
+            for id in &closed {
+                sinks.shift_remove(id);
+            }
+        }
+        for id in &closed {
+            op_warn!(
+                domain = exec,
+                strategy = %id,
+                refusals = head_notice_delivery_refusals(),
+                "head notice not delivered: the strategy's sink is closed"
+            );
         }
         notices
     }
@@ -963,7 +1014,8 @@ impl StrategyHost {
     }
 
     /// Tombstone a running driver with the cause its loop reported, releasing
-    /// every nonce reservation the strategy still holds.
+    /// every nonce reservation the strategy still holds and its head sink with
+    /// them.
     ///
     /// # Errors
     ///
@@ -980,11 +1032,12 @@ impl StrategyHost {
                 })?;
         }
         self.nonce.release_strategy(id);
+        self.head_sinks.lock().shift_remove(id);
         Ok(())
     }
 
     /// Disable a non-terminal driver, releasing every nonce reservation the
-    /// strategy still holds.
+    /// strategy still holds and its head sink with them.
     ///
     /// # Errors
     ///
@@ -1001,6 +1054,7 @@ impl StrategyHost {
                 })?;
         }
         self.nonce.release_strategy(id);
+        self.head_sinks.lock().shift_remove(id);
         Ok(())
     }
 
@@ -2324,6 +2378,102 @@ mod tests {
             "the rewind revoked the lease stamped inside the rewound window"
         );
         assert_eq!(rx.try_recv().expect("delivered"), notices[0]);
+    }
+
+    /// A subscriber whose receiver was dropped is a latched fact: the notice
+    /// stays in the returned record, the refusal lands under its own name, and
+    /// the dead sender leaves the set instead of absorbing every later notice.
+    #[test]
+    fn a_closed_head_subscriber_loses_no_notice_without_a_record() {
+        let mut host = host();
+        let id = register(&mut host, "backrun");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        host.subscribe_head(&id, tx).expect("subscribe");
+        drop(rx);
+        host.attach_reconciler(Arc::new(FakeReconciler {
+            notices: vec![HeadNotice::new(
+                id.clone(),
+                7,
+                StrategyNotice::Orphaned { fillable_nonce: 6 },
+            )],
+            outstanding: false,
+        }));
+
+        let refusals = head_notice_delivery_refusals();
+        let notices = host.on_head(7);
+
+        assert_eq!(
+            notices,
+            vec![HeadNotice::new(
+                id.clone(),
+                7,
+                StrategyNotice::Orphaned { fillable_nonce: 6 },
+            )],
+            "the returned record still carries the notice the closed sink lost"
+        );
+        assert_eq!(
+            head_notice_delivery_refusals(),
+            refusals + 1,
+            "the refused delivery is recorded by name"
+        );
+        assert!(
+            !host.is_subscribed(&id),
+            "a closed channel is not a subscriber"
+        );
+    }
+
+    /// A tombstone never runs a loop again, so the sender its lane held is
+    /// dead weight: the halt verb drops it with the nonce reservations.
+    #[tokio::test]
+    async fn halt_removes_the_head_sink_entry() {
+        let mut host = host();
+        let id = register(&mut host, "backrun");
+        host.enable(&id).expect("enable");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        host.subscribe_head(&id, tx).expect("subscribe");
+        assert!(host.is_subscribed(&id), "an enabled driver holds its sink");
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        host.attach_spawn(
+            &id,
+            Box::new(move |_lane| {
+                Box::pin(async move {
+                    let _ = gate_rx.await;
+                    DriverExit::Stopped
+                })
+            }),
+        )
+        .expect("attach spawn");
+        let tasks = host.start_driving().expect("start driving");
+        assert_eq!(host.state_of(&id), Some(DriverPose::Running));
+
+        host.halt(&id, "operator tombstone").expect("halt");
+
+        assert!(
+            !host.is_subscribed(&id),
+            "a tombstoned strategy holds no head sink"
+        );
+        drop(gate_tx);
+        for task in tasks {
+            let _ = task.wait().await;
+        }
+    }
+
+    /// A disabled driver's loop is gone and its nonce reservations are
+    /// released, so the sink of the lane that used to drain it goes with it.
+    #[test]
+    fn disable_removes_the_head_sink_entry() {
+        let mut host = host();
+        let id = register(&mut host, "backrun");
+        host.enable(&id).expect("enable");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        host.subscribe_head(&id, tx).expect("subscribe");
+
+        host.disable(&id).expect("disable");
+
+        assert!(
+            !host.is_subscribed(&id),
+            "a disabled strategy holds no head sink"
+        );
     }
 
     #[test]

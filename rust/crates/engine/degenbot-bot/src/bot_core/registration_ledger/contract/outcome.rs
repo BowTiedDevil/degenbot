@@ -115,15 +115,88 @@ impl RegistrationOutcome {
             .find(|outcome| outcome.as_str() == tag)
     }
 
-    /// The family-specific build-refusal tag. The fallback is the V3 tag: a
-    /// build refusal for a family outside the modelled three still has to
-    /// report something bounded.
+    /// The family-specific build-refusal tag.
+    ///
+    /// One bounded tag per declared family, selected by [`PoolKind::as_u8`] —
+    /// the discriminant the taxonomy keeps exhaustive in its own crate — and
+    /// matched exhaustively over [`BuildRefusalFamily`]. There is no fallback
+    /// arm anywhere in the path: a build refusal always reports the family it
+    /// refused.
     #[must_use]
     pub const fn build_refused_for(kind: PoolKind) -> Self {
-        match kind {
-            PoolKind::V2 => Self::BuildV2Refused,
-            PoolKind::V4 => Self::BuildV4Refused,
-            _ => Self::BuildV3Refused,
+        match BUILD_REFUSAL_FAMILIES[kind.as_u8() as usize] {
+            BuildRefusalFamily::V2 => Self::BuildV2Refused,
+            BuildRefusalFamily::V3 => Self::BuildV3Refused,
+            BuildRefusalFamily::V4 => Self::BuildV4Refused,
         }
+    }
+}
+
+/// The ledger's own closed projection of [`PoolKind`] onto its build-refusal
+/// vocabulary.
+///
+/// `PoolKind` is `#[non_exhaustive]`, so no wildcard-free `match` over it can be
+/// spelled outside its defining crate. This type is where the ledger keeps its
+/// own total match, and [`BUILD_REFUSAL_FAMILIES`]'s length carries the
+/// compile tripwire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildRefusalFamily {
+    /// The `PoolKind::V2` family.
+    V2,
+    /// The `PoolKind::V3` family.
+    V3,
+    /// The `PoolKind::V4` family.
+    V4,
+}
+
+/// One family per declared [`PoolKind`], in [`PoolKind::ALL`] order — the table
+/// [`PoolKind::as_u8`] indexes.
+///
+/// The length IS [`PoolKind::ALL`]'s, so a family added to the taxonomy fails to
+/// compile here until this table has an entry for it: the vocabulary's
+/// completeness is a type-level obligation, not a wildcard's guess.
+const BUILD_REFUSAL_FAMILIES: [BuildRefusalFamily; PoolKind::ALL.len()] = [
+    BuildRefusalFamily::V2,
+    BuildRefusalFamily::V3,
+    BuildRefusalFamily::V4,
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// ONE tag per family, and every tag is part of the bounded vocabulary: the
+    /// refusal reports the family it actually refused. A family that fell
+    /// through to another family's tag would be a permanent, wrong conclusion
+    /// about the pool, which is what the length-bound table above exists to
+    /// prevent.
+    #[test]
+    fn every_pool_family_owns_its_build_refusal_tag() {
+        // The discriminant indexes the table, so pin the PAIRING: a reordered
+        // `ALL` or a misindexed entry lands here instead of surfacing as a
+        // plausible-looking wrong tag in a census.
+        let mapped: Vec<(u8, RegistrationOutcome)> = PoolKind::ALL
+            .into_iter()
+            .map(|kind| (kind.as_u8(), RegistrationOutcome::build_refused_for(kind)))
+            .collect();
+        assert_eq!(
+            mapped,
+            vec![
+                (0, RegistrationOutcome::BuildV2Refused),
+                (1, RegistrationOutcome::BuildV3Refused),
+                (2, RegistrationOutcome::BuildV4Refused),
+            ],
+            "the table is PoolKind::ALL's declaration order, indexed by as_u8"
+        );
+        for (_, tag) in &mapped {
+            assert!(
+                REGISTRATION_OUTCOMES.contains(tag),
+                "{tag:?} is part of the bounded outcome vocabulary"
+            );
+        }
+        let distinct: BTreeSet<&str> = mapped.iter().map(|(_, tag)| tag.as_str()).collect();
+        assert_eq!(distinct.len(), mapped.len(), "no two families share a tag");
     }
 }

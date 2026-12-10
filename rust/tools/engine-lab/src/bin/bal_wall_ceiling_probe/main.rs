@@ -947,7 +947,7 @@ fn print_leg_header() {
         "leg", "wall_us", "first_us", "p50_us", "p95_us", "exec_us", "storage_us",
         "account_us", "bal_us", "snap_us", "other_us", "gross_us", "overlap_us", "W/F",
         "peak", "coales", "rounds", "st-mem", "ac-mem", "memo", "carried", "final-wr",
-        "other", "writes", "skip", "carried-v",
+        "unexpl", "writes", "skip", "carried-v",
     );
 }
 
@@ -981,7 +981,7 @@ fn print_leg_row(leg: &LegSummary) {
         leg.memo_hits,
         leg.hits.carried,
         leg.hits.final_write,
-        leg.hits.other,
+        leg.hits.unexplained,
         leg.writes_applied,
         leg.writes_skipped,
         leg.carried_values,
@@ -1419,17 +1419,23 @@ fn print_coverage_comparison(
         format!("{}/{}", real.carry.rounds, real.carry.storage_members),
     );
     row(
-        "carry hits (calls: carried/final-write/other)",
+        "carry hits (calls: carried/final-write)",
         format!(
-            "{}/{}/{}",
-            synthetic.carry.hits.carried,
-            synthetic.carry.hits.final_write,
-            synthetic.carry.hits.other
+            "{}/{}",
+            synthetic.carry.hits.carried, synthetic.carry.hits.final_write
         ),
         format!(
-            "{}/{}/{}",
-            real.carry.hits.carried, real.carry.hits.final_write, real.carry.hits.other
+            "{}/{}",
+            real.carry.hits.carried, real.carry.hits.final_write
         ),
+    );
+    // The residual is its own row: hits the classification could not explain are
+    // not hits any class claims, and folding them into the triple above counted
+    // them as such.
+    row(
+        "carry unexplained hits (calls no class explains)",
+        synthetic.carry.hits.unexplained.to_string(),
+        real.carry.hits.unexplained.to_string(),
     );
     row(
         "carry keys (distinct: carried/final-write/dyn)",

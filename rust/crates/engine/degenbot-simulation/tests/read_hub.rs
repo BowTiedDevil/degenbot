@@ -1732,7 +1732,12 @@ async fn a_child_bal_failure_returns_a_cold_child_that_never_serves_parent_value
             .as_ref()
             .unwrap_or_else(|| panic!("{name}: a skip was reported: {report:?}"));
         match mode {
-            0..=2 => assert!(matches!(skip, BalSkip::Rpc(_)), "{name}: {skip:?}"),
+            // (a) neither official method is served: the node's disposition about
+            // the METHOD, not a failed request.
+            0 => assert!(matches!(skip, BalSkip::Unsupported(_)), "{name}: {skip:?}"),
+            // (b) the transport failed and (c) the node answered `null`: the
+            // chosen representation's own request failed.
+            1..=2 => assert!(matches!(skip, BalSkip::Rpc(_)), "{name}: {skip:?}"),
             _ => assert!(matches!(skip, BalSkip::Decode(_)), "{name}: {skip:?}"),
         }
         assert!(
@@ -2826,8 +2831,9 @@ async fn a_malformed_json_list_seeds_nothing_and_the_plain_path_works() {
     assert_eq!(read.await.unwrap(), served_value());
 }
 
-/// A node that does not serve the method (or a transport failure) is a BAL
-/// stage SKIP: nothing is seeded, and ordinary hub reads still settle.
+/// A node that does not serve the method and a transport failure are two
+/// different BAL stage skips — an absent method versus a failed request — and
+/// both seed nothing while ordinary hub reads still settle.
 #[tokio::test]
 async fn bal_stage_skips_unsupported_method_and_transport_error_and_reads_still_settle() {
     let stub = ChainStub::serving();
@@ -2837,7 +2843,10 @@ async fn bal_stage_skips_unsupported_method_and_transport_error_and_reads_still_
     let anchor = stub.exact(HEIGHT, B256::new([0xaa; 32]));
     let hub = ReadHub::new(&provider, anchor);
     let report = hub.prefetch_bal(&BalPlan::default()).await;
-    assert!(matches!(report.skip, Some(BalSkip::Rpc(_))), "{report:?}");
+    assert!(
+        matches!(report.skip, Some(BalSkip::Unsupported(_))),
+        "a node serving neither method is an absent METHOD, not a failed request: {report:?}"
+    );
     assert_eq!(report.seeded.writes_seeded, 0, "{report:?}");
     assert_eq!(report.seeded.reads_queued, 0, "{report:?}");
     assert_eq!(hub.memoized_slots(), 0, "a skip seeds nothing");

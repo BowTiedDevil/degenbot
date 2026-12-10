@@ -231,11 +231,11 @@ async fn a_node_serving_neither_method_fails_with_both_methods_and_the_remediati
         matches!(
             error,
             BalCapabilityError::Unusable {
-                cause: BalSkip::Rpc(_),
+                cause: BalSkip::Unsupported(_),
                 ..
             }
         ),
-        "{error:?}"
+        "an endpoint serving neither method is an unsupported method, not a failed request: {error:?}"
     );
     let message = error.to_string();
     for needle in [

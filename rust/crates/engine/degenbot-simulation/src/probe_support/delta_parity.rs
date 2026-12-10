@@ -400,7 +400,15 @@ mod tests {
                 lineage: None,
                 bal: Some(BalSkip::Rpc("a transport failure".to_string())),
             }),
-            "cold(lineage=-, bal=rpc)"
+            "cold(lineage=-, bal=transport)"
+        );
+        assert_eq!(
+            outcome_label(&CarryOutcome::Cold {
+                lineage: None,
+                bal: Some(BalSkip::Unsupported("neither method is served".to_string())),
+            }),
+            "cold(lineage=-, bal=unsupported)",
+            "an endpoint without the method is not a failed request"
         );
     }
 }

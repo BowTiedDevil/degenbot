@@ -70,9 +70,12 @@ impl EngineRetune {
             event_buffer_max_age: None,
             // `DEGENBOT_SOLVE_ADMISSION` parse matrix (supervisor-confirmed
             // conservative default): unset/0/false => OFF (byte-identical
-            // degrade); 1/true/on => the capacity-modulated draw. Test builds
-            // always take the OFF arm.
-            solve_admission: !cfg!(test) && cfg.solve.admission_shed,
+            // degrade); 1/true/on => the capacity-modulated draw. The CONFIG
+            // is the whole decision — a build may not fork it: a harness that
+            // wants the take-all stance says so in its config
+            // (`admission_shed: false`), so the production default stays
+            // reachable in-crate.
+            solve_admission: cfg.solve.admission_shed,
             admission_target_depth: u64::try_from(cfg.solve.admission_target_depth)
                 .unwrap_or(DETACHED_INFLIGHT_CAP)
                 .clamp(1, DETACHED_INFLIGHT_CAP),
@@ -134,6 +137,51 @@ mod tests {
         let stages = EngineStages::new(Arc::clone(&engine), Arc::new(EpochDelta::new(0u64)));
         (engine, stages)
     }
+    /// The production SHED stance is exercisable in a test build: a `BotConfig`
+    /// with `solve.admission_shed = true` (the schema default) reaches the
+    /// engine's admission draw, and a full pipe draws a zero budget. The decision
+    /// used to be gated on `cfg(test)` in production code, so no in-crate unit test could reach the
+    /// arm the shedding path exists for.
+    #[test]
+    fn the_configs_shed_stance_reaches_the_engine_in_a_test_build() {
+        use std::sync::atomic::Ordering;
+
+        let (engine, _stages) = engine_and_stages(&[("solve.admission_shed", "true")]);
+        let e = engine.lock();
+        assert!(
+            e.cycle.solve_admission,
+            "the config's admission_shed stance must reach the engine — a test build may not force it off"
+        );
+        assert_eq!(
+            e.cycle.admission_budget_keys(),
+            Some(8),
+            "an empty pipe draws the declared target depth"
+        );
+        e.cycle
+            .detached_cycle
+            .outstanding
+            .store(8, Ordering::Relaxed);
+        assert_eq!(
+            e.cycle.admission_budget_keys(),
+            Some(0),
+            "at the target depth the draw is the SHED verdict"
+        );
+    }
+
+    /// The take-all stance is a CONFIG value, never a build artifact:
+    /// `admission_shed = false` is the operator A/B arm.
+    #[test]
+    fn the_take_all_stance_is_a_config_value() {
+        let (engine, _stages) = engine_and_stages(&[("solve.admission_shed", "false")]);
+        let e = engine.lock();
+        assert!(!e.cycle.solve_admission, "the config says no shedding");
+        assert_eq!(
+            e.cycle.admission_budget_keys(),
+            None,
+            "no stance: the draw take-alls (byte-identical degrade)"
+        );
+    }
+
     /// Construction applies the value from the `BotConfig` fields (the
     /// packing): the admission trio reflects the config, the
     /// profit window takes `min_profit_wei`, and the operator-only knobs keep

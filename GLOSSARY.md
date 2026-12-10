@@ -1136,11 +1136,22 @@ the envelope's composed lines into refine bounds at the seam (`refine_bounds`).
 _Avoid_: an envelope type inside the kernel; re-deriving the bound inside the walk instead of at
 the seam.
 
+**Forward evaluation**:
+One exact evaluation of a hop path at one input, producing per-hop outputs, the
+ending-range index reached at each hop, and the swap-walk census. A hop that receives zero
+input never ran and has no census.
+_Avoid_: separate walk and public-simulator evaluation semantics; census for a hop that never ran.
+
 **Piecewise walker**:
 The active-set engine that solves a multi-hop concentrated-liquidity arbitrage by
 climbing per-hop ending-range indices piece by piece, refining the terminal window until
 the exact interior optimum is found. Runs entirely on captured-state values.
 _Avoid_: "the solver", "the mobius intake", naming the engine after its runtime config.
+
+**Piece visit**:
+One **Piecewise walker** observation of an ending-range tuple, ending in advance, skipped
+tuple, anchor re-entry, or a terminal refinement decision.
+_Avoid_: reducing the visit to a cursor mutation; unnamed sequencing between observation and transition.
 
 **Hop state**:
 The immutable per-hop integer arithmetic view a walker consumes during evaluation

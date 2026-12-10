@@ -9,10 +9,11 @@
 //! module (the crate's own integration tests and the engine-lab probes),
 //! never the reverse.
 //!
-//! Not a production API: `#[doc(hidden)]` with no stability promise. It is
-//! compiled into the library rather than gated behind `cfg(test)` so the
-//! integration-test binaries and the engine-lab tool package share the same
-//! support.
+//! Not a production API: `#[doc(hidden)]` with no stability promise, and behind
+//! the non-default `probe-support` feature, so a shipped build compiles none of
+//! it and links none of its fixture deps. It is a library module rather than
+//! `cfg(test)` code so the integration-test binaries and the engine-lab tool
+//! package share the same support — those consumers name the feature.
 // The scripted chain and its assertions fail loudly on a broken fixture.
 #![expect(
     clippy::expect_used,

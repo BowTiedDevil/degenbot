@@ -4,11 +4,12 @@
 //! and the seat-model / discipline seams ([`SeatSink`], [`HostDiscipline`]).
 
 use super::admission::{
-    admission, AdmissionInputs, GrantContract, NoProgressGuard, NoProgressStep,
+    admission, AdmissionInputs, GrantContract, NoProgressGuard, NoProgressStep, PassHold,
 };
-use degenbot_core::op_error;
+use degenbot_core::{op_error, op_warn};
 use degenbot_workers::dispatcher::{EnqueueError, FleetHost, Grant, GrantKind, Unit};
-use degenbot_workers::role::WorkerRole;
+use degenbot_workers::posture::FleetPosture;
+use degenbot_workers::role::{CordonClass, WorkerRole};
 use degenbot_workers::slot::SlotState;
 use std::collections::VecDeque;
 #[cfg(test)]
@@ -17,13 +18,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 /// Host-bound message — ONE shape for all three fleet hosts: a
-/// submitted unit, or a seat reporting its unit done. Completion applies
-/// the slot's own T-row ([`FleetHost::complete`] keys off the slot FSM
-/// state: T5 pooled → idle, T3 Solver → warm re-pin), so the message
-/// needs no per-role arm.
+/// submitted unit, or a seat reporting how its unit ended. A FINISHED unit
+/// applies the slot's own completion row ([`FleetHost::complete`] keys off the
+/// slot FSM state: T5 pooled → idle, T3 Solver → warm re-pin); a PANICKED one
+/// is a different message, because the completion row would report a unit that
+/// never finished as done. Neither needs a per-role arm.
 pub(crate) enum HostMsg {
     Enqueue(Unit),
+    /// A seat's unit finished. The host applies the slot's completion row.
     SeatDone {
+        seat: u64,
+    },
+    /// A seat's unit PANICKED: the seat survives, the unit never finished.
+    ///
+    /// A message of its own, never a `SeatDone`: completion applies the slot's
+    /// completion row (T5 pooled run → idle, T3 Solver run → warm re-pin), which
+    /// would report a unit that never finished as finished — and, on a pinnable
+    /// role, mint the warm pin its aborted work must not inherit.
+    SeatPanicked {
         seat: u64,
     },
     /// An untrusted posture-transition hint (T3): it carries NO value — the
@@ -130,6 +142,31 @@ impl FaultResolution {
         }
     }
 }
+/// The seat failures a host has retired: the named record a panicked unit
+/// leaves instead of a completion.
+///
+/// A `SeatDone` would report the unit as finished, so the panic is counted HERE
+/// — by the host thread, across every pump pass of its life — and the slot is
+/// retired through the drain edges (T7 → T8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SeatPanicCensus {
+    panicked: usize,
+}
+impl SeatPanicCensus {
+    /// A census with nothing retired yet.
+    pub(crate) const fn new() -> Self {
+        Self { panicked: 0 }
+    }
+    /// How many seat failures this host has retired.
+    #[must_use]
+    pub(crate) const fn panicked(self) -> usize {
+        self.panicked
+    }
+    /// Account one panicked unit.
+    fn record(&mut self) {
+        self.panicked += 1;
+    }
+}
 /// The cause a fault watch publishes: the sticky lane-death latch, the only
 /// fault the fleet intake can latch.
 const FAULT_CAUSE: &str = "lane-death";
@@ -143,7 +180,22 @@ pub(crate) trait SeatSink {
     /// Route one T2-started grant to its seat. `host` is handed back
     /// because the solve sink mints the grant slot's warm arena
     /// (`ensure_arena`) at the same seam the pre-fold loop did.
-    fn deliver(&self, host: &mut FleetHost, grant: Grant, unit: Unit);
+    ///
+    /// # Errors
+    /// A [`SeatRefusal`] when the seat model cannot host the unit it was
+    /// handed — the typed fact, never a defaulted lane.
+    fn deliver(&self, host: &mut FleetHost, grant: Grant, unit: Unit) -> Result<(), SeatRefusal>;
+}
+
+/// Why a seat model REFUSED a granted unit. The seats are handed units the
+/// FSM already admitted, so a refusal is a typed host-contract fact, never a
+/// silent re-seat: the pump funnels it through the host's own loud refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SeatRefusal {
+    /// The unit carries no pin key, so it names no lane to run on. Absence is
+    /// not bin 0 — every Solver bin key and the merge key are real seats.
+    #[error("unit {unit} carries no pin key: a keyless unit names no lane (0 is a real key)")]
+    KeylessUnit { unit: u64 },
 }
 /// The per-host loud-abort + wording seam of the unified triple: the
 /// model-specific CONTEXT strings stay owned by their host module (the
@@ -236,9 +288,9 @@ pub(crate) struct HostPump<'a> {
     /// block-pump thread) still re-runs the pump. Read once per host loop
     /// from the typed config.
     pub(crate) backstop: Duration,
-    /// The T4 no-progress guard (K consecutive admitted-but-no-progress
-    /// passes trip the loud fail). Borrowed so it persists across every
-    /// pump pass of one host thread.
+    /// The T4 no-progress guard (K consecutive STARVED passes trip the loud
+    /// fail). Borrowed so it persists across every pump pass of one host
+    /// thread.
     pub(crate) no_progress: &'a mut NoProgressGuard,
     /// The fault watch: the host publishes its CAUSE here (first-wins) so
     /// every parked intake receipt resolves terminally. `None` on hosts
@@ -249,6 +301,9 @@ pub(crate) struct HostPump<'a> {
     /// The per-host fault resolution (see [`FaultResolution`]) — the durable
     /// half, borrowed so it survives every pump pass of one host thread.
     pub(crate) resolution: &'a mut FaultResolution,
+    /// The seat failures retired on this host (see [`SeatPanicCensus`]) — the
+    /// durable half, borrowed across every pump pass like the resolution.
+    pub(crate) panics: &'a mut SeatPanicCensus,
     /// Test seam (T2): counts timeout-driven backstop pumps so the tick rate
     /// can be asserted bounded. Absent from production builds.
     #[cfg(test)]
@@ -269,19 +324,31 @@ impl HostPump<'_> {
     fn progress(&self) -> ProgressState {
         if !self.backlog.is_empty() {
             ProgressState::Backed
-        } else if self.host.queue_len(self.role) > 0 || self.has_in_flight() {
+        } else if self.host.queue_len(self.role) > 0 || self.seats_busy() {
             ProgressState::Active
         } else {
             ProgressState::Idle
         }
     }
-    /// Whether a seat of the hosted role holds a unit: `Leased`/`Running`
-    /// only. A `Pinned` slot is a warm lease held across cycles (the Solver
-    /// pin), not work, so it never makes a host `Active`.
-    fn has_in_flight(&self) -> bool {
+    /// Whether a cordon is ACTUALLY holding this host's intake right now —
+    /// read live from the posture owner, and kept a separate fact from the
+    /// admission verdict so `HeldOnCordon` is justified by an engaged cordon
+    /// and never inferred from a verdict that merely names the posture term.
+    fn cordon_holds_role(&self) -> bool {
+        matches!(self.host.posture(), FleetPosture::Cordoned(_))
+            && self.role.cordon_class() == CordonClass::Deferrable
+    }
+    /// Whether a seat of the hosted role is OCCUPIED by a unit: `Leased` or
+    /// `Running` (in flight) and `Draining` (T7's shed — the unit still
+    /// completes, then T8 frees the seat). A `Pinned` slot is a warm lease
+    /// held across cycles (the Solver pin), not work, so it never makes a host
+    /// `Active` nor a held pass capacity.
+    fn seats_busy(&self) -> bool {
         self.host.slot_states().iter().any(|(_, state)| {
-            matches!(state, SlotState::Leased { .. } | SlotState::Running { .. })
-                && state.role() == Some(self.role)
+            matches!(
+                state,
+                SlotState::Leased { .. } | SlotState::Running { .. } | SlotState::Draining { .. }
+            ) && state.role() == Some(self.role)
         })
     }
     /// Whether the host must resolve held work instead of admitting it: the
@@ -327,9 +394,14 @@ impl HostPump<'_> {
         if !self.resolution.latched() {
             return;
         }
-        let held = self.backlog.len() + self.host.queue_len(self.role);
+        // What the drain REMOVED is what gets reported: the backlog's length is
+        // read at the clear, and the role queue answers its own count. A
+        // pre-read of the queue was a second number for one removal — and the
+        // discarded answer here was exactly the count this line reported.
+        let backlogged = self.backlog.len();
         self.backlog.clear();
-        let _ = self.host.drain_role_queue(self.role);
+        let queued = self.host.drain_role_queue(self.role);
+        let held = backlogged + queued;
         self.publish_backlog();
         if first {
             fault.set(crate::arb_engine::fleet_intake::IntakeFault { cause: FAULT_CAUSE });
@@ -439,6 +511,29 @@ impl HostPump<'_> {
                     }
                 }
             }
+            HostMsg::SeatPanicked { seat } => {
+                // The failure first, the slot after: a panicked unit is retired
+                // through the drain edges (T7 → T8), NEVER the completion row —
+                // the slot must not report a unit that never finished as done,
+                // nor inherit the warm pin a completed one would.
+                self.panics.record();
+                op_warn!(
+                    domain = solver,
+                    seat,
+                    retired = self.panics.panicked(),
+                    "a seat's unit panicked — the slot is retired as a FAILURE, not completed"
+                );
+                if let Err(err) = self
+                    .host
+                    .shed(seat)
+                    .and_then(|()| self.host.drain_done(seat))
+                {
+                    self.discipline.completion_refused(&err.to_string());
+                }
+                if let Some(mirror) = self.mirror {
+                    mirror.store(self.host.queue_len(self.role), Ordering::Relaxed);
+                }
+            }
             HostMsg::SeatDone { seat } => {
                 if let Err(err) = self.host.complete(seat) {
                     // Completion applies the slot's own T-row (T5 pooled →
@@ -468,14 +563,22 @@ impl HostPump<'_> {
             self.resolve_fault();
             return;
         }
-        // T4: snapshot the pre-pass shape for the no-progress guard. A pass
-        // is "admitted" iff there is held work AND the admission predicate
-        // would admit it; it "progressed" iff the backlog shrank or a grant
-        // was delivered. A legitimate WaitCap/WaitPosture hold is therefore
-        // never counted (admitted is false), and the counter resets ONLY on
-        // real progress or an un-admitted pass — never on a bare wake.
+        // T4: snapshot the pre-pass shape for the no-progress guard. The
+        // input is the TYPED hold — "nothing to do", "deliberately held" and
+        // "starved" are different facts, and only the last may accrue: a
+        // cordon actually engaged for this role, or a busy host, is a wait, so
+        // classifying it as held work would abort a healthy host exactly K
+        // backstop passes into the wait. The cordon is passed as the live
+        // posture fact, never inferred from the verdict, so a posture hold
+        // with no cordon is the starvation it is. The arm the hold sat under
+        // rides along for the fault's wording.
         let backlog_before = self.backlog.len();
-        let admitted = !self.backlog.is_empty() && admission(self.admission_inputs()).admits();
+        let hold = PassHold::classify(
+            self.backlog.is_empty(),
+            admission(self.admission_inputs()),
+            self.seats_busy(),
+            self.cordon_holds_role(),
+        );
         // Backlog drains FIRST (FIFO across the loud-overflow seam). A
         // backed backlog that cannot enqueue (the cordon hold of Deferrable
         // intake, or a full per-role queue) parks here until the next host
@@ -529,18 +632,24 @@ impl HostPump<'_> {
                 if let Err(err) = self.host.start(grant.slot, &unit) {
                     self.discipline.fail("grant start (T2)", &err.to_string());
                 }
-                self.sink.deliver(self.host, grant, unit);
+                if let Err(refusal) = self.sink.deliver(self.host, grant, unit) {
+                    // The seat model cannot host a unit the FSM admitted: a
+                    // broken host contract, never a drop — the ONE loud funnel.
+                    self.discipline.fail("dispatch grant", &refusal.to_string());
+                }
                 granted += 1;
             }
         }
         let progressed = granted > 0 || self.backlog.len() < backlog_before;
         self.publish_backlog();
-        if let NoProgressStep::Tipping { consecutive } = self.no_progress.step(admitted, progressed)
+        if let NoProgressStep::Tipping { consecutive, hold } =
+            self.no_progress.step(hold, progressed)
         {
             self.discipline.fail(
                 "no progress (T4)",
                 &format!(
-                    "admission admitted a non-empty backlog but {consecutive} consecutive pump passes made no progress (K = {}): the dispatch/admission invariant is broken and held work would park forever",
+                    "held work sat under admission={} for {consecutive} consecutive pump passes with no progress (K = {}): the backlog cannot move and would park forever",
+                    hold.label(),
                     self.no_progress.limit()
                 ),
             );
@@ -564,10 +673,11 @@ mod tests {
     use super::{
         admission, intake_no_progress_ticks, Admission, AdmissionInputs, FaultResolution,
         GrantContract, HostDiscipline, HostMsg, HostPump, NoProgressGuard, NoProgressStep,
-        ProgressState, SeatSink,
+        PassHold, ProgressState, SeatPanicCensus, SeatSink,
     };
     use crate::arb_engine::fleet_intake::IntakeFault;
     use crate::arb_engine::fleet_solve_executor::SOLVE_BIN_KEY_BASE;
+    use crate::arb_engine::seat_host::pump::SeatRefusal;
     use degenbot_workers::budget::BudgetOverrides;
     use degenbot_workers::dispatcher::{FleetBoot, FleetHost, Grant, GrantKind, Unit};
     use degenbot_workers::posture::{
@@ -672,11 +782,17 @@ mod tests {
         recorder: Arc<Recorder>,
     }
     impl SeatSink for RecordingSink {
-        fn deliver(&self, _host: &mut FleetHost, grant: Grant, _unit: Unit) {
+        fn deliver(
+            &self,
+            _host: &mut FleetHost,
+            grant: Grant,
+            _unit: Unit,
+        ) -> Result<(), SeatRefusal> {
             self.recorder.record(Outcome::Seated {
                 unit: grant.unit,
                 slot: grant.slot,
             });
+            Ok(())
         }
     }
     /// Recording discipline: the row-#6 denial becomes DATA (the
@@ -737,6 +853,8 @@ mod tests {
         /// The host's durable fault resolution — the value one real host
         /// thread holds across every pump pass.
         resolution: FaultResolution,
+        /// The host's durable seat-panic census (same lifetime as above).
+        panics: SeatPanicCensus,
         /// T2: the recv-timeout backstop used by a real-thread drive.
         backstop: Duration,
     }
@@ -782,6 +900,7 @@ mod tests {
                 guard: NoProgressGuard::new(intake_no_progress_ticks()),
                 fault: watched.then(Self::leaked_watch),
                 resolution: FaultResolution::new(watched),
+                panics: SeatPanicCensus::new(),
                 backstop: Duration::from_millis(50),
             }
         }
@@ -830,9 +949,14 @@ mod tests {
                 no_progress: &mut self.guard,
                 fault: self.fault,
                 resolution: &mut self.resolution,
+                panics: &mut self.panics,
                 #[cfg(test)]
                 ticks: None,
             }
+        }
+        /// The seat failures this host has retired (the panic census).
+        fn panicked(&self) -> usize {
+            self.panics.panicked()
         }
         /// Apply one host message + run one grant pass (the `run()` loop's
         /// per-message shape, driven directly).
@@ -1476,6 +1600,7 @@ mod tests {
                     no_progress: &mut NoProgressGuard::new(intake_no_progress_ticks()),
                     fault: None,
                     resolution: &mut FaultResolution::new(false),
+                    panics: &mut SeatPanicCensus::new(),
                     ticks: None,
                 }
                 .run(rx);
@@ -1555,15 +1680,19 @@ mod tests {
                     mirror: None,
                     discipline: &discipline,
                     backstop,
-                    no_progress: &mut NoProgressGuard::new(intake_no_progress_ticks()),
+                    no_progress: &mut NoProgressGuard::new(usize::MAX),
                     fault: None,
                     resolution: &mut FaultResolution::new(false),
+                    panics: &mut SeatPanicCensus::new(),
                     ticks: Some(&ticks_in),
                 }
                 .run(rx);
             });
             // Flood while cordoned: every submission is a MESSAGE, not a
-            // tick, and every unit must be held (none seated).
+            // tick, and every unit must be held (none seated). The watchdog is
+            // out of the way for this measurement (a held pass legitimately
+            // accrues since the held-work restatement, so K would fire long
+            // before the tick window closes).
             let n: u64 = 40;
             for id in 1..=n {
                 tx.send(HostMsg::Enqueue(Unit::new(
@@ -1677,6 +1806,7 @@ mod tests {
                     no_progress: &mut NoProgressGuard::new(intake_no_progress_ticks()),
                     fault: None,
                     resolution: &mut FaultResolution::new(false),
+                    panics: &mut SeatPanicCensus::new(),
                     ticks: Some(&ticks_in),
                 }
                 .run(rx);
@@ -1721,6 +1851,7 @@ mod tests {
                     no_progress: &mut NoProgressGuard::new(intake_no_progress_ticks()),
                     fault: None,
                     resolution: &mut FaultResolution::new(false),
+                    panics: &mut SeatPanicCensus::new(),
                     ticks: None,
                 }
                 .run(rx);
@@ -1819,44 +1950,205 @@ mod tests {
     /// no-progress pass, and stays tipped afterwards.
     #[test]
     fn no_progress_guard_tips_only_after_k_consecutive_admitted_passes() {
+        let admitted = PassHold::HeldWork(Admission::Admit);
         let mut guard = NoProgressGuard::new(3);
         assert_eq!(
-            guard.step(true, false),
+            guard.step(admitted, false),
             NoProgressStep::Ticking { consecutive: 1 }
         );
         assert_eq!(
-            guard.step(true, false),
+            guard.step(admitted, false),
             NoProgressStep::Ticking { consecutive: 2 }
         );
         assert_eq!(
-            guard.step(true, false),
-            NoProgressStep::Tipping { consecutive: 3 }
+            guard.step(admitted, false),
+            NoProgressStep::Tipping {
+                consecutive: 3,
+                hold: Admission::Admit,
+            }
         );
         assert!(matches!(
-            guard.step(true, false),
+            guard.step(admitted, false),
             NoProgressStep::Tipping { .. }
         ));
     }
-    /// T4 (pure): real progress resets, and a legitimately UN-admitted pass
-    /// (WaitCap/WaitPosture) never accrues — no matter how many passes run.
+    /// T4 (pure): real progress resets, and a pass with NOTHING TO DO never
+    /// accrues — no matter how many passes run.
     #[test]
-    fn no_progress_guard_resets_on_progress_and_never_accrues_unadmitted() {
+    fn no_progress_guard_resets_on_progress_and_never_accrues_an_empty_backlog() {
+        let admitted = PassHold::HeldWork(Admission::Admit);
         let mut guard = NoProgressGuard::new(3);
-        guard.step(true, false);
-        assert_eq!(guard.step(true, true), NoProgressStep::Progressed);
+        guard.step(admitted, false);
+        assert_eq!(guard.step(admitted, true), NoProgressStep::Progressed);
         assert_eq!(guard.consecutive(), 0, "progress resets");
         for _ in 0..10 {
-            assert_eq!(guard.step(false, false), NoProgressStep::Progressed);
+            assert_eq!(
+                guard.step(PassHold::NothingToDo, false),
+                NoProgressStep::Progressed
+            );
         }
         assert_eq!(
             guard.consecutive(),
             0,
-            "a legitimate hold never accrues toward K"
+            "nothing to do is not a stall and never accrues toward K"
         );
-        // Progress on an un-admitted pass also resets.
-        guard.step(true, false);
-        guard.step(false, true);
+        // Progress on an empty pass resets too.
+        guard.step(admitted, false);
+        guard.step(PassHold::NothingToDo, true);
         assert_eq!(guard.consecutive(), 0);
+    }
+    /// The guard's REASON FOR EXISTING: work held under the cap (a full role
+    /// queue) accrues and trips with the arm named — a bare `admitted` bool
+    /// read this as "nothing to do" and reset the counter, so the watchdog
+    /// could not see the stall it was built for.
+    #[test]
+    fn a_wait_cap_hold_trips_the_no_progress_guard_with_the_arm_named() {
+        let mut guard = NoProgressGuard::new(2);
+        let held = PassHold::HeldWork(Admission::WaitCap);
+        assert_eq!(
+            guard.step(held, false),
+            NoProgressStep::Ticking { consecutive: 1 }
+        );
+        assert_eq!(
+            guard.step(held, false),
+            NoProgressStep::Tipping {
+                consecutive: 2,
+                hold: Admission::WaitCap,
+            }
+        );
+        assert_eq!(Admission::WaitCap.label(), "wait-cap");
+    }
+    /// Every DELIBERATE hold class is a wait: the count is cleared and no
+    /// number of passes can tip, so a wait owned by another lane (a cordon, a
+    /// busy host) can never abort the process. The classes are driven
+    /// exhaustively through the classifier so each one names itself.
+    #[test]
+    fn every_deliberate_hold_class_resets_the_no_progress_count() {
+        let deliberate = [
+            PassHold::classify(true, Admission::WaitCap, false, false),
+            PassHold::classify(false, Admission::WaitCap, true, false),
+            PassHold::classify(false, Admission::WaitPosture, false, true),
+            PassHold::classify(false, Admission::WaitBoth, true, true),
+        ];
+        for hold in deliberate {
+            let mut guard = NoProgressGuard::new(1);
+            guard.step(PassHold::HeldWork(Admission::WaitCap), false);
+            assert_eq!(guard.consecutive(), 1, "{hold:?}: a starved pass accrues");
+            for _ in 0..guard.limit() * 3 {
+                assert_eq!(
+                    guard.step(hold, false),
+                    NoProgressStep::Progressed,
+                    "{hold:?} is a deliberate hold — a wait, never a fault"
+                );
+            }
+            assert_eq!(guard.consecutive(), 0, "{hold:?} clears the count");
+        }
+        assert_eq!(
+            PassHold::classify(false, Admission::WaitBoth, true, true),
+            PassHold::HeldOnCordon(Admission::WaitBoth),
+            "the engaged cordon outranks the cap and occupancy terms: the wait is deliberate"
+        );
+        assert_eq!(
+            PassHold::classify(false, Admission::WaitPosture, false, true),
+            PassHold::HeldOnCordon(Admission::WaitPosture)
+        );
+        assert_eq!(
+            PassHold::classify(false, Admission::WaitCap, true, false),
+            PassHold::HeldOnBusyHost(Admission::WaitCap)
+        );
+        assert_eq!(Admission::WaitPosture.label(), "wait-posture");
+        assert_eq!(Admission::WaitBoth.label(), "wait-both");
+    }
+    /// The guard's whole reason for existing: STARVED work — held with no
+    /// cordon and no occupied seat — accrues and trips at K, naming the
+    /// admission arm. The classification and the guard are driven together so
+    /// neither can drift into treating starvation as a wait.
+    #[test]
+    fn a_genuine_starvation_still_trips_naming_wait_cap() {
+        let starved = PassHold::classify(false, Admission::WaitCap, false, false);
+        assert_eq!(
+            starved,
+            PassHold::HeldWork(Admission::WaitCap),
+            "a cap hold with nothing running and no cordon IS the starvation"
+        );
+        let mut guard = NoProgressGuard::new(3);
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Ticking { consecutive: 1 }
+        );
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Ticking { consecutive: 2 }
+        );
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Tipping {
+                consecutive: 3,
+                hold: Admission::WaitCap,
+            },
+            "the K-th starved pass names the cap arm"
+        );
+    }
+    /// The posture term names WHO blocked the move, never whether the hold is
+    /// another lane's to lift: a work hold under `WaitPosture` with no cordon
+    /// engaged is the starvation the guard exists for — nothing in the fleet
+    /// will ever release it — so it accrues and trips naming the arm.
+    #[test]
+    fn a_wait_posture_hold_without_a_cordon_trips_naming_the_arm() {
+        let starved = PassHold::classify(false, Admission::WaitPosture, false, false);
+        assert_eq!(
+            starved,
+            PassHold::HeldWork(Admission::WaitPosture),
+            "a posture verdict with no cordon engaged is held work, not a wait"
+        );
+        let mut guard = NoProgressGuard::new(3);
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Ticking { consecutive: 1 }
+        );
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Ticking { consecutive: 2 }
+        );
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Tipping {
+                consecutive: 3,
+                hold: Admission::WaitPosture,
+            },
+            "the K-th starved pass names the wait-posture arm"
+        );
+        assert_eq!(Admission::WaitPosture.label(), "wait-posture");
+    }
+    /// The OTHER side of the same classification: a posture hold under a cordon
+    /// that IS engaged is a wait another lane owns (worker-fleet.md §6(c)/§10),
+    /// so it never accrues toward K however long it lasts — the cordon fact,
+    /// not the verdict, is what makes the hold deliberate.
+    #[test]
+    fn a_cordon_hold_stays_a_wait() {
+        for verdict in [
+            Admission::WaitPosture,
+            Admission::WaitBoth,
+            Admission::WaitCap,
+        ] {
+            let cordon_hold = PassHold::classify(false, verdict, false, true);
+            assert_eq!(
+                cordon_hold,
+                PassHold::HeldOnCordon(verdict),
+                "{verdict:?}: an engaged cordon is a wait, never a fault"
+            );
+            let mut guard = NoProgressGuard::new(1);
+            guard.step(PassHold::HeldWork(Admission::WaitCap), false);
+            assert_eq!(guard.consecutive(), 1, "a starved pass accrues first");
+            for pass in 0..=guard.limit() * 4 {
+                assert_eq!(
+                    guard.step(cordon_hold, false),
+                    NoProgressStep::Progressed,
+                    "{verdict:?}: pass {pass} under the cordon is a wait"
+                );
+            }
+            assert_eq!(guard.consecutive(), 0, "{verdict:?}: the wait clears K");
+        }
     }
     /// T4 (pure): K is clamped to >= 1 (a garbage config cannot trip on the
     /// first pass).
@@ -1865,8 +2157,11 @@ mod tests {
         let mut guard = NoProgressGuard::new(0);
         assert_eq!(guard.limit(), 1);
         assert_eq!(
-            guard.step(true, false),
-            NoProgressStep::Tipping { consecutive: 1 }
+            guard.step(PassHold::HeldWork(Admission::Admit), false),
+            NoProgressStep::Tipping {
+                consecutive: 1,
+                hold: Admission::Admit,
+            }
         );
     }
     /// T4: the loud fail fires on the K-th admitted-but-progressless pass.
@@ -1937,52 +2232,223 @@ mod tests {
         }));
         assert!(result.is_err(), "the K-th pass still fails after hints");
     }
-    /// T4: a legitimate `WaitPosture` hold parked across far more than K
-    /// passes never aborts and never accrues.
+    /// A cordon hold is a WAIT, never a fault: the posture owner cordoned
+    /// Deferrable intake, so NO pass can move the backlog, and the fleet
+    /// contract answers that shape with a wait (worker-fleet.md §6(c)/§10).
+    /// The guard therefore never accrues it — whatever admission arm the hold
+    /// carries, and however many backstop passes the hold lasts.
     #[test]
-    fn a_legitimate_wait_posture_hold_never_accrues_no_progress_ticks() {
+    fn a_cordon_hold_never_trips_the_no_progress_watchdog() {
         let owner = hermetic_owner();
         let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
+        // A K the hold reaches in three passes if the class is misread.
+        driven.guard = NoProgressGuard::new(3);
         force_cordoned(owner);
-        for _ in 0..3 {
-            let unit = driven.next_unit();
-            driven.apply_and_pump(HostMsg::Enqueue(unit));
-        }
-        assert_eq!(driven.backlog.len(), 3, "held under the cordon");
-        for _ in 0..driven.guard.limit() * 3 {
-            driven.pump_handle().pump();
+        let unit = driven.next_unit();
+        driven.apply_and_pump_catching_denial(HostMsg::Enqueue(unit));
+        assert_eq!(driven.backlog.len(), 1, "held by the cordon");
+        assert!(
+            driven.seated_units().is_empty(),
+            "no seat may run Deferrable intake under the cordon"
+        );
+        // The backstop pass shape: the SAME held backlog, re-pumped past K.
+        for pass in 0..(driven.guard.limit() * 4) {
+            driven.apply_and_pump_catching_denial(HostMsg::PostureEdge);
             assert_eq!(
                 driven.guard.consecutive(),
                 0,
-                "a WaitPosture hold never accrues toward K"
+                "pass {pass}: a cordon hold is a wait and never accrues toward K"
             );
         }
+        assert!(
+            !driven
+                .recorder
+                .snapshot()
+                .iter()
+                .any(|o| matches!(o, Outcome::NoProgressAbort)),
+            "the watchdog must never fire on a deliberate cordon hold: {:?}",
+            driven.recorder.snapshot()
+        );
+        // The hold was a wait, not a park: the lift drains it.
+        lift_cordon(owner);
+        let unit = driven.next_unit();
+        driven.apply_and_pump(HostMsg::Enqueue(unit));
+        driven.run_to_quiescence();
+        let mut seated = driven.seated_units();
+        seated.sort_unstable();
+        assert_eq!(
+            seated,
+            vec![1, 2],
+            "both units ran after the lift — the held one was never dropped"
+        );
+        assert!(driven.backlog.is_empty(), "the backlog drained empty (§10)");
     }
-    /// T4: a legitimate `WaitCap` hold (all seats busy, role queue at cap)
-    /// parked across far more than K passes never aborts and never accrues.
+    /// A seat FINISHING a shed unit (`Draining`, T7 → T8) is the host at work
+    /// and not an idle seat: the unit completes, the slot then takes new work.
+    /// A cordon onset or a fleet resize sheds exactly this way, so a pass whose
+    /// only occupied seats are draining units is CAPACITY — the guard must
+    /// never read it as the starvation of a seat that is not there.
     #[test]
-    fn a_legitimate_wait_cap_hold_never_accrues_no_progress_ticks() {
-        let mut driven = DrivenHost::boot(HostKind::Pooled);
-        let cap = driven.host.queue_cap(driven.role());
-        // Fill the role queue to the cap while every seat is busy (no
-        // SeatDone is ever sent), then push one more: the next unit can
-        // only spill, and stays a WaitCap hold.
-        for _ in 0..=(cap + cap / 2) {
+    fn a_shed_seat_counts_as_occupied_until_its_unit_completes() {
+        let owner = hermetic_owner();
+        let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
+        let role = driven.role();
+        // One unit per seat: every grant lands on a seat of the role.
+        let leased = driven.host.queue_cap(role) / 2;
+        for _ in 0..leased {
             let unit = driven.next_unit();
             driven.apply_and_pump(HostMsg::Enqueue(unit));
         }
         assert!(
-            !driven.backlog.is_empty(),
-            "the overflow past the cap is a WaitCap hold"
+            driven.pump_handle().seats_busy(),
+            "the leased seats are occupied"
         );
-        for _ in 0..driven.guard.limit() * 3 {
+        let draining: Vec<u64> = driven
+            .host
+            .slot_states()
+            .into_iter()
+            .filter(|(_, state)| {
+                matches!(
+                    state,
+                    degenbot_workers::slot::SlotState::Leased { .. }
+                        | degenbot_workers::slot::SlotState::Running { .. }
+                ) && state.role() == Some(role)
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(draining.len(), leased, "every seat of the role has a unit");
+        for slot in &draining {
+            driven.host.shed(*slot).expect("T7 shed of a running unit");
+        }
+        assert!(
+            driven.host.slot_states().iter().all(|(_, state)| !matches!(
+                state,
+                degenbot_workers::slot::SlotState::Leased { .. }
+                    | degenbot_workers::slot::SlotState::Running { .. }
+            )),
+            "the shed left no Leased/Running slot of the role"
+        );
+        assert!(
+            driven.pump_handle().seats_busy(),
+            "a draining seat still holds its unit — the host is occupied"
+        );
+        assert_eq!(
+            driven.pump_handle().progress(),
+            ProgressState::Active,
+            "work in flight (draining included) is an Active host"
+        );
+        for slot in &draining {
+            driven.apply_and_pump(HostMsg::SeatDone { seat: *slot });
+        }
+        assert!(
+            driven.host.slot_states().iter().all(|(_, state)| !matches!(
+                state,
+                degenbot_workers::slot::SlotState::Draining { .. }
+            )),
+            "T8 retires every drained slot"
+        );
+        assert!(
+            !driven.pump_handle().seats_busy(),
+            "with the units complete and an empty queue the seats are idle"
+        );
+    }
+    /// T4: a cap-full role queue on a host whose seats are STILL RUNNING is a
+    /// capacity fact, not a stall — the backlog drains as those seats report
+    /// `SeatDone`. The guard must never fire here. RED before the busy-host
+    /// arm existed: every held pass accrued, so any burst longer than K
+    /// aborted through the loud funnel (the six fleet bursts' shape).
+    #[test]
+    fn a_cap_full_backlog_on_a_busy_host_never_faults() {
+        let owner = hermetic_owner();
+        let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
+        driven.guard = NoProgressGuard::new(2);
+        // Flood until the role queue spills: the backlog only gains work once
+        // the cap is full, and the units that filled it start grants.
+        let mut submitted = 0usize;
+        while driven.backlog.is_empty() && submitted < 4096 {
+            let unit = driven.next_unit();
+            driven.apply_and_pump(HostMsg::Enqueue(unit));
+            submitted += 1;
+        }
+        assert!(
+            !driven.backlog.is_empty(),
+            "the flood overflows the cap into the backlog"
+        );
+        assert!(
+            driven.host.slot_states().iter().any(|(_, state)| matches!(
+                state,
+                degenbot_workers::slot::SlotState::Leased { .. }
+                    | degenbot_workers::slot::SlotState::Running { .. }
+            )),
+            "the overflowed units hold seats, so the host is at capacity"
+        );
+        for _ in 0..(driven.guard.limit() * 3) {
             driven.pump_handle().pump();
             assert_eq!(
                 driven.guard.consecutive(),
                 0,
-                "a WaitCap hold never accrues toward K"
+                "a held pass on a busy host is capacity, not a stall"
             );
         }
+        driven.run_to_quiescence();
+        assert!(driven.backlog.is_empty(), "the burst still drains");
+        assert!(
+            !driven
+                .recorder
+                .snapshot()
+                .iter()
+                .any(|o| matches!(o, Outcome::NoProgressAbort)),
+            "the watchdog never fires on a busy host: {:?}",
+            driven.recorder.snapshot()
+        );
+    }
+    /// The `WaitCap` arm of the guard is a PURE contract, so it is driven at the
+    /// type: a cap-full queue on a live host always keeps its seats busy, and
+    /// that shape is capacity (see the busy-host test above). What must still
+    /// hold is that work held with NOTHING running — the cap starving a backlog
+    /// under a pinned or absent seat — accrues and trips, naming the arm.
+    #[test]
+    fn a_cap_hold_with_no_seat_running_trips_naming_wait_cap() {
+        let mut guard = NoProgressGuard::new(3);
+        let hold = PassHold::HeldWork(Admission::WaitCap);
+        assert_eq!(
+            guard.step(hold, false),
+            NoProgressStep::Ticking { consecutive: 1 }
+        );
+        assert_eq!(
+            guard.step(hold, false),
+            NoProgressStep::Ticking { consecutive: 2 }
+        );
+        assert_eq!(
+            guard.step(hold, false),
+            NoProgressStep::Tipping {
+                consecutive: 3,
+                hold: Admission::WaitCap
+            },
+            "the K-th starved pass names the cap arm"
+        );
+    }
+    /// The busy-host distinction is the guard's own contract too: a held pass
+    /// whose seats are running never accrues, whatever the verdict was.
+    #[test]
+    fn a_held_pass_on_a_busy_host_resets_the_count() {
+        let mut guard = NoProgressGuard::new(2);
+        let starved = PassHold::HeldWork(Admission::WaitCap);
+        let busy = PassHold::HeldOnBusyHost(Admission::WaitCap);
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Ticking { consecutive: 1 }
+        );
+        assert_eq!(
+            guard.step(busy, false),
+            NoProgressStep::Progressed,
+            "capacity is not a stall"
+        );
+        assert_eq!(
+            guard.step(starved, false),
+            NoProgressStep::Ticking { consecutive: 1 },
+            "the busy pass cleared the count"
+        );
     }
     /// T4 (unreachability): a HEALTHY host — the production geometry, where
     /// every admitted unit can reach a seat — never accrues a single
@@ -1991,20 +2457,34 @@ mod tests {
     #[test]
     fn a_healthy_host_never_reaches_the_no_progress_trip() {
         let mut driven = DrivenHost::boot(HostKind::Pooled);
-        driven.guard = NoProgressGuard::new(3);
+        // A flood legitimately holds work (busy seats = cap holds), which now
+        // accrues; this test's subject is the DRAIN, so K stays out of reach.
+        driven.guard = NoProgressGuard::new(usize::MAX);
         let cap = driven.host.queue_cap(driven.role());
+        // A healthy host CAN hold work for a pass (a busy seat is a cap hold),
+        // and held passes now accrue — what it never does is hold work that no
+        // later pass drains: at quiescence the count is back to zero and the
+        // watchdog has not fired.
         for _ in 0..(cap * 2) {
             let unit = driven.next_unit();
             driven.apply_and_pump(HostMsg::Enqueue(unit));
-            assert_eq!(
-                driven.guard.consecutive(),
-                0,
-                "a healthy host never accrues toward K"
-            );
         }
         driven.run_to_quiescence();
         assert!(driven.backlog.is_empty(), "the healthy host drained");
-        assert_eq!(driven.guard.consecutive(), 0);
+        assert_eq!(
+            driven.guard.consecutive(),
+            0,
+            "a drained host holds nothing, so the guard is back at zero"
+        );
+        assert!(
+            !driven
+                .recorder
+                .snapshot()
+                .iter()
+                .any(|o| matches!(o, Outcome::NoProgressAbort)),
+            "the watchdog never fired on a host that keeps draining: {:?}",
+            driven.recorder.snapshot()
+        );
     }
     /// T6: force the STICKY lane-death latch (not a throttle cordon).
     fn force_lane_death(owner: &'static PostureOwner) {
@@ -2055,10 +2535,11 @@ mod tests {
         );
         assert!(driven.seated_units().is_empty(), "held units never ran");
     }
-    /// T6: Faulted is keyed on the TYPED latch, never elapsed time — a long
-    /// recoverable EventBurst/Duty cordon must NOT fault.
+    /// T6: Faulted is keyed on the TYPED latch, never elapsed time — and never
+    /// on elapsed passes either: a cordon hold of ANY length faults nothing,
+    /// and its held work drains once the cordon lifts.
     #[test]
-    fn a_long_recoverable_cordon_never_faults() {
+    fn a_cordon_that_lifts_before_k_never_faults() {
         let owner = hermetic_owner();
         let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
         force_cordoned(owner);
@@ -2066,19 +2547,29 @@ mod tests {
             let unit = driven.next_unit();
             driven.apply_and_pump(HostMsg::Enqueue(unit));
         }
-        for _ in 0..(driven.guard.limit() * 5) {
+        for _ in 0..(driven.guard.limit() * 3) {
             driven.pump_handle().pump();
             assert_eq!(
                 driven.pump_handle().progress(),
                 super::ProgressState::Backed,
                 "a recoverable cordon stays Backed"
             );
-            assert_eq!(driven.fault(), None, "no fault from elapsed time");
+            assert_eq!(driven.fault(), None, "a cordon hold never faults");
         }
-        assert_eq!(
-            driven.backlog.len(),
-            2,
-            "held work is never resolved by a recoverable cordon"
+        // The cordon lifts: the same held work drains and the watchdog never
+        // fires.
+        lift_cordon(owner);
+        driven.pump_handle().pump();
+        driven.run_to_quiescence();
+        assert!(driven.backlog.is_empty(), "the lifted cordon drains");
+        assert_eq!(driven.fault(), None, "a lifted cordon never faults");
+        assert!(
+            !driven
+                .recorder
+                .snapshot()
+                .iter()
+                .any(|o| matches!(o, Outcome::NoProgressAbort)),
+            "no watchdog failure on a cordon that lifted in time"
         );
     }
     /// T6: entering Faulted for the SAME lane death is idempotent under
@@ -2199,10 +2690,14 @@ mod tests {
                 0,
                 "a late unit is never queued for dispatch"
             );
-            assert_eq!(
-                driven.guard.consecutive(),
-                0,
-                "a resolving pass is not a stalled pass"
+            assert!(
+                !driven
+                    .recorder
+                    .snapshot()
+                    .iter()
+                    .any(|o| matches!(o, Outcome::NoProgressAbort)),
+                "a resolving pass is not a stalled pass: {:?}",
+                driven.recorder.snapshot()
             );
         }
         assert!(
@@ -2238,10 +2733,14 @@ mod tests {
             driven.pump_handle().pump();
             assert_eq!(driven.resolved(), 1, "an empty drain resolves nothing");
             assert!(driven.latched(), "the latch has no edge out");
-            assert_eq!(
-                driven.guard.consecutive(),
-                0,
-                "resolving held work is progress, not a stall"
+            assert!(
+                !driven
+                    .recorder
+                    .snapshot()
+                    .iter()
+                    .any(|o| matches!(o, Outcome::NoProgressAbort)),
+                "a resolving pass is never a stall: {:?}",
+                driven.recorder.snapshot()
             );
             assert!(driven.backlog.is_empty());
         }
@@ -2253,6 +2752,91 @@ mod tests {
             "the cause is unchanged"
         );
     }
+    /// A fault drain reports exactly the units it REMOVED from the role queue.
+    ///
+    /// The report used to be a pre-read of the queue length while the drain's
+    /// own count was discarded: two numbers for one removal, and the one the
+    /// operator saw was the discarded one's twin. Granted in-flight units are
+    /// not held work — they complete naturally — so they must not be counted
+    /// as resolved either.
+    #[test]
+    fn a_fault_drain_reports_the_role_queue_units_it_drained() {
+        let owner = hermetic_owner();
+        let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
+        let cap = driven.host.queue_cap(driven.role());
+        let mut submitted = 0usize;
+        // Saturate the role queue: its remaining units are queued, never
+        // granted, so they are exactly the held work a fault drain resolves.
+        while driven.host.queue_len(driven.role()) < cap {
+            let unit = driven.next_unit();
+            driven.apply_and_pump(HostMsg::Enqueue(unit));
+            submitted += 1;
+            assert!(submitted <= 4 * cap + 2, "the role queue never saturated");
+        }
+        let queued = driven.host.queue_len(driven.role());
+        let in_flight = driven.seated_units().len();
+        assert!(queued > 0, "the queue holds held work");
+        assert!(in_flight > 0, "a granted unit is in flight, not held");
+
+        force_lane_death(owner);
+        driven.pump_handle().pump();
+
+        assert_eq!(
+            driven.host.queue_len(driven.role()),
+            0,
+            "the fault drain emptied the role queue"
+        );
+        assert_eq!(
+            driven.resolved(),
+            queued,
+            "the report is the number the drain removed ({queued} queued), not a second reading"
+        );
+        assert_eq!(
+            driven.seated_units().len(),
+            in_flight,
+            "in-flight units are untouched: they complete naturally"
+        );
+    }
+
+    /// A PANICKED unit is not a completion.
+    ///
+    /// `SeatDone` applies the slot's completion row — T5 pooled run → idle, T3
+    /// Solver run → warm re-pin — so reporting a panicked unit through it lets a
+    /// unit that never finished read as finished (and mints the warm pin its
+    /// aborted work must not inherit). The host retires the slot through the
+    /// drain edges instead and counts the failure by name.
+    #[test]
+    fn a_panicked_seat_never_takes_the_completion_row() {
+        let mut driven = DrivenHost::boot(HostKind::Solve);
+        let unit = driven.next_unit();
+        driven.apply_and_pump(HostMsg::Enqueue(unit));
+        driven.absorb_new_grants();
+        let slot = driven.in_flight.pop_front().expect("a granted slot");
+        assert!(
+            matches!(
+                driven.host.slot_state(slot),
+                Some(degenbot_workers::slot::SlotState::Running { .. })
+            ),
+            "the granted unit is running on its seat"
+        );
+
+        driven.apply_and_pump(HostMsg::SeatPanicked { seat: slot });
+
+        assert!(
+            !matches!(
+                driven.host.slot_state(slot),
+                Some(degenbot_workers::slot::SlotState::Pinned { .. })
+            ),
+            "a panicked unit never mints the warm pin a completed one does: {:?}",
+            driven.host.slot_state(slot)
+        );
+        assert_eq!(
+            driven.panicked(),
+            1,
+            "the seat failure is counted by name, never dropped"
+        );
+    }
+
     /// A host without a fault watch can never latch (the sim/solve shape:
     /// it shares a process posture owner and owns no intake receipt to
     /// resolve), so its held work stays held — a sticky latch elsewhere must
@@ -2261,13 +2845,16 @@ mod tests {
     fn unwatched_host_never_latches_a_fault() {
         let owner = hermetic_owner();
         let mut driven = DrivenHost::boot_unwatched(HostKind::Pooled, owner);
+        // The subject is the LATCH: a cordoned host holds work (which accrues
+        // toward K by contract), so K is pushed out of reach here.
+        driven.guard = NoProgressGuard::new(usize::MAX);
         force_cordoned(owner);
         for _ in 0..2 {
             let unit = driven.next_unit();
             driven.apply_and_pump(HostMsg::Enqueue(unit));
         }
         force_lane_death(owner);
-        for _ in 0..(driven.guard.limit() * 2) {
+        for _ in 0..16 {
             driven.pump_handle().pump();
             assert!(!driven.latched(), "no watch, no latch");
             assert_eq!(driven.resolved(), 0, "an unwatched host resolves nothing");
@@ -2399,6 +2986,10 @@ mod tests {
         ) {
             let owner = hermetic_owner();
             let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
+            // The property is the LEDGER, not the watchdog: arbitrary symbol
+            // sequences hold work under a cordon (which legitimately accrues
+            // since the held-work restatement), so K is pushed out of reach.
+            driven.guard = NoProgressGuard::new(usize::MAX);
             let mut submitted: u64 = 0;
             let mut completed: u64 = 0;
             for (i, sym) in syms.iter().enumerate() {
@@ -2436,6 +3027,11 @@ mod tests {
         ) {
             let owner = hermetic_owner();
             let mut driven = DrivenHost::boot_with(HostKind::Pooled, owner);
+            // The property is LIVENESS (an admitted backlog shrinks under one
+            // tick), not the watchdog: arbitrary symbol sequences hold work
+            // under a cordon, and held passes now accrue by contract, so K is
+            // pushed out of reach.
+            driven.guard = NoProgressGuard::new(usize::MAX);
             for sym in &syms {
                 let _ = apply_sym(&mut driven, owner, *sym);
             }

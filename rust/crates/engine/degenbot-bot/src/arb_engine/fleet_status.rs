@@ -1,4 +1,4 @@
-//! FF-T5: the runtime fleet status - budget, plan, census.
+//! The runtime fleet status - budget, plan, census.
 //!
 //! `degenbot.runtime_status()` (the pyo3 leaf reads this) answers the
 //! operator's first three questions about a live process: what did the
@@ -44,8 +44,8 @@ pub struct FleetRuntimeStatus {
     /// vocabulary, the Display sentence keeps the detected quota, the
     /// floor, and the hint. A serial-tier host carries the
     /// `QuotaTooSmallForPinnedRoles` that placed it there; a forced-pinned
-    /// oversubscribed host carries the pinned-floor refusal it overrode
-    /// (FF-T5 addendum). None when the plan refused nothing — or
+    /// oversubscribed host carries the pinned-floor refusal it overrode.
+    /// None when the plan refused nothing — or
     /// the boot plan itself refused (binding None).
     pub tier_refused: Option<String>,
     /// The projected budget the fleet runs (the plan's projection).
@@ -55,7 +55,7 @@ pub struct FleetRuntimeStatus {
     /// resource).
     pub census: Vec<degenbot_core::worker_census::WorkerCensusEntry>,
 }
-/// Compute the runtime status (FF-T5): budget, plan, census - from the
+/// Compute the runtime status: budget, plan, census - from the
 /// stamped boot when an engine constructed, else the live
 /// default-profile projection (`fleet_booted` names the view).
 ///
@@ -105,7 +105,7 @@ pub fn fleet_runtime_status() -> FleetRuntimeStatus {
         census: degenbot_core::worker_census::snapshot(),
     }
 }
-/// The `tier_refused` string (FF-T5 addendum): the typed refusal's
+/// The `tier_refused` string: the typed refusal's
 /// closed family NAME plus its Display sentence — an operator (and the
 /// test gates) greps the family; the sentence keeps the detected quota,
 /// the floor, and the hint.
@@ -147,10 +147,10 @@ impl FleetBinding {
     }
 }
 
-/// The process's resolved fleet profile summary (FF-T5: the
-/// one-line answer to "what did the fleet boot as", recorded ONCE at the
-/// construction-stamp install (first engine wins, like every stance
-/// static) and exported as the `degenbot_fleet_profile` metric.
+/// The process's resolved fleet profile summary: the one-line answer to
+/// "what did the fleet boot as", recorded ONCE at the construction-stamp
+/// install (first engine wins, like every stance static) and exported as the
+/// `degenbot_fleet_profile` metric.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FleetProfileSummary {
     /// The boot's profile (auto / pinned / serial).
@@ -162,7 +162,7 @@ pub struct FleetProfileSummary {
 }
 /// The process-global profile summary (set once, at the stamp install).
 static FLEET_PROFILE_SUMMARY: OnceLock<FleetProfileSummary> = OnceLock::new();
-/// Record the profile summary at the construction-stamp install (FF-T5):
+/// Record the profile summary at the construction-stamp install:
 /// resolve the plan for the stamped boot (pure), set the process-global
 /// summary (first writer wins - `install_boot` never overrides), export it
 /// through the instruments (the `degenbot_fleet_profile` metric; absent
@@ -279,7 +279,7 @@ mod tests {
             assert_eq!(status.profile, canonical.profile);
         }
     }
-    /// ADAPTER pin: pins the `runtime_status` PRG-5 gate semantics
+    /// ADAPTER pin: pins the `runtime_status` gate semantics
     /// source-independently (both sides must read the same owner after the
     /// reroute): the status
     /// `fleet_booted` mirrors the registration-boot latch, the projected
@@ -288,7 +288,7 @@ mod tests {
     /// existing `the_tier_refused_string_names_the_family_it_fell_from`).
     #[test]
     fn candidate4_preserve_runtime_status_semantics() {
-        // PRG-5 gate: `fleet_runtime_status().fleet_booted` mirrors the
+        // gate: `fleet_runtime_status().fleet_booted` mirrors the
         // process registration-boot latch, pre- and post-install.
         let gate = crate::arb_engine::fleet_intake::registration_boot_installed();
         let status = fleet_runtime_status();

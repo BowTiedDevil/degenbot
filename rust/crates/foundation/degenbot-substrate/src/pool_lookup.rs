@@ -445,7 +445,7 @@ impl BotState {
         self.pools.pool_id_by_address(address)
     }
 
-    /// The address-keyed registration of record, family-tagged (PRG-1 /
+    /// The address-keyed registration of record, family-tagged (the
     /// registry unification). `BotState` is the sole pool registry,
     /// so the `PyO3` construction door's flight pre-check consults this
     /// reader INSTEAD of a Python-mirror registry: an address this core

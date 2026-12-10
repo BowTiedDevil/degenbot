@@ -128,7 +128,7 @@ fn fnv1a_boot(boot: &FleetBoot) -> u64 {
         state,
         &(boot.posture.sim_intake_floor_override.unwrap_or(0) as u64).to_le_bytes(),
     );
-    // FF-T2: the fleet profile folds in as the enum discriminant
+    // the fleet profile folds in as the enum discriminant
     // (auto | pinned | serial) — a forced profile is a DIFFERENT boot.
     state = fnv_mix(
         state,

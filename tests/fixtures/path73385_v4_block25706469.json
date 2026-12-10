@@ -2677,6 +2677,7 @@
    "pool_id": "0x8aa4e11cbdf30eedc92100f4c8a31ff748e201d44712cc8c90d189edaa8e4e47",
    "currency0": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
    "currency1": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+   "hooks": "0x0000000000000000000000000000000000000000",
    "fee_currency0": 10,
    "fee_currency1": 10,
    "fee_denominator": 1000000,

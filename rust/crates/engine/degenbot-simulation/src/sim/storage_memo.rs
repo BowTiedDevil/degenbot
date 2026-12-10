@@ -1,6 +1,6 @@
 //! `StorageMemo` - a per-anchor read memo in front of the RPC fallback.
 
-//! SIMPIPE2 M2 (2026-09-05): the CacheDb/WarmCodeCache stack caches basic +
+//! The CacheDb/WarmCodeCache stack caches basic +
 //! code, but `storage_ref` always forwards to RPC BY DESIGN - the engine
 //! deliberately does not serve engine-carried slots (a partial serve
 //! reintroduces the K-invariant / `LOK` reverts; see `bot_state_db.rs`).

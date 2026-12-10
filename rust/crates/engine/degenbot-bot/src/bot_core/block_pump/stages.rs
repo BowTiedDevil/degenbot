@@ -1,7 +1,6 @@
 use super::{
-    ms_to_secs, op_error, op_warn, wall_ms, BlockMetadata, BlockPump, CompletenessDecision, Epoch,
-    Finalize, HeaderReceipts, Publish, Resolve, Solve, StageDecision, StageMachine,
-    BACKFILL_TIMEOUT_SECS,
+    ms_to_secs, op_error, op_warn, wall_ms, BlockPump, CompletenessDecision, Epoch, Finalize,
+    HeaderReceipts, Publish, Resolve, Solve, StageDecision, StageMachine, BACKFILL_TIMEOUT_SECS,
 };
 use tracing::Instrument;
 
@@ -229,14 +228,28 @@ impl BlockPump {
         if let Some(stage_tel) = stage_tel {
             stage_tel.on_tombstone(parent, Epoch::with_generation(prev, fsm.rewind_seq()));
         }
-        // A delivery tombstone's block was tracked through its own header, so
-        // the last header's metadata is the closest identity a metadata-less
-        // predecessor has; a state-only tombstone is a historical block whose
-        // own header the backfill fetched (or none at all).
-        let metadata = fsm.block_metadata_for(prev).unwrap_or(match scope {
-            TombstoneScope::Delivery => fsm.current_metadata(),
-            TombstoneScope::StateOnly => BlockMetadata::default(),
-        });
+        // A delivery tombstone's block was tracked through its own header, so the
+        // open header's metadata is the closest identity a metadata-less
+        // predecessor has; a state-only tombstone is a historical block and
+        // finalizes only with the metadata its OWN header measured. A block whose
+        // header the backfill could not read has none, so its Finalized row is
+        // refused rather than minted from `BlockMetadata::default()` — a base fee
+        // and timestamp the chain never produced for that block.
+        let metadata = match fsm.block_metadata_for(prev) {
+            Some(metadata) => Some(metadata),
+            None => match scope {
+                TombstoneScope::Delivery => Some(fsm.current_metadata()),
+                TombstoneScope::StateOnly => None,
+            },
+        };
+        let Some(metadata) = metadata else {
+            op_warn!(
+                domain = pump,
+                block = prev,
+                "tombstone: the block has no metadata its own header measured — its Finalized row is refused rather than minted from a default"
+            );
+            return;
+        };
         self.drive_finalize(fsm, fsm.context_for(prev, metadata));
     }
 

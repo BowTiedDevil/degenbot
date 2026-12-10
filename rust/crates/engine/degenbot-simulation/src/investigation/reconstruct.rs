@@ -71,6 +71,12 @@ pub const V2_DEFAULT_FEE: (u64, u64) = (997, 1000);
 /// Fee: `fee_gamma`/`fee_denom` from the fixture when present, else the Sushi
 /// `997/1000` default (matches the legacy `_v2_get_amount_out` convention the
 /// live bot uses).
+///
+/// # Errors
+///
+/// Refuses a fixture whose `liquidity_update_block` is absent: the block the
+/// reserves were measured at has no stand-in, and zero is a real block (a
+/// replay at "genesis" would read as a measurement the capture never made).
 pub fn register_v2(core: &mut BotState, p: &PoolData) -> Result<u64, String> {
     // The fixture's own retained ratio when present, else the Sushi default;
     // an out-of-bound capture is refused rather than registered.
@@ -80,6 +86,12 @@ pub fn register_v2(core: &mut BotState, p: &PoolData) -> Result<u64, String> {
     };
     let fee = FeeRatio::new(gamma_numer, denominator)
         .map_err(|refusal| format!("register_v2: unusable fee pair: {refusal}"))?;
+    // The reserves' measurement block is REQUIRED: zero is a real block, so an
+    // absent stamp registered as zero replays the pool as if its reserves were
+    // measured at genesis. A capture that did not record the block is refused.
+    let update_block = p
+        .liquidity_update_block
+        .ok_or_else(|| "register_v2: the fixture records no liquidity_update_block".to_owned())?;
     core.register_v2_pool(&RegisterV2PoolParams {
         address: p.address.expect("v2 pool address"),
         token0: p.token0.expect("v2 token0"),
@@ -93,7 +105,7 @@ pub fn register_v2(core: &mut BotState, p: &PoolData) -> Result<u64, String> {
         factory: Address::ZERO,
         deployer: Address::ZERO,
         init_hash: B256::ZERO,
-        update_block: p.liquidity_update_block.unwrap_or(0),
+        update_block,
         variant: DexVariant::UniswapV2,
         stable_swap: false,
     })
@@ -113,7 +125,9 @@ pub fn register_v3_with(
     sqrt_override: Option<U256>,
     tick_override: Option<i32>,
 ) -> Result<u64, String> {
+    // fact-fallback: an absent probe override is the recorded sqrt price, not a default
     let sqrt_price_x96 = sqrt_override.unwrap_or(p.sqrt_price_x96.expect("v3 sqrt_price_x96").0);
+    // fact-fallback: an absent probe override is the recorded tick, not a default
     let tick = tick_override.unwrap_or(p.tick.expect("v3 tick"));
     core.register_v3_pool(&RegisterV3PoolParams {
         address: p.address.expect("v3 pool address"),
@@ -139,6 +153,33 @@ pub fn register_v3_with(
     .map_err(|e| format!("register_v3: {e:?}"))
 }
 
+/// The pool key a fixture's V4 pool describes, with the hook's ABSENCE resolved
+/// only where the recorded `pool_id` re-derives from that hookless key.
+///
+/// The hook rides `keccak(abi.encode(pool_key))`, so `Address::ZERO` is a
+/// measurement the hash confirms, never an assumption: a fixture whose id was
+/// minted from a key that carries a hook is refused by name instead of being
+/// registered (or simulated) as a pool the chain never minted.
+fn v4_key_with_proven_hook(p: &PoolData, recorded_id: V4PoolId) -> Result<V4PoolKey, String> {
+    let pool_key = V4PoolKey {
+        currency0: p.currency0.expect("v4 currency0"),
+        currency1: p.currency1.expect("v4 currency1"),
+        fee: p.fee_currency0.expect("v4 fee"),
+        tick_spacing: p.tick_spacing.expect("v4 tick_spacing"),
+        // fact-fallback: a hookless key is Address::ZERO, and the recorded pool_id re-derives from it
+        hooks: p.hooks.unwrap_or(Address::ZERO),
+    };
+    if p.hooks.is_none() {
+        let derived = degenbot_pools::v4_pool_id(&pool_key);
+        if derived.0 != recorded_id {
+            return Err(format!(
+                "the fixture records no hooks and its pool_id does not re-derive from a hookless key (derived {derived:#x})"
+            ));
+        }
+    }
+    Ok(pool_key)
+}
+
 /// Register a captured V4 pool into `core`. Returns the bot's pool id.
 pub fn register_v4(core: &mut BotState, p: &PoolData) -> Result<u64, String> {
     register_v4_with(core, p, None)
@@ -152,20 +193,17 @@ pub fn register_v4_with(
     p: &PoolData,
     protocol_fee_override: Option<u32>,
 ) -> Result<u64, String> {
+    let recorded_id = v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id"))?;
+    let pool_key =
+        v4_key_with_proven_hook(p, recorded_id).map_err(|e| format!("register_v4: {e}"))?;
     core.register_v4_pool(&RegisterV4PoolParams {
         pool_manager: p.pool_manager.expect("v4 pool_manager"),
-        pool_id: v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id"))?,
-        pool_key: V4PoolKey {
-            currency0: p.currency0.expect("v4 currency0"),
-            currency1: p.currency1.expect("v4 currency1"),
-            fee: p.fee_currency0.expect("v4 fee"),
-            tick_spacing: p.tick_spacing.expect("v4 tick_spacing"),
-            // The REAL hook address from the fixture (captured from the DB
-            // row). A ZERO default would break the keccak(pool_key) round-trip
-            // and blind the ADR-037 guards in replay.
-            hooks: p.hooks.unwrap_or_default(),
-        },
-        protocol_fee: protocol_fee_override.unwrap_or(p.protocol_fee.unwrap_or(0)),
+        pool_id: recorded_id,
+        pool_key,
+        // A recorded zero protocol fee is a real zero; an unrecorded one is not.
+        protocol_fee: protocol_fee_override
+            .or(p.protocol_fee)
+            .ok_or_else(|| String::from("register_v4: the fixture carries no protocol_fee"))?,
         sqrt_price_x96: p.sqrt_price_x96.expect("v4 sqrt_price_x96").0,
         liquidity: u128::try_from(p.liquidity.expect("v4 liquidity").0).unwrap(),
         tick: p.tick.expect("v4 tick"),
@@ -213,19 +251,16 @@ pub fn build_v3_state(p: &PoolData) -> V3PoolState {
 /// Build a standalone `V4PoolState` from captured `PoolData` (no `BotState`) —
 /// used to drive `v4_simulate_swap`.
 pub fn build_v4_state(p: &PoolData) -> V4PoolState {
+    let recorded_id = v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id"))
+        .expect("v4 pool_id is one-prefixed hex");
     let params = RegisterV4PoolParams {
         pool_manager: p.pool_manager.expect("v4 pool_manager"),
-        pool_id: v4_pool_id_bytes(p.pool_id.as_ref().expect("v4 pool_id"))
-            .expect("v4 pool_id is one-prefixed hex"),
-        pool_key: V4PoolKey {
-            currency0: p.currency0.expect("v4 currency0"),
-            currency1: p.currency1.expect("v4 currency1"),
-            fee: p.fee_currency0.expect("v4 fee"),
-            tick_spacing: p.tick_spacing.expect("v4 tick_spacing"),
-            // Same as register_v4_with: carry the REAL hook address.
-            hooks: p.hooks.unwrap_or_default(),
-        },
-        protocol_fee: p.protocol_fee.unwrap_or(0),
+        pool_id: recorded_id,
+        // Same resolution as register_v4_with: the fixture's own hook address,
+        // or ZERO only where the hash proves the hookless key.
+        pool_key: v4_key_with_proven_hook(p, recorded_id)
+            .expect("v4 key: hook recorded or proven absent"),
+        protocol_fee: p.protocol_fee.expect("v4 protocol_fee"),
         sqrt_price_x96: p.sqrt_price_x96.expect("v4 sqrt_price_x96").0,
         liquidity: u128::try_from(p.liquidity.expect("v4 liquidity").0).unwrap(),
         tick: p.tick.expect("v4 tick"),
@@ -248,8 +283,134 @@ mod hook_wiring_tests {
     //! the pool key round-trips `keccak(abi.encode(pool_key))` and the ADR-037
     //! guard surface stays truthful in investigations.
     use super::*;
-    use crate::investigation::fixture::Amount;
+    use crate::investigation::fixture::{Amount, PathFixture};
     use degenbot_substrate::BotState;
+
+    const CAPTURE_73385: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../tests/fixtures/path73385_v4_block25706469.json"
+    );
+    const CAPTURE_5000: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../tests/fixtures/path5000_v2v4v3_block25704509.json"
+    );
+    const CAPTURE_110302: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../tests/fixtures/path110302_v3v4v2_block25711761.json"
+    );
+    const CAPTURE_182449: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../tests/fixtures/path182449_v4v4v2_block25731019.json"
+    );
+
+    /// Both committed captures record the pool key's hook address — recaptured
+    /// from the PoolManager's `Initialize` event on the live node, so `hooks` is
+    /// a measured field and never a default. Registering each captured V4 pool
+    /// must keep the recorded hook in its identity: the key hashes to the
+    /// captured `pool_id`, which a substituted hook address cannot.
+    #[test]
+    fn both_committed_captures_record_the_hook_address_and_round_trip_the_pool_id() {
+        for path in [CAPTURE_73385, CAPTURE_5000] {
+            let fixture = PathFixture::load(path).expect("fixture parses");
+            let v4 = &fixture.pools["v4"];
+            let recorded = v4.hooks.expect("pools.v4 records the hook address");
+            let mut core = BotState::new();
+            let registered = register_v4(&mut core, v4).expect("register");
+            let identity = core
+                .pool_slice::<degenbot_pools::V4PoolIdentity>(registered)
+                .expect("identity");
+            assert_eq!(
+                identity.pool_key.hooks, recorded,
+                "{path}: the recorded hook must survive registration"
+            );
+            assert_eq!(
+                degenbot_pools::v4_pool_id(&identity.pool_key),
+                identity.pool_id,
+                "{path}: the recorded key must round-trip the captured pool_id"
+            );
+        }
+    }
+
+    /// An unrecorded hook is REFUSED, never defaulted to `Address::ZERO`: a
+    /// missing field is not "this pool has no hooks", and the hook rides the
+    /// key that `pool_id` hashes.
+    #[test]
+    fn a_fixture_without_a_recorded_hook_is_refused() {
+        let p = PoolData {
+            pool_manager: Some(Address::new([0x44u8; 20])),
+            pool_id: Some(format!("0x{}", "ab".repeat(32))),
+            currency0: Some(Address::new([0x22u8; 20])),
+            currency1: Some(Address::new([0xa0u8; 20])),
+            fee_currency0: Some(100),
+            tick_spacing: Some(1),
+            tick: Some(0),
+            sqrt_price_x96: Some(Amount(U256::from(1u128 << 96))),
+            liquidity: Some(Amount(U256::from(1_000_000u64))),
+            liquidity_update_block: Some(0),
+            protocol_fee: Some(0),
+            hooks: None,
+            ..Default::default()
+        };
+        let mut core = BotState::new();
+        let refusal = register_v4_with(&mut core, &p, None)
+            .expect_err("an unrecorded hook address must refuse, never default to ZERO");
+        assert!(
+            refusal.contains("hooks"),
+            "the refusal names the missing field: {refusal}"
+        );
+    }
+
+    /// An ABSENT hook field is a measurement the recorded `pool_id` can
+    /// confirm: the key it would mint hashes to exactly the id the chain minted.
+    /// These captures record no `hooks` and their ids re-derive from a hookless
+    /// key, so registration accepts them with `Address::ZERO`.
+    #[test]
+    fn a_missing_hook_is_accepted_only_when_the_pool_id_rederives() {
+        let mut seen = 0;
+        for path in [CAPTURE_110302, CAPTURE_182449] {
+            let fixture = PathFixture::load(path).expect("fixture parses");
+            for (name, v4) in fixture.pools.iter().filter(|(k, _)| k.starts_with("v4")) {
+                assert!(
+                    v4.hooks.is_none(),
+                    "{path}/{name}: this capture records no hooks"
+                );
+                let mut core = BotState::new();
+                let registered = register_v4(&mut core, v4).expect("a re-derivable key registers");
+                let identity = core
+                    .pool_slice::<degenbot_pools::V4PoolIdentity>(registered)
+                    .expect("identity");
+                assert_eq!(identity.pool_key.hooks, Address::ZERO);
+                assert_eq!(
+                    degenbot_pools::v4_pool_id(&identity.pool_key),
+                    identity.pool_id,
+                    "{path}/{name}: the hookless key must round-trip the captured pool_id"
+                );
+                seen += 1;
+            }
+        }
+        assert!(
+            seen >= 3,
+            "the three hookless committed pools were exercised"
+        );
+    }
+
+    /// The ZERO default is accepted ONLY on that proof: a fixture whose
+    /// recorded `pool_id` was minted from a key that carries a hook is refused
+    /// by name, rather than silently registering a different pool.
+    #[test]
+    fn a_hook_that_forges_the_key_is_refused() {
+        let fixture = PathFixture::load(CAPTURE_110302).expect("fixture parses");
+        let mut p = fixture.pools["v4"].clone();
+        assert!(p.hooks.is_none(), "this capture records no hooks");
+        p.pool_id = Some(format!("0x{}", "dead".repeat(16)));
+        let mut core = BotState::new();
+        let refusal = register_v4(&mut core, &p)
+            .expect_err("a key that does not re-derive the recorded pool_id must refuse");
+        assert!(
+            refusal.contains("re-derive"),
+            "the refusal names the cause: {refusal}"
+        );
+    }
 
     #[test]
     fn replay_v4_pool_carries_hook_from_fixture() {
@@ -278,6 +439,9 @@ mod hook_wiring_tests {
             liquidity: Some(Amount(U256::from(1_000_000u64))),
             liquidity_update_block: Some(0),
             hooks: Some(hook),
+            // A recorded zero protocol fee: the fixture states the pool's own
+            // value rather than leaving the field unrecorded.
+            protocol_fee: Some(0),
             ..Default::default()
         };
         let mut core = BotState::new();
@@ -330,5 +494,67 @@ mod v4_pool_id_tests {
             v4_pool_id_bytes(&format!("0x{}", "ab".repeat(31))).is_err(),
             "a 31-byte id is not a V4 pool id"
         );
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod v2_update_block_tests {
+    //! A V2 capture's measurement block is a MEASUREMENT: zero is a real block,
+    //! so an absent stamp must refuse rather than register as "measured at
+    //! genesis".
+    use super::*;
+    use crate::investigation::fixture::{Amount, PathFixture};
+    use degenbot_substrate::BotState;
+
+    const CAPTURE_110302: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../tests/fixtures/path110302_v3v4v2_block25711761.json"
+    );
+
+    /// A V2 fixture whose captured state carries no measurement block is
+    /// REFUSED by name: registering it at block 0 would replay the pool as if
+    /// its reserves had been measured at genesis.
+    #[test]
+    fn a_v2_fixture_without_an_update_block_is_refused() {
+        let p = PoolData {
+            address: Some(Address::new([0x11u8; 20])),
+            token0: Some(Address::new([0xa0u8; 20])),
+            token1: Some(Address::new([0xa1u8; 20])),
+            reserve0: Some(Amount(U256::from(1_000u64))),
+            reserve1: Some(Amount(U256::from(2_000u64))),
+            liquidity_update_block: None,
+            ..Default::default()
+        };
+        let mut core = BotState::new();
+        let refusal = register_v2(&mut core, &p)
+            .expect_err("an absent update_block must refuse, never register block 0");
+        assert!(
+            refusal.contains("liquidity_update_block"),
+            "the refusal names the missing measurement: {refusal}"
+        );
+    }
+
+    /// A loaded path capture carries the block its states were read at
+    /// (`target_block`, the file name's block): a pool entry without its own
+    /// stamp inherits it, so the replay registers a measured block instead of an
+    /// absent field that registration would mint as zero.
+    #[test]
+    fn loaded_path_fixtures_stamp_pools_with_the_capture_block() {
+        let fixture = PathFixture::load(CAPTURE_110302).expect("fixture parses");
+        let target = fixture.target_block.expect("the capture records its block");
+        assert!(target > 0, "the capture block is a real height");
+        let v2 = &fixture.pools["v2_2"];
+        assert_eq!(
+            v2.liquidity_update_block,
+            Some(target),
+            "the V2 entry's stamp is the capture's own block"
+        );
+        for (name, pool) in &fixture.pools {
+            assert!(
+                pool.liquidity_update_block.is_some_and(|block| block > 0),
+                "{name}: every pool carries a measurement block, never absent or zero"
+            );
+        }
     }
 }

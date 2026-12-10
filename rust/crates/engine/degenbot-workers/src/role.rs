@@ -43,7 +43,7 @@ pub enum WorkerRole {
     /// land in a pipe somebody drinks from. Pinned (exactly one, T4).
     Merge,
     /// Pool-state update application (deferrable: sheds artifact-free).
-    /// Hosted (PRG-3): the registration intake station — bounded per-role
+    /// Hosted: the registration intake station — bounded per-role
     /// unit pool of keyed build units, behind Solver precedence.
     PoolStateUpdater,
     /// Registration verify-lifecycle driver (deferrable). Declared now.
@@ -70,7 +70,7 @@ pub const ALL_ROLES: [WorkerRole; 8] = [
 ];
 
 /// The v1-active prefix of [`ALL_ROLES`] (ADR-042 Q2: Solver, `SimDriver`,
-/// Resolve, Merge; PRG-3 adds `PoolStateUpdater` — the registration
+/// Resolve, Merge; adds `PoolStateUpdater` — the registration
 /// intake station. The rest are declared gating only).
 pub const V1_ACTIVE_ROLES: [WorkerRole; 5] = [
     WorkerRole::Solver,
@@ -93,7 +93,7 @@ impl WorkerRole {
         }
     }
 
-    /// True for the hosted roles (ADR-042 Q2 + PRG-3); false for
+    /// True for the hosted roles (ADR-042 Q2); false for
     /// declared-not-active.
     #[must_use]
     pub const fn v1_active(self) -> bool {
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn v1_active_is_exactly_the_hosted_prefix() {
-        // ADR-042 Q2 hosted the first four; PRG-3 hosts PoolStateUpdater
+        // ADR-042 Q2 hosted the first four; hosts PoolStateUpdater
         // (the registration intake station) as the fifth.
         for (i, role) in ALL_ROLES.iter().enumerate() {
             assert_eq!(

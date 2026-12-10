@@ -287,7 +287,7 @@ fn registered_address_pool(
 }
 
 /// The `(PoolManager, pool_id)`-keyed GET half: the immutable admission
-/// verdict (PRG-2) and the registry-of-record construction, under ONE read
+/// verdict and the registry-of-record construction, under ONE read
 /// guard and no I/O.
 ///
 /// A recorded verdict refuses with the write door's OWN typed refusal before
@@ -414,6 +414,12 @@ fn classify_builder_error(err: PoolBuilderError, address: Address) -> Constructi
         }
         PoolBuilderError::MissingIdentity { message } => {
             ConstructionRefusal::Skipped(BuildFailure::MissingIdentity(message))
+        }
+        // A chain id the manager-row key cannot hold is the same intake
+        // rejection an incomplete identity is: no re-offer can key the row, so
+        // it never rides the retryable class.
+        other @ PoolBuilderError::ChainIdUnrepresentable { .. } => {
+            ConstructionRefusal::Skipped(BuildFailure::MissingIdentity(other.to_string()))
         }
         PoolBuilderError::TickAssembly(inner) => {
             ConstructionRefusal::Skipped(tick_assembly_failure(&inner))

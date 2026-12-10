@@ -172,7 +172,7 @@ pub struct PipelineInstruments {
     /// (`resource` = the `degenbot_core::worker_census` registry id, a
     /// small closed set). Rendered as `degenbot_worker_census{resource=...}`.
     worker_census: Gauge<f64>,
-    /// FF-T5: the resolved fleet profile — one series,
+    /// the resolved fleet profile — one series,
     /// low-cardinality labels (profile / binding / oversubscribed),
     /// value 1. Rendered as
     /// `degenbot_fleet_profile{profile=...,binding=...}`; the ops
@@ -205,6 +205,9 @@ pub struct PipelineInstruments {
     inline_sim_degrades: Counter<u64>,
     /// Solver concentrated-liquidity-hop self-corrections (input/forward clamp + output align).
     clamps_applied: Counter<u64>,
+    /// Clamps REFUSED because the pool list and the committed inputs disagreed
+    /// on length — a structural defect, never a coverage grade.
+    clamps_misaligned: Counter<u64>,
     /// Distinct failures surfaced through [`crate::telemetry::record_exception`],
     /// labeled by the closed-set `kind` taxonomy.
     errors_total: Counter<u64>,
@@ -257,7 +260,7 @@ pub struct PipelineInstruments {
     submit_latency: Histogram<f64>,
     /// Cumulative confirmed net profit (wei).
     profit_realized: Counter<f64>,
-    /// PRG-2: registration skips by reason (closed set; the
+    /// registration skips by reason (closed set; the
     /// Python-side per-pool `SkipGate` memo retired in favor of the Rust
     /// registration gate + this family). Error-class detail stays in log
     /// spans and the `[build_paths] Progress` breakdown.
@@ -297,10 +300,6 @@ pub struct PipelineInstruments {
     detached_stale_dropped: Counter<u64>,
     /// detached stragglers applied to the results map.
     detached_applied: Counter<u64>,
-    /// Cold-start trace: cycles the machine DEGRADED to the in-cycle arm.
-    /// That arm is retired (and its producer): the series is retained so
-    /// dashboards keep a stable zero rather than a missing metric.
-    detached_degraded_cycles: Counter<u64>,
     /// detached outcomes LOST to a DEAD MERGE DRAIN — a
     /// `LaneOutcome` send failed (the sidecar Receiver is gone) or an
     /// outcome was drained/counted as the panicked sidecar shut down. This
@@ -643,6 +642,10 @@ impl PipelineInstruments {
                 .u64_counter("degenbot.solver.clamps")
                 .with_description("Solver concentrated-liquidity-hop capacity/output alignment corrections")
                 .build(),
+            clamps_misaligned: meter
+                .u64_counter("degenbot.solver.clamp_misaligned")
+                .with_description("Clamps refused for a pool/committed-input length misalignment")
+                .build(),
             errors_total: meter
                 .u64_counter("degenbot.errors")
                 .with_description("Distinct failures by closed-set kind")
@@ -801,10 +804,6 @@ impl PipelineInstruments {
                 .u64_counter("degenbot.detached.applied")
                 .with_description("Detached stragglers applied to the results map")
                 .build(),
-            detached_degraded_cycles: meter
-                .u64_counter("degenbot.detached.degraded_cycles")
-                .with_description("Solve cycles DEGRADED to the in-cycle arm (in-flight cap verdict at begin)")
-                .build(),
             detached_send_failed: meter
                 .u64_counter("degenbot.detached.send_failed")
                 .with_description("Detached outcomes lost to a dead merge drain (failed send / post-panic drain)")
@@ -901,16 +900,15 @@ impl PipelineInstruments {
                 )
                 .build(),
         };
-        // Cold-start trace: zero-initialize the degraded-cycle counter. The
-        // OTel Prometheus exporter omits an instrument that never recorded a
-        // measurement, so an ABSENT series was previously indistinguishable
-        // from "never degraded" (the 2026-09-11 cold soak hit exactly that:
-        // `_applied_total` and `_in_flight` rendered, `degraded_cycles` did
-        // not). This explicit 0 keeps the series always present, making a
-        // scraped `0` mean what it says.
-        instruments.detached_degraded_cycles.add(0, &[]);
-        // same zero-init for the dead-drain instruments — a missing
-        // `send_failed_total` series must never read as "no lost outcomes".
+        // Cold-start trace: the OTel Prometheus exporter omits an instrument
+        // that never recorded a measurement, so an ABSENT series is
+        // indistinguishable from a retired arm (the 2026-09-11 cold soak hit
+        // exactly that: `_applied_total` and `_in_flight` rendered, their
+        // sibling did not). These explicit zeros keep the series present and a
+        // scraped `0` meaningful — which is a claim, so
+        // `tests/metric_name_parity.rs` fails for a zero-initialized counter
+        // whose producer is gone. A missing `send_failed_total` series must
+        // never read as "no lost outcomes".
         instruments.detached_send_failed.add(0, &[]);
         instruments.detached_merge_panic.add(0, &[]);
         // Same zero-init contract for the admission counters — a
@@ -1147,8 +1145,8 @@ impl PipelineInstruments {
     /// Engine-`Mutex` hold duration for a dirty solve cycle (T2 instrument).
     /// `arm` is the cycle-span vocabulary (`detached` | `in_cycle` |
     /// `skipped_empty` | `shed`); under the detached stance `in_cycle` IS the DEGRADED
-    /// population (the cap verdict the `degenbot.detached.degraded_cycles`
-    /// counter tallies), so its tail is separable from the detached arm's.
+    /// population (the cap verdict at begin), so its tail is separable from
+    /// the detached arm's.
     pub fn observe_mutex_hold_duration(&self, secs: f64, arm: &'static str) {
         self.mutex_hold_duration
             .record(secs, &[KeyValue::new("arm", arm)]);
@@ -1199,7 +1197,7 @@ impl PipelineInstruments {
             .record(workers, &[KeyValue::new("resource", resource.to_owned())]);
     }
 
-    /// FF-T5: the resolved fleet profile — one series,
+    /// the resolved fleet profile — one series,
     /// value 1, the labels carry the tier.
     pub fn set_fleet_profile(&self, summary: &crate::arb_engine::FleetProfileSummary) {
         self.fleet_profile.record(
@@ -1281,6 +1279,11 @@ impl PipelineInstruments {
     /// Count one solver concentrated-liquidity-hop correction (input/forward clamp or output align).
     pub fn count_clamp(&self) {
         self.clamps_applied.add(1, &[]);
+    }
+
+    /// Count one clamp refused for a pool/committed-input length misalignment.
+    pub fn count_clamp_misaligned(&self) {
+        self.clamps_misaligned.add(1, &[]);
     }
 
     /// Count one distinct failure of the given closed-set [`kind`](crate::telemetry::error_kind).
@@ -1402,7 +1405,7 @@ impl PipelineInstruments {
             .add(1, &[KeyValue::new("seam", seam.to_owned())]);
     }
 
-    /// PRG-2: one registration-candidate skip; `reason` is a small
+    /// one registration-candidate skip; `reason` is a small
     /// closed set (`v4-admission`, `path-cap`, `dup`, `pool-build-error`,
     /// `engine-reject`, `register-fail`, ...). The live registration-gate
     /// table refuses immutable V4 admission facts pre-RPC, so this family
@@ -1470,13 +1473,6 @@ impl PipelineInstruments {
     /// One detached straggler applied to the results map.
     pub fn count_detached_applied(&self) {
         self.detached_applied.add(1, &[]);
-    }
-
-    /// One solve cycle DEGRADED to the in-cycle arm (the cap verdict at begin).
-    /// no producer remains (the in-cycle arm is deleted); kept so the
-    /// zero-init + broken-pipe it exercises stay tested.
-    pub fn count_detached_degraded_cycle(&self) {
-        self.detached_degraded_cycles.add(1, &[]);
     }
 
     /// one state-lock acquisition wait. `site` is a small
@@ -1670,6 +1666,7 @@ impl PipelineInstruments {
             CensusEvent::AllTargetsDeclined { class } => self.count_all_targets_declined(class),
             CensusEvent::InlineSimDegraded => self.count_inline_sim_degrade(),
             CensusEvent::SolverClampApplied => self.count_clamp(),
+            CensusEvent::SolverClampMisaligned => self.count_clamp_misaligned(),
             CensusEvent::EngineError { kind } => self.count_error(kind),
             CensusEvent::PathSimulated { secs } => self.observe_simulate_duration(secs),
             CensusEvent::JitCompilation {
@@ -1729,7 +1726,6 @@ impl PipelineInstruments {
             CensusEvent::CycleShed => self.count_detached_shed(),
             CensusEvent::AdmissionKeysExpired { n } => self.count_detached_leads_expired(n),
             CensusEvent::StragglerApplied => self.count_detached_applied(),
-            CensusEvent::CycleDegraded => self.count_detached_degraded_cycle(),
             CensusEvent::StateLockWait { site, mode, secs } => {
                 self.observe_state_lock_wait(site, mode, secs);
             }
@@ -2139,7 +2135,7 @@ fn pipeline() -> Option<&'static PipelineInstruments> {
                 // boot dump.
                 degenbot_core::worker_census::set_export_hook(export_worker_census);
                 let instruments = PipelineInstruments::new(&meter);
-                // FF-T5: if the stamp installed BEFORE the
+                // if the stamp installed BEFORE the
                 // pipeline, record the fleet profile now (the install
                 // path re-fires through note_fleet_profile when the
                 // pipeline came first).
@@ -2161,7 +2157,7 @@ fn export_worker_census(entries: &[degenbot_core::worker_census::WorkerCensusEnt
     }
 }
 
-/// FF-T5: record the resolved fleet profile (the stamp-install
+/// record the resolved fleet profile (the stamp-install
 /// site calls this; the pipeline may not exist yet — the build path
 /// below re-reads the summary so both orders land one series). No-op
 /// while the pipeline is un-built (non-otel builds / gate off).
@@ -2562,40 +2558,9 @@ mod kind_tests {
         drop(provider);
     }
 
-    /// Cold-start trace (degraded-state measurement): the degraded-cycle
-    /// counter must render BEFORE it ever fires. The 2026-09-11 cold soak
-    /// scraped `/metrics` for 24 min and never saw
-    /// `degenbot_detached_degraded_cycles_total` while its siblings
-    /// (`_applied_total`, `_in_flight`) rendered — a never-measured `OTel`
-    /// instrument is omitted from the exposition, so "never degraded" and
-    /// "not exported" were indistinguishable. Zero-initializing the counter
-    /// makes a missing series impossible and a `0` scrape meaningful.
-    #[test]
-    #[expect(clippy::expect_used)]
-    fn degraded_cycle_counter_renders_before_any_degradation() {
-        let (provider, registry) =
-            crate::metrics::build_prometheus_provider().expect("prometheus provider build");
-        let instruments = PipelineInstruments::new(&provider.meter("test_degraded_zero"));
-        let text = crate::metrics::render(&registry);
-        let line = text
-            .lines()
-            .find(|l| l.starts_with("degenbot_detached_degraded_cycles_total"))
-            .expect("the degraded counter must be exported at 0 (a missing series reads as 'never degraded')");
-        assert!(line.ends_with(" 0"), "{line} != 0");
-        instruments.count_detached_degraded_cycle();
-        let text = crate::metrics::render(&registry);
-        let line = text
-            .lines()
-            .find(|l| l.starts_with("degenbot_detached_degraded_cycles_total"))
-            .expect("the counter stays exported after firing");
-        assert!(line.ends_with(" 1"), "{line} != 1");
-        drop(provider);
-    }
-
     /// the dead-merge-drain counter must render BEFORE it ever
     /// fires — a missing series would read as "no lost outcomes" while a
-    /// dead pipe silently drops every later result. Mirrors the
-    /// degraded-cycle zero-init contract (9395c481b).
+    /// dead pipe silently drops every later result.
     #[test]
     #[expect(clippy::expect_used)]
     fn detached_send_failed_counter_renders_before_any_loss() {
@@ -2656,10 +2621,9 @@ mod kind_tests {
 
     /// Cold-start trace (degraded-state measurement, impact half): the solve
     /// latency histograms carry the dispatch arm, so the DEGRADED population's
-    /// tail — `in_cycle` under the detached stance, the cap verdict the
-    /// `degenbot.detached.degraded_cycles` counter tallies — is separable from
-    /// the detached arm's in Prometheus. Values are the cycle-span vocabulary
-    /// (`detached` | `in_cycle` | `skipped_empty` | `shed`).
+    /// tail — `in_cycle` under the detached stance, the cap verdict at begin —
+    /// is separable from the detached arm's in Prometheus. Values are the
+    /// cycle-span vocabulary (`detached` | `in_cycle` | `skipped_empty` | `shed`).
     #[test]
     #[expect(clippy::expect_used)]
     fn solve_latency_histograms_carry_the_arm_label() {

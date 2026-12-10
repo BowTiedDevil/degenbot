@@ -528,7 +528,7 @@ impl SubmitBatch<'_> {
     /// A failed `eth_createAccessList` is tolerated: the carrier keeps the
     /// candidate's pre-sim list. Lock-free — the RPC is a pure provider call.
     async fn recompute_access_list(&self, mut tx_params: TxParams) -> StepVerdict<TxParams> {
-        let request = build_transaction_request(&tx_params);
+        let request = build_transaction_request(&tx_params, self.signer);
         match self
             .provider
             .eth_create_access_list(&request, BlockId::Number(BlockNumberOrTag::Latest))
@@ -1448,8 +1448,10 @@ pub async fn fetch_fee_history(
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Build an alloy `TransactionRequest` from the finalized [`TxParams`], for the
-/// `eth_createAccessList` re-computation.
-fn build_transaction_request(params: &TxParams) -> TransactionRequest {
+/// `eth_createAccessList` re-computation, on the chain the signer signs
+/// against: the request describes the transaction the signer will produce, so
+/// its chain id can only come from the signer.
+fn build_transaction_request(params: &TxParams, signer: &TxSigner) -> TransactionRequest {
     use alloy::rpc::types::TransactionInput;
     TransactionRequest {
         from: None, // filled by the provider from the signer's address
@@ -1461,7 +1463,7 @@ fn build_transaction_request(params: &TxParams) -> TransactionRequest {
         value: Some(params.value),
         input: TransactionInput::both(params.data.clone()),
         nonce: Some(params.nonce),
-        chain_id: Some(1), // mainnet — access-list result is chain-id-independent
+        chain_id: Some(signer.chain_id()),
         access_list: Some(params.access_list.clone()),
         transaction_type: Some(2u8), // EIP-1559
         blob_versioned_hashes: None,
@@ -1941,7 +1943,7 @@ mod tests {
         assert_eq!(params.value, prepay, "the exact native value, unrounded");
         assert_eq!(params.to, EXECUTOR, "the target is the deployment's own");
         assert_eq!(
-            build_transaction_request(&params).value,
+            build_transaction_request(&params, &signer()).value,
             Some(prepay),
             "the access-list request carries the same value"
         );
@@ -1953,7 +1955,35 @@ mod tests {
             panic!("a live candidate builds its params");
         };
         assert_eq!(params.value, U256::ZERO, "the built-in call sends none");
-        assert_eq!(build_transaction_request(&params).value, Some(U256::ZERO));
+        assert_eq!(
+            build_transaction_request(&params, &signer()).value,
+            Some(U256::ZERO)
+        );
+    }
+
+    /// The access-list request names the chain the bid runs on. The request
+    /// describes the transaction the signer produces, and mainnet is not every
+    /// chain: a Sepolia facet otherwise asks its node for a mainnet access
+    /// list.
+    #[test]
+    fn the_access_list_request_carries_the_signers_chain_id() {
+        const SEPOLIA: u64 = 11_155_111;
+        let sepolia = TxSigner::from_key_hex(
+            "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            SEPOLIA,
+        )
+        .expect("a deterministic test key");
+        let StepVerdict::Continue(params) =
+            SubmitBatch::build_tx_params(&candidate(1, 5_000_000_000u128, &[POOL_A]), 7)
+                .expect("fees fit the field widths")
+        else {
+            panic!("a live candidate builds its params");
+        };
+        assert_eq!(
+            build_transaction_request(&params, &sepolia).chain_id,
+            Some(SEPOLIA),
+            "the request carries the signer's chain, never a mainnet assumption"
+        );
     }
 
     // ── N6: the nonce→fee→access-list→sign→broadcast sequence ──────────────

@@ -507,7 +507,7 @@ fn per_role_busy_idle_gauges_exist_for_the_activation_dashboard() {
 }
 
 /// The declared-but-not-active roles gate loudly in dispatch (Known/planned
-/// gating: adding them later is an entry, not a redesign — PRG-3 hosted
+/// gating: adding them later is an entry, not a redesign — hosted
 /// `PoolStateUpdater` exactly this way).
 #[test]
 fn declared_roles_gate_in_dispatch_until_their_migration_step() {
@@ -803,7 +803,7 @@ mod pin_derive {
     }
 }
 
-/// LW-T2 (Seam B): the lane ctx's warm arena is minted at the GRANT seam —
+/// The lane ctx's warm arena is minted at the GRANT seam —
 /// the FIRST cycle's ctx already carries the warm token; the identity
 /// survives cycles within a pin, and a T9 role switch yields a DIFFERENT
 /// token on re-claim (an arena never lives across a role switch, worker-fleet.md §3.4).

@@ -39,6 +39,45 @@ use degenbot_substrate::{log_dispatcher, BotState};
 /// all reach ONE Rust-owned `BotState` (N handles → one state — the Polars
 /// three-layer invariant, preserved). The standalone-Rust path (D4) runs the
 /// whole bot through this facade without Python.
+/// Why a reorg-journal discard did not run.
+#[derive(Debug)]
+pub enum JournalDiscardError {
+    /// The pool serves this verb's family but carries no reorg-journal state,
+    /// so nothing was discarded — distinct from a discard that ran and removed
+    /// nothing.
+    NoJournalState {
+        /// The requested pool id.
+        pool_id: u64,
+    },
+    /// The target block would remove every known delta.
+    Journal(degenbot_pools::JournalError),
+}
+
+impl std::fmt::Display for JournalDiscardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoJournalState { pool_id } => {
+                write!(
+                    f,
+                    "pool {pool_id} carries no reorg-journal state for this verb"
+                )
+            }
+            // `JournalError` carries no `Display` of its own (it is a
+            // pools-side data type), so the refusal carries its Debug — the
+            // typed value is what callers match on.
+            Self::Journal(error) => write!(f, "journal discard refused: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for JournalDiscardError {}
+
+impl From<degenbot_pools::JournalError> for JournalDiscardError {
+    fn from(error: degenbot_pools::JournalError) -> Self {
+        Self::Journal(error)
+    }
+}
+
 pub struct Bot {
     /// The chain this bot orchestrates (ADR-006 D1+D5: one `Bot` per chain).
     /// Read by the standalone-Rust path; `PyBot` currently stubs `0` —
@@ -445,37 +484,40 @@ impl Bot {
         }
     }
 
-    /// Number of deltas in the reorg journal for a V2 pool. `0` when the id
-    /// is unregistered or NOT a V2 pool — the per-family contract the `PyO3`
-    /// wrapper's inline guard mirrors.
+    /// Number of deltas in the reorg journal for a V2 pool.
+    ///
+    /// `None` when this verb does not serve the id — unregistered, or not a V2
+    /// pool — which is a different fact from `Some(0)`, an EMPTY journal. The
+    /// two used to be one `0`, so a caller could not tell a pool it had no
+    /// journal for from a pool that had nothing journaled.
     #[must_use]
-    pub fn v2_journal_len(&self, pool_id: u64) -> usize {
+    pub fn v2_journal_len(&self, pool_id: u64) -> Option<usize> {
         let state = self
             .state
             .read_at(degenbot_substrate::state_lock::LockSite::Orchestrator);
-        // Family-as-data guard (ADR-078 D4): the V2 tag; 0 for non-V2
-        // (preserves the per-family contract).
+        // Family-as-data guard (ADR-078 D4): the V2 tag.
         if Self::journal_family_matches(&state, pool_id, RegisteredPoolFamily::V2) {
-            state.pool_journal_len(pool_id).unwrap_or(0)
+            state.pool_journal_len(pool_id)
         } else {
-            0
+            None
         }
     }
 
-    /// Number of deltas in the reorg journal for a V3/V4 pool. `0` when the
-    /// id is unregistered or not a concentrated-liquidity pool — the
-    /// per-family contract.
+    /// Number of deltas in the reorg journal for a V3/V4 pool.
+    ///
+    /// `None` when this verb does not serve the id; `Some(0)` is an empty
+    /// journal (the V3/V4 twin of [`Bot::v2_journal_len`]).
     #[must_use]
-    pub fn v3_journal_len(&self, pool_id: u64) -> usize {
+    pub fn v3_journal_len(&self, pool_id: u64) -> Option<usize> {
         let state = self
             .state
             .read_at(degenbot_substrate::state_lock::LockSite::Orchestrator);
         // Family-as-data guard (ADR-078 D4): the V3 tag (serving both concentrated liquidity
-        // families); 0 for non-concentrated-liquidity (preserves the per-family contract).
+        // families).
         if Self::journal_family_matches(&state, pool_id, RegisteredPoolFamily::V3) {
-            state.pool_journal_len(pool_id).unwrap_or(0)
+            state.pool_journal_len(pool_id)
         } else {
-            0
+            None
         }
     }
 
@@ -485,13 +527,15 @@ impl Bot {
     /// past the newest delta (it would remove every known state).
     ///
     /// # Errors
-    /// [`degenbot_pools::JournalError`] when `block` is past
-    /// the newest delta.
+    ///
+    /// [`JournalDiscardError::Journal`] when `block` is past the newest delta,
+    /// or [`JournalDiscardError::NoJournalState`] when the pool serves the V2
+    /// family but carries no journal at all: a failed discard is not a success.
     pub fn v2_discard_before_block(
         &self,
         pool_id: u64,
         block: u64,
-    ) -> Result<(), degenbot_pools::JournalError> {
+    ) -> Result<(), JournalDiscardError> {
         let mut state = self
             .state
             .write_at(degenbot_substrate::state_lock::LockSite::Orchestrator);
@@ -500,21 +544,24 @@ impl Bot {
         if !Self::journal_family_matches(&state, pool_id, RegisteredPoolFamily::V2) {
             return Ok(());
         }
-        state
-            .discard_pool_before_block(pool_id, block)
-            .unwrap_or(Ok(()))
+        match state.discard_pool_before_block(pool_id, block) {
+            Some(result) => result.map_err(JournalDiscardError::Journal),
+            None => Err(JournalDiscardError::NoJournalState { pool_id }),
+        }
     }
 
     /// Discard V3 reorg journal deltas earlier than `block` — the V3 twin of
     /// [`Bot::v2_discard_before_block`]: non-concentrated-liquidity ids are `Ok(())` no-ops.
     ///
     /// # Errors
-    /// [`JournalError`](degenbot_pools::JournalError) when `block` is past the newest delta.
+    ///
+    /// [`JournalDiscardError`] when `block` is past the newest delta, or when
+    /// the pool carries no journal at all.
     pub fn v3_discard_before_block(
         &self,
         pool_id: u64,
         block: u64,
-    ) -> Result<(), degenbot_pools::JournalError> {
+    ) -> Result<(), JournalDiscardError> {
         let mut state = self
             .state
             .write_at(degenbot_substrate::state_lock::LockSite::Orchestrator);
@@ -523,9 +570,10 @@ impl Bot {
         if !Self::journal_family_matches(&state, pool_id, RegisteredPoolFamily::V3) {
             return Ok(());
         }
-        state
-            .discard_pool_before_block(pool_id, block)
-            .unwrap_or(Ok(()))
+        match state.discard_pool_before_block(pool_id, block) {
+            Some(result) => result.map_err(JournalDiscardError::Journal),
+            None => Err(JournalDiscardError::NoJournalState { pool_id }),
+        }
     }
 
     /// Restore a V2 pool's state to the landed-at state strictly before
@@ -911,19 +959,27 @@ mod tests {
             (v2_id, v3_id)
         };
 
-        assert_eq!(bot.v2_journal_len(v2_id), 1, "V2 genesis delta");
-        assert_eq!(bot.v2_journal_len(999), 0, "unregistered id");
+        assert_eq!(bot.v2_journal_len(v2_id), Some(1), "V2 genesis delta");
+        assert_eq!(
+            bot.v2_journal_len(999),
+            None,
+            "unregistered id: this verb serves no journal for it"
+        );
         assert_eq!(
             bot.v3_journal_len(v2_id),
-            0,
+            None,
             "family guard: V2 id on V3 read"
         );
         assert_eq!(
             bot.v2_journal_len(v3_id),
-            0,
+            None,
             "family guard: V3 id on V2 read"
         );
-        assert_eq!(bot.v3_journal_len(v3_id), 0, "V3 pushes no genesis delta");
+        assert_eq!(
+            bot.v3_journal_len(v3_id),
+            Some(0),
+            "V3 pushes no genesis delta: an EMPTY journal, not an absent one"
+        );
 
         // A Swap update journals the priors, so the count becomes 1.
         bot.state_arc()
@@ -936,7 +992,7 @@ mod tests {
                 200,
                 vec![],
             );
-        assert_eq!(bot.v3_journal_len(v3_id), 1);
+        assert_eq!(bot.v3_journal_len(v3_id), Some(1));
     }
 
     /// V2 restore/discard through the facade: restore returns the
@@ -978,7 +1034,7 @@ mod tests {
         );
         assert_eq!(
             bot.v2_journal_len(v2_id),
-            1,
+            Some(1),
             "the block-20 delta was popped"
         );
 
@@ -1003,13 +1059,15 @@ mod tests {
             .expect("discard within the journal");
         assert_eq!(
             bot.v2_journal_len(v2_id),
-            1,
+            Some(1),
             "the genesis delta at block 10 was trimmed"
         );
-        assert_eq!(
+        assert!(matches!(
             bot.v2_discard_before_block(v2_id, 100),
-            Err(degenbot_pools::JournalError::NoStateAtOrAfterBlock { block: 100 })
-        );
+            Err(super::JournalDiscardError::Journal(
+                degenbot_pools::JournalError::NoStateAtOrAfterBlock { block: 100 }
+            ))
+        ));
 
         // Off-family / unregistered discards are Ok no-ops.
         bot.v2_discard_before_block(999, 15)

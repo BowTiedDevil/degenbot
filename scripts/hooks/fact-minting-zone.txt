@@ -1,0 +1,31 @@
+# The fact-minting zone for scripts/hooks/fact_minting_fallback_gate.py.
+#
+# One row per module that registers a fact, mints a pool key, or prices an input.
+# A module here may not spell a fallback (unwrap_or / unwrap_or_else /
+# unwrap_or_default) without a one-line reason at the site
+# (// fact-fallback: <why this absent read is not a measurement>); a module
+# outside the zone is unrestricted, which is what keeps the ~1,200 honest sites
+# in the tree untouched.
+#
+# Format, one row per line, TAB-separated:
+#
+#   <repo-relative path>	<file|tree>	<why this module is the boundary>
+#
+# `tree` scans every .rs under the directory (test modules included: a fallback
+# in a test that asserts on a fabrication is worth reading, and the marker costs
+# one line); `file` scans exactly one file. A row whose justification is missing
+# fails the load, an entry that names nothing in the tree fails the run, and
+# tests/test_fact_minting_fallback_gate.py pins that the defect-history modules
+# below cannot be quietly dropped from the list.
+#
+# The zone is a review surface, not a waiver: the allowance lives at the site, so
+# there is no second list to keep in sync and nothing to rot.
+
+rust/crates/engine/degenbot-bot/src/bot_core/pool_builder	tree	Pool fact minting: builder.rs constructs every pool record a solver later prices (sqrt_price, tick, liquidity, decimals, fee, tick_data_block, both liquidity clocks), pool_identity.rs mints the V4 PoolId-to-PoolKey identity, and construction_door.rs/parity.rs decide what the built pool claims to be.
+rust/crates/engine/degenbot-bot/src/bot_core/build_register.rs	file	The registry door: register_token and register_v2 consume ResolvedMetadata (what each read answered, or None) and decide what the registry of record holds. A default stored here is a measurement for every later reader, and token decimals is the scale factor a stable pool's invariant multiplies by.
+rust/crates/engine/degenbot-simulation/src/investigation/reconstruct.rs	file	Replay reconstruction and fixture stamping: captured PoolData becomes a registered pool (register_v3_with, v4_key_with_proven_hook), so a field a capture never recorded is stamped on every pool the replay mints.
+rust/crates/engine/degenbot-bot/src/arb_engine/probe_quote.rs	file	Fee and price probe inputs: the probe block context's base fee and timestamp are the environment a quote is priced in, so an invented one prices gas at zero.
+rust/crates/engine/degenbot-bot/src/arb_engine/inline_sim.rs	file	Inline simulation request construction: the parent base fee and gas figures are the fee environment the EVM simulation is executed against.
+rust/crates/engine/degenbot-bot/src/arb_engine/solve_cycle/mod.rs	file	The solve hook-anchor path and the parent block fee it feeds into every InlineSimRequest it builds: the anchor a finalist re-quote prices at.
+rust/crates/engine/degenbot-bot/src/arb_engine/hooked_leg_requote.rs	file	Hooked-leg anchor construction (HookedLegAnchor::at): the block environment a hooked V4 leg's black-box quote prices at.
+rust/crates/engine/degenbot-batch-executor/src/session.rs	file	BlockClock::advance: the parent base fee and gas figures one accepted header stamps on the clock every batch cycle then prices at.

@@ -310,13 +310,15 @@ impl BlockHashAncestry {
         number: u64,
         floor: u64,
     ) -> Result<B256, BlockHashError> {
-        let expected = match &self.state {
+        // The parent hash the PROVEN header at `floor` names — the one hash the
+        // header served one height below it must carry.
+        let claimed_parent = match &self.state {
             AncestryState::Proven { headers, .. } => {
                 headers.get(&floor).map(|proven| proven.parent_hash)
             }
             _ => None,
         };
-        let Some(expected) = expected else {
+        let Some(claimed_parent) = claimed_parent else {
             return Err(
                 self.refuse(BlockHashRefusal::Evidence(ChainEvidenceError::Header(
                     HeaderRefusal::MissingHeader { number: floor },
@@ -328,15 +330,12 @@ impl BlockHashAncestry {
             Ok(chain) => chain,
             Err(error) => return Err(self.classify(error)),
         };
-        let served = chain.terminal().hash();
-        if served != expected {
+        // The hash of the header the node ACTUALLY served at `floor - 1`.
+        let served_parent = chain.terminal().hash();
+        if served_parent != claimed_parent {
             return Err(
                 self.refuse(BlockHashRefusal::Evidence(ChainEvidenceError::Header(
-                    HeaderRefusal::BrokenParentLink {
-                        number: floor,
-                        expected: served,
-                        actual: expected,
-                    },
+                    broken_parent_link(floor, served_parent, claimed_parent),
                 ))),
             );
         }
@@ -379,5 +378,63 @@ impl BlockHashAncestry {
                 BlockHashError::Refusal(refusal)
             }
         }
+    }
+}
+
+/// The refusal a broken parent link produces, from the two hashes the extend
+/// walk OBSERVED: `served_parent` is the hash of the header the node actually
+/// served one height below the proven floor, and `claimed_parent` is the parent
+/// hash the proven floor header names. The refusal's fields are ordered the way
+/// its render reads — `expected` is the block before the contradiction,
+/// `actual` the parent the child claims — so the sentence names the chain
+/// correctly, and the test beside this function keeps a re-render from
+/// transposing the two.
+fn broken_parent_link(number: u64, served_parent: B256, claimed_parent: B256) -> HeaderRefusal {
+    HeaderRefusal::BrokenParentLink {
+        number,
+        expected: served_parent,
+        actual: claimed_parent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block identity on one branch: the tag names the branch, the number the
+    /// height, so two branches disagree at the same height.
+    fn hash(tag: u8, number: u64) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = tag;
+        bytes[24..].copy_from_slice(&number.to_be_bytes());
+        B256::new(bytes)
+    }
+
+    /// The fields AND the rendered sentence of a broken parent link: the block
+    /// before the contradiction is what the node served, and the parent hash is
+    /// what the proven child claims. Asserting both halves is what stops a
+    /// re-render (or a field swap) from quietly naming the other chain.
+    #[test]
+    fn a_broken_parent_link_names_the_served_block_and_the_claimed_parent() {
+        let served_parent = hash(0xb2, 999);
+        let claimed_parent = hash(0xa1, 999);
+        let refusal = broken_parent_link(1_000, served_parent, claimed_parent);
+
+        assert_eq!(
+            refusal,
+            HeaderRefusal::BrokenParentLink {
+                number: 1_000,
+                expected: served_parent,
+                actual: claimed_parent,
+            },
+            "the struct names the served block first and the claimed parent second"
+        );
+        assert_eq!(
+            refusal.to_string(),
+            format!(
+                "block 1000 names parent {claimed_parent:#x}, but the block before it hashes to {served_parent:#x}"
+            ),
+            "the sentence reads the served block and the claimed parent in the same order"
+        );
     }
 }

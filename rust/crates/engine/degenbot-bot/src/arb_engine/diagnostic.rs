@@ -541,7 +541,7 @@ mod tests {
     use crate::arb_engine::lifecycle::{last_processed_block, register_path};
     use crate::arb_engine::path_registry::PathRegistration;
     use crate::arb_engine::solve_cycle::ClampStatus;
-    use crate::arb_engine::test_harness::run_test_cycle;
+    use crate::arb_engine::test_harness::{metered, run_test_cycle};
     use crate::arb_engine::{ArbitrageEngine, DiagnosticPathState};
     use ::degenbot_pools::solve::{HopType, MixedPoolRef, PoolHop};
     use alloy::primitives::{aliases::U112, Address, U256};
@@ -729,7 +729,6 @@ mod tests {
     /// `engine_processed_block == last_processed_block()`.
     #[test]
     fn diagnostic_path_state_includes_engine_processed_block() {
-        use degenbot_substrate::BlockMetadata;
         let mut engine = ArbitrageEngine::new();
         let v2_fwd = engine.register_v2_pool(
             Address::from([0x11u8; 20]),
@@ -765,7 +764,7 @@ mod tests {
         assert_eq!(snap.engine_processed_block, last_processed_block(&engine,));
         assert_eq!(snap.engine_processed_block, None);
         // Drive a cycle at 123 → last_processed_block = Some(123).
-        run_test_cycle(&mut engine, 123, &BlockMetadata::default(), &[]);
+        run_test_cycle(&mut engine, 123, &metered(), &[]);
         let snap = super::diagnostic_path_state(&engine, path_id).expect("path exists");
         assert_eq!(
             snap.engine_processed_block,
@@ -774,7 +773,7 @@ mod tests {
         );
         assert_eq!(snap.engine_processed_block, Some(123));
         // Advance: a cycle at 124 → last_processed_block = Some(124).
-        run_test_cycle(&mut engine, 124, &BlockMetadata::default(), &[]);
+        run_test_cycle(&mut engine, 124, &metered(), &[]);
         let snap = super::diagnostic_path_state(&engine, path_id).expect("path exists");
         assert_eq!(snap.engine_processed_block, Some(124));
         // JSON round-trip preserves the field.

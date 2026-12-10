@@ -136,7 +136,7 @@ pub enum CensusEvent {
         resource: &'static str,
         workers: f64,
     },
-    /// FF-T5: the resolved fleet profile — one series, value 1, the labels
+    /// the resolved fleet profile — one series, value 1, the labels
     /// carry the tier.
     FleetProfileResolved {
         profile: &'static str,
@@ -173,6 +173,11 @@ pub enum CensusEvent {
     /// One solver concentrated-liquidity-hop correction (input/forward clamp
     /// or output align).
     SolverClampApplied,
+    /// One clamp REFUSED because the path's pool list and its committed inputs
+    /// disagreed on length: a structural defect (a re-registration, a stale
+    /// path resolved) that used to be graded as the `Unverified` family-
+    /// coverage level and shipped un-clamped.
+    SolverClampMisaligned,
     /// One distinct engine failure of the given closed-set kind
     /// (`crate::telemetry::error_kind`).
     EngineError { kind: &'static str },
@@ -188,7 +193,7 @@ pub enum CensusEvent {
     /// One submit outcome (`submitted`, `skipped_pools_claimed`,
     /// `skipped_dry_run`, ...).
     SubmitOutcome { outcome: &'static str },
-    /// PRG-2: one registration-candidate skip; `reason` is the small closed
+    /// one registration-candidate skip; `reason` is the small closed
     /// skip set (`v4-admission`, `path-cap`, `dup`, ...).
     RegistrationSkip { reason: &'static str },
     /// Candidate loop start → broadcast latency.
@@ -248,9 +253,6 @@ pub enum CensusEvent {
     AdmissionKeysExpired { n: u64 },
     /// One detached straggler applied to the results map.
     StragglerApplied,
-    /// One solve cycle DEGRADED to the in-cycle arm (the cap verdict at
-    /// begin).
-    CycleDegraded,
     /// One state-lock acquisition wait (`site` is the closed `LockSite` set,
     /// `mode` is `read` | `write`).
     StateLockWait {

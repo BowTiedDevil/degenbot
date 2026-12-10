@@ -26,6 +26,7 @@ use std::sync::Arc;
 use crate::budget::{BudgetError, BudgetOverrides, FleetBudget};
 use crate::gauges::{self as gauges_mod, RoleGaugeSample};
 use crate::lane::LaneCtx;
+use crate::plan::Binding;
 use crate::posture::{
     FleetPosture, PostureChange, PostureOwner, PosturePolicy, PostureWatch, ThrottleSample,
 };
@@ -147,13 +148,18 @@ pub(crate) struct SlotLayout {
     sim: std::ops::Range<usize>,
     /// The pooled `Resolve` seats (the fixed v1 seat).
     resolve: std::ops::Range<usize>,
-    /// The registration intake station's `PoolStateUpdater` seats (PRG-3).
+    /// The registration intake station's `PoolStateUpdater` seats.
     poolupd: std::ops::Range<usize>,
-    /// The merge sidecar's slot index — structurally the LAST index of
-    /// the boot table (asserted in [`SlotLayout::of`]; boot pins it
-    /// T1→T2→T4 immediately after construction).
+    /// The merge sidecar's slot index — structurally the LAST index of the
+    /// boot table: the hosted ranges are cut contiguously from zero, so no
+    /// input puts it anywhere else (boot pins it T1→T2→T4 immediately after
+    /// construction).
     merge: usize,
 }
+
+/// The merge sidecar occupies ONE index of the boot table, matching the
+/// budget's `merge_cpus` declaration.
+const MERGE_SIDECAR_SEATS: u64 = 1;
 
 impl SlotLayout {
     /// Derive the boot geometry from the budget — the FIRST boot step.
@@ -161,10 +167,22 @@ impl SlotLayout {
     /// # Errors
     /// [`BootError::Invariant`] when a v1-hosted role's range is EMPTY (a
     /// dead station — e.g. `pool_state_updater_slots = 0` — refuses to
-    /// boot loudly, never hosts a station nobody can reach), when the
-    /// merge sidecar would not land on the LAST index, or when the solver
-    /// range drifts from the structural LPT bin count the budget sized.
-    pub(crate) fn of(budget: &FleetBudget) -> Result<Self, BootError> {
+    /// boot loudly, never hosts a station nobody can reach), when the budget
+    /// declares a merge capacity the table cannot host, or when the solver
+    /// range drifts from the binding's own seat contract.
+    ///
+    /// `binding` and `overrides` are inputs because each guard compares
+    /// against an INDEPENDENT authority: the solver range against the
+    /// cpu-budget bin oracle (pinned) or the serial contract's single seat,
+    /// and the sidecar's seat count against the budget's declared merge
+    /// capacity. The sidecar's INDEX carries no guard: it is the built table's
+    /// last index by construction, so a comparison there could only agree with
+    /// itself.
+    pub(crate) fn of(
+        budget: &FleetBudget,
+        binding: Binding,
+        overrides: &BudgetOverrides,
+    ) -> Result<Self, BootError> {
         let solver_len = budget.solver_pin_count;
         let sim_len = budget.sim_slot_cap;
         let resolve_len = usize::try_from(budget.resolve_cpus).unwrap_or(1);
@@ -190,32 +208,45 @@ impl SlotLayout {
                  intake station (PRG-3) is a dead station",
             ));
         }
-        // pins == bins BY CONSTRUCTION: the solver range is cut at
-        // exactly the structural LPT bin count — the authority boot (and
-        // the solve executor's seat array) sizes by. If a future edit ever
-        // cuts the range from anything else, this refuses the boot instead
-        // of seating bins on phantom seats.
-        if solver_len != budget.solver_pin_count {
+        // pins == bins: the solver range is cut at the structural LPT bin
+        // count, and the authority for that count is the BIN ORACLE
+        // (`cpu_budget::solve_worker_count_from`, the authority `budget.rs`'s
+        // cross-authority property test already treats as the bin oracle) —
+        // never a re-read of the field being checked, which could only ever
+        // agree with itself. The serial binding's contract is ONE solve seat
+        // on the shared cycle lane, so its authority is that contract.
+        let quota_floor = usize::try_from(budget.quota_floor).unwrap_or(usize::MAX);
+        let headroom = overrides
+            .solve_headroom
+            .map(|headroom| headroom.to_string());
+        let expected_pins = match binding {
+            Binding::Pinned => degenbot_core::cpu_budget::solve_worker_count_from(
+                None,
+                headroom.as_deref(),
+                quota_floor,
+            ),
+            Binding::Serial => 1,
+        };
+        if solver_len != expected_pins {
             return Err(BootError::Invariant(
-                "solver seats must equal the structural LPT bin count (pins == bins)",
+                "solver seats must equal the binding's bin contract — the cpu-budget bin oracle \
+                 under the pinned binding, the serial contract's single seat otherwise (pins == bins)",
+            ));
+        }
+        // The sidecar is ONE seat on the table: the authority is the budget's
+        // own declared merge capacity (`FleetBudget::project` fixes it at one
+        // sidecar), never a re-derivation of the layout being checked.
+        if budget.merge_cpus != MERGE_SIDECAR_SEATS {
+            return Err(BootError::Invariant(
+                "the merge sidecar is exactly one seat — the budget declares a merge capacity \
+                 the table cannot host",
             ));
         }
         let solver = 0..solver_len;
         let sim = solver.end..solver.end + sim_len;
         let resolve = sim.end..sim.end + resolve_len;
         let poolupd = resolve.end..resolve.end + poolupd_len;
-        let total = poolupd.end + 1; // every hosted range + ONE sidecar slot
-        let merge = total - 1; // the sidecar is structurally the LAST index
-        if merge != poolupd.end
-            || solver.contains(&merge)
-            || sim.contains(&merge)
-            || resolve.contains(&merge)
-            || poolupd.contains(&merge)
-        {
-            return Err(BootError::Invariant(
-                "the merge sidecar must be the LAST slot index, outside every hosted range",
-            ));
-        }
+        let merge = poolupd.end; // the sidecar closes the hosted table
         Ok(Self {
             solver,
             sim,
@@ -278,13 +309,13 @@ pub enum EnqueueError {
     PostureHeld(WorkerRole),
 }
 
-/// The submit-seam refusal (LW-T5, Seam E): typed AT the submit surface —
+/// The submit-seam refusal: typed AT the submit surface —
 /// admission-side only (a cordon never preempts a running unit: the
 /// never-yield mid-unit; the slot FSM itself stays untouched).
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SubmitError {
     /// The posture holds this role's intake. The payload is intact and the
-    /// caller owns the retry/fallback decision (the serial arm is LW-T7).
+    /// caller owns the retry/fallback decision (the serial arm is the fallback).
     #[error(
         "submit refused: posture {posture:?} holds intake for role {role:?} \
          — admission-side only; running units never preempted"
@@ -300,7 +331,7 @@ pub enum SubmitError {
     PortClosed,
 }
 
-/// The submit-seam receipt (LW-T5, Seam E): a unit is NEVER dropped — the
+/// The submit-seam receipt: a unit is NEVER dropped — the
 /// unbounded host backlog absorbs overflow (worker-fleet.md §10 ledger); the receipt TELLS
 /// the caller which path its unit took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,7 +543,7 @@ impl FleetHost {
     /// layout invariant.
     pub fn boot(boot: FleetBoot) -> Result<Self, BootError> {
         // The PLAN is the first boot step — the tiered
-        // host authority (LW-T4's one floor generalized into ordered tiers).
+        // host authority (one floor generalized into ordered tiers).
         // ONE boot log line names it (id + binding + budget); the serial
         // tier refuses with its own typed refusal until the arm lands
         // — never a silent narrow.
@@ -540,10 +571,10 @@ impl FleetHost {
         // every v1-hosted range is checked non-empty (a dead station
         // refuses the boot loudly) and the merge sidecar is pinned to the
         // LAST index HERE, before anything is built.
-        let layout = SlotLayout::of(&budget)?;
+        let layout = SlotLayout::of(&budget, plan.binding, &boot.overrides)?;
 
         // Slot cells FROM the layout: solver pins, sim slots, resolve, the
-        // registration intake station (PRG-3), then the merge sidecar (its
+        // registration intake station, then the merge sidecar (its
         // dedicated slot, pinned below before anything else can claim it).
         let mut slots = Vec::with_capacity(layout.merge + 1);
         for _ in layout.solver.clone() {
@@ -734,7 +765,7 @@ impl FleetHost {
     }
 
     /// Mint (idempotently) the slot's warm arena at the T2 grant seam
-    /// (LW-T2): a lane ctx handed to a unit at grant time must ALWAYS
+    /// a lane ctx handed to a unit at grant time must ALWAYS
     /// carry the warm identity — minted on the first pin claim, stable
     /// across cycles, released at T9 (never live across a role switch).
     /// `None` for unknown slots.
@@ -1198,7 +1229,7 @@ impl FleetHost {
         }
     }
 
-    /// The registration intake station's grant step (PRG-3): `PoolStateUpdater`
+    /// The registration intake station's grant step: `PoolStateUpdater`
     /// grants run strictly BEHIND solve/sim/resolve precedence (the deferrable
     /// role drains the leftovers). Cordon is enforced at ENQUEUE time —
     /// Deferrable intake is held while cordoned, so this loop sees no queued
@@ -1553,3 +1584,103 @@ mod tests;
 
 #[cfg(test)]
 mod harness;
+
+#[cfg(test)]
+#[expect(clippy::expect_used)]
+mod slot_geometry_tests {
+    use super::*;
+    use crate::budget::BudgetOverrides;
+
+    fn pinned_budget(quota: f64) -> FleetBudget {
+        FleetBudget::derive(quota, &BudgetOverrides::default())
+            .expect("the fixture quota derives a pinned budget")
+    }
+
+    /// The solver range must be cut at the STRUCTURAL bin count, and the guard
+    /// must compare it against the bin ORACLE — the cpu-budget authority a
+    /// different crate owns — never against a re-read of the field it is
+    /// checking. A budget whose pin count drifted from that oracle (the exact
+    /// shape a bad range edit would produce) refuses the boot.
+    #[test]
+    fn a_solver_pin_count_disagreeing_with_the_bin_oracle_refuses_the_boot() {
+        let good = pinned_budget(6.0);
+        assert_eq!(
+            good.solver_pin_count,
+            degenbot_core::cpu_budget::solve_worker_count_from(None, None, 6),
+            "the fixture's pin count IS the oracle's bin count"
+        );
+        let overrides = BudgetOverrides::default();
+        assert!(
+            SlotLayout::of(&good, Binding::Pinned, &overrides).is_ok(),
+            "the agreeing budget lays out"
+        );
+
+        let mut drifted = good;
+        drifted.solver_pin_count += 1;
+        assert!(
+            matches!(
+                SlotLayout::of(&drifted, Binding::Pinned, &overrides),
+                Err(BootError::Invariant(message)) if message.contains("bin")
+            ),
+            "a pin count the bin oracle does not name must refuse: {:?}",
+            SlotLayout::of(&drifted, Binding::Pinned, &overrides)
+        );
+    }
+
+    /// The sidecar closes the table: the hosted ranges partition `0..merge`, so
+    /// the census's hosted seat count IS the sidecar's index and no hosted range
+    /// covers it. This is a shape pin, not a refusal: it holds for every input
+    /// by construction, which is why `SlotLayout::of` does not guard it (the
+    /// sidecar's refusal is the declared merge capacity above).
+    #[test]
+    fn the_merge_sidecar_is_the_last_index_of_the_built_table() {
+        let layout = SlotLayout::of(
+            &pinned_budget(8.0),
+            Binding::Pinned,
+            &BudgetOverrides::default(),
+        )
+        .expect("an 8-core pinned budget lays out");
+        let hosted_seats = layout.seats(WorkerRole::Solver)
+            + layout.seats(WorkerRole::SimDriver)
+            + layout.seats(WorkerRole::Resolve)
+            + layout.seats(WorkerRole::PoolStateUpdater);
+        assert_eq!(
+            layout.merge, hosted_seats,
+            "the sidecar is the index after the last hosted seat"
+        );
+        assert_eq!(
+            layout.merge, layout.poolupd.end,
+            "and the hosted ranges are one contiguous run"
+        );
+        assert!(!layout.solver.contains(&layout.merge));
+        assert!(!layout.sim.contains(&layout.merge));
+        assert!(!layout.resolve.contains(&layout.merge));
+        assert!(!layout.poolupd.contains(&layout.merge));
+    }
+
+    /// The sidecar's seat COUNT comes from the budget's declared merge capacity
+    /// (`FleetBudget::merge_cpus`, one sidecar), which the layout cannot widen:
+    /// the table carries ONE sidecar index, so a budget declaring a second merge
+    /// core would seat a station on a phantom slot.
+    #[test]
+    fn a_merge_core_count_the_table_cannot_host_refuses_the_boot() {
+        let overrides = BudgetOverrides::default();
+        assert!(
+            SlotLayout::of(&pinned_budget(8.0), Binding::Pinned, &overrides).is_ok(),
+            "the fixture's single merge core lays out"
+        );
+
+        for declared in [0, 2] {
+            let mut drifted = pinned_budget(8.0);
+            drifted.merge_cpus = declared;
+            assert!(
+                matches!(
+                    SlotLayout::of(&drifted, Binding::Pinned, &overrides),
+                    Err(BootError::Invariant(message)) if message.contains("sidecar")
+                ),
+                "a budget declaring {declared} merge cores cannot host the sidecar: {:?}",
+                SlotLayout::of(&drifted, Binding::Pinned, &overrides)
+            );
+        }
+    }
+}

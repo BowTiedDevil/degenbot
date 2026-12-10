@@ -111,39 +111,47 @@ fn tick_data_json(ticks: &BTreeMap<i32, (i128, u128)>) -> Value {
 }
 
 impl FetchedState {
-    /// The refreshable state keys of this pool family, with their fresh values.
+    /// The refreshable keys this family's state carries — the ONE field list the
+    /// fixture projection and the recapture's fetch keys both read, so a field
+    /// cannot exist in one and not the other.
     #[must_use]
-    pub fn state_json(&self) -> Map<String, Value> {
-        let mut m = Map::new();
+    fn keys(&self) -> &'static [&'static str] {
+        match self {
+            Self::V2 { .. } => &V2_STATE_KEYS,
+            Self::V3 { .. } => &V3_STATE_KEYS,
+            Self::V4 { .. } => &V4_STATE_KEYS,
+        }
+    }
+
+    /// The fixture JSON projection of one key, `None` when this family does not
+    /// carry it.
+    #[must_use]
+    fn json_for(&self, key: &str) -> Option<Value> {
         match self {
             Self::V2 {
                 reserve0,
                 reserve1,
                 block_number,
-            } => {
-                m.insert("reserve0".into(), Value::String(reserve0.to_string()));
-                m.insert("reserve1".into(), Value::String(reserve1.to_string()));
-                m.insert("block_number".into(), Value::from(*block_number));
-            }
+            } => match key {
+                "reserve0" => Some(Value::String(reserve0.to_string())),
+                "reserve1" => Some(Value::String(reserve1.to_string())),
+                "block_number" => Some(Value::from(*block_number)),
+                _ => None,
+            },
             Self::V3 {
                 liquidity_update_block,
                 tick_data,
                 sqrt_price_x96,
                 tick,
                 liquidity,
-            } => {
-                m.insert(
-                    "liquidity_update_block".into(),
-                    Value::from(*liquidity_update_block),
-                );
-                m.insert("tick_data".into(), tick_data_json(tick_data));
-                m.insert(
-                    "sqrt_price_x96".into(),
-                    Value::String(sqrt_price_x96.to_string()),
-                );
-                m.insert("tick".into(), Value::from(*tick));
-                m.insert("liquidity".into(), Value::String(liquidity.to_string()));
-            }
+            } => match key {
+                "liquidity_update_block" => Some(Value::from(*liquidity_update_block)),
+                "tick_data" => Some(tick_data_json(tick_data)),
+                "sqrt_price_x96" => Some(Value::String(sqrt_price_x96.to_string())),
+                "tick" => Some(Value::from(*tick)),
+                "liquidity" => Some(Value::String(liquidity.to_string())),
+                _ => None,
+            },
             Self::V4 {
                 liquidity_update_block,
                 tick_data,
@@ -152,50 +160,75 @@ impl FetchedState {
                 liquidity,
                 protocol_fee,
                 lp_fee,
-            } => {
-                m.insert(
-                    "liquidity_update_block".into(),
-                    Value::from(*liquidity_update_block),
-                );
-                m.insert("tick_data".into(), tick_data_json(tick_data));
-                m.insert(
-                    "sqrt_price_x96".into(),
-                    Value::String(sqrt_price_x96.to_string()),
-                );
-                m.insert("tick".into(), Value::from(*tick));
-                m.insert("liquidity".into(), Value::String(liquidity.to_string()));
-                m.insert("protocol_fee".into(), Value::from(*protocol_fee));
-                m.insert("lp_fee".into(), Value::from(*lp_fee));
+            } => match key {
+                "liquidity_update_block" => Some(Value::from(*liquidity_update_block)),
+                "tick_data" => Some(tick_data_json(tick_data)),
+                "sqrt_price_x96" => Some(Value::String(sqrt_price_x96.to_string())),
+                "tick" => Some(Value::from(*tick)),
+                "liquidity" => Some(Value::String(liquidity.to_string())),
+                "protocol_fee" => Some(Value::from(*protocol_fee)),
+                "lp_fee" => Some(Value::from(*lp_fee)),
+                _ => None,
+            },
+        }
+    }
+
+    /// The refreshable state keys of this pool family, with their fresh values.
+    #[must_use]
+    pub fn state_json(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        for key in self.keys() {
+            // A key this family's projection does not answer is a table/code
+            // disagreement; `state_keys_match_state_json` fails on it rather
+            // than shipping a silently shorter fixture.
+            if let Some(value) = self.json_for(key) {
+                m.insert((*key).to_string(), value);
             }
         }
         m
     }
 }
 
-/// The state keys one pool family refreshes in a fixture entry. Must stay in
-/// lockstep with [`FetchedState::state_json`] (pinned by a test).
+/// The V2 family's refreshable state keys, in projection order.
+const V2_STATE_KEYS: [&str; 3] = ["reserve0", "reserve1", "block_number"];
+/// The V3 family's refreshable state keys, in projection order.
+const V3_STATE_KEYS: [&str; 5] = [
+    "liquidity_update_block",
+    "tick_data",
+    "sqrt_price_x96",
+    "tick",
+    "liquidity",
+];
+/// The V4 family's refreshable state keys, in projection order.
+const V4_STATE_KEYS: [&str; 7] = [
+    "liquidity_update_block",
+    "tick_data",
+    "sqrt_price_x96",
+    "tick",
+    "liquidity",
+    "protocol_fee",
+    "lp_fee",
+];
+
+/// Whether an entry names one of the pool families this tool records state
+/// for. A misspelled family is not a V2 pool.
+fn is_modeled_family(family: &str) -> bool {
+    ["_v2", "_v3", "_v4"]
+        .iter()
+        .any(|suffix| family.ends_with(suffix))
+}
+
+/// The state keys one pool family refreshes in a fixture entry — the SAME
+/// tables [`FetchedState::state_json`] projects, not a second list that has to
+/// be kept in step.
 #[must_use]
 pub fn state_keys_for_family(family: &str) -> &'static [&'static str] {
     if family.ends_with("_v4") {
-        &[
-            "liquidity_update_block",
-            "tick_data",
-            "sqrt_price_x96",
-            "tick",
-            "liquidity",
-            "protocol_fee",
-            "lp_fee",
-        ]
+        &V4_STATE_KEYS
     } else if family.ends_with("_v3") {
-        &[
-            "liquidity_update_block",
-            "tick_data",
-            "sqrt_price_x96",
-            "tick",
-            "liquidity",
-        ]
+        &V3_STATE_KEYS
     } else {
-        &["reserve0", "reserve1", "block_number"]
+        &V2_STATE_KEYS
     }
 }
 
@@ -281,10 +314,14 @@ pub fn diff_state(original: &Value, refreshed: &Value) -> Vec<String> {
             drifted.push(format!("pools.{key}"));
             continue;
         };
-        let family = orig_entry
-            .get("family")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let family = orig_entry.get("family").and_then(Value::as_str);
+        let Some(family) = family.filter(|family| is_modeled_family(family)) else {
+            // A pool entry that names no family this tool models is reported
+            // as drift itself: comparing it against V2's state keys reports
+            // nothing for that pool, which reads as "no drift".
+            drifted.push(format!("pools.{key}.family"));
+            continue;
+        };
         for name in state_keys_for_family(family) {
             let Some(orig_value) = orig_entry.get(*name) else {
                 continue;
@@ -541,6 +578,47 @@ mod tests {
         assert_eq!(
             v3.tick,
             original["pools"]["v3_0"]["tick"].as_i64().expect("tick") as i32
+        );
+    }
+
+    /// A pool entry whose family this tool does not model is reported as drift
+    /// itself. Comparing it against V2's state keys reports nothing for that
+    /// pool, which reads as "the recapture agrees".
+    #[test]
+    fn an_unmodeled_family_is_reported_not_compared_as_v2() {
+        let pools = |family: &str, reserve0: &str| {
+            serde_json::json!({
+                "pools": {
+                    "p0": {
+                        "family": family,
+                        "reserve0": reserve0,
+                        "reserve1": "2000",
+                        "block_number": 100,
+                    }
+                }
+            })
+        };
+        let original = pools("uniswap_v2", "1000");
+        let drifted = pools("uniswap_v2", "999");
+        assert!(
+            diff_state(&original, &drifted).contains(&String::from("pools.p0.reserve0")),
+            "a modeled family compares its own state keys"
+        );
+
+        let misspelled = pools("uniswap_v7", "1000");
+        assert_eq!(
+            diff_state(&misspelled, &drifted),
+            vec![String::from("pools.p0.family")],
+            "an unmodeled family is the drift, never a silent V2 comparison"
+        );
+
+        let absent = serde_json::json!({
+            "pools": { "p0": { "reserve0": "1000", "reserve1": "2000", "block_number": 100 } }
+        });
+        assert_eq!(
+            diff_state(&absent, &drifted),
+            vec![String::from("pools.p0.family")],
+            "an entry that names no family at all cannot be compared"
         );
     }
 

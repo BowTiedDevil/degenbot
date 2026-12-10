@@ -60,6 +60,9 @@ fn str_ret(s: &str) -> Vec<u8> {
 }
 
 struct FakeRpc {
+    /// The chain head this double reports. A no-block construction resolves it
+    /// once and stamps every read (and the registration) with it.
+    head: u64,
     responses: HashMap<[u8; 4], Vec<u8>>,
     // Parameterized calls (e.g. `coins(uint256)` keyed by index) need the full
     // calldata, not just the selector; checked first, falls back to the
@@ -82,11 +85,20 @@ struct FakeRpc {
     // Every `(target, calldata)` this double answered, in call order: the
     // batch-shape tests read the wire shape back from here.
     calls: std::sync::Mutex<Vec<(Address, Vec<u8>)>>,
+    // The block every `call` asked at, shared so a test can read it after the
+    // double moved into the `ConstructionIo`: the resolved-block seam.
+    blocks: std::sync::Arc<std::sync::Mutex<Vec<Option<u64>>>>,
+    // The block every `get_block_timestamp` asked at, shared the same way.
+    timestamps: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    // The timestamp `get_block_timestamp` answers. `None` (the default) is a
+    // block the double cannot resolve.
+    block_timestamp: Option<u64>,
 }
 
 impl FakeRpc {
     fn new() -> Self {
         Self {
+            head: 0,
             responses: HashMap::new(),
             responses_full: HashMap::new(),
             responses_by_target: HashMap::new(),
@@ -94,6 +106,9 @@ impl FakeRpc {
             errors: HashMap::new(),
             yielding: false,
             calls: std::sync::Mutex::new(Vec::new()),
+            blocks: std::sync::Arc::default(),
+            timestamps: std::sync::Arc::default(),
+            block_timestamp: None,
         }
     }
     fn set(&mut self, sel: [u8; 4], bytes: Vec<u8>) {
@@ -118,6 +133,12 @@ impl FakeRpc {
         self.yielding = true;
     }
 
+    /// Script the timestamp `get_block_timestamp` answers; the default answers
+    /// `None` (a block the double cannot resolve).
+    fn set_block_timestamp(&mut self, timestamp: Option<u64>) {
+        self.block_timestamp = timestamp;
+    }
+
     /// Every `(target, calldata)` answered so far, in call order.
     fn calls(&self) -> Vec<(Address, Vec<u8>)> {
         self.calls.lock().unwrap().clone()
@@ -127,7 +148,7 @@ impl FakeRpc {
 #[async_trait]
 impl RpcConstruction for FakeRpc {
     async fn get_block_number(&self) -> Result<u64, ProviderError> {
-        Ok(0)
+        Ok(self.head)
     }
     async fn get_block(
         &self,
@@ -135,8 +156,9 @@ impl RpcConstruction for FakeRpc {
     ) -> Result<Option<degenbot_rpc::provider::EthBlock>, ProviderError> {
         Ok(None)
     }
-    async fn get_block_timestamp(&self, _b: u64) -> Result<Option<u64>, ProviderError> {
-        Ok(None)
+    async fn get_block_timestamp(&self, b: u64) -> Result<Option<u64>, ProviderError> {
+        self.timestamps.lock().unwrap().push(b);
+        Ok(self.block_timestamp)
     }
     async fn get_code(&self, _a: Address, _b: Option<u64>) -> Result<Bytes, ProviderError> {
         Ok(self.code.clone())
@@ -148,9 +170,10 @@ impl RpcConstruction for FakeRpc {
         &self,
         to: Address,
         data: Bytes,
-        _block: Option<u64>,
+        block: Option<u64>,
     ) -> Result<Bytes, ProviderError> {
         self.calls.lock().unwrap().push((to, data.to_vec()));
+        self.blocks.lock().unwrap().push(block);
         if self.yielding {
             tokio::task::yield_now().await;
         }
@@ -224,12 +247,12 @@ async fn build_erc20_metadata_resolves_on_chain_with_no_db() {
         enc(DynSolValue::Uint(U256::from(18), 256)),
     );
     let io = io_with(f);
-    let (name, symbol, decimals) = builder::build_erc20_metadata(&io, 1, TO, None)
+    let resolved = builder::build_erc20_metadata(&io, 1, TO, None)
         .await
         .unwrap();
-    assert_eq!(name, "Wrapped Ether");
-    assert_eq!(symbol, "WETH");
-    assert_eq!(decimals, 18);
+    assert_eq!(resolved.name.as_deref(), Some("Wrapped Ether"));
+    assert_eq!(resolved.symbol.as_deref(), Some("WETH"));
+    assert_eq!(resolved.decimals, Some(18));
 }
 
 #[tokio::test]
@@ -249,20 +272,36 @@ async fn build_erc20_metadata_errors_on_empty_code() {
 }
 
 #[tokio::test]
-async fn build_erc20_metadata_unknown_sentinels_match_python() {
-    // A present contract whose name()/symbol()/decimals() all revert resolves
-    // the per-field UNKNOWN sentinels, matching the Python canonical values
-    // (erc20.py): name="Unknown Token", symbol="UNKNOWN", decimals=18.
+async fn unanswered_metadata_reads_are_typed_absence_not_sentinels() {
+    // A present contract whose name()/symbol()/decimals() all revert answered
+    // NOTHING: every field comes back absent, never a fabricated placeholder.
+    // The registry triple is refused outright — the fabricated decimals this
+    // replaced (18) is the scale factor a pool's amounts are converted with,
+    // not a display string.
     let mut f = FakeRpc::new();
     f.set_code(Bytes::from_static(&[0x60, 0x80]));
     // No name()/symbol()/decimals() responses -> every eth_call reverts.
     let io = io_with(f);
-    let (name, symbol, decimals) = builder::build_erc20_metadata(&io, 1, TO, None)
+    let resolved = builder::build_erc20_metadata(&io, 1, TO, None)
         .await
         .unwrap();
-    assert_eq!(name, "Unknown Token");
-    assert_eq!(symbol, "UNKNOWN");
-    assert_eq!(decimals, 18);
+    assert_eq!(
+        resolved.name, None,
+        "a failed name read is absent, not \"Unknown Token\""
+    );
+    assert_eq!(
+        resolved.symbol, None,
+        "a failed symbol read is absent, not \"UNKNOWN\""
+    );
+    assert_eq!(
+        resolved.decimals, None,
+        "a failed decimals read is absent, not 18"
+    );
+    assert_eq!(
+        resolved.registry_triple(),
+        None,
+        "no registry triple is produced without the read decimals"
+    );
 }
 
 #[tokio::test]
@@ -272,15 +311,19 @@ async fn build_erc20_metadata_uses_db_row_and_skips_on_chain() {
     // populated row for the address; no RPC responses are configured, so any
     // on-chain read would revert.
     let io = ConstructionIo::new(
-        std::sync::Arc::new(FakeDb { address: TO }),
+        std::sync::Arc::new(FakeDb {
+            address: TO,
+            blank_row: false,
+            refuse_write_back: false,
+        }),
         std::sync::Arc::new(FakeRpc::new()),
     );
-    let (name, symbol, decimals) = builder::build_erc20_metadata(&io, 1, TO, None)
+    let resolved = builder::build_erc20_metadata(&io, 1, TO, None)
         .await
         .unwrap();
-    assert_eq!(name, "Wrapped Ether");
-    assert_eq!(symbol, "WETH");
-    assert_eq!(decimals, 18);
+    assert_eq!(resolved.name.as_deref(), Some("Wrapped Ether"));
+    assert_eq!(resolved.symbol.as_deref(), Some("WETH"));
+    assert_eq!(resolved.decimals, Some(18));
 }
 
 /// One `aggregate3` return carrying per-sub-call `(success, returnData)` items.
@@ -362,6 +405,8 @@ async fn build_erc20_metadata_batch_is_one_aggregate3_over_the_network_missing_s
     let io = ConstructionIo::new(
         std::sync::Arc::new(FakeDb {
             address: db_complete,
+            blank_row: false,
+            refuse_write_back: false,
         }),
         rpc,
     );
@@ -373,15 +418,15 @@ async fn build_erc20_metadata_batch_is_one_aggregate3_over_the_network_missing_s
     // In input order: the DB row, the batched read, the per-token fallback.
     assert_eq!(
         out[0].as_ref().unwrap(),
-        &("Wrapped Ether".to_owned(), "WETH".to_owned(), 18)
+        &builder::ResolvedMetadata::from(("Wrapped Ether".to_owned(), "WETH".to_owned(), 18))
     );
     assert_eq!(
         out[1].as_ref().unwrap(),
-        &("Beta".to_owned(), "BETA".to_owned(), 6)
+        &builder::ResolvedMetadata::from(("Beta".to_owned(), "BETA".to_owned(), 6))
     );
     assert_eq!(
         out[2].as_ref().unwrap(),
-        &("Gamma".to_owned(), "GAMMA".to_owned(), 7)
+        &builder::ResolvedMetadata::from(("Gamma".to_owned(), "GAMMA".to_owned(), 7))
     );
 
     // ONE aggregate3, covering exactly the network-missing set.
@@ -436,6 +481,11 @@ async fn build_erc20_metadata_batch_is_one_aggregate3_over_the_network_missing_s
 /// single address (used to prove `build_erc20_metadata` prefers the DB row).
 struct FakeDb {
     address: Address,
+    /// Serve a row whose `name`/`symbol`/`decimals` are all `None` — a blank DB
+    /// row, the shape that enters the metadata write-back.
+    blank_row: bool,
+    /// Refuse every metadata write-back with a DB error.
+    refuse_write_back: bool,
 }
 
 #[async_trait]
@@ -450,9 +500,9 @@ impl crate::bot_core::construction_io::DbConstruction for FakeDb {
                 id: 1,
                 chain: 1,
                 address: self.address,
-                name: Some("Wrapped Ether".to_string()),
-                symbol: Some("WETH".to_string()),
-                decimals: Some(18),
+                name: (!self.blank_row).then(|| "Wrapped Ether".to_string()),
+                symbol: (!self.blank_row).then(|| "WETH".to_string()),
+                decimals: (!self.blank_row).then_some(18),
             }))
         } else {
             Ok(None)
@@ -518,8 +568,83 @@ impl crate::bot_core::construction_io::DbConstruction for FakeDb {
         _symbol: Option<&str>,
         _decimals: Option<i64>,
     ) -> Result<(), degenbot_db::error::DbError> {
+        if self.refuse_write_back {
+            return Err(degenbot_db::error::DbError::MissingRow(
+                "erc20_tokens: write refused".to_owned(),
+            ));
+        }
         Ok(())
     }
+}
+
+/// A blank DB row forces the write-back; when the DB REFUSES it, the refusal
+/// must land on a named counter instead of disappearing behind a discarded
+/// result. The resolved triple is still returned — the write-back is
+/// persistence, not construction — so the counter is the only evidence the
+/// caller could not otherwise see.
+#[tokio::test]
+async fn a_refused_metadata_write_back_is_counted_not_swallowed() {
+    let mut f = FakeRpc::new();
+    f.set_code(Bytes::from_static(&[0x60, 0x80]));
+    f.set(abi::selector(b"name()"), str_ret("Wrapped Ether"));
+    f.set(abi::selector(b"symbol()"), str_ret("WETH"));
+    f.set(
+        abi::selector(b"decimals()"),
+        enc(DynSolValue::Uint(U256::from(18), 256)),
+    );
+
+    // Control: the same blank-row resolution whose write-back SUCCEEDS leaves
+    // the refusal counter untouched — the counter tracks the refusal, not the
+    // write-back path.
+    let accepted = ConstructionIo::new(
+        std::sync::Arc::new(FakeDb {
+            address: TO,
+            blank_row: true,
+            refuse_write_back: false,
+        }),
+        std::sync::Arc::new(f),
+    );
+    let before = builder::metadata_write_back_refusals();
+    let resolved = builder::build_erc20_metadata(&accepted, 1, TO, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved.decimals, Some(18));
+    assert_eq!(
+        builder::metadata_write_back_refusals(),
+        before,
+        "an accepted write-back is not a refusal"
+    );
+
+    // The refusal: same resolution, DB write-back refused.
+    let mut f = FakeRpc::new();
+    f.set_code(Bytes::from_static(&[0x60, 0x80]));
+    f.set(abi::selector(b"name()"), str_ret("Wrapped Ether"));
+    f.set(abi::selector(b"symbol()"), str_ret("WETH"));
+    f.set(
+        abi::selector(b"decimals()"),
+        enc(DynSolValue::Uint(U256::from(18), 256)),
+    );
+    let refused = ConstructionIo::new(
+        std::sync::Arc::new(FakeDb {
+            address: TO,
+            blank_row: true,
+            refuse_write_back: true,
+        }),
+        std::sync::Arc::new(f),
+    );
+    let resolved = builder::build_erc20_metadata(&refused, 1, TO, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.name.as_deref(),
+        Some("Wrapped Ether"),
+        "a refused write-back does not fail the resolution"
+    );
+    assert_eq!(
+        builder::metadata_write_back_refusals(),
+        before + 1,
+        "a refused write-back is counted by name, not swallowed"
+    );
 }
 
 #[tokio::test]
@@ -2966,8 +3091,8 @@ async fn detect_curve_metapool_3crv_base_fallback() {
 // Curve build assembly
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn build_curve_pool_assembles_plain_pool_params() {
+/// A plain two-coin Curve pool: every read the Curve builder makes, answered.
+fn plain_curve_rpc() -> (FakeRpc, Address, Address) {
     let mut f = FakeRpc::new();
     let coin0: Address = alloy::primitives::address!("0xaac0000000000000000000000000000000000001");
     let coin1: Address = alloy::primitives::address!("0xaac0000000000000000000000000000000000002");
@@ -3024,6 +3149,47 @@ async fn build_curve_pool_assembles_plain_pool_params() {
         enc(DynSolValue::Uint(U256::from(1u64), 256)),
     );
 
+    (f, coin0, coin1)
+}
+
+/// A no-block Curve construction resolves the head ONCE, every read names it
+/// (the timestamp creation included), and the registration stamps it through
+/// the write door — `At(head)`, never the raw `0` every reader treats as
+/// never-advanced.
+#[tokio::test]
+async fn build_curve_pool_without_a_block_stamps_the_head_it_read_at() {
+    let (mut f, _coin0, _coin1) = plain_curve_rpc();
+    f.head = 777;
+    let blocks = std::sync::Arc::clone(&f.blocks);
+    let timestamps = std::sync::Arc::clone(&f.timestamps);
+    let io = io_with(f);
+
+    let p = builder::build_curve_pool(1, TO, &[REGISTRY], &io, None)
+        .await
+        .expect("the no-block Curve build reads at head");
+
+    assert_eq!(
+        p.update_block, 777,
+        "the stamp is the resolved head, not a raw 0"
+    );
+    assert_ne!(p.update_block, 0, "never the never-advanced sentinel");
+    assert_eq!(
+        *timestamps.lock().unwrap(),
+        vec![777],
+        "the timestamp creation reads at the resolved block too"
+    );
+    let asked = blocks.lock().unwrap();
+    assert!(!asked.is_empty(), "the build made reads");
+    assert!(
+        asked.iter().all(|block| *block == Some(777)),
+        "every Curve read names the resolved block: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn build_curve_pool_assembles_plain_pool_params() {
+    let (mut f, coin0, coin1) = plain_curve_rpc();
+    f.set_block_timestamp(Some(1_690_000_000));
     let io = io_with(f);
     let p = builder::build_curve_pool(1, TO, &[REGISTRY], &io, Some(123))
         .await
@@ -3056,13 +3222,30 @@ async fn build_curve_pool_assembles_plain_pool_params() {
     assert_eq!(p.tokens_underlying, None);
     assert_eq!(p.lp_token, None);
     assert_eq!(p.fee_gamma, None);
-    assert!(p.create_timestamp.is_some());
+    assert_eq!(p.create_timestamp, Some(1_690_000_000));
 
     // The Rust data provider is attached.
     assert!(p.data_provider.is_some());
 
     // use_lending all false for a plain pool.
     assert_eq!(p.use_lending, vec![false, false]);
+}
+
+/// A block whose timestamp the provider cannot answer stays ABSENT. The
+/// `unwrap_or(0)` that stood here minted `Some(0)`: the unix epoch IS a
+/// timestamp, so a missing read became a measurement the A-ramp interpolation
+/// then computed a ramp position from.
+#[tokio::test]
+async fn a_missing_block_timestamp_stays_absent_never_some_zero() {
+    let (f, _, _) = plain_curve_rpc();
+    let io = io_with(f);
+    let p = builder::build_curve_pool(1, TO, &[REGISTRY], &io, Some(123))
+        .await
+        .unwrap();
+    assert_eq!(
+        p.create_timestamp, None,
+        "a timestamp no read answered must not render as the unix epoch"
+    );
 }
 
 /// `FakeRpc` answers for one two-coin Curve pool: coins, balances, the required
@@ -3700,6 +3883,42 @@ async fn resolve_v4_identity_empty_overrides_is_missing_identity() {
         matches!(err, builder::PoolBuilderError::MissingIdentity { .. }),
         "expected MissingIdentity, got {err:?}"
     );
+}
+
+/// An unrepresentable chain id is REFUSED, never narrowed to a key that reads as
+/// a real chain. `i64::try_from(chain_id).unwrap_or(0)` asked the pool-manager
+/// row for chain 0, so an id the DB key cannot hold issued a wrong-chain read
+/// and could select a wrong-chain manager. Complete overrides do not cure it:
+/// the identity would still be resolved under a chain no row can key.
+#[tokio::test]
+async fn an_unrepresentable_chain_id_is_refused_never_resolved_as_chain_0() {
+    let io = io_with(FakeRpc::new());
+    let overrides = builder::V4PoolBuildOverrides {
+        currency0: Some(TO),
+        currency1: Some(SV),
+        fee: Some(500),
+        tick_spacing: Some(10),
+        hook_address: Some(SV),
+        state_view: Some(SV),
+    };
+    let err = builder::resolve_v4_identity(u64::MAX, TO, POOL_ID, &overrides, &io)
+        .await
+        .expect_err("an unrepresentable chain id must not resolve");
+    assert!(
+        matches!(
+            err,
+            builder::PoolBuilderError::ChainIdUnrepresentable { chain_id } if chain_id == u64::MAX
+        ),
+        "expected ChainIdUnrepresentable, got {err:?}"
+    );
+
+    // The largest id the key holds still resolves: the refusal is about the key
+    // width, not about large chain ids.
+    let id = builder::resolve_v4_identity(i64::MAX as u64, TO, POOL_ID, &overrides, &io)
+        .await
+        .expect("the largest representable chain id resolves");
+    assert_eq!(id.currency0, TO);
+    assert_eq!(id.tick_spacing, 10);
 }
 
 // ── Construction through the door: route order + get-or-register + typed refusals ──
@@ -4406,10 +4625,23 @@ async fn construction_door_v4_answers_a_registered_dynamic_fee_hooked_pool() {
         .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)")
         .pool_id();
 
+    // The identity a DYNAMIC-FEE pool has IS its key, and the key's fee is the
+    // sentinel: the door compares the sentinel the registry holds, never a fee
+    // the hook happens to charge right now (a static 500 is a fabricated
+    // identity, not this pool's).
+    let request = PoolConstruction::V4 {
+        pool_manager: pm,
+        pool_id: pid,
+        overrides: builder::V4PoolBuildOverrides {
+            fee: Some(V4_DYNAMIC_FEE_FLAG),
+            ..v4_full_overrides(pm)
+        },
+        db: None,
+    };
     let verdict = bot
         .construct_pool(
             &route::ConstructionRoute::generic_only(),
-            v4_door_request(pm, pid),
+            request,
             &io_with(FakeRpc::new()),
             Some(11_000_000),
         )
@@ -4419,6 +4651,16 @@ async fn construction_door_v4_answers_a_registered_dynamic_fee_hooked_pool() {
         .into_result()
         .expect("an admitted registered pool answers the get half");
     assert_eq!(constructed.pool_id, pool_id);
+    let registered = super::parity::registered_v4_identity(&bot, pool_id)
+        .expect("the registered V4 pool's key is its identity");
+    assert_eq!(
+        registered.fee, V4_DYNAMIC_FEE_FLAG,
+        "a dynamic-fee key carries the 8388608 sentinel, never a fabricated fee"
+    );
+    assert_ne!(
+        registered.fee, 500,
+        "the hook's current fee is not the pool's identity"
+    );
     assert_eq!(
         constructed.built,
         Some(route::BuiltIdentity {
@@ -4432,7 +4674,56 @@ async fn construction_door_v4_answers_a_registered_dynamic_fee_hooked_pool() {
     );
 }
 
-/// PRG-2: a recorded immutable admission verdict refuses the get half with the
+/// A `DYNAMIC_FEE_FLAG`-keyed pool's identity carries the 8388608 sentinel — in
+/// the registry of record AND in the door's own mint. A fabricated numeric fee
+/// (the fixture's 500) describes a fixed-fee pool, so minting it for a
+/// dynamic-fee key would compare two different identities and call them equal.
+#[tokio::test]
+async fn a_dynamic_fee_v4_pool_mints_the_sentinel_fee_not_a_fabricated_one() {
+    let pm: Address = alloy::primitives::address!("0x3333333333333333333333333333333333333333");
+    let pid: [u8; 32] = [0x91; 32];
+    let hook: Address = alloy::primitives::address!("0x00000000000000000000000000000000000000c0");
+    let bot = Bot::new(1);
+    let pool_id = bot
+        .register(PoolRegistration::V4(Box::new(RegisterV4PoolParams {
+            pool_manager: pm,
+            pool_id: pid,
+            pool_key: v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
+            ..RegisterV4PoolParams::default()
+        })))
+        .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)")
+        .pool_id();
+
+    let registered = super::parity::registered_v4_identity(&bot, pool_id)
+        .expect("the registry of record states the key's four immutable fields");
+    assert_eq!(
+        registered.fee, V4_DYNAMIC_FEE_FLAG,
+        "a dynamic-fee pool's identity carries the sentinel, never a fee read as if it were fixed"
+    );
+
+    let verdict = bot
+        .construct_pool(
+            &route::ConstructionRoute::generic_only(),
+            PoolConstruction::V4 {
+                pool_manager: pm,
+                pool_id: pid,
+                overrides: builder::V4PoolBuildOverrides {
+                    fee: Some(V4_DYNAMIC_FEE_FLAG),
+                    ..v4_full_overrides(pm)
+                },
+                db: None,
+            },
+            &io_with(FakeRpc::new()),
+            Some(11_000_000),
+        )
+        .await;
+
+    verdict
+        .into_result()
+        .expect("sentinel and sentinel agree: a dynamic-fee pool answers its own key");
+}
+
+/// a recorded immutable admission verdict refuses the get half with the
 /// write door's OWN typed refusal, before any RPC — the pool can never
 /// register, so a build would pay the full read cost to learn the same fact.
 #[tokio::test]
@@ -5390,6 +5681,19 @@ async fn identity_db_read_failure_is_not_a_classification() {
     );
     let err = resolve_pool_identity(1, TO, &io).await.unwrap_err();
     assert!(matches!(err, PoolIdentityError::Db(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn identity_unrepresentable_chain_refuses_without_a_read() {
+    // A chain id the pool-row key cannot hold has no row to ask for: the
+    // ladder refuses instead of minting a sentinel key that reads as "no row"
+    // and falling through to chain probing.
+    let io = io_with_db(FakeRpc::new(), empty_identity_db());
+    let err = resolve_pool_identity(u64::MAX, TO, &io).await.unwrap_err();
+    assert!(
+        matches!(&err, PoolIdentityError::ChainIdUnrepresentable { chain_id } if *chain_id == u64::MAX),
+        "got {err:?}"
+    );
 }
 
 #[tokio::test]

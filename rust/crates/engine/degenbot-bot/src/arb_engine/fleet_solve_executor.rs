@@ -19,7 +19,7 @@
 //! seat.
 use crate::arb_engine::boot_stamp::{BootRole, BootStamp};
 use crate::arb_engine::seat_host::{
-    host_loop, GrantContract, HostDiscipline, HostLoop, HostMsg, SeatJob, SeatSink,
+    host_loop, GrantContract, HostDiscipline, HostLoop, HostMsg, SeatJob, SeatRefusal, SeatSink,
 };
 use degenbot_core::op_error;
 use degenbot_workers::dispatcher::{
@@ -389,7 +389,7 @@ struct SolveSink<'a> {
     seats: &'a [mpsc::Sender<SeatJob>],
 }
 impl SeatSink for SolveSink<'_> {
-    fn deliver(&self, host: &mut FleetHost, grant: Grant, unit: Unit) {
+    fn deliver(&self, host: &mut FleetHost, grant: Grant, unit: Unit) -> Result<(), SeatRefusal> {
         // Positional seat map: seat i <-> FleetHost slot
         // `SlotLayout::solver.start + i` — the solver home range is cut
         // from index 0 at exactly this vec's length (pinned at the
@@ -414,18 +414,21 @@ impl SeatSink for SolveSink<'_> {
         // unknown slot here is structurally unreachable (the grant came
         // from THIS host) — a silent default would violate the loud
         // posture, so it aborts with BOTH numbers-style.
+        // The ctx's pin IS the unit's key. A keyless unit names no bin, so it
+        // is REFUSED here (typed) before a seat is handed anything — 0 is the
+        // merge pin key and every Solver bin key is a real lane, so a defaulted
+        // 0 would run the unit on another bin's lane.
+        let Some(pin) = unit.key else {
+            return Err(SeatRefusal::KeylessUnit { unit: unit.id });
+        };
         let arena = host.ensure_arena(grant.slot).unwrap_or_else(|| {
             abort_executor(
                 "arena mint at grant",
-                &format!(
-                    "slot {} hosts no arena for bin key {}",
-                    grant.slot,
-                    unit.key.unwrap_or(0)
-                ),
+                &format!("slot {} hosts no arena for bin key {pin}", grant.slot),
             );
         });
         let ctx = LaneCtx {
-            pin: unit.key.unwrap_or(0),
+            pin: Some(pin),
             arena,
             // The injected default escalation port (the
             // inline-sim runtime, registered at hook install) — lanes
@@ -440,6 +443,7 @@ impl SeatSink for SolveSink<'_> {
             // stranded pipe (§10).
             abort_executor("seat mailbox send", "seat thread is gone");
         }
+        Ok(())
     }
 }
 /// The solve host's abort discipline: the same free [`abort_executor`]
@@ -547,7 +551,10 @@ mod tests {
     use super::super::executor_ab_probe::{load_corpus_fixture, probe_ctx, prod_lpt_bins};
     use super::super::lane_walk::solve_one_path;
     use super::WorkerRole;
-    use super::{validate_bin_index, FleetSolveExecutor, SOLVE_BIN_KEY_BASE};
+    use super::{
+        validate_bin_index, FleetSolveExecutor, SeatJob, SeatRefusal, SeatSink, SolveSink,
+        SOLVE_BIN_KEY_BASE,
+    };
     use crate::arb_engine::executor::{
         lane_death_response, run_solve_lane, LaneFailure, LaneOutcome, SolveLane, SolveOutcome,
     };
@@ -555,7 +562,8 @@ mod tests {
     use degenbot_pools::solve::SolvePathResult;
     use degenbot_workers::budget::BudgetOverrides;
     use degenbot_workers::dispatcher::{
-        AbortingPolicy, ArenaToken, FleetBoot, PanicAction, PanicVerdict, SeatSurvivesPolicy,
+        AbortingPolicy, ArenaToken, FleetBoot, FleetHost, Grant, GrantKind, PanicAction,
+        PanicVerdict, SeatSurvivesPolicy, Unit,
     };
     use degenbot_workers::lane::{
         install_default_escalation_port, EscalationError, EscalationPort, EscalationWork, LaneCtx,
@@ -817,6 +825,34 @@ mod tests {
             "fleet seats must run units OUTSIDE any ambient tokio runtime"
         );
     }
+    /// A Solver seat's ctx pin IS the unit's bin key. A keyless unit names no
+    /// bin, so the seat REFUSES it (typed) rather than seating it under a
+    /// defaulted 0 — Solver bin keys are real lanes and 0 is the merge pin key.
+    #[test]
+    fn a_keyless_solver_unit_is_refused_typed_and_never_seated() {
+        let (tx, rx) = std::sync::mpsc::channel::<SeatJob>();
+        let seats = vec![tx];
+        let sink = SolveSink { seats: &seats };
+        let mut host = FleetHost::boot(hermetic_boot()).expect("fleet boot");
+        let unit = Unit::noop(7, WorkerRole::Solver, None);
+        let grant = Grant {
+            slot: 0,
+            unit: 7,
+            kind: GrantKind::NewPinClaim,
+        };
+        let refusal = sink
+            .deliver(&mut host, grant, unit)
+            .expect_err("a keyless unit must be refused, never pinned 0");
+        assert_eq!(
+            refusal,
+            SeatRefusal::KeylessUnit { unit: 7 },
+            "the refusal is typed and names the keyless unit"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused unit must never reach a seat mailbox"
+        );
+    }
     /// The `LaneCtx` submit seam: `submit_solve_bin` hands the unit a
     /// ctx carrying the bin's pin key AND the warm arena identity — the
     /// SAME `ArenaToken` across cycles (warm), never the detached stub.
@@ -847,7 +883,8 @@ mod tests {
         let expected_key = SOLVE_BIN_KEY_BASE; // bin 0 → base + 0
         for ctx in &observed {
             assert_eq!(
-                ctx.pin, expected_key,
+                ctx.pin,
+                Some(expected_key),
                 "the ctx must carry the bin's pin key"
             );
             // Solver seats are pinned lanes: the arena is minted at the grant
@@ -1244,7 +1281,7 @@ mod tests {
                 ),
                 payload: None,
                 cycle_seq: 0, // inert on the in-cycle arm: the drain claims its cycle's own seq
-                solve_block: 0,
+                anchor: crate::bot_core::solve_anchor::SolveAnchor::at(0),
                 metadata: crate::arb_engine::BlockMetadata::default(),
                 update_stamp: vec![],
                 solve_span: tracing::Span::none(),
@@ -1332,7 +1369,7 @@ mod tests {
             ),
             payload: None,
             cycle_seq: 0,
-            solve_block: 0,
+            anchor: crate::bot_core::solve_anchor::SolveAnchor::at(0),
             metadata: crate::arb_engine::BlockMetadata::default(),
             update_stamp: vec![],
             solve_span: tracing::Span::none(),
@@ -1474,7 +1511,7 @@ mod tests {
                             ),
                             payload: None,
                             cycle_seq: 0,
-                            solve_block: 0,
+                            anchor: crate::bot_core::solve_anchor::SolveAnchor::at(0),
                             metadata: crate::arb_engine::BlockMetadata::default(),
                             update_stamp: vec![],
                             solve_span: tracing::Span::none(),

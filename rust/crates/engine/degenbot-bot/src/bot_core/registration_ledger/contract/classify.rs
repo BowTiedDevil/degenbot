@@ -161,6 +161,14 @@ impl RefusalKind {
                 phase,
                 failure: BuildFailure::MissingIdentity(message.clone()),
             },
+            // An unrepresentable chain id is the same intake rejection: the key
+            // it cannot form is what the row would be looked up by, so no
+            // retry keys it.
+            PoolBuilderError::ChainIdUnrepresentable { .. } => Self::BuildRefused {
+                family,
+                phase,
+                failure: BuildFailure::MissingIdentity(err.to_string()),
+            },
             PoolBuilderError::TickAssembly(inner) => Self::BuildRefused {
                 family,
                 phase,
@@ -380,19 +388,20 @@ impl BuildRefusal {
             },
             // The stable skip classes: a fee above the encoder limit (a
             // pool-key fact), a fee refusal (a pool fact — the same read
-            // refuses on every retry), and a snapshot/chain tick disagreement
-            // (a session-snapshot fact). All memoize under the ordinary
-            // build-skip tag.
-            BuildFailure::HighFee | BuildFailure::Fee(_) | BuildFailure::TickMapInconsistent(_) => {
-                Self {
-                    outcome: RegistrationOutcome::build_refused_for(pool_kind),
-                    stable: true,
-                    counts_as_skip: true,
-                    detail,
-                }
-            }
-            BuildFailure::Rpc(_)
+            // refuses on every retry), a spec refusal (the builder's verdict on
+            // the pool itself, which the same read reproduces), and a
+            // snapshot/chain tick disagreement (a session-snapshot fact). All
+            // memoize under the ordinary build-skip tag.
+            BuildFailure::HighFee
+            | BuildFailure::Fee(_)
             | BuildFailure::Spec(_)
+            | BuildFailure::TickMapInconsistent(_) => Self {
+                outcome: RegistrationOutcome::build_refused_for(pool_kind),
+                stable: true,
+                counts_as_skip: true,
+                detail,
+            },
+            BuildFailure::Rpc(_)
             | BuildFailure::Decoding(_)
             | BuildFailure::Db(_)
             | BuildFailure::MissingIdentity(_)
@@ -425,5 +434,38 @@ pub fn tick_assembly_failure(err: &TickMapAssemblyError) -> BuildFailure {
         TickMapAssemblyError::Db(_)
         | TickMapAssemblyError::Chain(_)
         | TickMapAssemblyError::ChainUnavailable => BuildFailure::TickAssembly(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A spec refusal is a PERMANENT pool fact in the ledger's taxonomy too: the
+    /// builder refused the pool as out of spec, so re-reading the same block
+    /// answers the same way. The retry policy reads `stable`, so that is what
+    /// must be true — a transient class re-offers the pool on every offer for the
+    /// rest of the session.
+    #[test]
+    fn the_retry_policy_refuses_a_spec_refusal() {
+        for refusal in [SpecRefusal::V2Reserve, SpecRefusal::CurveBrokenPool] {
+            let build = BuildRefusal::classify(
+                &BuildFailure::Spec(refusal),
+                PoolKind::V2,
+                Some(refusal.as_str().to_owned()),
+            );
+            assert!(
+                build.stable,
+                "a spec refusal ({refusal}) is a pool fact, never retried"
+            );
+            assert!(
+                build.counts_as_skip,
+                "and it stays an ordinary counted build skip"
+            );
+            assert_eq!(
+                build.outcome,
+                RegistrationOutcome::build_refused_for(PoolKind::V2)
+            );
+        }
     }
 }
