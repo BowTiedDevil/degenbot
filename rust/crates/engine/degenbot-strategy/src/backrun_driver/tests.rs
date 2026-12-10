@@ -254,7 +254,7 @@ async fn boot_with(
 }
 
 /// The boot's key-file panic names the FACET row and the FILE it read: "the
-/// facet's key_file readable" identified neither, so an operator running both
+/// facet's `key_file` readable" identified neither, so an operator running both
 /// backrun facets had to guess which row to fix and which path was read. The
 /// panic fires while the loop is still being composed — before the first node
 /// read — so the offline fixture reaches it: this drives `start` itself for
@@ -312,8 +312,7 @@ async fn a_refused_key_file_panic_names_the_facet_and_the_file() {
                 });
             })
             .join()
-            .err()
-            .expect("a refused key file is a fatal boot, never a running loop");
+            .expect_err("a refused key file is a fatal boot, never a running loop");
             let message = panicked
                 .downcast_ref::<String>()
                 .map(String::as_str)

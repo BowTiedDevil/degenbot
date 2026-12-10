@@ -592,9 +592,9 @@ mod tests {
     /// owes).
     #[test]
     fn a_success_clears_the_retry_stamp_so_a_re_suppression_starts_a_fresh_window() {
+        const FIRST: u64 = 1_000;
         let mut s = PathSuppression::new();
         let id = CandidateId::new(7, degenbot_execution::DeploymentId::new(1));
-        const FIRST: u64 = 1_000;
 
         // First window: suppressed at FIRST, and the retry is granted there —
         // the stamp the success must not leak.

@@ -481,9 +481,34 @@ fn run_population(corpus: &Corpus) -> Census {
     census
 }
 
-#[test]
-fn v2_degenerate_cl_parity_census() {
-    let corpus = build_corpus();
+fn assert_dataset_split(census: &Census) {
+    // Dataset split: both the real captures and the synthetic grid carry
+    // divergence, so neither slice is dead weight.
+    let real = census.by_dataset["real"];
+    assert_eq!(
+        real.n, 660,
+        "real corpus comparisons (30 states x 11 inputs x 2 directions)"
+    );
+    assert_eq!(real.divergent, 66, "real corpus divergent comparisons");
+    assert_eq!(real.consumed_mismatch, 0, "real corpus consumed_input");
+    let synthetic = census.by_dataset["synthetic"];
+    assert_eq!(
+        synthetic.n, 576,
+        "synthetic corpus comparisons (36 states x 8 inputs x 2 directions)"
+    );
+    assert_eq!(
+        synthetic.divergent, 159,
+        "synthetic corpus divergent comparisons"
+    );
+    assert_eq!(
+        synthetic.consumed_mismatch, 0,
+        "synthetic corpus consumed_input"
+    );
+}
+
+/// The corpus every census number below is measured against: shape pinned
+/// before a single comparison runs.
+fn assert_corpus_shape(corpus: &Corpus) {
     assert_eq!(
         corpus.heavy_unique, 27,
         "heavy mixed corpus: unique V2 states"
@@ -504,6 +529,12 @@ fn v2_degenerate_cl_parity_census() {
         "synthetic fee x ratio x magnitude states"
     );
     assert_eq!(corpus.jobs.len(), 66, "comparison jobs");
+}
+
+#[test]
+fn v2_degenerate_cl_parity_census() {
+    let corpus = build_corpus();
+    assert_corpus_shape(&corpus);
 
     let census = run_population(&corpus);
 
@@ -594,29 +625,7 @@ fn v2_degenerate_cl_parity_census() {
         census.by_ratio[">=100x"].divergent, 66,
         ">=100x divergent comparisons"
     );
-
-    // Dataset split: both the real captures and the synthetic grid carry
-    // divergence, so neither slice is dead weight.
-    let real = census.by_dataset["real"];
-    assert_eq!(
-        real.n, 660,
-        "real corpus comparisons (30 states x 11 inputs x 2 directions)"
-    );
-    assert_eq!(real.divergent, 66, "real corpus divergent comparisons");
-    assert_eq!(real.consumed_mismatch, 0, "real corpus consumed_input");
-    let synthetic = census.by_dataset["synthetic"];
-    assert_eq!(
-        synthetic.n, 576,
-        "synthetic corpus comparisons (36 states x 8 inputs x 2 directions)"
-    );
-    assert_eq!(
-        synthetic.divergent, 159,
-        "synthetic corpus divergent comparisons"
-    );
-    assert_eq!(
-        synthetic.consumed_mismatch, 0,
-        "synthetic corpus consumed_input"
-    );
+    assert_dataset_split(&census);
 
     // Overall population: exactly the pinned 1,236 comparisons, with the
     // divergence census that refutes (never clears) ADR-060's zero-tolerance

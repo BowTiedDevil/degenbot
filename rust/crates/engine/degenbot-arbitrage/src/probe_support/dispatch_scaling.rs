@@ -1332,9 +1332,9 @@ fn run_point(
         let mut runs = Vec::new();
         let mut unmeasurable = Vec::new();
         for _rep in 0..reps {
-            let mut measures = Vec::new();
+            let mut leg_measures = Vec::new();
             for leg in Leg::ALL {
-                measures.push(
+                leg_measures.push(
                     run_leg(
                         leg,
                         &corpus,
@@ -1347,7 +1347,7 @@ fn run_point(
                     .await?,
                 );
             }
-            let (measured, absent) = split_legs(measures);
+            let (measured, absent) = split_legs(leg_measures);
             runs.extend(measured);
             unmeasurable.extend(absent);
         }
@@ -1427,9 +1427,9 @@ pub fn planted_divergence(
         let mut runs = Vec::new();
         let mut unmeasurable = Vec::new();
         {
-            let mut measures = Vec::new();
+            let mut leg_measures = Vec::new();
             for leg in [Leg::OffLegacy, Leg::ReadyCurrent] {
-                measures.push(
+                leg_measures.push(
                     run_leg(
                         leg,
                         &corpus,
@@ -1442,7 +1442,7 @@ pub fn planted_divergence(
                     .await?,
                 );
             }
-            let (measured, absent) = split_legs(measures);
+            let (measured, absent) = split_legs(leg_measures);
             runs.extend(measured);
             unmeasurable.extend(absent);
         }
@@ -2341,7 +2341,7 @@ fn render_wait_figures(shapes: &[WaitShape], out: &mut String) {
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, clippy::panic)] // the fold's arms ARE the assertions
+#[expect(clippy::expect_used)] // the fold's arms ARE the assertions
 mod tests {
     use super::*;
 

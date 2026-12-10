@@ -580,7 +580,10 @@ fn solve_with_section_telemetry(refs: &[&IntV3TickRangeSequence]) -> (WalkOutcom
 
 fn assert_mobius_matches_brent(label: &str, seqs: &[IntV3TickRangeSequence]) {
     let refs: Vec<&IntV3TickRangeSequence> = seqs.iter().collect();
-    let (walk, _ns) = solve_with_section_telemetry(&refs);
+    #[cfg(feature = "telemetry")]
+    let (walk, ns) = solve_with_section_telemetry(&refs);
+    #[cfg(not(feature = "telemetry"))]
+    let (walk, _) = solve_with_section_telemetry(&refs);
     let walk_solution = walk.result.as_ref().unwrap();
     let (repeated, _) = solve_with_section_telemetry(&refs);
     assert_eq!(
@@ -611,9 +614,9 @@ fn assert_mobius_matches_brent(label: &str, seqs: &[IntV3TickRangeSequence]) {
                 && walk.stats.ternary_sims > 0
                 && walk.stats.grid_sims > 0
                 && walk.stats.anchor_sims > 0
-                && _ns.dir_sims > 0
-                && _ns.refine_sims > 0,
-            "{label}: required telemetry is unmeasured: stats={:?} ns={_ns:?}",
+                && ns.dir_sims > 0
+                && ns.refine_sims > 0,
+            "{label}: required telemetry is unmeasured: stats={:?} ns={ns:?}",
             walk.stats,
         );
     }

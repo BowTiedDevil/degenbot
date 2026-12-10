@@ -190,7 +190,7 @@ pub fn verify_aerodrome_v3_create2(
 /// standard CREATE2 row verifies against the token + fee salt, an EIP-1167
 /// clone row (the Aerodrome Slipstream deployments) against its implementation
 /// + tick-spacing derivation. One entry, so a clone pool is never handed to a
-/// salt its row cannot produce.
+///   salt its row cannot produce.
 ///
 /// # Errors
 ///

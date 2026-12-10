@@ -524,8 +524,7 @@ fn health_factor_terms(
         return Ok(None);
     }
 
-    #[expect(clippy::expect_used)] // BASIS_POINTS (10_000) always fits u64
-    let basis_points = U256::try_from(BASIS_POINTS).expect("BASIS_POINTS fits u64");
+    let basis_points = U256::from(BASIS_POINTS as u64);
     Ok(Some((weighted_collateral, total_debt * basis_points)))
 }
 
@@ -583,11 +582,11 @@ pub fn analyze_user_position(
         .iter()
         .filter(|p| p.is_enabled_as_collateral && p.actual_balance > U256::ZERO)
     {
-        let priced = position
+        let position_value = position
             .price_adjusted_balance()
             .ok_or_else(|| UnpricedAsset::of(&position.asset_address))?;
-        total_collateral_value += priced;
-        max_ltv_capacity += priced * U256::from(position.ltv.max(0) as u64);
+        total_collateral_value += position_value;
+        max_ltv_capacity += position_value * U256::from(position.ltv.max(0) as u64);
     }
 
     let mut total_debt_value = U256::ZERO;
@@ -599,8 +598,7 @@ pub fn analyze_user_position(
     let total_debt_raw = total_debt_value;
 
     let max_ltv_ratio = if total_debt_raw > U256::ZERO && max_ltv_capacity > U256::ZERO {
-        #[expect(clippy::expect_used)] // BASIS_POINTS (10_000) always fits u64
-        let numer = total_debt_raw * U256::try_from(BASIS_POINTS).expect("BASIS_POINTS fits u64");
+        let numer = total_debt_raw * U256::from(BASIS_POINTS as u64);
         Some(u256_to_f64(numer) / u256_to_f64(max_ltv_capacity))
     } else {
         None

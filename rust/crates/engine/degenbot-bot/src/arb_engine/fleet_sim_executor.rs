@@ -419,12 +419,9 @@ mod fleet_sim_stance_tests {
     }
     impl InlineSimulator for CorpusSim {
         fn simulate_path(&self, request: InlineSimRequest) -> Option<SimulatedPathResult> {
-            self.thread_names.lock().push(
-                std::thread::current()
-                    .name()
-                    .map(str::to_owned)
-                    .unwrap_or_default(),
-            );
+            self.thread_names
+                .lock()
+                .push(std::thread::current().name().map_or_default(str::to_owned));
             let hop0 = (request.optimal_input % U256::from(u64::MAX)).to::<u64>();
             if request.path_id % 11 == 5 {
                 // Exercise the failure-payload contract through both arms.

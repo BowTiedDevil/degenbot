@@ -366,7 +366,7 @@ impl SubmitLeaf<BatchWork, SimStageOutput> for EngineLeaves {
             let orphans =
                 crate::record::stamp_submit_verdicts(&mut stamped, &submit_outcome.records);
             report_orphan_submit_records(orphans, &mut |event| {
-                degenbot_bot::instruments::record(event)
+                degenbot_bot::instruments::record(event);
             });
             // The record stream is the module's product: one Vec per batch,
             // published in the ordered lane's arrival order. After `shutdown`

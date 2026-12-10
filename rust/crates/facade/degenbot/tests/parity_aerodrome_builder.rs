@@ -77,6 +77,7 @@ fn standalone_rust_consumer_aerodrome_builder_identity_state_matches_fixture() {
     // Tier-2 dual-driver gate — Aerodrome V2 (Rust consumer side, pool builder
     // identity + state). Both consumers must register the SAME fixture under
     // the SAME pool id and report IDENTICAL identity + state accessors.
+    const BASE_CHAIN_ID: u64 = 8453;
     let fx = load_shared_fixture();
 
     let token0: Address = fx.fixture.token0.parse().unwrap();
@@ -91,7 +92,6 @@ fn standalone_rust_consumer_aerodrome_builder_identity_state_matches_fixture() {
     // The SHIPPED Base row must derive the fixture's pool from its own
     // (factory, tokens, stable) identity: a hand-picked address would register
     // an identity no guard can reproduce.
-    const BASE_CHAIN_ID: u64 = 8453;
     let implementation =
         degenbot_uniswap::deployments::implementation_address(BASE_CHAIN_ID, factory)
             .expect("the shipped Aerodrome V2 Base row names its clone implementation");

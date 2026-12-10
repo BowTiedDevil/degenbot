@@ -752,7 +752,7 @@ pub struct MergedPayloadOutcome {
     pub submits: Vec<SubmitCandidate>,
     /// Valid sims below the net threshold.
     pub unprofitable_count: usize,
-    /// The failure rows — the same [FailureDetail] record every other entry arm
+    /// The failure rows — the same [`FailureDetail`] record every other entry arm
     /// renders ([`crate::record::FailureDetail`] is the core fan-out's
     /// `SimFailure`), so one failure crosses every boundary in one shape.
     pub failures: Vec<FailureDetail>,

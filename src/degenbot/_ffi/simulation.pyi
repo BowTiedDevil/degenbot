@@ -388,10 +388,10 @@ class PayloadOutcome:
     def failures(self, /) -> list:
         """
         The [sim-fail] rows — the ONE failure-record dict shape
-        (`FailureDetail.record()`'s ["sim-fail"]/["sim-diag"] keys: candidate /
-        bucket / fail_index / revert_data / reverting_frame / captured_swaps /
-        log_hook_firings / reverted_swaps / call_trace / optimal_input /
-        hop_outputs / zero_capital), so a renderer reads one shape whichever arm
+        (`FailureDetail.record()`'s `[sim-fail]`/`[sim-diag]` keys: candidate /
+        bucket / `fail_index` / `revert_data` / `reverting_frame` / `captured_swaps` /
+        `log_hook_firings` / `reverted_swaps` / `call_trace` / `optimal_input` /
+        `hop_outputs` / `zero_capital`), so a renderer reads one shape whichever arm
         produced the failure.
         """
     @property

@@ -74,7 +74,7 @@ class PayloadAdapter:
     transaction, Probe is the declared read list, and Assess is the seam's
     default `sum_of_deltas` gate over those readings with the declared minimum
     net profit and a fixed priority-fee floor (a constant with its derivation
-    recorded beside it, not a market observation; the TARGET_PROFIT_RATIO /
+    recorded beside it, not a market observation; the `TARGET_PROFIT_RATIO` /
     age-decay computation is the strategy-side `compute_priority_fee`). A
     custom assessment interpreter is a Rust-side override — Python states policy
     data, it does not run a second assessment engine.

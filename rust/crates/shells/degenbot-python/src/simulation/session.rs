@@ -477,12 +477,28 @@ mod tests {
             }
             batch.del_item("fresh").expect("drop");
             batch.del_item("expired").expect("drop");
-            assert!(rows_from_py(&batch, "fresh").expect("absent").is_empty());
-            assert!(id_list(&batch, "expired").expect("absent").is_empty());
+            let absent_rows = rows_from_py(&batch, "fresh").expect("absent");
+            assert!(
+                absent_rows.is_empty(),
+                "an absent container is no rows: {absent_rows:?}"
+            );
+            let absent_ids = id_list(&batch, "expired").expect("absent");
+            assert!(
+                absent_ids.is_empty(),
+                "an absent container is no ids: {absent_ids:?}"
+            );
             batch.set_item("fresh", py.None()).expect("null");
-            assert!(rows_from_py(&batch, "fresh").expect("null").is_empty());
+            let null_rows = rows_from_py(&batch, "fresh").expect("null");
+            assert!(
+                null_rows.is_empty(),
+                "a null container is no rows: {null_rows:?}"
+            );
             batch.set_item("fresh", PyList::empty(py)).expect("empty");
-            assert!(rows_from_py(&batch, "fresh").expect("empty").is_empty());
+            let empty_rows = rows_from_py(&batch, "fresh").expect("empty");
+            assert!(
+                empty_rows.is_empty(),
+                "an empty container is no rows: {empty_rows:?}"
+            );
         });
     }
 

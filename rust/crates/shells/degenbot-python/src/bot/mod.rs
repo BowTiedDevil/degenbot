@@ -534,6 +534,9 @@ impl PyBot {
     /// family whose identity is not address-derived. A registered declaration
     /// that no longer reproduces its own address raises the identity-mismatch
     /// refusal the construction door raises for the same fact.
+    // The `Err` payload is the core's `IdentityDivergence`, whose size is that
+    // crate's decision; this door only translates it into a `PyErr`.
+    #[expect(clippy::result_large_err)]
     fn registered_standing_of(
         &self,
         py: Python<'_>,
@@ -3811,7 +3814,7 @@ mod tests {
     /// identity guard can recompute the pool address from a measured pair
     /// instead of refusing an unverifiable identity.
     const V2_SHIPPED_FACTORY: &str = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f";
-    /// The CREATE2 address of (V2_TOKEN0, V2_TOKEN1) under the shipped mainnet
+    /// The CREATE2 address of (`V2_TOKEN0`, `V2_TOKEN1`) under the shipped mainnet
     /// factory, so the identity guard recomputes it instead of refusing an
     /// unverifiable pair. cast create2: salt = keccak(token0 ++ token1).
     const V2_ADDRESS: &str = "0x312608AC68CBf0b34F26ED9f3B24f9a2EbE0a7aD";
@@ -5567,9 +5570,12 @@ mod tests {
                 }
             }
 
-            assert!(extract_checked_bitmap_words(None, "door")
-                .expect("an omitted declaration means no words checked")
-                .is_empty());
+            assert_eq!(
+                extract_checked_bitmap_words(None, "door")
+                    .expect("an omitted declaration means no words checked"),
+                Vec::<i32>::new(),
+                "an omitted declaration checks no words"
+            );
         });
     }
 

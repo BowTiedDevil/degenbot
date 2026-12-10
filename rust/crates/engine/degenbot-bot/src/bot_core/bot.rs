@@ -585,6 +585,10 @@ impl Bot {
     /// [`JournalError`](degenbot_pools::JournalError) (`NoStatePriorToBlock`)
     /// when no state is known prior to the target: the registration boundary
     /// or an empty journal.
+    ///
+    /// # Panics
+    /// The post-restore state read is `expect`-guarded by the family check
+    /// above, so it cannot fire in practice.
     pub fn v3_restore_before_block(
         &self,
         pool_id: u64,

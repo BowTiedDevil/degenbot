@@ -1237,7 +1237,7 @@ impl BackrunDriver {
         let shared = Arc::new(LoopShared::new(stop));
         let run_shared = Arc::clone(&shared);
         let run = Box::pin(async move {
-            let end = drive(cfg, head_source, boot, Arc::clone(&run_shared)).await;
+            let end = Box::pin(drive(cfg, head_source, boot, Arc::clone(&run_shared))).await;
             run_shared.finish(end.clone());
             end
         });

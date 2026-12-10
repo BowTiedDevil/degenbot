@@ -312,12 +312,16 @@ mod tests {
             row.set_item("storageKeys", PyList::empty(py))
                 .expect("the address-only item");
             let parsed = parse_access_list(&list).expect("an address-only item parses");
-            assert!(parsed.0[0].storage_keys.is_empty());
+            assert_eq!(
+                parsed.0[0].storage_keys,
+                Vec::<alloy::primitives::B256>::new(),
+                "an address-only item carries no storage keys"
+            );
         });
     }
 
     /// An entry is a `{address, storageKeys}` dict: a non-dict spelling is
-    /// refused with the door's own ValueError rather than a downcast error
+    /// refused with the door's own `ValueError` rather than a downcast error
     /// dressed as a type mismatch, and a dict that is not an entry is refused by
     /// the field it never stated — never stringified into one.
     #[test]

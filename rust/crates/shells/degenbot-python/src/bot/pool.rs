@@ -1488,6 +1488,9 @@ impl PyLiquidityPool {
     /// there is no standing to name. Raises if the id is not registered, and an
     /// identity-mismatch refusal if the registered declaration no longer
     /// reproduces its own address.
+    // The `Err` payload is the core's `IdentityDivergence`, whose size is that
+    // crate's decision; this getter only translates it into a `PyErr`.
+    #[expect(clippy::result_large_err)]
     #[getter]
     pub(crate) fn standing(&self, py: Python<'_>) -> PyResult<Option<&'static str>> {
         self.require_registered(py)?;

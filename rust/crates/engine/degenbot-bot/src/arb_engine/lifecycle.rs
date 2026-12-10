@@ -302,7 +302,7 @@ mod tests {
             Ok(loaded) => loaded,
             Err(e) => unreachable!("load constructed to succeed: {e}"),
         };
-        if std::fs::remove_file(&path).is_err() {}
+        let _ = std::fs::remove_file(&path);
         solve_runtime_config_from_cfg(&loaded.config)
     }
 

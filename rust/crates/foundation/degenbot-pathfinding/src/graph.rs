@@ -823,6 +823,26 @@ fn expect_u32(value: usize, what: &'static str) -> u32 {
     u32::try_from(value).expect(what)
 }
 
+/// Pop the deepest walk frame and release the bundle it consumed.
+///
+/// A free function because the calling scan holds a live `Ref<PathGraph>`
+/// borrow of `self.graph`, which rules out a `&mut self` method there.
+fn pop_walk_frame(stack: &mut Vec<DfsFrame>, walk_bundles: &mut Vec<u32>, bundle_use: &mut [u32]) {
+    stack.pop();
+    if let Some(bundle) = walk_bundles.pop() {
+        bundle_use[bundle as usize] -= 1;
+    }
+}
+
+/// Lookahead prune: whether the neighbor token can continue at `next_depth`.
+///
+/// A token with no recorded depths admits every step.
+fn next_depth_admits(node_valid_depths: Option<&[Vec<bool>]>, nbr: u32, next_depth: usize) -> bool {
+    node_valid_depths
+        .and_then(|depths| depths.get(nbr as usize))
+        .is_none_or(|valid| valid[next_depth])
+}
+
 impl<B: Borrow<PathGraph>> BundledSearch<B> {
     /// Assemble from a [`SearchSpec`] plus the filter's `node_valid_depths`
     /// lookahead table, passed in precomputed so the borrowing and owning
@@ -1133,11 +1153,11 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
                 .effective_max_depth
                 .is_some_and(|max_depth| walk_depth >= max_depth)
             {
-                // Backtrack.
-                self.stack.pop();
-                if let Some(bundle) = self.walk_bundles.pop() {
-                    self.bundle_use[bundle as usize] -= 1;
-                }
+                pop_walk_frame(
+                    &mut self.stack,
+                    &mut self.walk_bundles,
+                    &mut self.bundle_use,
+                );
                 continue;
             }
 
@@ -1194,14 +1214,10 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
                     // Lookahead pruning: skip if the neighbor token
                     // can't continue at the next depth.
                     let next_depth = depth + 1;
-                    if next_depth < self.filter_len {
-                        if let Some(valid) = node_valid_depths
-                            .and_then(|node_valid_depths| node_valid_depths.get(nbr as usize))
-                        {
-                            if !valid[next_depth] {
-                                continue;
-                            }
-                        }
+                    if next_depth < self.filter_len
+                        && !next_depth_admits(node_valid_depths, nbr, next_depth)
+                    {
+                        continue;
                     }
                 }
 
@@ -1219,10 +1235,11 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
 
             if !found_bundle {
                 // No more bundles to explore from this token — backtrack.
-                self.stack.pop();
-                if let Some(bundle) = self.walk_bundles.pop() {
-                    self.bundle_use[bundle as usize] -= 1;
-                }
+                pop_walk_frame(
+                    &mut self.stack,
+                    &mut self.walk_bundles,
+                    &mut self.bundle_use,
+                );
             }
         }
 

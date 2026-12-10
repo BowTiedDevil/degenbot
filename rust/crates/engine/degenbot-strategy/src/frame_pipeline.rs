@@ -1618,6 +1618,10 @@ pub fn nonce_blocked(outcome: &SubmitOutcome) -> bool {
 /// The candidate's path id takes the first 8 bytes of the frame hash — an
 /// infallible split (`expect` pins the invariant).
 #[expect(
+    clippy::too_many_arguments,
+    reason = "the eight inputs are the frame's caller-owned set; a bundle struct would reshape the published seam for a metric"
+)]
+#[expect(
     clippy::too_many_lines,
     reason = "the submit ordering reads top-to-bottom"
 )]
@@ -2989,7 +2993,7 @@ mod tests {
     /// A PRESENT but unreadable quantity is a malformed line, not the loader's
     /// default. `and_then(quantity).unwrap_or(default)` collapsed the two: the
     /// `0x0x…` spelling the one prefix rule refuses came back as the DEFAULT —
-    /// value 0, gas 120_000, nonce 0 — so a mangled line replayed as a
+    /// value 0, gas `120_000`, nonce 0 — so a mangled line replayed as a
     /// transaction it never described.
     #[test]
     #[expect(

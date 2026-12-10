@@ -296,10 +296,9 @@ fn gross_age_and_fee_history_move_the_market_aware_fee() {
     // A market that can pay: p10 = 0.5 gwei, p50 = 40 gwei — a generous ceiling
     // so the target, not the clamp, is what the fee history moves.
     let roomy = history(500_000_000, 40_000_000_000);
-    assert_eq!(
+    assert!(
         fee(2_000_000_000_000_000, SOLVE_BLOCK, Some(&roomy))
             > fee(200_000_000_000_000, SOLVE_BLOCK, Some(&roomy)),
-        true,
         "a bigger gross supports a bigger bid"
     );
 

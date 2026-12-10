@@ -1577,16 +1577,15 @@ mod tests {
                                 lane.suppressed(cycle * 10)
                                     .expect("one pid is emitted before the panic");
                                 red_panic("cycle-0 bin panics (red harness)");
-                            } else {
-                                // cycle 1 runs CLEAN — every path delivers on
-                                // the surviving seat (a bin that returns
-                                // with still-owed paths is a lane death, not a
-                                // clean cycle; this body owes both and pays both).
-                                lane.suppressed(cycle * 10)
-                                    .expect("the clean cycle pays its first path");
-                                lane.suppressed(cycle * 10 + 1)
-                                    .expect("the clean cycle pays its second path");
                             }
+                            // cycle 1 runs CLEAN — every path delivers on
+                            // the surviving seat (a bin that returns
+                            // with still-owed paths is a lane death, not a
+                            // clean cycle; this body owes both and pays both).
+                            lane.suppressed(cycle * 10)
+                                .expect("the clean cycle pays its first path");
+                            lane.suppressed(cycle * 10 + 1)
+                                .expect("the clean cycle pays its second path");
                         });
                         drop(lane); // close the pipe so the per-cycle drain completes
                         let mut stash = lane_outcomes.lock();

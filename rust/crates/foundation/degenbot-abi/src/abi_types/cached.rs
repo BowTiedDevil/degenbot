@@ -325,6 +325,51 @@ impl CachedAbiTypes {
     }
 }
 
+/// The `int<bits>` target for a signed payload.
+fn signed_int_value(
+    bits: usize,
+    n: alloy::primitives::I256,
+) -> Result<alloy::dyn_abi::DynSolValue, AbiDecodeError> {
+    if bits == 0 {
+        return Err(AbiDecodeError::UnsupportedType(
+            "int requires a non-zero bit width, got 0".to_string(),
+        ));
+    }
+    Ok(alloy::dyn_abi::DynSolValue::Int(n, bits))
+}
+
+/// Widen a non-negative `uint` payload into an `int<bits>` target.
+fn widened_int_value(
+    bits: usize,
+    n: alloy::primitives::U256,
+) -> Result<alloy::dyn_abi::DynSolValue, AbiDecodeError> {
+    if bits == 0 {
+        return Err(AbiDecodeError::UnsupportedType(
+            "int requires a non-zero bit width, got 0".to_string(),
+        ));
+    }
+    let signed = alloy::primitives::I256::try_from(n).map_err(|_| {
+        AbiDecodeError::UnsupportedType(format!("value {n} does not fit in int{bits}"))
+    })?;
+    Ok(alloy::dyn_abi::DynSolValue::Int(signed, bits))
+}
+
+/// Narrow a signed payload into a `uint<bits>` target, rejecting negatives.
+fn narrowed_uint_value(
+    bits: usize,
+    n: alloy::primitives::I256,
+) -> Result<alloy::dyn_abi::DynSolValue, AbiDecodeError> {
+    if n < alloy::primitives::I256::ZERO {
+        return Err(AbiDecodeError::UnsupportedType(format!(
+            "negative value {n} cannot be encoded as uint{bits}"
+        )));
+    }
+    let unsigned = alloy::primitives::U256::try_from(n).map_err(|_| {
+        AbiDecodeError::UnsupportedType(format!("value {n} does not fit in uint{bits}"))
+    })?;
+    Ok(alloy::dyn_abi::DynSolValue::Uint(unsigned, bits))
+}
+
 /// Coerce `value` into the shape `ty` expects before encoding.
 ///
 /// The cross-type arms mirror `eth_abi`'s permissive encoder, so call sites that
@@ -377,47 +422,20 @@ pub fn value_to_alloy_for_type(
             Ok(alloy::dyn_abi::DynSolValue::Uint(*n, *bits))
         }
 
-        (DynSolType::Int(bits), AbiValue::Int(n, _)) => {
-            if *bits == 0 {
-                return Err(AbiDecodeError::UnsupportedType(
-                    "int requires a non-zero bit width, got 0".to_string(),
-                ));
-            }
-            Ok(alloy::dyn_abi::DynSolValue::Int(*n, *bits))
-        }
+        (DynSolType::Int(bits), AbiValue::Int(n, _)) => signed_int_value(*bits, *n),
 
         // Cross-type coercion: a non-negative Python int is produced by
         // `abi_value_from_python` as `AbiValue::Uint(...)` (it doesn't know
         // the target type). When the requested ABI type is a signed `Int`,
         // widen the value if it fits, so e.g. `encode(["int128"], [0])` works
         // (mirroring `eth_abi`'s permissive coercion).
-        (DynSolType::Int(bits), AbiValue::Uint(n, _)) => {
-            if *bits == 0 {
-                return Err(AbiDecodeError::UnsupportedType(
-                    "int requires a non-zero bit width, got 0".to_string(),
-                ));
-            }
-            let signed = alloy::primitives::I256::try_from(*n).map_err(|_| {
-                AbiDecodeError::UnsupportedType(format!("value {n} does not fit in int{bits}"))
-            })?;
-            Ok(alloy::dyn_abi::DynSolValue::Int(signed, *bits))
-        }
+        (DynSolType::Int(bits), AbiValue::Uint(n, _)) => widened_int_value(*bits, *n),
 
         // Cross-type coercion: a negative Python int is produced by
         // `abi_value_from_python` as `AbiValue::Int(...)`. Encoding a
         // negative value as a `Uint` ABI type is invalid — reject up front
         // (mirroring `eth_abi`'s behaviour of raising `ValueError`).
-        (DynSolType::Uint(bits), AbiValue::Int(n, _)) => {
-            if *n < alloy::primitives::I256::ZERO {
-                return Err(AbiDecodeError::UnsupportedType(format!(
-                    "negative value {n} cannot be encoded as uint{bits}"
-                )));
-            }
-            let unsigned = alloy::primitives::U256::try_from(*n).map_err(|_| {
-                AbiDecodeError::UnsupportedType(format!("value {n} does not fit in uint{bits}"))
-            })?;
-            Ok(alloy::dyn_abi::DynSolValue::Uint(unsigned, *bits))
-        }
+        (DynSolType::Uint(bits), AbiValue::Int(n, _)) => narrowed_uint_value(*bits, *n),
 
         // Dynamic array: map elements against the item type so that tuples
         // (or dynamic arrays of dynamic arrays) encode to the right

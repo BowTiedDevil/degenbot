@@ -1,15 +1,13 @@
-//! An absent or zero execute() gas override never becomes the gas limit.
+//! An absent or zero `execute()` gas override never becomes the gas limit.
 //!
 //! The schema promises that a zero override falls back at the site
-//! (simulation.sim_execute_gas). A zero gas limit OOGs every simulated call, so
+//! (`simulation.sim_execute_gas`). A zero gas limit OOGs every simulated call, so
 //! the whole candidate lane would read as "nothing profitable" — a money-facing
 //! silence produced by a configuration sentinel. This pins the fallback
 //! end-to-end: the config boundary, the simulator site, and the deployment the
 //! built-in executor actually hands to the sim.
 //!
 //! Its own test binary because it governs the process-global config snapshot.
-
-#![expect(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
 
@@ -34,10 +32,12 @@ fn a_zero_execute_gas_override_never_becomes_the_gas_limit() {
     boot.simulation.sim_execute_gas = Some(0);
     let _ = degenbot_config::holder::install(Arc::new(boot));
 
-    assert!(
-        INITIAL_EXECUTE_GAS > 0,
-        "the documented fallback is a real gas limit"
-    );
+    const {
+        assert!(
+            INITIAL_EXECUTE_GAS > 0,
+            "the documented fallback is a real gas limit"
+        );
+    }
     assert_eq!(
         execute_gas_limit(),
         INITIAL_EXECUTE_GAS,

@@ -1101,11 +1101,11 @@ mod tests {
             )))
             .expect("the shipped Aerodrome row verifies")
             .pool_id();
-        let (family_pool_id, tokens) = bot
+        let (family_pool_id, pair) = bot
             .registered_family_identity(&addr, RegisteredPoolFamily::AerodromeV2)
             .expect("the wanted family answers its identity");
         assert_eq!(family_pool_id, pool_id);
-        assert_eq!(tokens.len(), 2, "the pair rides the identity read");
+        assert_eq!(pair.len(), 2, "the pair rides the identity read");
         assert_eq!(
             bot.registered_family_identity(&addr, RegisteredPoolFamily::BalancerWeighted),
             None,

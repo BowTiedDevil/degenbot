@@ -159,9 +159,7 @@ pub fn fot_suspected_token_from_swap_mismatch(
     if !is_solver_calc_failure(failure) {
         return None;
     }
-    let Some(hop_outputs) = failure.hop_outputs.as_deref() else {
-        return None;
-    };
+    let hop_outputs = failure.hop_outputs.as_deref()?;
     if failure.captured_swaps.len() != hop_outputs.len() || hop_outputs.len() != hops.len() {
         return None;
     }

@@ -14,7 +14,6 @@
 #![expect(
     clippy::cast_possible_wrap,
     clippy::doc_markdown,
-    clippy::missing_panics_doc,
     clippy::must_use_candidate,
     clippy::expect_used,
     clippy::panic

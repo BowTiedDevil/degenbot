@@ -1131,7 +1131,7 @@ async fn connect_head_watch(
                 None
             }
         };
-        best_effort_send(result_tx.send(transport));
+        best_effort_send(&result_tx.send(transport));
     });
     result_rx.await.unwrap_or_else(|_| {
         tracing::error!("head watch connect task aborted - falling back to 200ms head poll");
@@ -1149,7 +1149,7 @@ fn signal_shutdown_best_effort(shutdown: &watch::Sender<bool>) {
 /// A send whose only failure mode is a vanished receiver: the actor that would
 /// have read the value has already exited, which is the terminal the caller is
 /// driving to. The name carries that verdict, so no call site has to argue it.
-fn best_effort_send<T>(result: Result<(), T>) {
+fn best_effort_send<T>(result: &Result<(), T>) {
     let _ = result;
 }
 
@@ -1733,7 +1733,7 @@ mod tests {
             Arc::new(move |head| {
                 let tx = tx.clone();
                 Box::pin(async move {
-                    best_effort_send(tx.send(head));
+                    best_effort_send(&tx.send(head));
                 })
             })
         };

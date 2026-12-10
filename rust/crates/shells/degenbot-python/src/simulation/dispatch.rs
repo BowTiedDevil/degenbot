@@ -852,10 +852,10 @@ impl PyPayloadOutcome {
     }
 
     /// The [sim-fail] rows — the ONE failure-record dict shape
-    /// (`FailureDetail.record()`'s ["sim-fail"]/["sim-diag"] keys: candidate /
-    /// bucket / fail_index / revert_data / reverting_frame / captured_swaps /
-    /// log_hook_firings / reverted_swaps / call_trace / optimal_input /
-    /// hop_outputs / zero_capital), so a renderer reads one shape whichever arm
+    /// (`FailureDetail.record()`'s `[sim-fail]`/`[sim-diag]` keys: candidate /
+    /// bucket / `fail_index` / `revert_data` / `reverting_frame` / `captured_swaps` /
+    /// `log_hook_firings` / `reverted_swaps` / `call_trace` / `optimal_input` /
+    /// `hop_outputs` / `zero_capital`), so a renderer reads one shape whichever arm
     /// produced the failure.
     #[getter]
     fn failures<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -901,7 +901,7 @@ mod tests {
     const POOL_ID: &str = "0x4f88f7c99022eace4740c6898f59ce6a2e798a1e64ce54589720b7153eb224a7";
 
     /// The full 8-field reverting-frame dict a renderer emits.
-    fn frame_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn frame_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let frame = PyDict::new(py);
         frame.set_item("depth", 2)?;
         frame.set_item("target", TARGET)?;
@@ -929,7 +929,7 @@ mod tests {
     }
 
     /// The failure sub-dict, optionally carrying the frame.
-    fn failure_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn failure_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let failure = PyDict::new(py);
         failure.set_item("bucket", "unknown:0x080379a0")?;
         failure.set_item("fail_index", 1)?;
@@ -939,7 +939,7 @@ mod tests {
     }
 
     /// A whole payload dict as the result-channel serializer emits it.
-    fn payload_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn payload_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         let dict = PyDict::new(py);
         let candidate = PyDict::new(py);
         candidate.set_item("path_id", 42)?;
@@ -1066,7 +1066,11 @@ mod tests {
                 .set_item("captured_swaps", PyList::empty(py))
                 .expect("empty");
             let row = payload_row_from_dict(&entry).expect("an empty capture parses");
-            assert!(row.captured_swaps.is_empty());
+            assert!(
+                row.captured_swaps.is_empty(),
+                "an empty capture parses to no swaps: {:?}",
+                row.captured_swaps
+            );
         });
     }
 
@@ -1234,7 +1238,12 @@ mod tests {
                 .set_item("access_list", PyList::empty(py))
                 .expect("the measured-empty rows");
             let row = payload_row_from_dict(&entry).expect("an empty list is the real answer");
-            assert!(row.access_list.expect("Some(empty) not None").0.is_empty());
+            let list = row.access_list.expect("Some(empty) not None");
+            assert!(
+                list.0.is_empty(),
+                "an empty access list stays empty: {:?}",
+                list.0
+            );
         });
     }
 
@@ -1315,7 +1324,11 @@ mod tests {
                 .expect("set");
             let parsed = payload_row_from_dict(&entry).expect("an address-only item parses");
             let list = parsed.access_list.expect("Some");
-            assert!(list.0[0].storage_keys.is_empty());
+            assert!(
+                list.0[0].storage_keys.is_empty(),
+                "an address-only item carries no storage keys: {:?}",
+                list.0[0].storage_keys
+            );
         });
     }
 
@@ -1390,7 +1403,11 @@ mod tests {
                 .set_item("captured_swaps", PyList::empty(py))
                 .expect("the measured-empty capture");
             let row = payload_row_from_dict(&entry).expect("an empty list is the real answer");
-            assert!(row.captured_swaps.is_empty());
+            assert!(
+                row.captured_swaps.is_empty(),
+                "an empty capture list parses to no swaps: {:?}",
+                row.captured_swaps
+            );
         });
     }
 

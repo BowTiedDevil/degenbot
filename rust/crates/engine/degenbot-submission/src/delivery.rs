@@ -331,7 +331,7 @@ fn clauses_of(message: &str) -> Vec<String> {
         .filter_map(|clause| {
             let clause = clause.split_whitespace().collect::<Vec<_>>().join(" ");
             let clause = clause
-                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'))
+                .trim_end_matches(['.', ',', ';', '!', '?'])
                 .trim_end()
                 .to_owned();
             (!clause.is_empty()).then_some(clause)

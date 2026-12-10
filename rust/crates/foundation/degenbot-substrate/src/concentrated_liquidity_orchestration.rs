@@ -2577,6 +2577,10 @@ impl BotState {
     }
 
     /// Delegates to the concentrated liquidity orchestration capability - see [`ConcentratedLiquidityOrchestration::update_v3_pool`].
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "published `BotState` signature: callers hand in the owning `Vec`; the capability method takes the slice"
+    )]
     pub fn update_pool(
         &mut self,
         pool_address: Address,

@@ -73,44 +73,7 @@ impl BlockPump {
             }
 
             let block_logs = logs_by_block.remove(&block).unwrap_or_default();
-            for log in &block_logs {
-                match fsm.on_log(block, log.removed) {
-                    LogDecision::TombstonePrevious(prev) => {
-                        // The authoritative catch-up delivered `prev`, so its state
-                        // is final without closing the live delivery cutoff.
-                        let no_span = tracing::Span::none();
-                        self.execute_tombstone(
-                            fsm,
-                            prev,
-                            TombstoneScope::StateOnly,
-                            &no_span,
-                            None,
-                        )
-                        .await;
-                        self.bot.dispatch_log(log);
-                        fsm.on_log_applied(block);
-                    }
-                    LogDecision::DispatchForward => {
-                        self.bot.dispatch_log(log);
-                        fsm.on_log_applied(block);
-                    }
-                    // Backfilled logs come from an authoritative eth_getLogs
-                    // against the canonical chain. Reorg/late-forward signals
-                    // are not expected here; if one surfaces, skip applying
-                    // this log (the canonical chain doesn't contain it) and let
-                    // the live stream reconcile.
-                    LogDecision::EnterReorg(_)
-                    | LogDecision::ContinueReorg
-                    | LogDecision::CloseReorg { .. }
-                    | LogDecision::LateForward(_) => {
-                        op_warn!(
-                            domain = pump,
-                            block,
-                            "BlockPump: backfill saw unexpected decision; skipping log"
-                        );
-                    }
-                }
-            }
+            self.backfill_apply_logs(fsm, block, &block_logs).await;
             if !block_logs.is_empty() {
                 // A historical block's identity comes from the node, not from a
                 // live header: one header read resolves the exact anchor, so
@@ -167,6 +130,44 @@ impl BlockPump {
             );
         }
         Ok(())
+    }
+
+    /// One backfilled block's logs through the same per-block state machine a
+    /// live WS log takes (ADR-008 D4, single branch); the range's cursor moves
+    /// only once a log has been applied.
+    async fn backfill_apply_logs(&self, fsm: &mut StageMachine, block: u64, block_logs: &[Log]) {
+        for log in block_logs {
+            match fsm.on_log(block, log.removed) {
+                LogDecision::TombstonePrevious(prev) => {
+                    // The authoritative catch-up delivered `prev`, so its state
+                    // is final without closing the live delivery cutoff.
+                    let no_span = tracing::Span::none();
+                    self.execute_tombstone(fsm, prev, TombstoneScope::StateOnly, &no_span, None)
+                        .await;
+                    self.bot.dispatch_log(log);
+                    fsm.on_log_applied(block);
+                }
+                LogDecision::DispatchForward => {
+                    self.bot.dispatch_log(log);
+                    fsm.on_log_applied(block);
+                }
+                // Backfilled logs come from an authoritative eth_getLogs
+                // against the canonical chain. Reorg/late-forward signals
+                // are not expected here; if one surfaces, skip applying
+                // this log (the canonical chain doesn't contain it) and let
+                // the live stream reconcile.
+                LogDecision::EnterReorg(_)
+                | LogDecision::ContinueReorg
+                | LogDecision::CloseReorg { .. }
+                | LogDecision::LateForward(_) => {
+                    op_warn!(
+                        domain = pump,
+                        block,
+                        "BlockPump: backfill saw unexpected decision; skipping log"
+                    );
+                }
+            }
+        }
     }
 
     /// The exact anchor of a block the backfill solves, resolved from the

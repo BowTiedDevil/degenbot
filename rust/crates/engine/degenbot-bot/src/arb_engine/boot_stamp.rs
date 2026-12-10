@@ -174,7 +174,7 @@ type LedgerRow = (&'static str, u64, u64, Vec<Ride>);
 /// records the BOOT row and owns the ride list; every later construction
 /// appends itself as a ride under that row. A byte-identical ride is a legal
 /// rider. A DIVERGENT ride is appended too, and additionally latches the
-/// process-wide refusal ([refused_ride]) — nothing panics, nothing aborts.
+/// process-wide refusal ([`refused_ride`]) — nothing panics, nothing aborts.
 static LEDGER: parking_lot::Mutex<Vec<LedgerRow>> = parking_lot::Mutex::new(Vec::new());
 /// A second engine that rode a fleet booted for a DIFFERENT cfg.
 ///
@@ -217,7 +217,7 @@ pub(crate) fn reset_refused_ride() {
     *latch() = None;
 }
 /// Record a construction's fleet-boot install for `role` (called at each
-/// install_boot's head). An identical-cfg rider is a legal, silent ride; a
+/// `install_boot`'s head). An identical-cfg rider is a legal, silent ride; a
 /// divergent-cfg rider is refused with the [`FleetBootMismatch`] naming both
 /// engines and both cfg hashes, and latched in [`REFUSED_RIDE`]. A refused
 /// ride is NOT ledgered as a rider: it never rode.
@@ -324,7 +324,7 @@ mod tests {
         assert!(!a.same_cfg(&c), "a divergent cfg is NOT a legal ride");
     }
     /// F2: the mixed-cfg fire drill — a SECOND engine's construction with a
-    /// DIVERGENT cfg must be REFUSED with the typed FleetBootMismatch, in the
+    /// DIVERGENT cfg must be REFUSED with the typed `FleetBootMismatch`, in the
     /// same build the operator runs.
     ///
     /// The divergence knob must diverge on EVERY host tier: a pure
@@ -482,11 +482,10 @@ mod tests {
                 crate::arb_engine::workload_partition::solve_bin_count().is_err(),
             )
         });
-        let refused = match seam.join() {
-            Ok(refused) => refused,
-            Err(_) => unreachable!(
+        let Ok(refused) = seam.join() else {
+            unreachable!(
                 "the seam thread returns a value; an abort would have killed this harness"
-            ),
+            );
         };
         assert_eq!(
             refused,

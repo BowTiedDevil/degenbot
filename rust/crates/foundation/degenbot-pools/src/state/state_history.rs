@@ -697,9 +697,14 @@ impl ReorgJournal<V3BlockDelta> {
         let mut update_block_before: Option<u64> = None;
         let mut tick_data_block_before: Option<u64> = None;
         let mut oldest_popped_block: Option<u64> = None;
-        while !self.deltas.is_empty() && self.deltas[self.deltas.len() - 1].block() >= block {
-            #[expect(clippy::expect_used)] // loop guard above guarantees non-empty
-            let popped = self.deltas.pop_back().expect("checked non-empty above");
+        while self
+            .deltas
+            .back()
+            .is_some_and(|delta| delta.block() >= block)
+        {
+            let Some(popped) = self.deltas.pop_back() else {
+                break;
+            };
             for (tick_idx, tick_before) in &popped.tick_priors {
                 accumulated_priors.insert(*tick_idx, tick_before.clone());
             }

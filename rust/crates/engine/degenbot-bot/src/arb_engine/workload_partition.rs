@@ -21,7 +21,8 @@ pub(crate) fn solve_bin_count() -> Result<usize, degenbot_workers::dispatcher::B
     // A latched divergent-boot ride refuses the solve token itself: the count
     // cannot be derived from a fleet booted for another cfg, and the refusal is
     // the CALLER's to carry — this crate never kills its host process.
-    crate::arb_engine::executor::global_executor().map(|executor| executor.bin_count())
+    crate::arb_engine::executor::global_executor()
+        .map(crate::arb_engine::executor::Executor::bin_count)
 }
 #[expect(clippy::doc_markdown)]
 /// LPT (longest-processing-time) bin-packing. Sorts items by

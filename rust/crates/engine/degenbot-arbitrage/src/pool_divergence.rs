@@ -566,7 +566,7 @@ mod tests {
         let mut f = failure(vec![swap(SwapFamily::V2, -1000, 3000)], vec![2900]);
         f.hop_outputs = None;
         assert!(!is_solver_calc_failure(&f));
-        assert!(diverging_pool_keys(&f, &[v2_hop(V2_POOL)]).is_empty());
+        assert_eq!(diverging_pool_keys(&f, &[v2_hop(V2_POOL)]), Vec::new());
     }
 
     #[test]

@@ -1,18 +1,18 @@
 //! A V2 post-state with no reserves word never becomes an admitted pool.
 //!
-//! The extractor reports an absent V2 reserves slot as PoolPostKind::Unsupported
+//! The extractor reports an absent V2 reserves slot as `PoolPostKind::Unsupported`
 //! (never a fabricated zero-reserve pair), and the strategy seam declines it with
-//! a family-named skip. This pins both halves: no AffectedPool, and the trace says
+//! a family-named skip. This pins both halves: no `AffectedPool`, and the trace says
 //! why in the V2 family's own words rather than a generic or V4 cause.
 //!
-//! Kept in its own test binary so the process-global typed logging.trace_jsonl
+//! Kept in its own test binary so the process-global typed `logging.trace_jsonl`
 //! override cannot race another test file's trace assertions.
 
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
 
-use alloy::primitives::{address, aliases::U112, Address};
+use alloy::primitives::{address, Address};
 
 use degenbot_core::fee::V2FeePair;
 use degenbot_db::fixture::FixtureDb;

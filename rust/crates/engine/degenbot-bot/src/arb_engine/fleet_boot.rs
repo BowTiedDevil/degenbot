@@ -380,11 +380,14 @@ mod candidate4_seam_pins {
     fn the_registry_owns_the_pooled_role_boot_facts() {
         let registry = FleetBootRegistry::process();
         assert!(
-            std::ptr::eq(registry.sim().descriptor(), &super::SIM_ROLE),
+            std::ptr::eq(registry.sim().descriptor(), &raw const super::SIM_ROLE),
             "the sim slot carries the registry's own descriptor row"
         );
         assert!(
-            std::ptr::eq(registry.registration().descriptor(), &super::REG_ROLE),
+            std::ptr::eq(
+                registry.registration().descriptor(),
+                &raw const super::REG_ROLE
+            ),
             "the registration slot carries the registry's own descriptor row"
         );
         let _: fn(&FleetBootRegistry, BootRole) -> &dyn BootSlotView = FleetBootRegistry::role;
