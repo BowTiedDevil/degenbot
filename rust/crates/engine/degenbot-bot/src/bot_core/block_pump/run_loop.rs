@@ -394,8 +394,8 @@ impl BlockPump {
 
         // WS-delivery completeness tracker (see `assert_ws_block_complete`):
         // the set of relevant-topic log indices delivered per block, cross-
-        // checked against `eth_getLogs` at the block's tombstone to panic on a
-        // live websocket log drop. Default-ON (`DEGENBOT_WS_COMPLETENESS`, via
+        // checked against `eth_getLogs` at the block's tombstone, whose drop
+        // reaction is the loud stop. Default-ON (`DEGENBOT_WS_COMPLETENESS`, via
         // `bot_env_flag_default_on`; disable with `=0`); the map is only
         // populated when the gate is on (so the hot loop adds no work when
         // disabled).
@@ -1316,8 +1316,9 @@ impl BlockPump {
                     // WS-completeness tracker: record the delivered relevant
                     // log index for this block so the tombstone can cross-check
                     // it against authoritative on-chain logs (a missing index =
-                    // a websocket drop → panic). Only tracked when the gate is
-                    // on to keep the default hot loop at zero-cost.
+                    // a websocket drop, which the drop reaction takes). Only
+                    // tracked when the gate is on to keep the default hot loop
+                    // at zero-cost.
                     if ws_completeness_enabled {
                         if let Some(li) = log.log_index {
                             fsm.record_ws_delivered(log_block, li);

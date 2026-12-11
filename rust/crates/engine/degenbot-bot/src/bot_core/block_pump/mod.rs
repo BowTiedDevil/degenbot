@@ -265,14 +265,19 @@ pub struct BlockPump {
     /// (the header→solved anchor; single-writer: the pump task).
     header_ms: std::sync::atomic::AtomicU64,
     /// Whether the per-block WS-delivery completeness cross-check runs
-    /// (`assert_ws_block_complete` — aborts on any relevant-topic log that
-    /// `eth_getLogs` has but the live websocket dropped). Conservative default
+    /// (`assert_ws_block_complete` — consults [`WsDropReaction`], the loud stop
+    /// by default, on any relevant-topic log that `eth_getLogs` has but the
+    /// live websocket dropped). Conservative default
     /// ON (`DEGENBOT_WS_COMPLETENESS`, via `bot_env_flag_default_on`): set
     /// `=0` to disable. Held as a field (not a global env read) so tests
     /// deterministically opt out per-pump. When OFF the
     /// `ws_delivered` index-tracking map is not populated
     /// (no work on the hot loop).
     ws_completeness_enabled: bool,
+    /// The reaction taken to an authoritative WS log drop: [`LoudStopPolicy`]
+    /// in production, a recording double under test. A per-pump field (not an
+    /// ambient read) so the reaction is chosen at construction.
+    ws_drop_reaction: Arc<dyn WsDropReaction>,
     /// Early-slice window (ms) for the drained-settle gate: when
     /// nonzero and unsolved dirt has been observed this long in the current
     /// block window, the gate dispatches ONE bounded early Drain mid-burst
@@ -343,6 +348,8 @@ pub(crate) use stages::TombstoneScope;
 pub(crate) struct WsDeliveryVerdict {
     pub(crate) missing: Vec<u64>,
     pub(crate) extra: Vec<u64>,
+    /// How many relevant-topic log indices the live subscription delivered.
+    pub(crate) delivered: usize,
     pub(crate) onchain: usize,
 }
 
@@ -385,8 +392,87 @@ pub(crate) fn ws_delivery_verdict(
     WsDeliveryVerdict {
         missing,
         extra,
+        delivered: delivered.len(),
         onchain: onchain.len(),
     }
+}
+
+/// What a [`WsDropReaction`] prescribes for an authoritative WS log drop
+/// (ADR-028: the FSM decides, the executor reacts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WsDropAction {
+    /// The executor takes the loud stop: `std::process::abort()`.
+    Abort,
+    /// The drop is recorded; the executor returns and the tombstone completes.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "prescribed only by test doubles")
+    )]
+    RecordAndContinue,
+}
+
+/// The reaction to an authoritative WS log drop the live subscription never
+/// delivered, consulted at the drop's single call site
+/// ([`BlockPump::assert_ws_block_complete`]).
+///
+/// The reaction owns the diagnostics; the abort itself is the executor's
+/// consequence of the [`WsDropAction::Abort`] it prescribes, so the tree keeps
+/// exactly one `std::process::abort()` site.
+pub(crate) trait WsDropReaction: Send + Sync + 'static {
+    /// Prescribe the reaction to `block`'s drop, named by `verdict`.
+    #[must_use]
+    fn on_ws_drop(&self, block: u64, verdict: &WsDeliveryVerdict) -> WsDropAction;
+}
+
+/// The production reaction: emit every diagnostic, flush the span exporter
+/// LAST ([`crate::telemetry::flush_before_exit`]'s contract — before any abort
+/// decision), then prescribe the abort.
+pub(crate) struct LoudStopPolicy;
+
+impl WsDropReaction for LoudStopPolicy {
+    fn on_ws_drop(&self, block: u64, verdict: &WsDeliveryVerdict) -> WsDropAction {
+        // LOUD immediate failure: a websocket legitimately failed to deliver
+        // events — the very failure mode surfaced loudly rather than masked or
+        // silently corrected. A contained worker-thread panic would leave the
+        // bot half-alive (silent-ish), which is itself a failure mode;
+        // `std::process::abort` guarantees termination.
+        op_error!(
+            domain = pump,
+            "LIVE WEBSOCKET LOG DROP at block {block}: {} relevant on-chain log(s) missing from WS delivery: log_index {:?}. eth_getLogs={} logs, WS delivered={} logs. The websocket/pump delivery path dropped a relevant event — ABORT. Investigate the subscription/reconnect path; do NOT silence this.",
+            verdict.missing.len(),
+            verdict.missing,
+            verdict.onchain,
+            verdict.delivered,
+        );
+        crate::telemetry::record_exception(
+            crate::telemetry::error_kind::WS_COMPLETENESS,
+            format_args!(
+                "live WS log drop at block {block}: {} of {} relevant logs missing (log_index {:?})",
+                verdict.missing.len(),
+                verdict.onchain,
+                verdict.missing
+            ),
+        );
+        crate::telemetry::flush_before_exit();
+        #[expect(clippy::print_stderr)] // invariant-failure diagnostic before the abort
+        {
+            eprintln!("{}", ws_drop_abort_message(block, verdict));
+        }
+        WsDropAction::Abort
+    }
+}
+
+/// The loud stop's own stderr line.
+///
+/// Pure so a test can pin the wording without printing it: [`LoudStopPolicy`]
+/// prints exactly this text, and the subprocess proof asserts the child's
+/// stderr carries it.
+pub(crate) fn ws_drop_abort_message(block: u64, verdict: &WsDeliveryVerdict) -> String {
+    format!(
+        "ABORT: live websocket log drop at block {block} ({} of {} relevant logs missing); eth_getLogs vs WS divergence — see the untraced log for the log_index list.",
+        verdict.missing.len(),
+        verdict.onchain,
+    )
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -430,6 +516,11 @@ impl BlockPump {
             // synthetic log streams (which use relevant-topic logs as pure block
             // tombstones) never trip a spurious eth_getLogs comparison/abort.
             ws_completeness_enabled: false,
+            // The loud stop stays the test constructor's default: the child
+            // proof that observes the literal abort depends on it. A test that
+            // drives the firing path in-process installs a recording reaction
+            // through `set_ws_drop_reaction_for_test`.
+            ws_drop_reaction: Arc::new(LoudStopPolicy),
             // Fixed-debounce posture exactly as the historical tests pin it
             // (no ambient-env reads); adaptive-mode tests override via
             // `set_quiesce_for_test`. The fixed 50 matches the constructor's
@@ -455,6 +546,16 @@ impl BlockPump {
     #[cfg(test)]
     pub fn set_ws_completeness_for_test(&mut self, enabled: bool) {
         self.ws_completeness_enabled = enabled;
+    }
+
+    /// Install the reaction this pump consults on an authoritative WS log drop.
+    ///
+    /// The test constructor keeps the production loud stop, so a test that
+    /// drives the firing path in-process MUST install a recording reaction —
+    /// otherwise it takes the real abort.
+    #[cfg(test)]
+    pub fn set_ws_drop_reaction_for_test<R: WsDropReaction>(&mut self, reaction: Arc<R>) {
+        self.ws_drop_reaction = reaction;
     }
 
     /// Install the hub head-source publisher a session pump receives from its

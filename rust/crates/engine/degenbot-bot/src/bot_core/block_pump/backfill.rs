@@ -1,6 +1,6 @@
 use super::{
     op_error, op_info, op_warn, ws_delivery_verdict, BlockMetadata, BlockPump, HashMap, Log,
-    LogDecision, Ordering, StageMachine, TombstoneScope,
+    LogDecision, Ordering, StageMachine, TombstoneScope, WsDropAction,
 };
 use degenbot_substrate::concentrated_liquidity_orchestration::{
     validate_backfill_blocks, MalformedBackfillLog,
@@ -274,8 +274,8 @@ impl BlockPump {
         }
     }
 
-    /// LOUD assertion of the core WS-delivery invariant (ADR-008 D1): when
-    /// block `block` is tombstoned, EVERY relevant-topic log that exists
+    /// LOUD check of the core WS-delivery invariant (ADR-008 D1): when block
+    /// `block` is tombstoned, EVERY relevant-topic log that exists
     /// on-chain@block must have been delivered by the live WS subscription.
     ///
     /// The pump's correctness model assumes the websocket delivers every log;
@@ -283,25 +283,29 @@ impl BlockPump {
     /// missing from an otherwise-delivered block) produces a pin/verify
     /// mismatch later and, worse, silently stale solve state. This check
     /// cross-references the delivered relevant-topic log-index set against the
-    /// authoritative `eth_getLogs` for the block and PANICS if any on-chain
-    /// relevant log is missing — a catastrophic websocket delivery failure that
-    /// must NOT be masked or silently corrected.
+    /// authoritative `eth_getLogs` for the block and hands any on-chain
+    /// relevant log the subscription never delivered to this pump's
+    /// [`super::WsDropReaction`] — a catastrophic websocket delivery failure
+    /// that must NOT be masked or silently corrected.
     ///
     /// Gated on `DEGENBOT_WS_COMPLETENESS` (default ON via
     /// `bot_env_flag_default_on`; disable with `=0`). The test constructor
     /// starts OFF so synthetic tombstone streams stay quiet, and a test that
     /// exercises the firing path opts in through
     /// `BlockPump::set_ws_completeness_for_test`. When disabled it is a no-op.
-    /// On an
-    /// `eth_getLogs` transport error (not a mismatch) it logs loudly and
+    /// On an `eth_getLogs` transport error (not a mismatch) it logs loudly and
     /// returns — the check cannot run, but the bot is not taken down by a
     /// transient RPC failure.
     ///
-    /// # Panics
+    /// # Loud stop
     ///
-    /// Panics if `eth_getLogs` reveals a relevant-topic log for `block` that
-    /// the live websocket did not deliver — a catastrophic WS delivery drop
-    /// that must fail loudly rather than silently stale the engine state.
+    /// A drop is the executor's loud stop: the production reaction
+    /// ([`super::LoudStopPolicy`]) emits the diagnostics and prescribes
+    /// [`WsDropAction::Abort`], which this call site executes as
+    /// `std::process::abort()`. A reaction prescribing
+    /// [`WsDropAction::RecordAndContinue`] lets the tombstone complete over the
+    /// recorded drop — which is how the decision is observable without killing
+    /// a process (`BlockPump::set_ws_drop_reaction_for_test`).
     // future=true: poll-level attribution for the per-block getLogs
     // completeness call (WS-gap verification) — poll time here is network
     // wait, useful against the header->published latency race.
@@ -324,40 +328,12 @@ impl BlockPump {
         };
         let verdict = ws_delivery_verdict(&logs, &delivered_log_indices);
         if verdict.dropped() {
-            // LOUD immediate failure: a websocket legitimately failed to
-            // deliver events — the very failure mode surfaced loudly rather
-            // than masked or silently corrected. Log the full message to
-            // stderr/a tracing sink, then ABORT the process so the bot dies
-            // HARD and immediately. A contained worker-thread panic would
-            // leave the bot half-alive (silent-ish), which is itself a failure
-            // mode; `std::process::abort` guarantees termination.
-            op_error!(
-                domain = pump,
-                "LIVE WEBSOCKET LOG DROP at block {block}: {} relevant on-chain log(s) missing from WS delivery: log_index {:?}. eth_getLogs={} logs, WS delivered={} logs. The websocket/pump delivery path dropped a relevant event — ABORT. Investigate the subscription/reconnect path; do NOT silence this.",
-                verdict.missing.len(),
-                verdict.missing,
-                verdict.onchain,
-                delivered_log_indices.len(),
-            );
-            crate::telemetry::record_exception(
-                crate::telemetry::error_kind::WS_COMPLETENESS,
-                format_args!(
-                    "live WS log drop at block {block}: {} of {} relevant logs missing (log_index {:?})",
-                    verdict.missing.len(),
-                    verdict.onchain,
-                    verdict.missing
-                ),
-            );
-            crate::telemetry::flush_before_exit();
-            #[expect(clippy::print_stderr)] // invariant-failure diagnostic before abort
-            {
-                eprintln!(
-                    "ABORT: live websocket log drop at block {block} ({} of {} relevant logs missing); eth_getLogs vs WS divergence — see the untraced log for the log_index list.",
-                    verdict.missing.len(),
-                    verdict.onchain,
-                );
+            // The reaction decides what a drop is worth; the abort is this
+            // executor's consequence of the decision it prescribes (ADR-028).
+            match self.ws_drop_reaction.on_ws_drop(block, &verdict) {
+                WsDropAction::Abort => std::process::abort(),
+                WsDropAction::RecordAndContinue => {}
             }
-            std::process::abort();
         }
         if !verdict.extra.is_empty() {
             op_warn!(domain = pump, block,

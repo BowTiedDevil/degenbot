@@ -1,12 +1,14 @@
 //! The WS-delivery completeness tripwire: the verdict that decides the loud
-//! abort, the seam that lets a test take the production posture the tripwire
-//! lives under, and the firing path itself driven end-to-end in a subprocess
-//! (the abort kills its process, so only an outside observer can assert it).
+//! stop, the posture + reaction seams that let a test drive the decision
+//! in-process, the stderr line the loud stop prints, and the literal abort
+//! observed from a subprocess (the abort kills its process, so only an outside
+//! observer can assert it).
 
 use super::*;
 use alloy::primitives::{Address, Bytes, Log as PrimLog};
 use degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 /// One on-chain log at `log_index`, carrying `topic0`.
 fn log_at(log_index: u64, topic0: alloy::primitives::B256) -> alloy::rpc::types::Log {
@@ -33,6 +35,10 @@ fn an_undelivered_relevant_log_is_a_drop() {
     assert!(verdict.dropped(), "a missing relevant log is a drop");
     assert_eq!(verdict.missing, vec![7], "the undelivered index is named");
     assert_eq!(verdict.onchain, 2, "both relevant logs are on chain");
+    assert_eq!(
+        verdict.delivered, 1,
+        "the WS-delivered relevant index is counted"
+    );
     assert!(verdict.extra.is_empty(), "nothing extra was delivered");
 }
 
@@ -84,6 +90,148 @@ fn the_test_constructor_can_take_the_production_posture() {
     );
     pump.set_ws_completeness_for_test(true);
     assert!(pump.ws_completeness_enabled, "the seam takes the posture");
+}
+
+/// A recording reaction (decision A): captures every consultation's evidence
+/// and prescribes `RecordAndContinue`, so the production firing path runs to
+/// completion inside this process instead of dying in a child.
+struct DropRecorder {
+    consulted: Mutex<Vec<Consultation>>,
+}
+
+impl DropRecorder {
+    fn new() -> Self {
+        Self {
+            consulted: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+/// One consultation's payload, copied out of the borrowed verdict.
+#[derive(Debug, PartialEq, Eq)]
+struct Consultation {
+    block: u64,
+    missing: Vec<u64>,
+    onchain: usize,
+    delivered: usize,
+}
+
+impl WsDropReaction for DropRecorder {
+    fn on_ws_drop(&self, block: u64, verdict: &WsDeliveryVerdict) -> WsDropAction {
+        self.consulted.lock().unwrap().push(Consultation {
+            block,
+            missing: verdict.missing.clone(),
+            onchain: verdict.onchain,
+            delivered: verdict.delivered,
+        });
+        WsDropAction::RecordAndContinue
+    }
+}
+
+/// The tripwire's DECISION, observed in this process: the production tombstone
+/// entry (posture → FSM `Verify` → authoritative `eth_getLogs` → verdict) hands
+/// the reaction the block and the drop's evidence, and a reaction prescribing
+/// `RecordAndContinue` lets the tombstone run its Finalized row instead of
+/// truncating the firing path at the abort.
+#[tokio::test]
+async fn the_drop_consults_the_loud_stop_with_the_block_and_the_verdict() {
+    let (mut pump, sink, asserter, _shutdown) = pump_for_test_sink_and_asserter(None);
+    let recorder = Arc::new(DropRecorder::new());
+    pump.set_ws_drop_reaction_for_test(Arc::clone(&recorder));
+    pump.set_ws_completeness_for_test(true);
+    // The authoritative on-chain answer for block 101: two relevant logs. The
+    // live WS delivered only index 3, so index 7 is the drop.
+    asserter.push_success(&vec![log_at(3, V3_MINT_TOPIC), log_at(7, V3_MINT_TOPIC)]);
+    let mut fsm = crate::bot_core::StageMachine::new(100, 0);
+    fsm.record_ws_delivered(101, 3);
+    pump.execute_tombstone(
+        &mut fsm,
+        101,
+        crate::bot_core::block_pump::TombstoneScope::Delivery,
+        &tracing::Span::none(),
+        None,
+    )
+    .await;
+
+    let consulted = recorder.consulted.lock().unwrap();
+    assert_eq!(
+        consulted.len(),
+        1,
+        "the loud stop is consulted exactly once for the drop"
+    );
+    assert_eq!(
+        consulted[0],
+        Consultation {
+            block: 101,
+            missing: vec![7],
+            onchain: 2,
+            delivered: 1,
+        },
+        "the consultation carries the block and the drop's own evidence"
+    );
+    drop(consulted);
+    assert_eq!(
+        sink.finalized
+            .lock()
+            .unwrap()
+            .first()
+            .map(|(block, _)| *block),
+        Some(101),
+        "a reaction that does not abort lets the tombstone run its Finalized row"
+    );
+}
+
+/// The posture gate, observed in this process: the identical drop with the
+/// tripwire OFF never reaches the reaction, and the tombstone still completes.
+#[tokio::test]
+async fn the_quiet_posture_never_consults_the_loud_stop() {
+    let (mut pump, sink, asserter, _shutdown) = pump_for_test_sink_and_asserter(None);
+    let recorder = Arc::new(DropRecorder::new());
+    pump.set_ws_drop_reaction_for_test(Arc::clone(&recorder));
+    assert!(
+        !pump.ws_completeness_enabled,
+        "the test constructor starts quiet"
+    );
+    asserter.push_success(&vec![log_at(3, V3_MINT_TOPIC), log_at(7, V3_MINT_TOPIC)]);
+    let mut fsm = crate::bot_core::StageMachine::new(100, 0);
+    fsm.record_ws_delivered(101, 3);
+    pump.execute_tombstone(
+        &mut fsm,
+        101,
+        crate::bot_core::block_pump::TombstoneScope::Delivery,
+        &tracing::Span::none(),
+        None,
+    )
+    .await;
+
+    assert!(
+        recorder.consulted.lock().unwrap().is_empty(),
+        "the quiet posture never consults the loud stop"
+    );
+    assert_eq!(
+        sink.finalized
+            .lock()
+            .unwrap()
+            .first()
+            .map(|(block, _)| *block),
+        Some(101),
+        "the quiet posture's tombstone completes"
+    );
+}
+
+/// The loud stop's own stderr line, spelled once here. The production arm
+/// prints exactly this text, so the subprocess proof below asserts the child's
+/// stderr CONTAINS it rather than re-spelling fragments of the wording.
+#[test]
+fn the_loud_stops_stderr_line_names_the_block_and_the_drop() {
+    let logs = vec![log_at(3, V3_MINT_TOPIC), log_at(7, V3_MINT_TOPIC)];
+    let delivered: HashSet<u64> = [3u64].into_iter().collect();
+    let verdict = ws_delivery_verdict(&logs, &delivered);
+    assert_eq!(
+        ws_drop_abort_message(101, &verdict),
+        "ABORT: live websocket log drop at block 101 (1 of 2 relevant logs missing); \
+         eth_getLogs vs WS divergence — see the untraced log for the log_index list."
+    );
 }
 
 /// The tripwire's FIRING PATH, in the only process that can observe it: the
@@ -145,13 +293,48 @@ async fn the_quiet_posture_ignores_the_same_drop() {
 /// exit status plus captured stderr.
 fn run_child_test(name: &str) -> (std::process::ExitStatus, String) {
     let exe = std::env::current_exe().expect("the running test binary");
-    let child = std::process::Command::new(exe)
-        .args(["--ignored", "--nocapture", name])
-        .output()
-        .expect("spawn the tripwire child");
+    let mut command = std::process::Command::new(exe);
+    command.args(["--ignored", "--nocapture", name]);
+    suppress_child_core_dump(&mut command);
+    let child = command.output().expect("spawn the tripwire child");
     let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
     (child.status, stderr)
 }
+
+/// Keep the deliberately aborting child from dumping core.
+///
+/// The abort is the behaviour under test; the dump is only noise. The host
+/// kernel hands the container's dump to whatever `core_pattern` names
+/// (`abrt-journal-core` / systemd-coredump), which surfaces as a workstation
+/// crash notification on every routine suite run.
+#[cfg(unix)]
+fn suppress_child_core_dump(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: `pre_exec`'s closure runs in the forked child before `exec`,
+    // where only async-signal-safe calls are legal — `setrlimit` and `prctl`
+    // both are, and neither allocates.
+    unsafe {
+        command.pre_exec(|| {
+            let no_core = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &raw const no_core) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // A `core_pattern` PIPE is not bound by the rlimit, so also make
+            // the child non-dumpable: the kernel refuses a dump for it outright
+            // and never reaches the pattern hook.
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn suppress_child_core_dump(_command: &mut std::process::Command) {}
 
 /// The dropped-log abort is [`std::process::abort`], so its firing path can only
 /// be observed from OUTSIDE: run the production tombstone entry in a child
@@ -176,13 +359,16 @@ fn the_tripwires_firing_path_aborts_the_process() {
         !status.success(),
         "the child must not return cleanly (stderr: {stderr})"
     );
+    // The exact wording is pinned by
+    // `the_loud_stops_stderr_line_names_the_block_and_the_drop`; here the child
+    // proves the production arm PRINTS it.
+    let logs = vec![log_at(3, V3_MINT_TOPIC), log_at(7, V3_MINT_TOPIC)];
+    let delivered: HashSet<u64> = [3u64].into_iter().collect();
+    let loud_stop = ws_drop_abort_message(101, &ws_delivery_verdict(&logs, &delivered));
     assert!(
-        stderr.contains("ABORT: live websocket log drop at block 101"),
-        "the abort names the block it died on (stderr: {stderr})"
-    );
-    assert!(
-        stderr.contains("1 of 2 relevant logs missing"),
-        "the abort names the dropped count and the on-chain total (stderr: {stderr})"
+        stderr.contains(&loud_stop),
+        "the child's stderr carries the loud stop's own line, naming the block, the \
+         dropped count and the on-chain total (stderr: {stderr})"
     );
 }
 

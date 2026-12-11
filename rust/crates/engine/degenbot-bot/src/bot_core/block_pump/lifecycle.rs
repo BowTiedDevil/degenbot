@@ -1,7 +1,7 @@
 use super::{
     op_error, op_info, op_warn, stance, stream, Arc, AtomicBool, BlockPump, Bot, Duration,
-    PumpControl, QuiesceParams, SessionEndFacts, StageHandlers, StreamExt, SubscribeState,
-    Watchdog, WsEvent, WsIngestor, DEFAULT_BACKFILL_CHUNK_SIZE,
+    LoudStopPolicy, PumpControl, QuiesceParams, SessionEndFacts, StageHandlers, StreamExt,
+    SubscribeState, Watchdog, WsEvent, WsIngestor, DEFAULT_BACKFILL_CHUNK_SIZE,
 };
 
 /// How a snapshot→WS gap close ended — the three outcomes the resume path must
@@ -85,6 +85,7 @@ impl BlockPump {
                 crate::bot_core::stage_telemetry::STAGE_MAX_AGE_SECS,
             ),
             ws_completeness_enabled: stance::config().pump.ws_completeness,
+            ws_drop_reaction: Arc::new(LoudStopPolicy),
             header_ms: std::sync::atomic::AtomicU64::new(0),
             early_slice_ms: stance::config().pump.early_slice_ms,
             quiesce_params: QuiesceParams::from_schema(
