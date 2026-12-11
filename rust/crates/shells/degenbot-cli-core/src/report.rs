@@ -691,11 +691,20 @@ impl PoolReport {
                 total_liquidity_applies,
                 verified,
             } => {
-                let mut lines = vec![format!(
-                    "Chain {chain_id}: advanced {from_block}->{to_block} in {chunks_committed} \
-                     chunks ({total_pools_written} pools written, {total_liquidity_applies} \
-                     liquidity applies)."
-                )];
+                let first = if *chunks_committed == 0 && from_block > to_block {
+                    format!(
+                        "Chain {chain_id}: already covered through block {to_block}; no chunks \
+                         committed ({total_pools_written} pools written, {total_liquidity_applies} \
+                         liquidity applies)."
+                    )
+                } else {
+                    format!(
+                        "Chain {chain_id}: advanced {from_block}->{to_block} in {chunks_committed} \
+                         chunks ({total_pools_written} pools written, {total_liquidity_applies} \
+                         liquidity applies)."
+                    )
+                };
+                let mut lines = vec![first];
                 if let Some(requested) = deferred_above {
                     lines.push(format!(
                         "  the request named blocks through {requested}, above the observed \

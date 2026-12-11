@@ -859,13 +859,33 @@ fn seed_cold_boot_exchange(db_path: &Path) {
     .unwrap();
 }
 
+fn seed_caught_up_exchange(db_path: &Path) {
+    ensure_supported_registrations(db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(db_path).unwrap();
+    let conn = db.lock();
+    conn.execute(
+        "UPDATE exchanges SET active = 1, cursor_origin = 'continuous', last_update_block = 50 \
+         WHERE chain_id = 8453 AND name = 'uniswap_v3'",
+        [],
+    )
+    .unwrap();
+}
+
 fn run_pool_update_against(
     node_url: &str,
     to_block: Option<String>,
 ) -> degenbot_cli_core::CommandOutcome {
+    run_pool_update_against_with_seed(node_url, to_block, seed_cold_boot_exchange)
+}
+
+fn run_pool_update_against_with_seed(
+    node_url: &str,
+    to_block: Option<String>,
+    seed: fn(&Path),
+) -> degenbot_cli_core::CommandOutcome {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
-    seed_cold_boot_exchange(&db);
+    seed(&db);
     let mut map = BTreeMap::new();
     map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
     map.insert(
@@ -886,6 +906,36 @@ fn run_pool_update_against(
         &ctx,
         &prompter,
     )
+}
+
+#[test]
+fn pool_update_with_no_finalized_work_reports_an_already_covered_noop() {
+    let node = StubNode::spawn(false);
+    let outcome = run_pool_update_against_with_seed(&node.url, None, seed_caught_up_exchange);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let Some(CommandReport::Pool(PoolReport::Updated {
+        from_block,
+        to_block,
+        deferred_above,
+        chunks_committed,
+        ..
+    })) = outcome.report()
+    else {
+        panic!("expected Updated, got {:?}", outcome.report());
+    };
+    assert_eq!(*from_block, STUB_FINALIZED + 1);
+    assert_eq!(*to_block, STUB_FINALIZED);
+    assert_eq!(*chunks_committed, 0);
+    assert_eq!(*deferred_above, Some(STUB_LATEST));
+
+    let lines = outcome.report().unwrap().render_lines();
+    assert_eq!(
+        lines[0],
+        "Chain 8453: already covered through block 50; no chunks committed \
+         (0 pools written, 0 liquidity applies)."
+    );
+    assert!(lines[1].contains("through 5000"));
 }
 
 #[test]
@@ -916,6 +966,10 @@ fn pool_update_default_target_is_the_observed_head_capped_at_the_watermark() {
          watermark are follow-phase work rather than a refused target"
     );
     assert_eq!(*chunks_committed, 1);
+    assert_eq!(
+        outcome.report().unwrap().render_lines()[0],
+        "Chain 8453: advanced 1->50 in 1 chunks (0 pools written, 0 liquidity applies)."
+    );
 }
 
 #[test]
