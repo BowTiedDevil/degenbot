@@ -159,6 +159,20 @@ degenbot pool update --chunk 5000
 degenbot pool update --max-block-range 100
 ```
 
+`--max-block-range` narrows the REQUEST, never the budget: an endpoint that
+refuses `eth_getLogs` outright is not healed by shrinking the range. Base's
+public endpoint (`https://mainnet.base.org`) is such an endpoint — it answers
+`-32011 "request limit reached"` to `eth_getLogs` at every width and age
+(including the single-block `blockHash` form), while `eth_blockNumber`, a
+full-transaction `eth_getBlockByNumber`, `eth_getCode`, `eth_getBalance`, and
+`eth_call` all answer normally at the same moment. That meter is method-scoped,
+not a requests-per-second budget, so neither `--max-block-range` nor
+`nodes.rate_limit_rps` pacing makes the public endpoint usable here; pool
+update is entirely `eth_getLogs`, so it needs a provider that serves logs (a
+keyed endpoint) or a node of your own. Base publishes no numeric public limit:
+its docs state the public endpoints are "free, rate limited, and best effort"
+and that a lower read-request limit took effect 2026-10-08.
+
 #### Failure output
 
 A failed run names the endpoint, the chain, and the requested block range.
@@ -200,6 +214,123 @@ recovery.
 degenbot pool sync
 degenbot pool sync --chunk 500 --checkpoint-cadence 16
 ```
+
+### `degenbot pool bootstrap`
+
+Populate the activated exchanges from a factory snapshot instead of a log scan.
+
+```bash
+degenbot pool bootstrap [--batch-size POOLS] [--block BLOCK] [--max-batches BATCHES]
+```
+
+A factory that keeps an append-only pool array answers its pool set as a READ,
+so a bootstrap enumerates each exchange's pools, reads every enumerated pool's
+state AT ONE BLOCK (`getReserves`/`token0`/`token1`/`stable`/`factory` for a
+reserve pair, the whole tick map for a V3-family pool), and commits the rows as
+synthesized chunks. It issues no `eth_getLogs` at all, so the endpoint that
+refuses logs under `pool update` (see `--max-block-range` there) is not a
+constraint on this arm: it needs a node that serves `eth_call`, which a pruned
+node does.
+
+The commit path is `pool update`'s, with one difference that matters: every
+intermediate batch commits its rows and maps and states NO position, and only the
+FINAL batch's transaction writes the marker (`last_update_block`,
+`cursor_origin = continuous`, and that block's hash). A later `pool sync` adopts
+the marker and resumes at its successor, so a bootstrap is a starting position,
+never a mode the follower must know about.
+
+Scale is the point. `uniswap_v2` on Base enumerates 3,090,576 pairs and the
+operator's decision is to persist all of them; a run that size is measured in
+batches, not seconds.
+
+#### Progress and interruption
+
+One line per COMMITTED batch states the pools that batch committed, the run's
+running total, what the enumeration still owes, and the elapsed wall time.
+`--batch-size` (default 1024 pools) is the width ONE transaction commits, summed
+across every exchange the run holds, which is also the width the Multicall3 state
+reads chunk at.
+
+Enumeration reports its own progress, because a 3,090,576 pair scan is minutes of
+work before the first batch exists: the factory's count is read once up front, so
+the run paints a real percentage on the same console surface — throttled to a
+readable line every couple of seconds, and always on the final leg, instead of one
+line per 1024-entry leg. The scan is 1024-entry legs, and the cooperative cancel
+flag is read BEFORE each leg, so Ctrl-C interrupts inside the enumeration rather
+than at the next batch boundary. A cancelled enumeration commits nothing and
+leaves the marker untouched; the report then states the factory's whole count as
+the work still owed.
+
+An interrupt (SIGINT) is cooperative and lands at a BATCH BOUNDARY: a batch in
+flight commits whole or not at all, every committed batch stays durable, and the
+run's report states the block it committed through and how many enumerated pools
+are still owed. `--max-batches` stops the same way deliberately. A rerun
+enumerates again but commits only the pools this database does not already hold,
+so an interrupted bootstrap converges on the full set across as many runs as it
+takes. Holding a row is not the end of its story, though: an existing row whose
+fee is factory-owned mutable state (a reserve pair, a dynamic V3 pool) owes a
+fresh identity/fee read at the rerun's block, map included — that read is taken
+and validated during the run but WRITTEN only by the final anchored commit,
+together with the marker. An interrupted rerun therefore binds no fresh fee to
+an old map and leaves no mutable state staged behind the marker; staged
+CREATION rows are the only durable partial state an interruption can leave.
+
+One block is pinned for the whole run: every enumerated pool and every state
+read answers at it, so a multi-batch bootstrap is still a single instant. `--block`
+names it; omitted (or a bare `latest`), the run pins the lower of the observed
+chain tip and its finalized block, and a pin above that ceiling is refused rather
+than committed above finality.
+
+The exchange marker is written by the FINAL batch's transaction only. An
+interrupted or capped run therefore leaves its committed rows without a marker,
+which is exactly the resume point: the next run enumerates again and skips every
+pool already committed at this block's identity as CREATION work (a held row is
+never inserted twice); held dynamic rows are still re-read for the final
+commit's fee/map refresh, without being re-created. A run that ends with pools still
+unprocessed is reported as `Unprocessed` — never as complete, and never with a
+zero remaining count — and the console renders it as an incomplete snapshot on a
+non-zero exit so a supervisor cannot read it as clean.
+
+#### Staged rows and the downgrade gate
+
+An interrupted or capped bootstrap leaves STAGED pool rows: the rows and their
+maps are durable, while the exchange states the marker it already held — nothing,
+on a cold boot, or an earlier height on a later re-run. An ordinary `pool sync` or
+`pool update` resumes from that marker, re-reads the same history, and would then
+insert a pool row the database already holds. It refuses instead, before the
+chunk's transaction opens, and names both ends of the gate:
+
+```text
+exchange aerodrome_v2 holds bootstrap-staged pool rows at 0x… while it states no
+completeness marker (a cold-boot claim) - this run would insert that row a second
+time; remedy: complete the bootstrap (`degenbot pool bootstrap`) or reset the
+exchange (`degenbot pool reset`)
+```
+
+Complete the bootstrap (a rerun commits only the pools this database does not
+hold, refreshes held dynamic rows' mutable fee/map state in its final anchored
+commit, claims every staged row with that marker, and the sync then resumes at
+that marker's successor), or reset the exchange (the purge discards the
+staged rows and the cold-boot substrate a fresh bootstrap starts from). The
+refusal is recorded as an operator-action-required outcome, so a supervisor does
+not retry the identical request, and neither remedy's own command is blocked by
+the record.
+
+```bash
+degenbot pool bootstrap
+degenbot pool bootstrap --block finalized --batch-size 512
+degenbot pool bootstrap --max-batches 1
+```
+
+#### Entry points
+
+- `degenbot_cli_core::pool` — the console arm this section documents.
+- `degenbot._ffi.pool.run_pool_bootstrap` — the Python seam; it returns the
+  `{status, chain_id, batches_committed, pools_committed,
+  liquidity_maps_committed, committed_through, remaining, exchanges}` report and
+  takes the same batch width, block pin, and cancel handle (progress lines are
+  the console's surface).
+- `degenbot_pool_updater::run_pool_bootstrap` — the driver both call.
 
 ### `degenbot pool reset`
 

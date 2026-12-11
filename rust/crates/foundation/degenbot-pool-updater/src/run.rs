@@ -1142,7 +1142,7 @@ impl From<crate::backfill::PoolSyncError> for RunError {
 /// rolled back before returning — the committed chunks stay durable). A
 /// `cancel` flag set at a chunk boundary is NOT an error: the returned report
 /// carries [`RunTerminal::Cancelled`] and the progress the run committed.
-#[expect(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+#[expect(clippy::too_many_arguments)]
 pub fn run_pool_update(
     db: &PoolUpdaterDb<'_>,
     chain_id: i64,
@@ -1165,7 +1165,7 @@ pub fn run_pool_update(
         verify_all_at_completion,
         cancel,
         progress,
-        provider: provider.provider_arc(),
+        provider,
         now_ms: acquisition_ms(),
         poll_ms: 0,
         checkpoint_cadence: 0,

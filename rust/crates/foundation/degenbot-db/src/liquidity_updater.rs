@@ -478,6 +478,7 @@ impl DegenbotDb {
         else {
             return Ok(None);
         };
+        refuse_staged_ahead(&state, pool_address, events)?;
         let tick_spacing = state.tick_spacing;
         let pool_id = state.pool_id;
         let mut tick_data =
@@ -598,6 +599,7 @@ impl DegenbotDb {
         else {
             return Ok(None);
         };
+        refuse_staged_ahead(&state, pool_address, events)?;
         Ok(Some(compute_liquidity_delta_on_tables(
             conn, &V3_TABLES, state, events,
         )?))
@@ -1082,6 +1084,38 @@ impl DegenbotDb {
 /// The map's phase guard is the ordering invariant: an event whose
 /// `(block, log_index)` is not strictly after the map's stamp is refused, not
 /// silently applied.
+/// Refuse a chunk whose first event does not strictly follow the pool's committed
+/// map stamp. `apply_event_loop` restores the map at that stamp and its permissive
+/// historical phase would re-apply events the map already reflects; a stamp at or
+/// after the first event is the bootstrap-staged shape (a capped bootstrap rerun
+/// rebuilt the map above the marker that claims it), so the refusal is typed for the
+/// driver to translate into the downgrade-gate `BootstrapStaged` refusal. A pool with
+/// no stamp, or a chunk with no non-zero movement, has nothing to refuse.
+fn refuse_staged_ahead(
+    state: &PoolUpdateState,
+    pool_address: &str,
+    events: &[LiquidityDelta],
+) -> Result<(), DbError> {
+    let Some(last) = state.last_update else {
+        return Ok(());
+    };
+    let Some(first) = events.iter().find(|e| e.liquidity_delta != I256::ZERO) else {
+        return Ok(());
+    };
+    let event_block = first.position.block();
+    let event_log_index = first.position.log_index().unwrap_or(0);
+    if (last.block, last.log_index) >= (event_block, event_log_index) {
+        return Err(DbError::StagedLiquidityMap {
+            pool: pool_address.to_string(),
+            stamp_block: last.block,
+            stamp_log_index: last.log_index,
+            event_block,
+            event_log_index,
+        });
+    }
+    Ok(())
+}
+
 fn apply_event_loop(
     tick_data: &mut HashMap<i32, LiquidityAtTick>,
     state: PoolUpdateState,

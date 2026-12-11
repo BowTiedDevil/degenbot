@@ -373,7 +373,7 @@ crate::config_schema! {
 
         retry_budget_ms [opt ms] = None, env = "DEGENBOT_RPC_RETRY_BUDGET_MS", def = "(unset)",
 
-            doc = "Cumulative wall-clock budget, in milliseconds, that ONE provider call may spend retrying: the retry loop refuses to schedule a backoff that would land past it and fails with the distinguishable RPC-retry-budget-exhausted error instead of continuing the chain. Unset (the default) leaves the schedule's own arithmetic as the only bound — an 11-attempt call sleeps 81.1s in backoff alone (0.1s doubling to the 30s cap) and can outlive a caller's own deadline, so a lane whose budget is a pytest timeout sets this to fail fast.";
+            doc = "Cumulative wall-clock budget, in milliseconds, that ONE provider call may spend retrying: the retry loop refuses to schedule a backoff that would land past it and fails with the distinguishable RPC-retry-budget-exhausted error instead of continuing the chain. Unset (the default) leaves the schedule's own arithmetic as the only bound — an 11-attempt call sleeps 81.1s in backoff alone (0.1s doubling to the 30s cap) and can outlive a caller's own deadline, so a lane whose budget is a pytest timeout sets this to fail fast. A rate-limit refusal rides a seconds-scale curve instead (2s doubling to the same 30s cap, since a quota window's sub-second retries are guaranteed futile), so budget against a larger figure when the endpoint throttles.";
 
         anvil_fork_compute_units_per_second [opt usize] = None, env = "DEGENBOT_ANVIL_FORK_COMPUTE_UNITS_PER_SECOND", def = "(unset)",
 

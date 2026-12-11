@@ -967,9 +967,9 @@ mod tests {
     }
 
     /// Decode one recorded `aggregate3` calldata into its `(target,
-    /// sub-calldata)` pairs.
+    /// sub-calldata)` pairs — the canonical `(address,bool,bytes)` Call3 order.
     fn decode_sub_calls(data: &[u8]) -> Vec<(Address, Bytes)> {
-        let ty: DynSolType = "(bool,address,bytes)[]".parse().unwrap();
+        let ty: DynSolType = "(address,bool,bytes)[]".parse().unwrap();
         let decoded = ty.abi_decode(&data[4..]).unwrap();
         let DynSolValue::Array(items) = decoded else {
             panic!("aggregate3 params decode to an array");
@@ -981,9 +981,9 @@ mod tests {
                     panic!("each aggregate3 item is a tuple");
                 };
                 let (DynSolValue::Address(target), DynSolValue::Bytes(sub)) =
-                    (&fields[1], &fields[2])
+                    (&fields[0], &fields[2])
                 else {
-                    panic!("each aggregate3 item is (bool,address,bytes)");
+                    panic!("each aggregate3 item is (address,bool,bytes)");
                 };
                 (*target, Bytes::from(sub.clone()))
             })

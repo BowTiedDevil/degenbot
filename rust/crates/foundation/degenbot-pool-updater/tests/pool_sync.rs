@@ -89,7 +89,7 @@ impl Replay {
                 verify_all_at_completion: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 progress: Arc::new(NoProgress),
-                provider: self.transport.as_alloy_provider().provider_arc(),
+                provider: self.transport.as_alloy_provider(),
                 now_ms: forward::RUN_NOW_MS,
                 poll_ms: 10,
                 checkpoint_cadence: 0,

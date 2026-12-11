@@ -18,7 +18,9 @@ use degenbot_db::{
 
 use crate::error::{CliError, ExitCode};
 use crate::pool::PoolFamily;
+
 use crate::strategy::StrategyFacetDescriptor;
+use degenbot_pool_updater::{BootstrapStop, EnumerationBoundary};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandReport {
@@ -44,6 +46,9 @@ impl CommandReport {
                 .map(|entry| entry.outcome.disposition())
                 .max(),
             Self::Pool(PoolReport::Synced { outcome, .. }) => Some(outcome.disposition()),
+            Self::Pool(PoolReport::Bootstrapped { outcome, .. }) => {
+                crate::pool::bootstrap_disposition(*outcome)
+            }
             Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
             _ => None,
         }
@@ -543,6 +548,33 @@ pub struct PoolReinit {
     pub clear: PoolResetClearOutcome,
 }
 
+/// One exchange's share of a `pool bootstrap` report: what its factory
+/// enumerated, what this run committed, and what is still owed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolBootstrapExchange {
+    /// The exchange `name` discriminator.
+    pub name: String,
+    /// The pools the factory enumerated for this run.
+    pub enumerated: usize,
+    /// The pool rows this run committed.
+    pub committed: usize,
+    /// The enumerated pools a previous run had already committed.
+    pub already_committed: usize,
+    /// The liquidity maps this run committed.
+    pub liquidity_maps: usize,
+    /// The marker the exchange row states when the run ends. `None` for a run
+    /// that did not finish: only the final batch's transaction writes it.
+    pub marker: Option<u64>,
+    /// The enumerated pools this run did not process. `enumerated` is the
+    /// factory's COUNT at the read block, so for an interrupted enumeration this
+    /// is the whole work owed — never the prefix the scan reached.
+    pub remaining: usize,
+    /// Where the enumeration was interrupted, when it was: the leg boundary the
+    /// scan reached and the count the factory answered. `None` for a run whose
+    /// enumeration completed.
+    pub interrupted_at: Option<EnumerationBoundary>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolReport {
     Updated {
@@ -612,6 +644,35 @@ pub enum PoolReport {
         block_number: u64,
         /// The named divergences (empty = GREEN).
         divergences: Vec<degenbot_pool_updater::LiquidityDivergence>,
+    },
+    /// `pool bootstrap`: the snapshot arm. Every enumerated pool is committed as
+    /// a synthesized chunk under the existing marker contract, one batch (one
+    /// transaction) at a time; the report states where the run committed through
+    /// and what the enumeration still owes, so an interrupted bootstrap resumes
+    /// over the row set it finds rather than re-reading it.
+    Bootstrapped {
+        chain_id: i64,
+        /// The batches this run committed.
+        batches_committed: usize,
+        /// The pool rows this run committed.
+        pools_committed: usize,
+        /// The liquidity maps this run committed.
+        liquidity_maps_committed: usize,
+        /// The last committed batch's snapshot block; `None` when no batch
+        /// committed.
+        committed_through: Option<u64>,
+        /// The single block every row of this run was read at (the pinned
+        /// snapshot). `None` when no enumerable exchange was active, so no read
+        /// happened.
+        block: Option<u64>,
+        /// The enumerated pools this run did not process: the work a cancelled,
+        /// capped, or incomplete run leaves to the next one.
+        remaining: usize,
+        /// Why the run stopped — every enumerated pool committed, the caller's
+        /// batch cap, or the caller's cancel at a batch boundary.
+        outcome: BootstrapStop,
+        /// Per-exchange facts, in the writer's sorted acquisition order.
+        exchanges: Vec<PoolBootstrapExchange>,
     },
 }
 
@@ -716,6 +777,92 @@ impl PoolReport {
                 block_number,
                 divergences,
             } => verification_lines(pool, *family, *block_number, divergences),
+            Self::Bootstrapped {
+                chain_id,
+                batches_committed,
+                pools_committed,
+                liquidity_maps_committed,
+                block,
+                committed_through,
+                remaining,
+                outcome,
+                exchanges,
+            } => {
+                let read_at = block.map_or_else(
+                    || "no enumerable exchange was active, so no block was read".to_string(),
+                    |block| format!("every row was read at block {block}"),
+                );
+                let leftover = if *remaining == 0 {
+                    String::new()
+                } else {
+                    format!(" {remaining} enumerated pool(s) remain.")
+                };
+                // Only the final batch's transaction writes the exchange markers, so a
+                // run that did not finish states no committed position — the committed
+                // rows are the resume point, and the next run skips them.
+                let marker = committed_through.map_or_else(
+                    || {
+                        "no marker was written, so the next run resumes over the committed \
+                         rows"
+                            .to_string()
+                    },
+                    |block| format!("the exchange markers state block {block}"),
+                );
+                let head = match outcome {
+                    BootstrapStop::Complete => format!(
+                        "Chain {chain_id}: bootstrapped {pools_committed} pools \
+                         ({liquidity_maps_committed} liquidity maps) in {batches_committed} \
+                         batches; {read_at}; every enumerated pool is committed and {marker}."
+                    ),
+                    BootstrapStop::Unprocessed => format!(
+                        "Chain {chain_id}: the snapshot is INCOMPLETE — {pools_committed} pools \
+                         ({liquidity_maps_committed} liquidity maps) committed in \
+                         {batches_committed} batches, {read_at}.{leftover} {marker}; no run may \
+                         report this as complete."
+                    ),
+                    BootstrapStop::BatchLimit => format!(
+                        "Chain {chain_id}: stopped at the batch cap after {batches_committed} \
+                         batches ({pools_committed} pools, {liquidity_maps_committed} liquidity \
+                         maps), {read_at}.{leftover} {marker}."
+                    ),
+                    BootstrapStop::Cancelled if *batches_committed == 0 => format!(
+                        "Chain {chain_id}: cancelled before the first batch committed; nothing \
+                         was written.{leftover}"
+                    ),
+                    BootstrapStop::Cancelled => format!(
+                        "Chain {chain_id}: cancelled at a batch boundary after \
+                         {batches_committed} batches ({pools_committed} pools, \
+                         {liquidity_maps_committed} liquidity maps), {read_at}.{leftover} \
+                         {marker}. Committed batches stay durable."
+                    ),
+                };
+                let mut lines = vec![head];
+                for exchange in exchanges {
+                    // An interrupted enumeration states the boundary it reached and the
+                    // FACTORY's count: the whole set is owed, never the prefix it read.
+                    let interrupted =
+                        exchange
+                            .interrupted_at
+                            .map_or_else(String::new, |boundary| {
+                                format!(
+                            ", enumeration interrupted at {}/{} (the whole set is still owed)",
+                            boundary.read, boundary.total
+                        )
+                            });
+                    lines.push(format!(
+                        "  {}: enumerated {}, committed {} ({} already committed), {} liquidity \
+                         maps, {} remaining, marker {}{interrupted}",
+                        exchange.name,
+                        exchange.enumerated,
+                        exchange.committed,
+                        exchange.already_committed,
+                        exchange.liquidity_maps,
+                        exchange.remaining,
+                        render_block(exchange.marker),
+                    ));
+                }
+                lines
+            }
         }
     }
 }

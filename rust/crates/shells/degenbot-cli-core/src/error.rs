@@ -293,6 +293,22 @@ pub enum CliError {
         /// read-only cursor read itself failed.
         resume: Option<Vec<ExchangeResumeState>>,
     },
+    /// A `pool bootstrap` pipeline failure: the endpoint the snapshot run was
+    /// bound to, the chain it populates, and the per-exchange resume state — the
+    /// same diagnostic the update arms render. A bootstrap names no block range
+    /// (it reads at the block each batch pins), so the resume snapshot is the
+    /// whole committed position.
+    PoolBootstrap {
+        /// The chain the run populates.
+        chain_id: i64,
+        /// The RPC endpoint the run was bound to.
+        rpc_url: String,
+        /// The underlying driver failure.
+        message: String,
+        /// The post-failure per-exchange resume snapshot; `None` when the
+        /// read-only cursor read itself failed.
+        resume: Option<Vec<ExchangeResumeState>>,
+    },
     /// A malformed block identifier — the exact `Invalid block tag: {tag}`
     /// refusal.
     InvalidBlockTag(String),
@@ -432,6 +448,19 @@ impl CliError {
                 if resume.is_some() {
                     " Committed chunks stay durable; rerunning resumes from the recorded \
                      per-exchange cursors."
+                } else {
+                    ""
+                }
+            ),
+            Self::PoolBootstrap {
+                chain_id,
+                rpc_url,
+                message,
+                resume,
+            } => format!(
+                "Chain {chain_id}: pool bootstrap against {rpc_url} failed: {message}{}",
+                if resume.is_some() {
+                    " Committed batches stay durable; rerunning commits only the pools this                      database does not already hold."
                 } else {
                     ""
                 }
@@ -634,6 +663,7 @@ impl CliError {
             | Self::UnknownDeployment { .. }
             | Self::UnknownExchange { .. }
             | Self::PoolSync { .. }
+            | Self::PoolBootstrap { .. }
             | Self::InvalidBlockTag(_)
             | Self::BlockResolution(_)
             | Self::InvalidAddress(_)

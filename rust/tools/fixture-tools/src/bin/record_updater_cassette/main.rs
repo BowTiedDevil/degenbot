@@ -651,7 +651,7 @@ fn pool_spec(
     chain_id: i64,
     to_block: u64,
     chunk_size: u64,
-    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+    provider: degenbot_rpc::provider::AlloyProvider,
 ) -> PoolSyncSpec {
     PoolSyncSpec {
         chain_id,
@@ -679,7 +679,7 @@ fn run_pool_sync_off_runtime(
     chain_id: i64,
     to_block: u64,
     chunk_size: u64,
-    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+    provider: degenbot_rpc::provider::AlloyProvider,
 ) -> Result<PoolSyncReport, String> {
     std::thread::spawn(move || {
         let (db, _state) =
@@ -1261,7 +1261,7 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
                 chain_id_i64,
                 args.to_block,
                 args.to_block - args.from_block + 1,
-                recorder.as_alloy_provider().provider_arc(),
+                recorder.as_alloy_provider(),
             )?;
             report.total_pools_written + report.total_liquidity_applies
         }
@@ -1515,7 +1515,7 @@ mod tests {
     /// per-chunk gate policy the loop also ran.
     #[test]
     fn the_pool_lane_states_a_bounded_update_run() {
-        let spec = pool_spec(1, 12, 5, seed_provider().provider_arc());
+        let spec = pool_spec(1, 12, 5, seed_provider());
 
         assert!(spec.stopping.is_bounded());
         assert!(

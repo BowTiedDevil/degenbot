@@ -47,6 +47,7 @@ const JSON_RPC_RATE_LIMIT_MESSAGE_MARKERS: &[&str] = &[
     "too many requests",
     "compute units exceeded",
     "exceeded its rate",
+    "request limit reached",
 ];
 
 /// Whether a JSON-RPC `ErrorResp` (code, message) represents a provider
@@ -297,6 +298,39 @@ mod tests {
             "-32004 should map to RateLimited, got {provider_err:?}"
         );
         assert!(provider_err.is_retryable());
+    }
+
+    /// Base's public endpoint (`mainnet.base.org`) answers quota exhaustion
+    /// with `-32011` "request limit reached" (captured on the wire). The
+    /// marker phrase — not the generic server-error code — must map it to
+    /// `RateLimited` so the retry loop backs off instead of failing the
+    /// caller fast on the first throttle.
+    #[test]
+    fn json_rpc_rate_limit_message_request_limit_reached_classified_as_rate_limited() {
+        let json = r#"{"code":-32011,"message":"request limit reached"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_getLogs failed");
+        assert!(
+            matches!(provider_err, ProviderError::RateLimited { .. }),
+            "-32011 'request limit reached' should map to RateLimited, got {provider_err:?}"
+        );
+        assert!(provider_err.is_retryable());
+    }
+
+    /// `-32011` WITHOUT a quota message stays `RpcError`: the code is the
+    /// generic server-error band, so classification rides the marker alone.
+    #[test]
+    fn request_limit_code_without_quota_message_stays_rpc_error() {
+        let json = r#"{"code":-32011,"message":"header not found"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_getLogs failed");
+        assert!(
+            matches!(provider_err, ProviderError::RpcError { code: -32011, .. }),
+            "-32011 without a quota message should stay RpcError, got {provider_err:?}"
+        );
+        assert!(!provider_err.is_retryable());
     }
 
     /// `Infura`-style `-32001` carrying a rate-limit *message* maps to

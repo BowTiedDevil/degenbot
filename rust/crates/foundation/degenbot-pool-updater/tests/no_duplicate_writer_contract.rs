@@ -96,7 +96,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
     // The competitor: the SUPPORTED entry point over the committed capture.
     let transport = CassetteReplayTransport::new(cassette);
     let refused = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider())
         .expect_err("a held scope refuses the second writer");
     match refused {
         PoolSyncError::Sync(SyncError::MarketHeld {
@@ -135,7 +135,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
         )
         .expect("the holder records its own outcome");
     let committed = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider())
         .expect("the released scope admits the run");
     assert_eq!(committed.outcome, StopReason::TargetComplete);
     assert_eq!(

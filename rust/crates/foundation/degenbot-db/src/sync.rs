@@ -83,7 +83,7 @@ pub use continuous::{
     AaveSeedUserRow, ReserveIdentity,
 };
 pub use continuous::{CommittedChunk, MarketCursor};
-pub use error::{ChunkRefusal, CursorMove, SyncError};
+pub use error::{ChunkRefusal, CursorMove, StagedClaim, StagedState, SyncError};
 pub use fence::{
     hold_shared, probe, FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope,
     ProjectionWriterGuard, SharedFenceHold, FENCE_ACQUIRE_RETRY,

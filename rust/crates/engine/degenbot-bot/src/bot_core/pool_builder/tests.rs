@@ -342,7 +342,7 @@ fn aggregate3_ret(items: &[(bool, Vec<u8>)]) -> Vec<u8> {
 
 /// The `(target, sub_calldata)` pairs one `aggregate3` request carries.
 fn decode_batch_calls(data: &[u8]) -> Vec<(Address, Vec<u8>)> {
-    let ty: DynSolType = "(bool,address,bytes)[]".parse().unwrap();
+    let ty: DynSolType = "(address,bool,bytes)[]".parse().unwrap();
     let decoded = ty.abi_decode(&data[4..]).unwrap();
     let DynSolValue::Array(items) = decoded else {
         panic!("aggregate3 params decode to an array");
@@ -353,9 +353,9 @@ fn decode_batch_calls(data: &[u8]) -> Vec<(Address, Vec<u8>)> {
             let DynSolValue::Tuple(fields) = item else {
                 panic!("each aggregate3 item is a tuple");
             };
-            let (DynSolValue::Address(target), DynSolValue::Bytes(sub)) = (&fields[1], &fields[2])
+            let (DynSolValue::Address(target), DynSolValue::Bytes(sub)) = (&fields[0], &fields[2])
             else {
-                panic!("aggregate3 items carry (bool,address,bytes)");
+                panic!("aggregate3 items carry (address,bool,bytes)");
             };
             (*target, sub.clone())
         })

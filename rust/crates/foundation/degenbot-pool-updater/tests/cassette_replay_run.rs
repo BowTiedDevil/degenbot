@@ -37,6 +37,20 @@ use degenbot_rpc::replay_surface::ReplayCapture;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+/// The reviewed expectation for this span, pinned HERE rather than read from the
+/// capture's `rpc` block: that block states the legacy envelope plus the four
+/// per-call fallbacks the batch used to degrade into, so it no longer describes
+/// what a canonical `aggregate3` answer drives (one batch call, no fallback).
+/// A re-recorded corpus refreshes these literals; a shaping regression fails them.
+const EXPECTED_ROUND_TRIPS: u64 = 7;
+const EXPECTED_RESPONSE_BYTES: u64 = 55_503;
+const EXPECTED_PER_METHOD: &[(&str, u64)] = &[
+    ("eth_call", 1),
+    ("eth_chainId", 1),
+    ("eth_getBlockByNumber", 3),
+    ("eth_getLogs", 2),
+];
+
 /// The applied counts the authority states for this capture, asserted by every
 /// arm that commits: the forward conversion moves no relational row.
 fn applied_counts() -> (usize, usize) {
@@ -89,7 +103,7 @@ impl Replay {
             span.to_block,
             span.to_block - span.from_block + 1,
         )
-        .run_on_fixture(&self.db, self.transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&self.db, self.transport.as_alloy_provider())
     }
 
     fn record(&self) -> degenbot_db::sync::RunRecord {
@@ -184,13 +198,20 @@ fn the_forward_driver_commits_the_recorded_span_offline() {
         "every request must be a served ledger entry — a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served, replay.capture.rpc.round_trips,
+        served.served, EXPECTED_ROUND_TRIPS,
         "RPC round-trip count drifted — the run's surface added or removed a pass: {served:?}"
     );
     assert_eq!(
-        served.response_bytes, replay.capture.rpc.response_bytes,
+        served.response_bytes, EXPECTED_RESPONSE_BYTES,
         "served response bytes drifted — the corpus's recorded answers changed shape"
     );
+    for (method, count) in EXPECTED_PER_METHOD {
+        assert_eq!(
+            served.per_method.get(*method).map_or(0, |m| m.served),
+            *count,
+            "the {method} pass drifted: {served:?}"
+        );
+    }
     assert_eq!(
         served
             .per_method

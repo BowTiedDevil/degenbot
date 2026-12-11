@@ -480,6 +480,102 @@ mod tests {
         );
     }
 
+    /// A `pool bootstrap` ENUMERATION event paints the bar: the factory's count is
+    /// read once up front, so enumeration progress has a real percentage (unlike a
+    /// committed batch, which does not).
+    ///
+    /// This is the console half of the enumeration seam
+    /// (`degenbot_rpc::factory_enumeration::enumerate_factory_pools_with` reports
+    /// `read`/`total` per 1024-entry leg): an event on this target carrying those
+    /// fields as `progress_pct` needs no change here, so the driver's emit is the
+    /// only remaining hop for mid-enumeration progress on a 3.09M-pair run.
+    #[test]
+    fn a_bootstrap_enumeration_event_paints_the_bar() {
+        let painter = Arc::new(Painter::from_draw_target(
+            Some(ProgressDrawTarget::hidden()),
+        ));
+        let subscriber = tracing_subscriber::registry().with(Layer::new(Arc::clone(&painter)));
+        tracing::subscriber::with_default(subscriber, || {
+            // Exactly the event the run's driver emits from inside the enumeration
+            // seam (`chain_id` is dropped by the layer; the batch line carries the
+            // run identity).
+            tracing::info!(
+                target: POOL_TARGET,
+                chain_id = 8453i64,
+                exchange_id = 3i64,
+                exchange = %"uniswap_v2",
+                read = 2_048u64,
+                total = 4_096u64,
+                progress_pct = 50u64,
+                "pool bootstrap: enumerating"
+            );
+        });
+        assert_eq!(
+            painter.position(),
+            Some(50),
+            "enumeration progress is a percentage of the factory's own count"
+        );
+        assert_eq!(
+            painter.message().as_deref(),
+            Some("pool bootstrap: enumerating"),
+            "the bar states the phase; the position is the percentage of the factory count"
+        );
+        painter.finish();
+    }
+
+    /// A `pool bootstrap` batch event renders ONE status line: a bootstrap has no
+    /// percentage (the run's whole work is unknown until the enumeration answers),
+    /// so the record is the line, and the line carries the pools this batch
+    /// committed, the run's running total, and the elapsed time.
+    #[test]
+    fn a_bootstrap_batch_event_renders_one_status_line() {
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let painter = Arc::new(Painter::with_status(Box::new(CaptureSink(Arc::clone(
+            &captured,
+        )))));
+        let subscriber = tracing_subscriber::registry().with(Layer::new(Arc::clone(&painter)));
+        tracing::subscriber::with_default(subscriber, || {
+            for (batches_committed, pools_committed, pools_committed_total) in
+                [(1usize, 2usize, 2usize), (2, 2, 4)]
+            {
+                tracing::info!(
+                    target: POOL_TARGET,
+                    block = 26_000_000u64 + u64::try_from(batches_committed).unwrap_or(0),
+                    pools_committed,
+                    pools_committed_total,
+                    liquidity_maps_committed = 0usize,
+                    batches_committed,
+                    elapsed_ms = 1_234u64,
+                    "pool bootstrap: batch committed"
+                );
+            }
+        });
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "one line per committed batch, never a bar: {text}"
+        );
+        assert_eq!(
+            lines[0],
+            "pool bootstrap: batch committed block=26000001 pools_committed=2 \
+             pools_committed_total=2 liquidity_maps_committed=0 batches_committed=1 \
+             elapsed_ms=1234"
+        );
+        assert_eq!(
+            lines[1],
+            "pool bootstrap: batch committed block=26000002 pools_committed=2 \
+             pools_committed_total=4 liquidity_maps_committed=0 batches_committed=2 \
+             elapsed_ms=1234"
+        );
+        assert_eq!(
+            painter.position(),
+            None,
+            "a bootstrap event draws no bar: it has no percentage to state"
+        );
+    }
+
     #[test]
     fn a_percentage_event_paints_and_renders_no_status_line() {
         let captured = Arc::new(Mutex::new(Vec::<u8>::new()));

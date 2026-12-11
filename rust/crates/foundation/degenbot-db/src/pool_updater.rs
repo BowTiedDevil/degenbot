@@ -123,6 +123,9 @@ impl std::fmt::Debug for PoolUpdaterDb<'_> {
     }
 }
 
+// With sql-ledger off no method names 'db, so clippy suggests eliding it;
+// borrow_fixture (gated) needs the name to tie the handle to the db's lifetime.
+#[cfg_attr(not(feature = "sql-ledger"), expect(clippy::elidable_lifetime_names))]
 impl<'db> PoolUpdaterDb<'db> {
     /// Open `path` for writes and wrap it as the run's handle.
     ///
@@ -239,6 +242,39 @@ impl<'db> PoolUpdaterDb<'db> {
     ) -> Result<Option<LiquidityPoolRow>, DbError> {
         let conn = self.connection.lock();
         DegenbotDb::fetch_pool_by_address_on_conn(&conn, address, chain)
+    }
+
+    /// Every pool row on `chain_id` whose address is one of `addresses`, as
+    /// `(address, exchange_id)` pairs, read through this handle.
+    ///
+    /// # Errors
+    ///
+    /// See [`DegenbotDb::fetch_pool_owners_on_conn`].
+    pub fn pool_owners(
+        &self,
+        chain_id: i64,
+        addresses: &[Address],
+    ) -> Result<Vec<(Address, i64)>, DbError> {
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection.lock();
+        DegenbotDb::fetch_pool_owners_on_conn(&conn, chain_id, addresses)
+    }
+
+    /// The `(token0, token1)` pair the pool row at `address` on `chain` was created
+    /// with, read through this handle.
+    ///
+    /// # Errors
+    ///
+    /// See [`DegenbotDb::fetch_pool_tokens_on_conn`].
+    pub fn pool_tokens(
+        &self,
+        address: Address,
+        chain: i64,
+    ) -> Result<Option<(Address, Address)>, DbError> {
+        let conn = self.connection.lock();
+        DegenbotDb::fetch_pool_tokens_on_conn(&conn, address, chain)
     }
 
     /// Every V3 pool address on `chain_id`, read through this handle.

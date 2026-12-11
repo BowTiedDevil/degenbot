@@ -48,10 +48,10 @@ use tempfile::TempDir;
 /// checksummed - an independent literal from the committed corpus).
 const CREATED_POOL_CHECKSUMMED: &str = "0x1cD938dF5700D97B393dd9ad3bd5fF2Dd7fA8E13";
 
-/// The `ticks(int24)` selector - the gate's per-tick read (Multicall3
-/// degrades to direct calls against this historical state; the cassette
-/// records both).
-const TICKS_SELECTOR: &str = "0xf30dba93";
+/// The `ticks(int24)` selector - the gate's per-tick read. The canonical
+/// `aggregate3` answer carries those rows inside one batch, so the probe
+/// faults the row, never the standalone direct entry.
+const TICKS_SELECTOR: [u8; 4] = [0xf3, 0x0d, 0xba, 0x93];
 
 /// Parse a cassette ledger key into `(method, params)`.
 fn key_parts(key: &str) -> (String, Value) {
@@ -106,35 +106,17 @@ fn probe_a_mutated_verification_answer_rolls_the_chunk_back() {
     let chain_id = i64::try_from(cassette.chain_id).unwrap();
     let span = capture.span;
 
-    // Locate ONE recorded verification answer - the first `ticks(int24)`
-    // read (the gate's per-tick gross/net lookup) - and mutate its
-    // liquidityGross word (the response's first 32-byte word) in memory.
-    let ticks_key = cassette
-        .entries
-        .keys()
-        .find(|key| {
-            let (method, params) = key_parts(key);
-            method == "eth_call"
-                && params[0]["input"]
-                    .as_str()
-                    .is_some_and(|input| input.starts_with(TICKS_SELECTOR))
-        })
-        .expect("the cassette records the gate's ticks() reads")
-        .clone();
-
-    let mutated = forward::with_entry_response(&cassette, &ticks_key, |response| {
-        let CassetteResponse::Success { result } = response else {
-            panic!("the ticks() entry replays a success");
-        };
-        let hex = result.as_str().expect("hex result");
+    // Locate the first `ticks(int24)` ROW inside the canonical aggregate3
+    // answer (the gate's per-tick gross/net lookup) and mutate its
+    // liquidityGross word (the row's first 32-byte word) in memory.
+    let mutated = forward::with_batch_row_response(&cassette, TICKS_SELECTOR, |return_data| {
         // gross = the first 32-byte word; flip its low nibble ('f' -> 'e'
         // for the recorded corpus answer 0x...15b143acff395a30a4f - any
         // other recorded value would differ by the same one-ulp shape).
-        assert_eq!(&hex[64..66], "4f", "corpus-pinned gross low byte");
-        let mutated_hex = format!("{}e{}", &hex[..65], &hex[66..]);
-        CassetteResponse::Success {
-            result: Value::String(mutated_hex),
-        }
+        assert_eq!(return_data[31], 0x4f, "corpus-pinned gross low byte");
+        let mut lied = return_data.to_vec();
+        lied[31] = 0x4e;
+        lied
     });
 
     // D5 injection: the mutated cassette answers the gated run.
@@ -147,7 +129,7 @@ fn probe_a_mutated_verification_answer_rolls_the_chunk_back() {
     let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     let err = forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-        .run_on_fixture(&db, provider.provider_arc())
+        .run_on_fixture(&db, provider)
         .expect_err("a lying chain answer MUST fail the gated run");
 
     // (1) The exact red: RunError::Verification carrying the diverging pool,
@@ -259,7 +241,7 @@ fn probe_b_dropped_log_turns_the_run_outcome_and_dump_red() {
     // committed corpus's 1 - an independent literal).
     let report =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run_on_fixture(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider)
             .expect("the run itself completes - the OUTCOME is the red");
     let committed_pools = capture
         .pool_applied()
@@ -357,7 +339,7 @@ fn probe_c_mutated_apply_input_turns_the_dump_golden_red() {
     // The run COMMITS (61 is a valid tick spacing) - the red is the dump.
     let report =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run_on_fixture(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider)
             .expect("the mutated input still decodes to a valid pool");
     assert_eq!(
         report.total_pools_written,

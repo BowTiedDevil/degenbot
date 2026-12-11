@@ -35,43 +35,34 @@ use degenbot_db::sync::{
 };
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{PoolSyncError, RunError, POOL_SYNC_FAMILY};
-use degenbot_rpc::cassette::{Cassette, CassetteResponse};
+use degenbot_rpc::cassette::Cassette;
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
-use serde_json::Value;
 use std::path::Path;
 use tempfile::TempDir;
 
 const CHAIN: i64 = 1;
 
 /// The `ticks(int24)` selector — the gate's per-tick read.
-const TICKS_SELECTOR: &str = "0xf30dba93";
+const TICKS_SELECTOR: [u8; 4] = [0xf3, 0x0d, 0xba, 0x93];
 
 /// The committed capture with ONE recorded verification answer replaced by a
 /// one-ulp lie: the gate reads it back and diverges.
+///
+/// The fault lands on the ROW inside the canonical `aggregate3` answer, because
+/// that is where the gate reads its tick rows; faulting the standalone direct
+/// call would be a lie nothing consumes.
 fn divergent_verification_cassette() -> Cassette {
-    let cassette = forward::committed_cassette();
-    let ticks_key = cassette
-        .entries
-        .keys()
-        .find(|key| {
-            let parsed: Value = serde_json::from_str(key).expect("a canonical ledger key");
-            parsed[0].as_str() == Some("eth_call")
-                && parsed[1][0]["input"]
-                    .as_str()
-                    .is_some_and(|input| input.starts_with(TICKS_SELECTOR))
-        })
-        .expect("the cassette records the gate's ticks() reads")
-        .clone();
-    forward::with_entry_response(&cassette, &ticks_key, |response| {
-        let CassetteResponse::Success { result } = response else {
-            panic!("the ticks() entry replays a success");
-        };
-        let hex = result.as_str().expect("hex result");
-        assert_eq!(&hex[64..66], "4f", "corpus-pinned gross low byte");
-        CassetteResponse::Success {
-            result: Value::String(format!("{}e{}", &hex[..65], &hex[66..])),
-        }
-    })
+    forward::with_batch_row_response(
+        &forward::committed_cassette(),
+        TICKS_SELECTOR,
+        |return_data| {
+            // gross = the first 32-byte word's low byte: '4f' -> '4e'.
+            assert_eq!(return_data[31], 0x4f, "corpus-pinned gross low byte");
+            let mut lied = return_data.to_vec();
+            lied[31] = 0x4e;
+            lied
+        },
+    )
 }
 
 /// The exchange's seeded `Forward` claim.
@@ -169,7 +160,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
     // ---- 1. The divergent chunk: refused, and every cursor stays put. ----
     let liar = CassetteReplayTransport::new(divergent_verification_cassette()).as_alloy_provider();
     let error = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run_on_fixture(&db, liar.provider_arc())
+        .run_on_fixture(&db, liar)
         .expect_err("a lying chain answer MUST fail the gated chunk");
     let PoolSyncError::Run(RunError::Verification {
         pool, divergences, ..
@@ -189,7 +180,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
 
     let clean = CassetteReplayTransport::new(committed).as_alloy_provider();
     let retried = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run_on_fixture(&db, clean.provider_arc())
+        .run_on_fixture(&db, clean)
         .expect("the retry over clean truth commits");
     let applied = capture
         .pool_applied()
@@ -237,7 +228,7 @@ fn a_competing_scope_fence_refuses_before_any_chain_read_and_records_no_partial_
 
     let transport = CassetteReplayTransport::new(cassette);
     let error = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider())
         .expect_err("a held scope refuses the run");
 
     match error {
@@ -280,7 +271,7 @@ fn a_competing_scope_fence_refuses_before_any_chain_read_and_records_no_partial_
     // Releasing the fence admits the very same request.
     drop(holder);
     let committed = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider())
         .expect("the released scope admits the run");
     assert_eq!(committed.outcome, StopReason::TargetComplete);
     assert_eq!(

@@ -39,6 +39,29 @@ pub enum DbError {
     #[error("liquidity map refused the delta: {0}")]
     LiquidityMap(#[from] degenbot_math::concentrated_liquidity::liquidity_map::MapRefusal),
 
+    /// A chunk's events do not follow the pool's committed liquidity stamp: the stored
+    /// map is stamped at or after the first event the chunk carries, so the map may be
+    /// bootstrap-staged ahead of the marker that claims it (a capped bootstrap rerun
+    /// rebuilt it and stopped). The sync driver translates this into the typed
+    /// `ChunkRefusal::BootstrapStaged` refusal that names the remedies.
+    #[error(
+        "pool {pool} holds a liquidity map stamped at block {stamp_block}:{stamp_log_index}, \
+         but this chunk's first event is at {event_block}:{event_log_index} - the map may be \
+         bootstrap-staged ahead of its marker"
+    )]
+    StagedLiquidityMap {
+        /// The pool whose map the chunk's events do not follow (checksummed).
+        pool: String,
+        /// The block the stored map is stamped at.
+        stamp_block: u64,
+        /// The log index the stored map is stamped at.
+        stamp_log_index: u64,
+        /// The block of the chunk's first liquidity event.
+        event_block: u64,
+        /// The log index of the chunk's first liquidity event.
+        event_log_index: u64,
+    },
+
     /// A single-row lookup that expected exactly one row found none.
     #[error("required row not found: {0}")]
     MissingRow(String),
@@ -249,6 +272,7 @@ impl DbError {
             Self::CursorResetRequired { .. } | Self::IdentityAmbiguity { .. } => {
                 StopReason::ResetRequired
             }
+            Self::StagedLiquidityMap { .. } => StopReason::ModeMismatch,
             Self::LedgerArmed
             | Self::IntegerColumn(_)
             | Self::Decode(_)

@@ -606,7 +606,7 @@ fn seeded_db(dir: &Path, harness: Address, from: u64, file_name: &str) -> std::p
 fn chunk_spec(
     to_block: u64,
     chunk_size: u64,
-    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+    provider: degenbot_rpc::provider::AlloyProvider,
 ) -> PoolSyncSpec {
     PoolSyncSpec {
         chain_id: i64::try_from(CHAIN_ID).unwrap(),
@@ -634,7 +634,7 @@ fn run_chunk(
     provider: degenbot_rpc::provider::AlloyProvider,
     scenario: &str,
 ) -> Result<(), String> {
-    run_pool_sync(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
+    run_pool_sync(db, chunk_spec(to, to - from + 1, provider))
         .map(|_report| ())
         .map_err(|e| match &e {
             PoolSyncError::Run(RunError::InheritedMapSuspect {

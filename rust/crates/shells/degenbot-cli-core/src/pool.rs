@@ -26,14 +26,15 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{PoolChainScope, ReadError};
-use degenbot_db::sync::{RunStop, StoppingPolicy};
+use degenbot_db::sync::{RunStop, StoppingPolicy, TerminalDisposition};
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
 };
 use degenbot_pool_updater::{
-    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolSyncError, PoolSyncReport,
-    PoolSyncSpec, RunError,
+    run_pool_bootstrap, run_pool_sync, verify_liquidity_map_on_chain, BootstrapBatch,
+    BootstrapError, BootstrapSink, BootstrapStop, NoProgress, PoolBootstrapSpec, PoolSyncError,
+    PoolSyncReport, PoolSyncSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -42,10 +43,15 @@ use crate::cancel::CancelHandle;
 use crate::context::CliContext;
 use crate::error::{CliError, ExchangeResumeState, PoolUpdateFailure};
 use crate::prompt::{PromptPlan, Prompter};
-use crate::report::{PoolReinit, PoolReport};
+use crate::report::{PoolBootstrapExchange, PoolReinit, PoolReport};
 
 /// The RPC retry budget the verify arm's spot reads use.
 const RPC_MAX_RETRIES: u32 = 5;
+
+/// The pools one `pool bootstrap` batch commits when `--batch-size` names none:
+/// the driver's own default, and the width its Multicall3 state reads already
+/// chunk at (one read wave, one write transaction).
+pub const DEFAULT_BOOTSTRAP_BATCH_SIZE: usize = degenbot_pool_updater::BOOTSTRAP_BATCH_SIZE;
 
 /// The pool family `--family` selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +104,23 @@ pub enum PoolCommand {
         verify_all: bool,
         /// The block interval for the `--verify-all` gate.
         verify_all_interval: u64,
+    },
+    /// Populate every enumerable exchange from a factory SNAPSHOT: enumerate
+    /// its pools and read each pool's state at the pinned block, committing them
+    /// as synthesized chunks under the existing marker contract. Never issues
+    /// `eth_getLogs` — the pool set is an enumeration read and the maps are read
+    /// at the block, not accumulated from deltas.
+    Bootstrap {
+        /// The pools ONE transaction commits, summed across every exchange the run
+        /// holds.
+        batch_size: usize,
+        /// The raw `--block` identifier the snapshot pins (a tag, a tag with an
+        /// offset, or a block number); `None` — the absent flag or a bare
+        /// `latest` — is the block the run observes when it starts.
+        block: Option<String>,
+        /// Stop after committing this many batches (a batch boundary, never a
+        /// partial batch).
+        max_batches: Option<usize>,
     },
     /// Reset ONE exchange: purge it and re-seed its cold-boot substrate.
     Reset {
@@ -174,6 +197,11 @@ pub(crate) fn execute(
             *verify_all,
             *verify_all_interval,
         ),
+        PoolCommand::Bootstrap {
+            batch_size,
+            block,
+            max_batches,
+        } => bootstrap(ctx, cancel, *batch_size, block.as_deref(), *max_batches),
         PoolCommand::Reset {
             chain,
             name,
@@ -276,7 +304,7 @@ fn update(
         verify_all_at_completion: verify_all,
         cancel: cancel.flag(),
         progress: Arc::new(NoProgress),
-        provider: provider.provider_arc(),
+        provider,
         now_ms: crate::database::now_ms()?,
         poll_ms: 0,
         checkpoint_cadence: 0,
@@ -435,7 +463,7 @@ fn sync(
         verify_all_at_completion: verify_all,
         cancel: cancel.flag(),
         progress: Arc::new(NoProgress),
-        provider: provider.provider_arc(),
+        provider,
         now_ms: crate::database::now_ms()?,
         poll_ms: POOL_SYNC_POLL_MS,
         checkpoint_cadence,
@@ -490,6 +518,232 @@ fn sync_failure(
         PoolSyncError::Target(error) => CliError::from(error),
         PoolSyncError::Sync(error) => CliError::from(error),
         other => CliError::PoolSync {
+            chain_id,
+            rpc_url: rpc_url.to_string(),
+            message: other.to_string(),
+            resume: read_exchange_cursors(database_path, chain_id).ok(),
+        },
+    }
+}
+
+/// `pool bootstrap`.
+///
+/// The operator's snapshot arm (ADR-111 D2/D7): every enumerable exchange's
+/// factory is enumerated as a READ, each enumerated pool's state is read at ONE
+/// pinned block, and the rows commit as synthesized chunks. ZERO `eth_getLogs`
+/// requests: a 3,090,576 pair enumeration is a 3.09M-row write, not a 3.09M-block
+/// log scan.
+///
+/// The marker contract is the existing one, but written ONCE: the pinned block H
+/// is resolved before any enumeration and every read answers at it, every
+/// intermediate batch commits rows and maps with NO marker and NO cursor advance,
+/// and the FINAL batch's transaction states the position
+/// (`last_update_block` = H, `cursor_origin` = continuous, and that block's
+/// hash). A zero-remaining run finishes that marker through an empty anchored
+/// chunk, so a run reporting complete always has a real position. An interrupted
+/// run therefore leaves its rows durable and its exchange row stating nothing —
+/// which is the resume point, since the next run enumerates again and skips
+/// every pool already committed at that identity.
+///
+/// Progress is one line per committed batch plus the run's enumeration lines
+/// ([`BootstrapProgress`]); the caller's cancel stops the run at a batch boundary
+/// (or inside the enumeration, which reads the same flag before each 1024-entry
+/// leg), and the report states the block it committed through and the pools the
+/// enumeration still owes.
+fn bootstrap(
+    ctx: &CliContext<'_>,
+    cancel: &CancelHandle,
+    batch_size: usize,
+    block: Option<&str>,
+    max_batches: Option<usize>,
+) -> Result<PoolReport, CliError> {
+    bootstrap_with_sink(
+        ctx,
+        cancel,
+        batch_size,
+        block,
+        max_batches,
+        Arc::new(BootstrapProgress::default()),
+    )
+}
+
+/// `pool bootstrap` with a caller-supplied per-batch sink.
+///
+/// The console sink ([`BootstrapProgress`]) is what an operator runs. This entry
+/// exists because the batch boundary is where a cooperative cancel lands and
+/// where progress is reported: a test pins both by supplying a sink that latches
+/// the run's own cancel flag at a chosen batch.
+///
+/// # Errors
+///
+/// As [\`bootstrap\`].
+#[doc(hidden)]
+pub fn bootstrap_with_sink(
+    ctx: &CliContext<'_>,
+    cancel: &CancelHandle,
+    batch_size: usize,
+    block: Option<&str>,
+    max_batches: Option<usize>,
+    progress: Arc<dyn BootstrapSink>,
+) -> Result<PoolReport, CliError> {
+    if batch_size == 0 {
+        return Err(CliError::InvalidArgument(
+            "--batch-size must commit at least one pool".to_string(),
+        ));
+    }
+    if max_batches == Some(0) {
+        return Err(CliError::InvalidArgument(
+            "--max-batches must commit at least one batch".to_string(),
+        ));
+    }
+    let database_path = ctx.database_path()?.value;
+    let chain_id = ctx.chain_id()?.value;
+    let rpc_url = ctx.node_request_uri()?.value;
+    // Self-serve registration, exactly as the update arms do it: every supported
+    // exchange pair not in the DB registers inactive, so a bootstrap run never
+    // depends on prior CREATEs and never invents an exchange.
+    crate::registrations::ensure_supported_registrations(&database_path)?;
+    let chain = i64::try_from(chain_id)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
+    // `--block` states the block the FIRST batch prefers; absent (or a bare
+    // `latest`) pins the block the run observes at its start, exactly the
+    // semantics `--to-block` carries for `pool update`.
+    let pinned = requested_stop(block, &rpc_url)?;
+    let provider = match shared_runtime_block_on(async {
+        degenbot_rpc::provider::AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
+    }) {
+        Ok(Ok(provider)) => provider,
+        Ok(Err(err)) => {
+            return Err(bootstrap_failure(
+                BootstrapError::Provider(err),
+                &rpc_url,
+                chain,
+                &database_path,
+            ))
+        }
+        Err(cli_err) => return Err(cli_err),
+    };
+    let spec = PoolBootstrapSpec {
+        chain_id: chain,
+        block: pinned,
+        batch_size,
+        max_batches,
+        cancel: cancel.flag(),
+        progress,
+        provider,
+        now_ms: crate::database::now_ms()?,
+    };
+    let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
+    match run_pool_bootstrap(&database, spec) {
+        Ok(report) => Ok(bootstrap_report(report)),
+        Err(error) => Err(bootstrap_failure(error, &rpc_url, chain, &database_path)),
+    }
+}
+
+/// The per-batch progress surface for `pool bootstrap` (ADR-051 D9: the console
+/// paints progress; this crate only emits the events).
+///
+/// ONE event per COMMITTED batch on the pool domain target the argv facade's
+/// progress layer already owns, carrying what this batch committed, the run's
+/// running total, what the enumeration still owes, and the elapsed wall time. A
+/// batch has no percentage — the run's whole work is not known until the
+/// enumeration answers — so the facade renders it as one line.
+///
+/// The ENUMERATION's console line is not this sink's: the driver already emits
+/// `pool bootstrap: enumerating` on the same target (throttled, and always on the
+/// final leg) while it calls `report_enumeration`, whose defaulted body this arm
+/// leaves alone. Emitting a second event here would print two lines for one
+/// boundary, so the arm keeps exactly one home per progress fact: the core owns
+/// the enumeration line, the facade paints it, and the sink is the programmatic
+/// channel a Rust consumer can implement.
+///
+/// The cooperative `cancel` flag rides the same [`PoolBootstrapSpec`] into the
+/// enumerator, which reads it before each 1024-entry leg — so Ctrl-C interrupts
+/// inside the scan, not at the next batch boundary.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BootstrapProgress;
+
+impl BootstrapSink for BootstrapProgress {
+    fn report_batch(&self, batch: &BootstrapBatch) {
+        degenbot_core::op_info!(
+            domain = ingest,
+            block = batch.block,
+            pools_committed = batch.pools_committed,
+            pools_committed_total = batch.pools_committed_total,
+            liquidity_maps_committed = batch.liquidity_maps_committed,
+            batches_committed = batch.batches_committed,
+            pools_remaining = batch.pools_remaining,
+            elapsed_ms = u64::try_from(batch.elapsed.as_millis()).unwrap_or(u64::MAX),
+            "pool bootstrap: batch committed"
+        );
+    }
+}
+
+/// The console report one finished bootstrap renders: the batches and pools the
+/// run committed, the single block every row was read at, the marker the exchange
+/// rows state, and — the number a cancelled 3.09M-pair run exists to state — how
+/// many enumerated pools are still owed.
+///
+/// Every count is the driver's own: this arm states what the run reported rather
+/// than re-deriving it, so the console and the run cannot disagree about what was
+/// processed.
+fn bootstrap_report(report: degenbot_pool_updater::PoolBootstrapReport) -> PoolReport {
+    let exchanges: Vec<PoolBootstrapExchange> = report
+        .exchanges
+        .iter()
+        .map(|exchange| PoolBootstrapExchange {
+            name: exchange.name.clone(),
+            enumerated: exchange.enumerated,
+            committed: exchange.committed,
+            already_committed: exchange.already_committed,
+            liquidity_maps: exchange.liquidity_maps,
+            remaining: exchange.remaining,
+            marker: exchange.marker,
+            interrupted_at: exchange.interrupted_at,
+        })
+        .collect();
+    PoolReport::Bootstrapped {
+        chain_id: report.chain_id,
+        block: report.block,
+        batches_committed: report.batches_committed,
+        pools_committed: report.pools_committed,
+        liquidity_maps_committed: report.liquidity_maps_committed,
+        committed_through: report.committed_through,
+        remaining: report.pools_remaining,
+        outcome: report.outcome,
+        exchanges,
+    }
+}
+
+/// The supervisor consequence of a finished bootstrap (ADR-112 D7/D11).
+///
+/// A cancelled or capped run is the caller's own stop — a terminal outcome, never
+/// a failure, exactly as `pool update` states it, and each states how much is
+/// still owed. A run that ends with pools UNPROCESSED is a different thing: the
+/// snapshot is incomplete and nothing a rerun alone can settle if the cause is
+/// this database's state, so a supervisor must not read it as clean.
+#[must_use]
+pub fn bootstrap_disposition(outcome: BootstrapStop) -> Option<TerminalDisposition> {
+    match outcome {
+        BootstrapStop::Complete | BootstrapStop::BatchLimit | BootstrapStop::Cancelled => None,
+        BootstrapStop::Unprocessed => Some(TerminalDisposition::InterventionRequired),
+    }
+}
+
+/// The console failure one bootstrap run states: a target refusal keeps its
+/// typed arm, a coordination refusal keeps its own class and disposition, and
+/// every pipeline failure carries the endpoint, the chain, and the per-exchange
+/// resume state — the same diagnostic the update arms render.
+fn bootstrap_failure(
+    error: BootstrapError,
+    rpc_url: &str,
+    chain_id: i64,
+    database_path: &Path,
+) -> CliError {
+    match error {
+        BootstrapError::Target(error) => CliError::from(error),
+        BootstrapError::Sync(error) => CliError::from(error),
+        other => CliError::PoolBootstrap {
             chain_id,
             rpc_url: rpc_url.to_string(),
             message: other.to_string(),

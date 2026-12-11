@@ -28,6 +28,7 @@
 
 pub mod backfill;
 pub mod boot_gap;
+pub mod bootstrap;
 pub mod fetch;
 pub mod run;
 pub mod spec;
@@ -38,6 +39,12 @@ pub use boot_gap::{
     BootClocks, BootGapDisposition, BootGapInflation, BootGapPolicy, BootGapReading,
     BootGapRefusal, FamilyClock, OverrideSource, BOOT_GAP_OVERRIDE_ENV, BOOT_GAP_OVERRIDE_FLAG,
     DEFAULT_MAX_BOOT_GAP,
+};
+pub use bootstrap::{
+    run_pool_bootstrap, BootstrapBatch, BootstrapEnumeration, BootstrapError,
+    BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
+    NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
+    POOL_BOOTSTRAP_FAMILY,
 };
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,

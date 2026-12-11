@@ -2023,8 +2023,8 @@ mod tests {
             .and_then(Value::as_str)
             .expect("the batch names its calldata");
         assert!(
-            calldata.starts_with("0x134dd343"),
-            "the batch carries the aggregate3 selector: {calldata}"
+            calldata.starts_with("0x82ad56cb"),
+            "the batch carries the canonical aggregate3 selector: {calldata}"
         );
         let pin = &params[1];
         assert_eq!(

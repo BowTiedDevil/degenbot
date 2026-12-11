@@ -8,6 +8,9 @@
 
 use alloy::primitives::Address;
 
+/// SQLite's compile-time ceiling on bound variables per statement (the modern default).
+const SQLITE_MAX_VARIABLES: usize = 32_766;
+
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::rows::decode::decode_address;
@@ -325,6 +328,83 @@ impl DegenbotDb {
         let mut rows = stmt.query(rusqlite::params![address.to_checksum(None), chain])?;
         match rows.next()? {
             Some(row) => Ok(Some(LiquidityPoolRow::from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every pool row on `chain` whose address is one of `addresses`, as
+    /// `(address, exchange_id)` pairs.
+    ///
+    /// The staged-state gate asks this once per chunk: a creation whose row already exists is
+    /// a row the exchange's completeness marker does not claim, so the chunk's base upsert
+    /// would insert it a second time and fail on `(address, chain)`'s uniqueness. The address
+    /// list is batched under SQLite's variable limit, so ordinary chunk widths cost one
+    /// statement and never one statement per pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure and [`DbError::Decode`] on a stored
+    /// address no `address` column can hold.
+    pub(crate) fn fetch_pool_owners_on_conn(
+        conn: &rusqlite::Connection,
+        chain: i64,
+        addresses: &[Address],
+    ) -> Result<Vec<(Address, i64)>, DbError> {
+        let mut found = Vec::new();
+        for chunk in addresses.chunks(SQLITE_MAX_VARIABLES - 1) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT address, exchange_id FROM pools WHERE chain = ?1 AND address IN ({placeholders})"
+            ))?;
+            let mut values = Vec::with_capacity(chunk.len() + 1);
+            values.push(rusqlite::types::Value::Integer(chain));
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|address| rusqlite::types::Value::Text(address.to_checksum(None))),
+            );
+            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            while let Some(row) = rows.next()? {
+                let stored: String = row.get(0)?;
+                found.push((decode_address(&stored)?, row.get(1)?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The `(token0, token1)` pair a pool row on `chain` was created with, read
+    /// through its token rows, or `None` when no pool row sits at `address`.
+    ///
+    /// The bootstrap's dynamic-pool re-read validates the freshly derived identity
+    /// against this stored pair before it may refresh the pool's fee columns: a pool
+    /// whose on-chain truth changed fields under the same address is refused, never
+    /// silently re-pointed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure and [`DbError::Decode`] on a
+    /// stored token address no `address` column can hold.
+    pub(crate) fn fetch_pool_tokens_on_conn(
+        conn: &rusqlite::Connection,
+        address: Address,
+        chain: i64,
+    ) -> Result<Option<(Address, Address)>, DbError> {
+        let mut stmt = conn.prepare(
+            "SELECT t0.address, t1.address \
+             FROM pools p \
+             JOIN erc20_tokens t0 ON t0.id = p.token0_id \
+             JOIN erc20_tokens t1 ON t1.id = p.token1_id \
+             WHERE p.address = ?1 AND p.chain = ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![address.to_checksum(None), chain])?;
+        match rows.next()? {
+            Some(row) => Ok(Some((
+                decode_address(&row.get::<_, String>(0)?)?,
+                decode_address(&row.get::<_, String>(1)?)?,
+            ))),
             None => Ok(None),
         }
     }

@@ -226,11 +226,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> PathBuf {
 }
 
 /// One run's spec: an exact numeric target, no chunk cap, no market-wide gate.
-fn spec(
-    to_block: u64,
-    chunk_size: u64,
-    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> PoolSyncSpec {
+fn spec(to_block: u64, chunk_size: u64, provider: AlloyProvider) -> PoolSyncSpec {
     PoolSyncSpec {
         chain_id: CHAIN,
         stopping: StoppingPolicy::update_at(to_block),
@@ -257,15 +253,14 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
     let stub = StubNode::spawn(CHAIN as u64);
     let provider = get_runtime()
         .block_on(AlloyProvider::new(&stub.url, 5))
-        .unwrap()
-        .provider_arc();
+        .unwrap();
 
     let dir = TempDir::new().unwrap();
     let path = seeded_db(dir.path(), "multi_chunk.db");
     let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let report = run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&db),
-        spec(50, 10, Arc::clone(&provider)),
+        spec(50, 10, provider.clone()),
     )
     .unwrap();
 

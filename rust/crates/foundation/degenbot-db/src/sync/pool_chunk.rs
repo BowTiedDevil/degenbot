@@ -272,6 +272,31 @@ pub struct PoolChunkEvidence {
     starts: Vec<(ProjectionId, u64)>,
     follows: Vec<PoolFollowEvidence>,
     observed_head: Option<u64>,
+    marker: MarkerClaim,
+}
+
+/// What one chunk states about its held exchanges' completeness markers.
+///
+/// The two claims are the whole difference between "this unit is done through a
+/// block" and "these rows are staged": a bootstrap that must commit many batches
+/// at ONE read block cannot state a marker after each one, because every marker it
+/// stated would claim chain history the remaining batches have not read yet. The
+/// claim is a type rather than a flag so a staged chunk cannot also carry an anchor
+/// that nothing would write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerClaim {
+    /// The chunk states every held exchange's marker at its terminal height — the
+    /// `continuous` origin, and the block's hash when the chunk carries a resolved
+    /// anchor.
+    State {
+        /// The block anchor the marker names, when the rows were read at a resolved
+        /// block (a followed block, or a synthesized snapshot batch).
+        anchor: Option<ChainAnchor>,
+    },
+    /// The chunk writes rows and maps only: every held exchange row keeps the
+    /// marker it already held and no cursor advances. A synthesized bootstrap's
+    /// intermediate batch, which stages work toward ONE later marker.
+    Hold,
 }
 
 impl PoolChunkEvidence {
@@ -283,6 +308,64 @@ impl PoolChunkEvidence {
             starts: Vec::new(),
             follows: Vec::new(),
             observed_head: None,
+            marker: MarkerClaim::State { anchor: None },
+        }
+    }
+
+    /// A chunk whose terminal IS a resolved block anchor: a synthesized chunk
+    /// states the block its rows were READ at, so every held exchange row is left
+    /// naming that height, the `continuous` origin, and `hash(block)` beside it -
+    /// the existing marker contract a follow chunk also states, without a frame.
+    ///
+    /// The terminal is derived from the anchor, so the two can never disagree. A
+    /// later run adopts the marker from the height plus one and never re-reads the
+    /// rows this chunk committed.
+    #[must_use]
+    pub const fn anchored(anchor: ChainAnchor) -> Self {
+        Self {
+            terminal: anchor.number(),
+            starts: Vec::new(),
+            follows: Vec::new(),
+            observed_head: None,
+            marker: MarkerClaim::State {
+                anchor: Some(anchor),
+            },
+        }
+    }
+
+    /// A chunk that stages rows WITHOUT stating a marker: every held exchange row
+    /// keeps the height, origin, and anchor it already held, and no cursor advances.
+    ///
+    /// A synthesized bootstrap reads its whole enumeration at ONE block, so no batch
+    /// before the last may state that block as the exchange's completeness marker —
+    /// the unread remainder would be skipped by the next run. The driver commits its
+    /// intermediate batches here and states the marker once, in the final batch.
+    #[must_use]
+    pub const fn staged(terminal: u64) -> Self {
+        Self {
+            terminal,
+            starts: Vec::new(),
+            follows: Vec::new(),
+            observed_head: None,
+            marker: MarkerClaim::Hold,
+        }
+    }
+
+    /// Whether this chunk states its held exchanges' markers. A staged chunk does
+    /// not, so the capability neither writes a marker nor advances a cursor for it.
+    #[must_use]
+    pub const fn advances_marker(&self) -> bool {
+        matches!(self.marker, MarkerClaim::State { .. })
+    }
+
+    /// The block anchor this chunk states for its marker, when it carries one.
+    /// A follow chunk's anchor is per scope ([`Self::follows`]); this one is the
+    /// chunk's own read block and applies to every held scope.
+    #[must_use]
+    pub const fn snapshot_anchor(&self) -> Option<ChainAnchor> {
+        match self.marker {
+            MarkerClaim::State { anchor } => anchor,
+            MarkerClaim::Hold => None,
         }
     }
 
@@ -1016,6 +1099,45 @@ impl PoolChunkApply<'_> {
         )
     }
 
+    /// Refresh ONE existing V2 pool's fee columns (and an Aerodrome row's `stable`)
+    /// in place, inside this chunk's transaction - the bootstrap rerun's dynamic-pool
+    /// refresh at its final anchored commit. Never inserts.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V2 family discriminator, or
+    /// [`DbError::Sqlite`] when the update fails.
+    pub fn refresh_v2_pool_fees(
+        &self,
+        kind: &str,
+        pool_id: i64,
+        fee_token0: i64,
+        fee_token1: i64,
+        stable: Option<bool>,
+    ) -> Result<(), DbError> {
+        DegenbotDb::refresh_v2_pool_fees_on_conn(
+            self.transaction,
+            kind,
+            pool_id,
+            fee_token0,
+            fee_token1,
+            stable,
+        )
+    }
+
+    /// Refresh ONE existing V3 pool's fee columns in place, inside this chunk's
+    /// transaction - the bootstrap rerun's dynamic-pool refresh at its final anchored
+    /// commit. Never inserts, and never touches the tick rows (the rebuilt map's
+    /// persist rides `persist_v3_liquidity_delta`).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V3 family discriminator, or
+    /// [`DbError::Sqlite`] when the update fails.
+    pub fn refresh_v3_pool_fees(&self, kind: &str, pool_id: i64, fee: i64) -> Result<(), DbError> {
+        DegenbotDb::refresh_v3_pool_fees_on_conn(self.transaction, kind, pool_id, fee)
+    }
+
     /// Upsert a batch of V4 pools for the manager at `manager_address` on
     /// `chain`.
     ///
@@ -1157,7 +1279,9 @@ impl PoolChunkTx<'_, '_> {
     /// marker/`continuous` origin (and, for a followed block, its anchor hash)
     /// through its own expected-marker compare-and-swap, then write every registry
     /// mirror (cursor, origin, lifecycle, heartbeat) as the last statements before the
-    /// commit.
+    /// commit. A synthesized snapshot chunk states no follow frame but does carry the
+    /// block it read at, so its marker is written by the anchor arm with that block's
+    /// hash.
     ///
     /// The registry writes come last on purpose: a closure that moves a mirror or
     /// a run identity during the apply would otherwise be overwritten by a status
@@ -1231,12 +1355,19 @@ impl PoolChunkTx<'_, '_> {
         let transaction =
             tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
-        let status = chunk_status(
-            terminal,
-            origin,
-            placement(evidence.observed_head(), terminal),
-        )
-        .map_err(ChunkCommitError::Sync)?;
+        let advances = evidence.advances_marker();
+        let status = if advances {
+            Some(
+                chunk_status(
+                    terminal,
+                    origin,
+                    placement(evidence.observed_head(), terminal),
+                )
+                .map_err(ChunkCommitError::Sync)?,
+            )
+        } else {
+            None
+        };
         let mut mirrors = Vec::with_capacity(writer.scopes.len());
         let mut updates = Vec::with_capacity(writer.scopes.len());
         for (scope, expected) in writer.scopes.iter().zip(&expected) {
@@ -1251,7 +1382,13 @@ impl PoolChunkTx<'_, '_> {
             }
             let key = scope.projection().key();
             mirrors.push((key.clone(), expected.mirror_claim()));
-            updates.push((key, status.clone()));
+            // A staged chunk advances nothing, so its status names the claim the
+            // exchange already holds rather than the batch's terminal height.
+            let update = match &status {
+                Some(status) => status.clone(),
+                None => mirror_update(scope.cursor()).map_err(ChunkCommitError::Sync)?,
+            };
+            updates.push((key, update));
         }
         RunRegistry::scope_preflight_on(&transaction, &writer.run, &mirrors)
             .map_err(ChunkCommitError::Sync)?;
@@ -1261,26 +1398,17 @@ impl PoolChunkTx<'_, '_> {
         .map_err(ChunkCommitError::Apply)?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
         if let Some(follows) = &follows {
-            let chain = crate::integer_column::integer_column(writer.chain_id()).map_err(|_| {
-                ChunkCommitError::Sync(SyncError::Unknown {
-                    field: "exchanges.chain_id",
-                    value: writer.chain_id().to_string(),
-                })
-            })?;
-            for follow in follows {
-                record_follow_evidence(&transaction, follow.exchange_id(), chain, follow)
-                    .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
-            }
+            record_follows(&transaction, writer.chain_id(), follows)
+                .map_err(ChunkCommitError::Sync)?;
         }
-        for (index, (scope, expected)) in writer.scopes.iter().zip(&expected).enumerate() {
-            write_exchange_cursor(
+        if advances {
+            write_advance_cursors(
                 &transaction,
-                scope.projection(),
-                *expected,
+                &writer.scopes,
+                &expected,
                 terminal,
-                follows
-                    .as_ref()
-                    .and_then(|follows| follows.get(index).copied()),
+                follows.as_deref(),
+                evidence.snapshot_anchor(),
             )
             .map_err(ChunkCommitError::Sync)?;
         }
@@ -1296,8 +1424,10 @@ impl PoolChunkTx<'_, '_> {
             .commit()
             .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
-        for scope in &mut writer.scopes {
-            scope.cursor = scope.cursor.advanced(terminal, origin);
+        if advances {
+            for scope in &mut writer.scopes {
+                scope.cursor = scope.cursor.advanced(terminal, origin);
+            }
         }
         Ok(PoolCommittedChunk {
             scopes: writer.scopes.clone(),
@@ -1305,6 +1435,49 @@ impl PoolChunkTx<'_, '_> {
             output,
         })
     }
+}
+
+/// Record each followed exchange's evidence rows inside the chunk's transaction.
+fn record_follows(
+    transaction: &Connection,
+    chain_id: u64,
+    follows: &[&PoolFollowEvidence],
+) -> Result<(), SyncError> {
+    let chain =
+        crate::integer_column::integer_column(chain_id).map_err(|_| SyncError::Unknown {
+            field: "exchanges.chain_id",
+            value: chain_id.to_string(),
+        })?;
+    for follow in follows {
+        record_follow_evidence(transaction, follow.exchange_id(), chain, follow)?;
+    }
+    Ok(())
+}
+
+/// One chunk's per-exchange cursor advance inside its own transaction: the row
+/// anchors to the followed block when the scope followed one, else to the
+/// chunk's snapshot anchor.
+fn write_advance_cursors(
+    transaction: &Connection,
+    scopes: &[PoolScope],
+    expected: &[PoolResume],
+    terminal: u64,
+    follows: Option<&[&PoolFollowEvidence]>,
+    snapshot_anchor: Option<ChainAnchor>,
+) -> Result<(), SyncError> {
+    for (index, (scope, expected)) in scopes.iter().zip(expected).enumerate() {
+        write_exchange_cursor(
+            transaction,
+            scope.projection(),
+            *expected,
+            terminal,
+            follows
+                .and_then(|follows| follows.get(index).copied())
+                .map(PoolFollowEvidence::anchor)
+                .or(snapshot_anchor),
+        )?;
+    }
+    Ok(())
 }
 
 /// The authoritative position a pool chunk continues from, once the stored claim
@@ -1499,11 +1672,11 @@ fn write_exchange_cursor(
     projection: &ProjectionId,
     expected: PoolResume,
     terminal: u64,
-    follow: Option<&PoolFollowEvidence>,
+    anchor: Option<ChainAnchor>,
 ) -> Result<(), SyncError> {
     let (_, exchange_id) = pool_family(projection)?;
     let height = stored_column(terminal, "exchanges.last_update_block")?;
-    let written = match follow.map(PoolFollowEvidence::anchor) {
+    let written = match anchor {
         Some(anchor) => conn.execute(
             EXCHANGE_ANCHOR_WRITE,
             named_params! {

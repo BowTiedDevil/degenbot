@@ -243,6 +243,52 @@ impl DegenbotDb {
         Ok(())
     }
 
+    /// Refresh ONE existing V2 pool's fee columns (and, for an Aerodrome row, its
+    /// `stable` flag) in place - the bootstrap rerun's dynamic-pool refresh. Never
+    /// inserts, never touches the base row or the seeded `fee_denominator`; the
+    /// caller has already validated the pool's token identity against the stored
+    /// row, and writes inside the final anchored commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on the update failure or [`DbError::Decode`] if
+    /// `kind` is not a V2 family discriminator.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn refresh_v2_pool_fees_on_conn(
+        conn: &rusqlite::Connection,
+        kind: &str,
+        pool_id: i64,
+        fee_token0: i64,
+        fee_token1: i64,
+        stable: Option<bool>,
+    ) -> Result<(), DbError> {
+        let sub = table::v2_v3_subclass_table(kind)
+            .ok_or_else(|| DbError::Decode(format!("not a V2/V3 kind: {kind:?}")))?;
+        if !table::is_v2_kind(kind) {
+            return Err(DbError::Decode(format!("not a V2 kind: {kind:?}")));
+        }
+        if kind == "aerodrome_v2" {
+            let stable = stable.ok_or_else(|| {
+                DbError::Decode(
+                    "an aerodrome_v2 fee refresh must carry its stable flag".to_string(),
+                )
+            })?;
+            conn.execute(
+                &format!(
+                    "UPDATE {sub} SET fee_token0 = ?2, fee_token1 = ?3, stable = ?4 \
+                     WHERE pool_id = ?1"
+                ),
+                params![pool_id, fee_token0, fee_token1, stable],
+            )?;
+        } else {
+            conn.execute(
+                &format!("UPDATE {sub} SET fee_token0 = ?2, fee_token1 = ?3 WHERE pool_id = ?1"),
+                params![pool_id, fee_token0, fee_token1],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Insert a batch of V3 pool rows (polymorphic base + subclass detail).
     ///
     /// For each row: get-or-create the two tokens, `INSERT INTO pools`,
@@ -325,6 +371,35 @@ impl DegenbotDb {
                 params![pool_id, r.tick_spacing, r.fee, r.fee, fee_denominator],
             )?;
         }
+        Ok(())
+    }
+
+    /// Refresh ONE existing V3 pool's fee columns in place - the bootstrap rerun's
+    /// dynamic-pool refresh. Never inserts, never touches the base row, the seeded
+    /// `fee_denominator`, or the tick rows; the caller has already validated the
+    /// pool's token identity against the stored row, and writes inside the final
+    /// anchored commit alongside the rebuilt map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on the update failure or [`DbError::Decode`] if
+    /// `kind` is not a V3 family discriminator.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn refresh_v3_pool_fees_on_conn(
+        conn: &rusqlite::Connection,
+        kind: &str,
+        pool_id: i64,
+        fee: i64,
+    ) -> Result<(), DbError> {
+        let sub = table::v2_v3_subclass_table(kind)
+            .ok_or_else(|| DbError::Decode(format!("not a V2/V3 kind: {kind:?}")))?;
+        if !table::is_v3_kind(kind) {
+            return Err(DbError::Decode(format!("not a V3 kind: {kind:?}")));
+        }
+        conn.execute(
+            &format!("UPDATE {sub} SET fee_token0 = ?2, fee_token1 = ?3 WHERE pool_id = ?1"),
+            params![pool_id, fee, fee],
+        )?;
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-use alloy::primitives::B256;
+use alloy::primitives::{Address, B256};
 use thiserror::Error;
 
 use crate::error::DbError;
@@ -6,6 +6,62 @@ use crate::sync::continuous::{EvidenceError, PruneError};
 use crate::sync::lifecycle::{
     CursorOrigin, DeclaredClear, Lifecycle, PendingAction, StopReason, TerminalDisposition,
 };
+
+/// The completeness claim an exchange that carries bootstrap-staged rows still states: the
+/// two marker states a staged bootstrap can be interrupted under.
+///
+/// A bootstrap commits its intermediate batches WITHOUT stating the exchange's marker - rows
+/// read at one block cannot be claimed complete before the whole enumeration has been read -
+/// so the marker a staged exchange holds is either no marker at all (a first, interrupted
+/// bootstrap) or an EARLIER one (a later bootstrap staged rows above the position it states).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedClaim {
+    /// No marker at all: the cold-boot claim an interrupted first bootstrap leaves.
+    ColdBoot,
+    /// An earlier marker: a later bootstrap staged its rows above the stated position.
+    Marker(u64),
+}
+
+impl std::fmt::Display for StagedClaim {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ColdBoot => formatter.write_str("no completeness marker (a cold-boot claim)"),
+            Self::Marker(marker) => write!(formatter, "its marker at block {marker}"),
+        }
+    }
+}
+
+/// What the database holds that claims a block this run's claim does not cover: the
+/// pool row a re-insert would collide with, or the V3 map a chunk's events cannot be
+/// ordered after. Both ride the one typed refusal because both state the same claim
+/// mismatch and name the same remedies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedState {
+    /// A pool ROW the base upsert would insert a second time.
+    Row,
+    /// A V3 liquidity MAP stamped ahead of the chunk's first event: the events cannot
+    /// be ordered after the stamp, so the map may be bootstrap-staged above the marker
+    /// this run resumes from.
+    Map {
+        /// The block the stored map is stamped at.
+        stamp: u64,
+        /// The block of the chunk's first liquidity event.
+        event: u64,
+    },
+}
+
+impl std::fmt::Display for StagedState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Row => formatter.write_str("bootstrap-staged pool rows"),
+            Self::Map { stamp, event } => write!(
+                formatter,
+                "a bootstrap-staged liquidity map stamped at block {stamp} that this \
+                 run's events at block {event} do not follow"
+            ),
+        }
+    }
+}
 
 /// Why a chunk capability refused the claim it was handed, decided before the
 /// relational apply runs.
@@ -52,6 +108,27 @@ pub enum ChunkRefusal {
     PoolMarkerStamped {
         /// The stored marker the cold boot contradicts.
         marker: u64,
+    },
+
+    /// The scope holds BOOTSTRAP-STAGED pool rows: a bootstrap committed them at its read
+    /// block and stated no completeness marker for them (it was interrupted or capped), so
+    /// this run resumes from a marker those rows are not part of and its base upsert would
+    /// INSERT an `(address, chain)` row the database already holds - `SQLITE_CONSTRAINT`
+    /// would roll the whole chunk back with nothing to tell the operator why.
+    ///
+    /// Two doors, and the refusal names both: finish the bootstrap (it claims the rows it
+    /// staged), or reset the exchange (the purge discards them).
+    #[error(
+        "the exchange holds {staged} at {pool} while it states {claim} - this run cannot be ordered after it; remedy: complete the bootstrap (`degenbot pool bootstrap`) or reset the exchange (`degenbot pool reset`)"
+    )]
+    BootstrapStaged {
+        /// The pool the staged state belongs to.
+        pool: Address,
+        /// What the database holds: a row awaiting its claiming commit, or a map
+        /// stamped ahead of this run's events.
+        staged: StagedState,
+        /// The completeness claim the exchange still states.
+        claim: StagedClaim,
     },
 
     /// The chunk's whole range sits at or below the stored cursor: the target is
@@ -176,6 +253,12 @@ impl ChunkRefusal {
                 StopReason::ResetRequired
             }
             Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
+            // Staged rows are an operator's decision, not a retry and not a reset-first
+            // dead end: the same request is refused until the state is completed
+            // (`pool bootstrap`) or cleared (`pool reset`), and both are a DIFFERENT
+            // request, so the record must not be the intervention that locks the door the
+            // remedy comes through.
+            Self::BootstrapStaged { .. } => StopReason::ModeMismatch,
             Self::ColdBootClaim { .. }
             | Self::ForwardClaim { .. }
             | Self::PoolMarkerMissing

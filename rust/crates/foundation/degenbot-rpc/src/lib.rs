@@ -32,6 +32,11 @@
 //! - [`head_watch`] — subscription-driven [`HeadWatch`]: the transport half of
 //!   the process hub's head source, publishing `newHeads` headers into the hub
 //!   with the pump's watchdog/reconnect.
+//! - [`v2_state`] — one V2/Solidly pair's whole mutable state at one block
+//!   (reserves, tokens, factory, the Solidly stable flag and factory fee) in one
+//!   `aggregate3`, two for a Solidly pair.
+//! - [`tick_map_bootstrap`] — a V3-family pool's COMPLETE tick map at one block:
+//!   seven bitmap-word batches plus `ceil(set_bits / 1024)` tick batches.
 //! - [`observation`] — [`AlloyObservationProvider`], the production
 //!   `degenbot-db` `ObservationProvider`: the raw head pair and exact-height
 //!   hash read every read family's injected evidence is minted from (ADR-112
@@ -40,12 +45,16 @@
 pub mod abi;
 pub mod backrun_feed;
 pub mod block_target;
+#[cfg(test)]
+mod boot_read_test_support;
 pub mod cassette;
+pub mod cassette_migration;
 pub mod cassette_replay;
 pub mod chain_evidence;
 pub mod contract;
 pub mod erc20;
 mod error_class;
+pub mod factory_enumeration;
 mod feed_pump;
 mod feed_shell;
 pub mod fees;
@@ -64,8 +73,10 @@ pub mod subscription;
 #[cfg(test)]
 mod test_config_holder;
 pub mod tick_bootstrap;
+pub mod tick_map_bootstrap;
 pub mod tx_evidence;
 pub mod txpool_feed;
+pub mod v2_state;
 /// The verifier suites' shared support (see the module docs): the crate's own
 /// verifier tests and its consumers' tests reach the same helpers through the
 /// `test-utils` feature, because `#[cfg(test)]` is invisible across crates.
@@ -81,3 +92,5 @@ pub use fees::{fetch_priority_fee_percentiles, BlockPriorityFees};
 pub use head_watch::{HeadWatch, HeadWatchConfig, HeadWatchError};
 pub use observation::AlloyObservationProvider;
 pub use tick_bootstrap::AlloyTickWordSource;
+pub use tick_map_bootstrap::fetch_tick_map;
+pub use v2_state::{read_v2_pool_state, V2PairFamily, V2PoolState};

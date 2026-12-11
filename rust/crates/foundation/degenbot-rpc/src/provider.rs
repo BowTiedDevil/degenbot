@@ -80,7 +80,8 @@ pub struct AlloyProvider {
     ///
     /// `None` — the declared default, and therefore production's posture — is
     /// no cumulative cap: the backoff schedule alone bounds the wait, which for
-    /// an 11-attempt call is 81.1s. A caller with a shorter deadline (a test
+    /// an 11-attempt call is 81.1s on the transient curve and more on the
+    /// rate-limit one (see [`crate::retry_policy::retry_delay`]). A caller with a shorter deadline (a test
     /// lane whose budget is a pytest timeout) pins one here and the chain
     /// stops at it with [`ProviderError::RetryBudgetExhausted`](degenbot_core::errors::ProviderError::RetryBudgetExhausted) instead of
     /// running the schedule out.

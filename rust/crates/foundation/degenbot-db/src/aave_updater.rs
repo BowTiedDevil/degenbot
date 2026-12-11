@@ -108,6 +108,9 @@ impl std::fmt::Debug for AaveUpdaterDb<'_> {
     }
 }
 
+// With sql-ledger off no method names 'db, so clippy suggests eliding it;
+// borrow_fixture (gated) needs the name to tie the handle to the db's lifetime.
+#[cfg_attr(not(feature = "sql-ledger"), expect(clippy::elidable_lifetime_names))]
 impl<'db> AaveUpdaterDb<'db> {
     /// Open `path` for writes and wrap it as the run's handle.
     ///

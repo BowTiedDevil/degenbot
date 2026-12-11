@@ -27,8 +27,6 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use alloy::network::Ethereum;
-use alloy::providers::Provider;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
 use degenbot_db::sync::StoppingPolicy;
@@ -36,6 +34,7 @@ use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncSpec, ProgressSink};
 use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
+use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
 
 /// The capture harness's deterministic address — it IS the V3 factory role
@@ -158,12 +157,7 @@ fn seeded_db(dir: &Path, chain_id: i64, file_name: &str) -> std::path::PathBuf {
 /// One replayed chunk's spec: the RAW NUMERIC chunk target (exact, so the
 /// advisory preview reads no tag), the scenario's chunk width, and the replayed
 /// provider.
-fn chunk_spec(
-    chain_id: i64,
-    from: u64,
-    to: u64,
-    provider: Arc<dyn Provider<Ethereum>>,
-) -> PoolSyncSpec {
+fn chunk_spec(chain_id: i64, from: u64, to: u64, provider: AlloyProvider) -> PoolSyncSpec {
     PoolSyncSpec {
         chain_id,
         stopping: StoppingPolicy::update_at(to),
@@ -197,7 +191,7 @@ fn replay_and_gate(scenario: &Scenario, chain_id: i64) -> std::path::PathBuf {
     for (from, to) in scenario.chunks {
         run_pool_sync(
             &PoolUpdaterDb::borrow_fixture(ledger.db()),
-            chunk_spec(chain_id, *from, *to, provider.provider_arc()),
+            chunk_spec(chain_id, *from, *to, provider.clone()),
         )
         .unwrap_or_else(|e| {
             panic!(

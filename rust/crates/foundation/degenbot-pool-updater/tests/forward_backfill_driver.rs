@@ -19,9 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use alloy::dyn_abi::DynSolValue;
-use alloy::network::Ethereum;
 use alloy::primitives::{keccak256, Address, I256, U128, U256};
-use alloy::providers::Provider;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
@@ -30,7 +28,7 @@ use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RecordOrigin, RunRecord,
     RunRegistry, StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::PoolUpdaterDb;
+use degenbot_db::{PoolUpdaterDb, V2PoolRowInput};
 use degenbot_pool_updater::{
     run_pool_sync, LiquidityDivergence, NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec,
     RunError,
@@ -98,6 +96,9 @@ struct Script {
     head: Head,
     logs: Vec<Value>,
     v3: V3State,
+    /// Answer every `eth_getLogs` with a 503 refusal instead of the scripted
+    /// logs — the run's fetch retry chain, against a stub that counts.
+    fail_get_logs: bool,
 }
 
 struct StubNode {
@@ -119,6 +120,7 @@ impl StubNode {
             head,
             logs,
             v3: V3State::default(),
+            fail_get_logs: false,
         })
     }
 
@@ -130,6 +132,20 @@ impl StubNode {
             head,
             logs,
             v3,
+            fail_get_logs: false,
+        })
+    }
+
+    /// Refuse every `eth_getLogs` with a 503 (a transport-class failure the
+    /// provider classifies `ConnectionFailed`) so a test can count how many
+    /// attempts the run's fetch retry chain actually spends.
+    fn spawn_with_unavailable_logs(head: Head) -> Self {
+        Self::spawn_script(Script {
+            chain_id: CHAIN as u64,
+            head,
+            logs: Vec::new(),
+            v3: V3State::default(),
+            fail_get_logs: true,
         })
     }
 
@@ -273,6 +289,9 @@ fn answer(
                 method: method.clone(),
                 detail: None,
             });
+            if script.fail_get_logs {
+                return unavailable(stream);
+            }
             reply(stream, &id, &Value::Array(script.logs.clone()))
         }
         "eth_call" => {
@@ -341,6 +360,15 @@ fn refuse(stream: &mut TcpStream, id: &Value, code: i64, message: &str) -> std::
         "error": {"code": code, "message": message},
     });
     write_response(stream, &response)
+}
+
+/// A bare 503 refusal: the provider's classifier maps a 5xx status to
+/// `ConnectionFailed`, so the run's retry chain engages.
+fn unavailable(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )?;
+    stream.flush()
 }
 
 fn write_response(stream: &mut TcpStream, response: &Value) -> std::io::Result<()> {
@@ -602,12 +630,12 @@ impl Fixture {
 /// The erased provider the driver resolves over: the production wiring over the
 /// stub, with the stub's build-time traffic forgotten so every recorded request
 /// belongs to the run under test.
-fn provider(stub: &StubNode) -> Arc<dyn Provider<Ethereum>> {
+fn provider(stub: &StubNode) -> AlloyProvider {
     let built = get_runtime()
         .block_on(AlloyProvider::new(&stub.url, 3))
         .expect("the stub node is reachable");
     stub.clear();
-    built.provider_arc()
+    built
 }
 
 fn spec(stub: &StubNode, stopping: StoppingPolicy, chunk_size: u64) -> PoolSyncSpec {
@@ -650,6 +678,57 @@ const HEAD_BLOCK: u64 = 100_000;
 
 fn head() -> Head {
     Head::at(HEAD_BLOCK, HEAD_BLOCK - 10)
+}
+
+/// The fetch retry chain spends the INJECTED provider's attempt budget: the
+/// run must fetch through the wrapper the caller built, never re-wrap the
+/// transport and silently downgrade the updater's deliberate retry posture
+/// (`UPDATER_MAX_RETRIES`).
+///
+/// `AlloyProvider::new(url, n)` documents `n` retries over one initial attempt,
+/// so a five-retry provider answers six `eth_getLogs`. The re-wrap this pins
+/// against built its own with `from_provider`, whose `max_attempts` is the
+/// hotpath `DEFAULT_MAX_RETRIES` (3) — an operator's larger updater budget was
+/// silently cut to the hotpath default.
+#[test]
+fn fetch_retries_spend_the_injected_attempt_budget() {
+    let fixture = Fixture::create("attempt-budget.db");
+    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
+    fixture.set_cursor(exchange, None, "cold_boot");
+    let stub = StubNode::spawn_with_unavailable_logs(head());
+
+    let built = get_runtime()
+        .block_on(AlloyProvider::new(&stub.url, 5))
+        .expect("the stub node is reachable");
+    stub.clear();
+
+    let Err(_error) = run_pool_sync(
+        &PoolUpdaterDb::borrow_fixture(&fixture.db),
+        PoolSyncSpec {
+            chain_id: CHAIN,
+            stopping: numeric(5),
+            chunk_size: 5,
+            max_block_range: 10_000,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(NoProgress),
+            provider: built,
+            now_ms: 1_000,
+            poll_ms: 1,
+            checkpoint_cadence: 0,
+        },
+    ) else {
+        panic!("every fetch attempt is refused, so the run must fail");
+    };
+
+    assert_eq!(
+        stub.count("eth_getLogs"),
+        6,
+        "the retry chain must spend the injected provider's five retries plus its initial attempt, \
+         not the hotpath default of three attempts"
+    );
 }
 
 #[test]
@@ -982,6 +1061,31 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     let fixture = Fixture::create("rollback.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
     fixture.set_cursor(exchange, None, "cold_boot");
+    // The pool this chunk's creation log names is already held by ANOTHER exchange, which the
+    // run's target leaves with no chunk to owe. The base upsert's `(address, chain)`
+    // uniqueness is then the apply's own refusal - the failure shape this test rolls back. The
+    // row the RUNNING exchange itself holds is no longer this shape: R2-Q-01's staged-state
+    // gate refuses that one before the transaction opens
+    // (`pool_bootstrap::boot_r1_06_ordinary_sync_refuses_bootstrap_staged_rows`).
+    let other = fixture.add_exchange("sushiswap_v2", V2_FACTORY);
+    fixture.set_cursor(other, Some(10), "forward");
+    fixture
+        .db
+        .upsert_v2_pools(
+            CHAIN,
+            "sushiswap_v2",
+            other,
+            3,
+            &[V2PoolRowInput {
+                address: POOL,
+                token0_address: TOKEN0,
+                token1_address: TOKEN1,
+                fee_token0: 3,
+                fee_token1: 3,
+                stable: None,
+            }],
+        )
+        .unwrap();
     let stub = StubNode::spawn(head(), vec![pair_created_log(1)]);
 
     let error = run(&fixture, &stub, numeric(10), 5).unwrap_err();
@@ -992,17 +1096,17 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     );
     assert_eq!(
         fixture.cursor_row(exchange),
-        (Some(5), Some("continuous".to_string())),
-        "the refused chunk rolled its cursor back to the committed end"
+        (None, Some("cold_boot".to_string())),
+        "the refused chunk rolled every write back and stated no position"
     );
     let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.cursor, Some(5), "the mirror never advanced either");
+    assert_eq!(record.cursor, None, "the mirror never advanced either");
     assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
     assert_eq!(record.lifecycle, Lifecycle::Failed);
     assert_eq!(
         fixture.pool_rows(),
         1,
-        "the committed chunk's pool row is the only one, and it is durable"
+        "the other exchange's row is the only one: the refused chunk wrote nothing"
     );
 }
 

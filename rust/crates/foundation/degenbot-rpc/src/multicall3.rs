@@ -30,23 +30,53 @@ use degenbot_core::errors::{ProviderError, ProviderResult};
 /// convention used in the settlement-arbitrage strategy crate's dispatch tests.
 pub const MULTICALL3_ADDRESS: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
 
-/// keccak256("aggregate3((bool,address,bytes)[])")[0..4] = `0x134dd343`,
-/// independently confirmed via `eth_utils.keccak`.
-pub const AGGREGATE3_SELECTOR: [u8; 4] = [0x13, 0x4d, 0xd3, 0x43];
+/// The canonical `aggregate3` signature — a Multicall3 `Call3` is
+/// `{address target; bool allowFailure; bytes callData}`.
+///
+/// The emitted selector is DERIVED from this string on every encode
+/// ([`aggregate3_selector`]) rather than trusted as a literal. That is the
+/// tripwire the previous pin lacked: it named `(bool,address,bytes)`, a function
+/// no deployment answers, so the batch leg reverted on every real node while
+/// mock transports reproduced the wrong shape and stayed green.
+pub const AGGREGATE3_SIGNATURE: &[u8] = b"aggregate3((address,bool,bytes)[])";
+
+/// keccak256([`AGGREGATE3_SIGNATURE`])[0..4] = `0x82ad56cb`: the canonical
+/// Multicall3 `aggregate3` selector. Kept as a const because consumers outside
+/// this crate name it as their wire expectation; a test pins it to the derived
+/// hash of [`AGGREGATE3_SIGNATURE`], so the two can never drift.
+pub const AGGREGATE3_SELECTOR: [u8; 4] = [0x82, 0xad, 0x56, 0xcb];
+
+/// The canonical `aggregate3` selector, derived from [`AGGREGATE3_SIGNATURE`].
+#[must_use]
+pub fn aggregate3_selector() -> [u8; 4] {
+    crate::abi::selector(AGGREGATE3_SIGNATURE)
+}
 
 /// Maximum sub-calls per Multicall3 `aggregate3` batch. Each encoded `Call3`
 /// is ~192 bytes, so 1024 calls keeps the `eth_call` calldata under ~200 KiB
 /// (a safe margin below typical node request-body limits).
 pub const MULTICALL3_BATCH_SIZE: usize = 1024;
 
-/// keccak256("tryAggregate(bool,(address,bytes)[])")[0..4] = `0xbce38bd7`.
+/// The canonical `tryAggregate` signature: `(address target, bytes callData)`
+/// rows behind one `requireSuccess` flag.
+pub const TRY_AGGREGATE_SIGNATURE: &[u8] = b"tryAggregate(bool,(address,bytes)[])";
+
+/// keccak256([`TRY_AGGREGATE_SIGNATURE`])[0..4] = `0xbce38bd7`.
 ///
 /// The Multicall2-patented batch primitive: same sub-call fan-out and the SAME
 /// `(bool,bytes)[]` return shape as `aggregate3`, so [`decode_aggregate3_results`]
 /// decodes it unchanged. Some nodes carry a Multicall2 deployment at
 /// [`MULTICALL3_ADDRESS`] (no `aggregate3` there) — callers degrade to this
-/// selector before giving up on batching.
+/// selector before giving up on batching. A test pins it to the derived hash of
+/// [`TRY_AGGREGATE_SIGNATURE`].
 pub const TRY_AGGREGATE_SELECTOR: [u8; 4] = [0xbc, 0xe3, 0x8b, 0xd7];
+
+/// The canonical `tryAggregate` selector, derived from
+/// [`TRY_AGGREGATE_SIGNATURE`].
+#[must_use]
+pub fn try_aggregate_selector() -> [u8; 4] {
+    crate::abi::selector(TRY_AGGREGATE_SIGNATURE)
+}
 
 /// One Multicall3 item as the ABI reports it: `(bool success, bytes returnData)`.
 ///
@@ -91,8 +121,9 @@ impl From<MulticallResult> for MulticallOutcome {
     }
 }
 
-/// Encode `aggregate3((bool,address,bytes)[])` calldata for `calls`, with
-/// `allowFailure = true` on every call.
+/// Encode `aggregate3((address,bool,bytes)[])` calldata for `calls`, with
+/// `allowFailure = true` on every call — the canonical Multicall3 order, whose
+/// selector is derived from [`AGGREGATE3_SIGNATURE`].
 ///
 /// # Errors
 ///
@@ -103,15 +134,15 @@ pub fn encode_aggregate3(calls: &[(Address, Bytes)]) -> ProviderResult<Bytes> {
         .iter()
         .map(|(target, data)| {
             DynSolValue::Tuple(vec![
-                DynSolValue::Bool(true),
                 DynSolValue::Address(*target),
+                DynSolValue::Bool(true),
                 DynSolValue::Bytes(data.to_vec()),
             ])
         })
         .collect();
     let params = DynSolValue::Tuple(vec![DynSolValue::Array(tuples)]);
     let mut calldata = Vec::with_capacity(4 + 32 * (3 + calls.len()));
-    calldata.extend_from_slice(&AGGREGATE3_SELECTOR);
+    calldata.extend_from_slice(&aggregate3_selector());
     calldata.extend_from_slice(&params.abi_encode_params());
     Ok(Bytes::from(calldata))
 }
@@ -136,7 +167,7 @@ pub fn encode_try_aggregate(calls: &[(Address, Bytes)]) -> ProviderResult<Bytes>
         .collect();
     let params = DynSolValue::Tuple(vec![DynSolValue::Bool(false), DynSolValue::Array(tuples)]);
     let mut calldata = Vec::with_capacity(4 + 32 * (3 + 2 * calls.len()));
-    calldata.extend_from_slice(&TRY_AGGREGATE_SELECTOR);
+    calldata.extend_from_slice(&try_aggregate_selector());
     calldata.extend_from_slice(&params.abi_encode_params());
     Ok(Bytes::from(calldata))
 }
@@ -386,13 +417,16 @@ mod tests {
     // The reference vectors below were computed independently with
     // eth_abi.encode + eth_utils.keccak in a throwaway Python probe — a
     // DIFFERENT ABI encoder than this crate's alloy `DynSolValue`. They are the
-    // source of truth the alloy encode/decode must reproduce byte-for-byte.
+    // source of truth the alloy encode/decode must reproduce byte-for-byte, and
+    // they encode the CANONICAL tuple order: the probe that produced the first
+    // revision reproduced this crate's own `(bool,address,bytes)` guess and so
+    // certified a function no Multicall3 deployment answers.
 
     /// `eth_abi` calldata for `aggregate3` of two `allowFailure=true` calls:
     ///   call0 = balanceOf(0x22…22) on 0x11…11
     ///   call1 = scaledBalanceOf(0x33…33) on 0x44…44
     const REFERENCE_CALLDATA_2_CALLS: &[u8] = &hex!(
-        "134dd3430000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000100000000000000000000000011111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000002470a0823100000000000000000000000022222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000004444444444444444444444444444444444444444000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000241da24f3e000000000000000000000000333333333333333333333333333333333333333300000000000000000000000000000000000000000000000000000000"
+        "82ad56cb0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000100000000000000000000000000111111111111111111111111111111111111111100000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000002470a0823100000000000000000000000022222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000000000000000000000044444444444444444444444444444444444444440000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000241da24f3e000000000000000000000000333333333333333333333333333333333333333300000000000000000000000000000000000000000000000000000000"
     );
 
     /// `eth_abi` return (the `(bool,bytes)[]` from `aggregate3`) for two
@@ -404,18 +438,44 @@ mod tests {
 
     /// `eth_abi` calldata for `aggregate3` of zero calls (0x20 offset + length 0).
     const REFERENCE_CALLDATA_0_CALLS: &[u8] = &hex!(
-        "134dd34300000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000"
+        "82ad56cb00000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000000"
     );
 
-    /// `aggregate3` selector is keccak256("aggregate3((bool,address,bytes)[])")
-    /// [0..4], independently confirmed = `0x134dd343`.
+    /// `eth_abi` calldata for `tryAggregate` of the same two calls, with
+    /// `requireSuccess = false`: the Multicall2 twin, canonical shape.
+    const REFERENCE_TRY_AGGREGATE_CALLDATA_2_CALLS: &[u8] = &hex!(
+        "bce38bd7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000e000000000000000000000000011111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000040000000000000000000000000000000000000000000000000000000000000002470a082310000000000000000000000002222222222222222222222222222222222222222000000000000000000000000000000000000000000000000000000000000000000000000000000004444444444444444444444444444444444444444000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000241da24f3e000000000000000000000000333333333333333333333333333333333333333300000000000000000000000000000000000000000000000000000000"
+    );
+
+    /// Every selector is re-derived from its canonical signature string and
+    /// compared to both the const and the literal the deployment answers. This
+    /// is the assertion that cannot confirm a wrong spelling: the string is the
+    /// input to the hash, so editing either one alone fails here.
     #[test]
-    fn aggregate3_selector_is_134dd343() {
-        assert_eq!(AGGREGATE3_SELECTOR, [0x13, 0x4d, 0xd3, 0x43]);
+    fn the_selectors_are_the_canonical_signature_hashes() {
+        assert_eq!(AGGREGATE3_SIGNATURE, b"aggregate3((address,bool,bytes)[])");
+        assert_eq!(AGGREGATE3_SELECTOR, [0x82, 0xad, 0x56, 0xcb]);
+        assert_eq!(
+            aggregate3_selector(),
+            AGGREGATE3_SELECTOR,
+            "the encoder's selector must be the hash of the canonical signature"
+        );
+
+        assert_eq!(
+            TRY_AGGREGATE_SIGNATURE,
+            b"tryAggregate(bool,(address,bytes)[])"
+        );
+        assert_eq!(TRY_AGGREGATE_SELECTOR, [0xbc, 0xe3, 0x8b, 0xd7]);
+        assert_eq!(try_aggregate_selector(), TRY_AGGREGATE_SELECTOR);
+
+        // `0x134dd343` names aggregate3((bool,address,bytes)[]), which no
+        // Multicall3 deployment implements: a batch under it reverts and the
+        // caller degrades to one call per sub-call.
+        assert_ne!(AGGREGATE3_SELECTOR, [0x13, 0x4d, 0xd3, 0x43]);
     }
 
     /// `encode_aggregate3` reproduces the `eth_abi` reference calldata for a
-    /// 2-call batch (selector + ABI-encoded `(bool,address,bytes)[]` with
+    /// 2-call batch (selector + ABI-encoded `(address,bool,bytes)[]` with
     /// `allowFailure = true`).
     #[test]
     fn encode_aggregate3_matches_reference_vector() {
@@ -467,6 +527,31 @@ mod tests {
         assert_eq!(encoded.as_ref(), REFERENCE_CALLDATA_0_CALLS);
         let decoded = decode_aggregate3_results(&Bytes::new(), 0).unwrap();
         assert_eq!(decoded.len(), 0);
+    }
+
+    /// `encode_try_aggregate` reproduces the `eth_abi` reference calldata for
+    /// the Multicall2 twin: `requireSuccess = false` behind the same two calls,
+    /// so the fallback primitive is canonical too.
+    #[test]
+    fn encode_try_aggregate_matches_reference_vector() {
+        let target0 = address!("1111111111111111111111111111111111111111");
+        let target1 = address!("4444444444444444444444444444444444444444");
+        let mut balance_call = vec![0x70, 0xa0, 0x82, 0x31];
+        balance_call.extend(std::iter::repeat_n(0u8, 12));
+        balance_call.extend(std::iter::repeat_n(0x22u8, 20));
+        let mut scaled_call = vec![0x1d, 0xa2, 0x4f, 0x3e];
+        scaled_call.extend(std::iter::repeat_n(0u8, 12));
+        scaled_call.extend(std::iter::repeat_n(0x33u8, 20));
+        let batch = [
+            (target0, Bytes::from(balance_call)),
+            (target1, Bytes::from(scaled_call)),
+        ];
+        let encoded = encode_try_aggregate(&batch).unwrap();
+        assert_eq!(
+            encoded.as_ref(),
+            REFERENCE_TRY_AGGREGATE_CALLDATA_2_CALLS,
+            "encode_try_aggregate must match the eth_abi reference byte-for-byte"
+        );
     }
 
     /// A malformed / too-short return payload is a hard decode error (NOT

@@ -95,7 +95,7 @@ fn pool_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
     let report =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run_on_fixture(ledger.db(), provider.provider_arc())
+            .run_on_fixture(ledger.db(), provider)
             .expect("the replayed run must commit cleanly");
     assert_eq!(report.chunks_committed, 1, "one chunk apply");
     let applied = capture

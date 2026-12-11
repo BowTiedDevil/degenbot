@@ -42,6 +42,14 @@ pub(crate) const INITIAL_RETRY_DELAY_MS: u64 = 100;
 pub(crate) const MAX_RETRY_DELAY_MS: u64 = 30_000; // 30 seconds
 const MAX_JITTER_MS: u64 = 100; // Add up to 100ms of jitter
 
+/// The first step a `RateLimited` refusal's backoff starts from — the
+/// seconds-scale twin of [`INITIAL_RETRY_DELAY_MS`]. A quota refusal is a
+/// window ("the budget is gone for now"), not a blip: against a per-second or
+/// per-minute provider budget the transient curve's sub-second first steps
+/// are guaranteed futile, so the quota curve starts at seconds and doubles to
+/// the same [`MAX_RETRY_DELAY_MS`] cap.
+pub(crate) const RATE_LIMIT_INITIAL_RETRY_DELAY_MS: u64 = 2_000;
+
 /// The provider's retry policy for `max_attempts` total attempts, built on
 /// the workspace-canonical [`RetryPolicy`] . The exponential
 /// growth (x2, saturating at the cap) lives in the shared type — not a
@@ -61,6 +69,31 @@ pub(crate) fn rpc_retry_policy(max_attempts: u32) -> RetryPolicy {
         MAX_RETRY_DELAY_MS,
         MAX_JITTER_MS,
     )
+}
+
+/// The policy a `RateLimited` refusal rides: [`rpc_retry_policy`]'s cap and
+/// jitter over a seconds-scale first step (see
+/// [`RATE_LIMIT_INITIAL_RETRY_DELAY_MS`]).
+#[must_use]
+pub(crate) fn rate_limit_retry_policy(max_attempts: u32) -> RetryPolicy {
+    RetryPolicy::from_millis(
+        max_attempts,
+        RATE_LIMIT_INITIAL_RETRY_DELAY_MS,
+        MAX_RETRY_DELAY_MS,
+        MAX_JITTER_MS,
+    )
+}
+
+/// One retry's sleep: a `RateLimited` refusal rides the quota curve
+/// ([`rate_limit_retry_policy`]), every other retryable failure the transient
+/// curve ([`rpc_retry_policy`]). One selection point for both loops, so the
+/// curve a quota refusal earns cannot drift between them.
+pub(crate) fn retry_delay(outcome: &ProviderError, max_attempts: u32, retry: u32) -> Duration {
+    let policy = match outcome {
+        ProviderError::RateLimited { .. } => rate_limit_retry_policy(max_attempts),
+        _ => rpc_retry_policy(max_attempts),
+    };
+    jittered_backoff(&policy, retry)
 }
 
 /// The backoff for one retry: the capped exponential curve owned by the shared
@@ -116,7 +149,6 @@ pub(crate) fn retry_budget_exhausted(
 /// and the budget are two different stops, and both must be logged and
 /// surfaced the same way wherever the chain reached them.
 pub(crate) async fn broadcast_retry_step(
-    policy: &RetryPolicy,
     retry_budget: Option<Duration>,
     started: tokio::time::Instant,
     attempt: &mut u32,
@@ -132,7 +164,7 @@ pub(crate) async fn broadcast_retry_step(
         );
         return Some(last_error.clone());
     }
-    let next_backoff = jittered_backoff(policy, *attempt);
+    let next_backoff = retry_delay(last_error, max_attempts, *attempt);
     if let Some(exhausted) =
         retry_budget_exhausted(retry_budget, started, *attempt, next_backoff, last_error)
     {
@@ -202,7 +234,6 @@ where
     Fut: std::future::Future<Output = ProviderResult<T>> + Send,
     T: Send,
 {
-    let policy = rpc_retry_policy(max_attempts);
     let started = tokio::time::Instant::now();
     let mut attempt = 0;
 
@@ -236,8 +267,9 @@ where
             return Err(outcome);
         }
 
-        // Capped exponential backoff + site-owned uniform jitter.
-        let sleep = jittered_backoff(&policy, attempt);
+        // Capped exponential backoff + site-owned uniform jitter, on the
+        // outcome's own curve (see [`retry_delay`]).
+        let sleep = retry_delay(&outcome, max_attempts, attempt);
         let sleep_ms = sleep.as_millis();
 
         // Budget check BEFORE the retry log line: a refused sleep must not be
@@ -311,7 +343,6 @@ where
     G: Fn() -> FutR + Send + Sync,
     FutR: std::future::Future<Output = ProviderResult<bool>> + Send,
 {
-    let policy = rpc_retry_policy(max_attempts);
     let started = tokio::time::Instant::now();
     let mut attempt = 0;
 
@@ -341,7 +372,6 @@ where
                             );
                             // fall through to the shared backoff/retry block below
                             if let Some(terminal) = broadcast_retry_step(
-                                &policy,
                                 retry_budget,
                                 started,
                                 &mut attempt,
@@ -363,7 +393,6 @@ where
                                 "eth_sendRawTransaction: ambiguous outcome; reconcile probe failed — rebroadcasting"
                             );
                             if let Some(terminal) = broadcast_retry_step(
-                                &policy,
                                 retry_budget,
                                 started,
                                 &mut attempt,
@@ -386,15 +415,9 @@ where
                         max_attempts,
                         "eth_sendRawTransaction: rate-limited — rebroadcasting"
                     );
-                    if let Some(terminal) = broadcast_retry_step(
-                        &policy,
-                        retry_budget,
-                        started,
-                        &mut attempt,
-                        max_attempts,
-                        &e,
-                    )
-                    .await
+                    if let Some(terminal) =
+                        broadcast_retry_step(retry_budget, started, &mut attempt, max_attempts, &e)
+                            .await
                     {
                         return Err(terminal);
                     }
@@ -469,6 +492,42 @@ mod tests {
         assert_eq!(
             policy.capped_backoff(100),
             Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+    }
+
+    /// A `RateLimited` refusal retries on the QUOTA curve: the endpoint said
+    /// the budget is gone for now, so the transient curve's sub-second first
+    /// steps are guaranteed futile against a per-second or per-minute provider
+    /// budget. The first rate-limit retry must wait seconds, not milliseconds.
+    ///
+    /// Virtual time (`start_paused`): the assertion measures the loop's
+    /// scheduled patience, not this machine's wall clock.
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_retries_wait_the_quota_curve() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = std::sync::Arc::clone(&attempts);
+        let started = tokio::time::Instant::now();
+        let result: ProviderResult<u32> =
+            retry_with_backoff_loop(3, Duration::from_secs(30), None, move || {
+                let seen = std::sync::Arc::clone(&seen);
+                async move {
+                    let call = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if call == 1 {
+                        Err(ProviderError::RateLimited {
+                            message: "quota exhausted".to_string(),
+                        })
+                    } else {
+                        Ok(call)
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(result.unwrap(), 2, "the retry succeeded on the second call");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(2_000),
+            "a rate-limit refusal must wait the quota curve's first step (2s) before retrying, waited {waited:?}"
         );
     }
 

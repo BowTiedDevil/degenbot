@@ -47,6 +47,7 @@ use std::time::Instant;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::network::Ethereum;
+use alloy::primitives::Address;
 use alloy::providers::Provider;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
@@ -56,7 +57,8 @@ use degenbot_db::sync::{
     FinalizedWatermark, FollowCandidate, JournalFreeChunk, JournalFreeTarget, Mode,
     PoolChunkEvidence, PoolChunkWriter, PoolCursor, PoolFollowEvidence, ProjectionFamily,
     ProjectionId, ProjectionWriterGuard, ResolvedStop, RunOutcome, RunRecord, RunRegistry,
-    RunStart, StopReason, StoppingPolicy, SurvivingAnchor, SyncError, TargetSpec, TouchedPool,
+    RunStart, StagedClaim, StagedState, StopReason, StoppingPolicy, SurvivingAnchor, SyncError,
+    TargetSpec, TouchedPool,
 };
 use degenbot_db::{
     DbError, PoolUpdaterDb, VerificationPass, VerificationPassKind, VerificationPassOutcome,
@@ -235,11 +237,15 @@ pub fn run_pool_sync(
         .map(|exchange| ProjectionId::pool_exchange(database, chain_id, exchange.id))
         .collect::<Result<Vec<_>, _>>()?;
     let request = RequestIdentity::sync(stopping);
-    let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
+    let alloy_provider = Arc::new(provider.clone());
+    // The run's own target observation reads the raw transport (one
+    // `eth_blockNumber` / tagged block read per pass), so it takes the inner
+    // arc rather than the retry wrapper.
+    let observation_provider = provider.provider_arc();
     let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
     let flow = SyncFlow {
         db,
-        provider: &provider,
+        provider: &observation_provider,
         alloy_provider: &alloy_provider,
         fetcher: &fetcher,
         chain_id,
@@ -322,8 +328,12 @@ pub struct PoolSyncSpec {
     pub cancel: Arc<AtomicBool>,
     /// The per-chunk progress sink.
     pub progress: Arc<dyn ProgressSink>,
-    /// The injected provider (ADR-068 D5).
-    pub provider: Arc<dyn Provider<Ethereum>>,
+    /// The injected provider (ADR-068 D5), carrying the caller's retry
+    /// posture: the attempt budget, the retry budget, and the per-call timeout
+    /// all travel with the wrapper. A run that rebuilt its own would silently
+    /// downgrade the updater's deliberate attempt budget to the hotpath
+    /// default, so the wrapper itself is the seam.
+    pub provider: AlloyProvider,
     /// When the run's acquisition happens, in Unix milliseconds.
     pub now_ms: i64,
     /// How long a caught-up follow pass waits before it re-observes the head.
@@ -518,6 +528,7 @@ impl SyncFlow<'_> {
             report = self.drive_chunks(
                 writer,
                 specs,
+                scopes,
                 observations.latest,
                 target,
                 requested,
@@ -838,12 +849,13 @@ impl SyncFlow<'_> {
         &self,
         writer: &mut PoolChunkWriter,
         specs: &[ExchangeSpec],
+        scopes: &[ScopeStart],
         head: u64,
         target: JournalFreeTarget,
         requested: u64,
         mut report: PoolSyncReport,
     ) -> Result<PoolSyncReport, PoolSyncError> {
-        self.verify_inherited_map_once(report.from_block, specs)?;
+        self.verify_inherited_map_once(writer, report.from_block, specs, scopes)?;
         let mut last_progress_log = Instant::now();
         loop {
             if self.cancel.load(Ordering::Acquire) {
@@ -920,8 +932,10 @@ impl SyncFlow<'_> {
     /// earned one (Q16).
     fn verify_inherited_map_once(
         &self,
+        writer: &PoolChunkWriter<'_>,
         from_block: u64,
         specs: &[ExchangeSpec],
+        scopes: &[ScopeStart],
     ) -> Result<(), PoolSyncError> {
         let inherited_block = from_block.saturating_sub(1);
         let trust_mark_recorded = self.db.trust_mark(self.chain_id)?.is_some();
@@ -966,6 +980,52 @@ impl SyncFlow<'_> {
         if divergences.is_empty() {
             return Ok(());
         }
+        // A divergent pool whose committed map is stamped ahead of the cursor
+        // its scope resumes from is not suspect inheritance - it is the
+        // bootstrap-staged shape (an interrupted older rerun rebuilt the map
+        // above the marker that claims it): refuse with the downgrade gate's
+        // typed complete-or-reset remedy rather than the reset-door suspicion.
+        // Every other divergence keeps the honest InheritedMapSuspect route.
+        for divergence in &divergences {
+            let Ok(pool) = <Address as std::str::FromStr>::from_str(&divergence.pool) else {
+                continue;
+            };
+            let Some(state) = self
+                .db
+                .v3_pool_update_state(self.chain_id, &pool.to_checksum(None))?
+            else {
+                continue;
+            };
+            let Some(stamp) = state.last_update else {
+                continue;
+            };
+            let owners = self.db.pool_owners(self.chain_id, &[pool])?;
+            let Some((_, owner)) = owners.first() else {
+                continue;
+            };
+            let Some(scope) = scopes.iter().find(|scope| scope.spec.id == *owner) else {
+                continue;
+            };
+            let Some(cursor) = writer
+                .cursor(&scope.projection)
+                .and_then(PoolCursor::height)
+            else {
+                continue;
+            };
+            if stamp.block > cursor {
+                match self.staged_map_refusal(
+                    writer,
+                    scopes,
+                    &divergence.pool,
+                    stamp.block,
+                    cursor.saturating_add(1),
+                ) {
+                    Ok(Some(refusal)) => return Err(refusal),
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         Err(RunError::InheritedMapSuspect {
             block_number: inherited_block,
             reset: ResetDoor::Pool {
@@ -1000,10 +1060,40 @@ impl SyncFlow<'_> {
         let fetch_started = Instant::now();
         let inputs = self.fetch_chunk(scopes, chunk_end)?;
         let fetch_time = fetch_started.elapsed();
+        self.refuse_bootstrap_staged_rows(writer, scopes, &inputs)?;
 
         let specs: Vec<ExchangeSpec> = scopes.iter().map(|scope| scope.spec.clone()).collect();
         let compute_started = Instant::now();
-        let preverified = compute_preverified_liquidity(self.db, self.chain_id, &specs, &inputs)?;
+        let preverified =
+            match compute_preverified_liquidity(self.db, self.chain_id, &specs, &inputs) {
+                Ok(preverified) => preverified,
+                Err(error) => {
+                    // The pre-transaction compute refuses a staged-ahead map with the
+                    // same typed DbError the in-transaction compute raises; translate
+                    // it into the downgrade gate's BootstrapStaged refusal here too,
+                    // where the scopes and the writer's cursor are in scope.
+                    if let DbError::StagedLiquidityMap {
+                        pool,
+                        stamp_block,
+                        event_block,
+                        ..
+                    } = &error
+                    {
+                        match self.staged_map_refusal(
+                            writer,
+                            scopes,
+                            pool,
+                            *stamp_block,
+                            *event_block,
+                        ) {
+                            Ok(Some(refusal)) => return Err(refusal),
+                            Ok(None) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    return Err(error.into());
+                }
+            };
         let decode_compute_time = compute_started.elapsed();
 
         let verify_started = Instant::now();
@@ -1033,10 +1123,17 @@ impl SyncFlow<'_> {
         // The window the capability owns: `commit_with` takes the handle's lock,
         // opens the chunk's transaction, and releases both before it returns.
         let lock_started = Instant::now();
-        let outcome = writer.chunk(evidence)?.commit_with(
-            |apply| apply_chunk_relations(apply, self.chain_id, &specs, &inputs, &preverified),
-            self.now_ms(),
-        );
+        let outcome = writer
+            .chunk(evidence)
+            .map_err(ChunkCommitError::Sync)
+            .and_then(|handle| {
+                handle.commit_with(
+                    |apply| {
+                        apply_chunk_relations(apply, self.chain_id, &specs, &inputs, &preverified)
+                    },
+                    self.now_ms(),
+                )
+            });
         let write_lock_hold_time = lock_started.elapsed();
 
         let applied = match outcome {
@@ -1058,7 +1155,7 @@ impl SyncFlow<'_> {
                     apply_time: std::time::Duration::ZERO,
                     write_lock_hold_time,
                 });
-                return Err(commit_error(error));
+                return Err(self.commit_chunk_error(error, writer, scopes));
             }
         };
         let progress = ChunkProgress {
@@ -1081,6 +1178,152 @@ impl SyncFlow<'_> {
             pools_written: applied.pools_written,
             liquidity_apply_count: applied.liquidity_apply_count,
         })
+    }
+
+    /// The downgrade gate: an ordinary run refuses to write over bootstrap-staged rows.
+    ///
+    /// A bootstrap commits its intermediate batches as STAGED chunks — the pool rows and
+    /// their maps land, the exchange's completeness marker does not — because rows read at
+    /// ONE block cannot be claimed by a marker before the whole enumeration has been read.
+    /// An interrupted or capped bootstrap therefore leaves pool rows no marker claims, and
+    /// a run that resumes from that marker re-reads the same history: the base upsert would
+    /// INSERT a `(address, chain)` row that already exists, `SQLITE_CONSTRAINT` would roll
+    /// the whole chunk back, and the operator would be told about a constraint instead of
+    /// the half-finished bootstrap that caused it.
+    ///
+    /// A creation whose row already exists IS that collision, and it is decidable here —
+    /// on the pre-transaction read pass, before any write — so the run refuses with the
+    /// remedy the operator needs. It holds under either marker state a staged bootstrap
+    /// can leave: a cold-boot claim (a first, interrupted bootstrap) and an earlier marker
+    /// (a later bootstrap re-run that staged rows above it).
+    fn refuse_bootstrap_staged_rows(
+        &self,
+        writer: &PoolChunkWriter<'_>,
+        scopes: &[ScopeStart],
+        inputs: &ChunkInputs,
+    ) -> Result<(), PoolSyncError> {
+        let creations: Vec<(i64, Address)> = inputs
+            .pool_creations
+            .iter()
+            .filter_map(|creation| match creation {
+                PoolCreationToWrite::V2 { exchange_id, row } => Some((*exchange_id, row.address)),
+                PoolCreationToWrite::V3 { exchange_id, row } => Some((*exchange_id, row.address)),
+                // A bootstrap enumerates factories' append-only pool arrays, so a managed
+                // (V4) pool row is never bootstrap-staged: this gate cannot be what a V4
+                // collision means.
+                PoolCreationToWrite::V4 { .. } => None,
+            })
+            .collect();
+        if creations.is_empty() {
+            return Ok(());
+        }
+        let addresses: Vec<Address> = creations.iter().map(|(_, pool)| *pool).collect();
+        let owners = self.db.pool_owners(self.chain_id, &addresses)?;
+        for (exchange_id, pool) in creations {
+            let Some((_, owner)) = owners.iter().find(|(address, _)| *address == pool) else {
+                continue;
+            };
+            // A row another exchange owns is not this exchange's staged state: the base
+            // upsert's own uniqueness refusal is the honest answer to two exchanges naming
+            // one pool, and no bootstrap produced that row.
+            if *owner != exchange_id {
+                continue;
+            }
+            let scope = scopes
+                .iter()
+                .find(|scope| scope.spec.id == exchange_id)
+                .ok_or_else(|| {
+                    PoolSyncError::from(DbError::MissingRow(format!(
+                        "no held scope for exchange {exchange_id}"
+                    )))
+                })?;
+            return Err(refused(
+                &scope.projection,
+                ChunkRefusal::BootstrapStaged {
+                    pool,
+                    staged: StagedState::Row,
+                    claim: match writer
+                        .cursor(&scope.projection)
+                        .and_then(PoolCursor::height)
+                    {
+                        None => StagedClaim::ColdBoot,
+                        Some(marker) => StagedClaim::Marker(marker),
+                    },
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// The error a failed chunk becomes: a staged-ahead liquidity map's typed
+    /// `DbError` becomes the downgrade gate's `BootstrapStaged` refusal (both
+    /// shapes name both remedies); every other failure keeps `commit_error`'s
+    /// mapping. One funnel for the planning and committing surfaces alike, so
+    /// neither path leaks the low-level position refusal against a future stamp.
+    fn commit_chunk_error(
+        &self,
+        error: ChunkCommitError<DbError>,
+        writer: &PoolChunkWriter<'_>,
+        scopes: &[ScopeStart],
+    ) -> PoolSyncError {
+        if let ChunkCommitError::Apply(DbError::StagedLiquidityMap {
+            pool,
+            stamp_block,
+            event_block,
+            ..
+        }) = &error
+        {
+            match self.staged_map_refusal(writer, scopes, pool, *stamp_block, *event_block) {
+                Ok(Some(refusal)) => return refusal,
+                Ok(None) => {}
+                Err(error) => return error,
+            }
+        }
+        commit_error(error)
+    }
+
+    /// The downgrade gate's map shape: a chunk compute refused a pool whose committed
+    /// liquidity map is stamped at or after the chunk's first event - the map may be
+    /// bootstrap-staged ahead of the marker this run resumes from. Translated here,
+    /// where the scopes and the writer's cursor are in scope, into the same typed
+    /// `BootstrapStaged` refusal the creation gate raises, so both shapes name both
+    /// remedies. `None` when the pool belongs to no held scope: the compute's own
+    /// error is then the honest answer.
+    fn staged_map_refusal(
+        &self,
+        writer: &PoolChunkWriter<'_>,
+        scopes: &[ScopeStart],
+        pool: &str,
+        stamp_block: u64,
+        event_block: u64,
+    ) -> Result<Option<PoolSyncError>, PoolSyncError> {
+        let Ok(address) = <Address as std::str::FromStr>::from_str(pool) else {
+            return Ok(None);
+        };
+        let owners = self.db.pool_owners(self.chain_id, &[address])?;
+        let Some((_, owner)) = owners.first() else {
+            return Ok(None);
+        };
+        let Some(scope) = scopes.iter().find(|scope| scope.spec.id == *owner) else {
+            return Ok(None);
+        };
+        Ok(Some(refused(
+            &scope.projection,
+            ChunkRefusal::BootstrapStaged {
+                pool: address,
+                staged: StagedState::Map {
+                    stamp: stamp_block,
+                    event: event_block,
+                },
+                claim: match writer
+                    .cursor(&scope.projection)
+                    .and_then(PoolCursor::height)
+                {
+                    None => StagedClaim::ColdBoot,
+                    Some(marker) => StagedClaim::Marker(marker),
+                },
+            },
+        )))
     }
 
     /// The chunk's fetch phase across every held scope: pool creations per

@@ -20,9 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use alloy::network::Ethereum;
+use alloy::dyn_abi::{DynSolType, DynSolValue};
 use alloy::primitives::{keccak256, Address};
-use alloy::providers::Provider;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{ProjectionId, RunRecord, RunRegistry, StoppingPolicy};
 use degenbot_db::PoolUpdaterDb;
@@ -34,6 +33,7 @@ use degenbot_rpc::cassette::{
     entry_digest, entry_key, read_artifact, verify_cassette_bytes, Cassette, CassetteEntry,
     CassetteResponse,
 };
+use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::replay_surface::{ReplayCapture, ReplaySurface, POOL_UPDATE_CAPTURE};
 use serde_json::{json, Value};
 
@@ -175,7 +175,7 @@ impl ForwardRun {
     /// preview reads no tag) with its own text, the injected ERASED provider, and
     /// the suites' fixed clock.
     #[must_use]
-    pub fn spec(&self, provider: Arc<dyn Provider<Ethereum>>) -> PoolSyncSpec {
+    pub fn spec(&self, provider: AlloyProvider) -> PoolSyncSpec {
         PoolSyncSpec {
             chain_id: self.chain_id,
             stopping: self
@@ -206,7 +206,7 @@ impl ForwardRun {
     pub fn run(
         &self,
         db: &PoolUpdaterDb<'_>,
-        provider: Arc<dyn Provider<Ethereum>>,
+        provider: AlloyProvider,
     ) -> Result<PoolSyncReport, PoolSyncError> {
         run_pool_sync(db, self.spec(provider))
     }
@@ -220,7 +220,7 @@ impl ForwardRun {
     pub fn run_on_fixture(
         &self,
         db: &FixtureDb,
-        provider: Arc<dyn Provider<Ethereum>>,
+        provider: AlloyProvider,
     ) -> Result<PoolSyncReport, PoolSyncError> {
         run_pool_sync(&PoolUpdaterDb::borrow_fixture(db), self.spec(provider))
     }
@@ -333,6 +333,109 @@ pub fn with_entry_response(
     entry.response = mutate(&entry.response);
     entry.digest = entry_digest(&entry.response);
     out
+}
+
+/// Rewrite ONE row of the cassette's canonical `aggregate3` answer.
+///
+/// The verification gate reads its tick rows out of a single canonical batch, so
+/// faulting the standalone direct `eth_call` no longer reaches it: the probe must
+/// fault the row the gate actually consumes. This locates the batch envelope,
+/// decodes its call array (request order is response order), finds the first
+/// sub-call whose calldata opens with `selector`, and hands that row's return
+/// data to `mutate` before re-encoding the whole `(bool,bytes)[]`.
+pub fn with_batch_row_response(
+    cassette: &Cassette,
+    selector: [u8; 4],
+    mutate: impl Fn(&[u8]) -> Vec<u8>,
+) -> Cassette {
+    let (target_key, row) = batch_envelope_row(cassette, selector);
+    with_entry_response(cassette, &target_key, |response| {
+        let CassetteResponse::Success { result } = response else {
+            panic!("the batch entry replays a success");
+        };
+        let hex = result.as_str().expect("hex result");
+        let payload = hex_decode(hex);
+        let returns: DynSolType = "(bool,bytes)[]"
+            .parse()
+            .expect("the aggregate3 return type parses");
+        let DynSolValue::Array(mut rows) = returns
+            .abi_decode(&payload)
+            .expect("a (bool,bytes)[] answer")
+        else {
+            panic!("the aggregate3 return is an array");
+        };
+        let DynSolValue::Tuple(fields) = &mut rows[row] else {
+            panic!("a batch row is a (bool,bytes) tuple");
+        };
+        let DynSolValue::Bytes(return_data) = &mut fields[1] else {
+            panic!("a batch row carries bytes");
+        };
+        *return_data = mutate(return_data);
+        CassetteResponse::Success {
+            result: Value::String(format!(
+                "0x{}",
+                alloy::hex::encode(DynSolValue::Array(rows).abi_encode())
+            )),
+        }
+    })
+}
+
+/// The ledger key of the cassette's single canonical `aggregate3` envelope and the
+/// index of the first sub-call whose calldata opens with `selector`.
+fn batch_envelope_row(cassette: &Cassette, selector: [u8; 4]) -> (String, usize) {
+    for key in cassette.entries.keys() {
+        let parsed: Value = serde_json::from_str(key).expect("a canonical ledger key");
+        if parsed[0].as_str() != Some("eth_call") {
+            continue;
+        }
+        // Two calldata spellings exist in the corpus: alloy's unpinned shape
+        // states `input`, the EIP-1898 pinned shape states `data`.
+        let Some(input) = parsed[1][0]
+            .get("input")
+            .or_else(|| parsed[1][0].get("data"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let calldata = hex_decode(input);
+        if !calldata.starts_with(&degenbot_rpc::multicall3::AGGREGATE3_SELECTOR) {
+            continue;
+        }
+        let calls: DynSolType = "(address,bool,bytes)[]"
+            .parse()
+            .expect("the aggregate3 argument type parses");
+        let DynSolValue::Array(calls) = calls
+            .abi_decode(&calldata[4..])
+            .expect("the batch calldata decodes")
+        else {
+            panic!("the aggregate3 argument is a call array");
+        };
+        let row = calls
+            .iter()
+            .position(|call| {
+                let DynSolValue::Tuple(fields) = call else {
+                    return false;
+                };
+                let DynSolValue::Bytes(data) = &fields[2] else {
+                    return false;
+                };
+                data.starts_with(&selector)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "the canonical batch carries a 0x{} sub-call",
+                    alloy::hex::encode(selector)
+                )
+            });
+        return (key.clone(), row);
+    }
+    panic!("the cassette records a canonical aggregate3 envelope");
+}
+
+/// Hex (with or without the `0x` prefix) to bytes, through the sanctioned
+/// reader so the corpus's spellings stay one decoder's business.
+fn hex_decode(hex: &str) -> Vec<u8> {
+    degenbot_core::hex_utils::decode_hex(hex).expect("a corpus hex body decodes")
 }
 
 /// Rebuild a cassette with one ceiling tag answered as `response` — the

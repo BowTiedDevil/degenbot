@@ -12,9 +12,10 @@ authors.workspace = true
 [lints]
 workspace = true
 
-# Dependency shape: FOUR binaries -- the live updater cassette recorder, the Python
-# oracle corpus recorder, the path-fixture recapture, and the concentrated-liquidity
-# capture generator -- are DEFAULT targets of this package (none reads the statement
+# Dependency shape: SIX binaries -- the live updater cassette recorder, the Python
+# oracle corpus recorder, the path-fixture recapture, the concentrated-liquidity
+# capture generator, the aggregate3 cassette migrator, and the refused-aggregate3
+# recorder -- are DEFAULT targets of this package (none reads the statement
 # ledger, so no feature may hide them), and the four SQL-ledger binaries need those
 # same crates. Cargo has no per-target
 # dependency selection, so every crate the default binaries link must be a plain edge
@@ -157,7 +158,7 @@ default = []
 # `default` lane by exactly the ledger feature.
 sql-ledger = ["degenbot-db/sql-ledger"]
 
-# The eight programs this package carries, split by whether they touch the
+# The ten programs this package carries, split by whether they touch the
 # statement ledger.
 #
 # FOUR replay their SQL goldens through the statement-ledger wrapper, hence the
@@ -203,6 +204,19 @@ required-features = ["sql-ledger"]
 name = "record_updater_cassette"
 path = "src/bin/record_updater_cassette/main.rs"
 
+# Live re-recording for a legacy-envelope entry whose recorded sub-call evidence
+# cannot derive a canonical answer (see the bin's own docs for its retirement
+# condition). Default target: it reads the pinned node response, never the ledger.
+[[bin]]
+name = "record_refused_aggregate3"
+path = "src/bin/record_refused_aggregate3/main.rs"
+
+# One-shot cassette migration for recordings taken through the pre-canonical
+# `aggregate3` envelope. Default target: it reads committed artifacts, never the network.
+[[bin]]
+name = "migrate_aggregate3_cassettes"
+path = "src/bin/migrate_aggregate3_cassettes/main.rs"
+
 # The Python oracle corpus recorder: the other default-features target on the same
 # rule -- it opens no statement ledger and no operator DB, so no feature lane may hide
 # it. Both of its arms need a node that serves the pinned state (there is no offline
@@ -213,7 +227,7 @@ path = "src/bin/record_updater_cassette/main.rs"
 name = "record_py_oracle_corpus"
 path = "src/bin/record_py_oracle_corpus/main.rs"
 
-# The path-fixture recapture: the third default-features target on the same rule -- it
+# The path-fixture recapture: another default-features target on the same rule -- it
 # opens no statement ledger and no operator DB, so no feature lane may hide it. Both of
 # its arms need a live archive node at each fixture's `target_block` (there is no offline
 # arm): the default arm rewrites each named fixture with canonical serde formatting, and
@@ -226,7 +240,7 @@ path = "src/bin/record_py_oracle_corpus/main.rs"
 name = "capture_path_fixture"
 path = "src/bin/capture_path_fixture/main.rs"
 
-# The concentrated-liquidity capture generator: the fourth default-features target on the
+# The concentrated-liquidity capture generator: another default-features target on the
 # same rule -- it opens no statement ledger and no operator DB, so no feature lane may hide
 # it. It is the ONLY sanctioned producer of exact-wei goldens for the CL replay corpus, and
 # it needs a live archive node at the pinned block (there is no offline arm and no

@@ -229,9 +229,7 @@ fn spec(
         verify_all_at_completion: false,
         cancel,
         progress,
-        provider: CassetteReplayTransport::new(cassette)
-            .as_alloy_provider()
-            .provider_arc(),
+        provider: CassetteReplayTransport::new(cassette).as_alloy_provider(),
         now_ms: forward::RUN_NOW_MS,
         poll_ms: 10,
         checkpoint_cadence: 0,

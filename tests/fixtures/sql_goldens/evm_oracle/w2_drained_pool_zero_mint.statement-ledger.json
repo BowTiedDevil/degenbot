@@ -67,6 +67,11 @@
       "sql": "SELECT v4.pool_hash, pm.address FROM uniswap_v4_pools v4 JOIN managed_pools mp ON mp.id = v4.managed_pool_id JOIN pool_managers pm ON pm.id = mp.manager_id WHERE pm.chain = ?"
     },
     {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT address, exchange_id FROM pools WHERE chain = ? AND address IN (?)"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN IMMEDIATE"

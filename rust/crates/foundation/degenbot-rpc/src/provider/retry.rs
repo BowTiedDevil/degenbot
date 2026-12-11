@@ -266,7 +266,9 @@ mod tests {
     /// record (the terminal failure) plus a `debug!`/`warn!` per preceding retry,
     /// each carrying `attempt`, `max_attempts`, the delay, and the `ProviderError`
     /// display (which embeds the per-call context label).
-    #[tokio::test]
+    /// Paused clock: the quota curve's sleeps are the policy's, not the test
+    /// machine's — the subject here is the log shape, not the wait.
+    #[tokio::test(start_paused = true)]
     async fn retry_with_backoff_loop_emits_log_on_each_retry_and_terminal_failure() {
         let rx = capture_retry_logs();
 
@@ -786,6 +788,11 @@ mod tests {
     /// the 100ms backoff (`INITIAL_RETRY_DELAY_MS`) fits inside the 250ms
     /// budget, the following ~200ms one does not, and the chain therefore spends
     /// exactly the first backoff and nothing more.
+    ///
+    /// The fixture is transient-class on purpose: this pins the budget
+    /// arithmetic on the DEFAULT curve. A rate-limited chain rides the quota
+    /// curve (`RATE_LIMIT_INITIAL_RETRY_DELAY_MS`), whose budget interaction
+    /// `forced_429_node_fails_with_the_retry_budget_error` pins end to end.
     #[tokio::test(start_paused = true)]
     async fn retry_with_backoff_loop_stops_at_the_retry_budget_with_a_distinguishable_error() {
         let max_attempts: u32 = 11;
@@ -797,8 +804,8 @@ mod tests {
             Duration::from_secs(30),
             Some(budget),
             || async {
-                Err(ProviderError::RateLimited {
-                    message: "429 from the fake node".to_string(),
+                Err(ProviderError::Timeout {
+                    message: "stalled read from the fake node".to_string(),
                 })
             },
         )
@@ -834,7 +841,7 @@ mod tests {
                 );
                 assert_eq!(budget_ms, 250);
                 assert!(
-                    last_error.contains("429 from the fake node"),
+                    last_error.contains("stalled read from the fake node"),
                     "the last transport failure travels with the refusal: {last_error}"
                 );
             }
@@ -907,7 +914,9 @@ mod tests {
     #[tokio::test]
     async fn forced_429_node_fails_with_the_retry_budget_error() {
         let url = spawn_429_node();
-        let budget = Duration::from_millis(300);
+        // The quota curve's first step (2s) fits and is spent in full; the
+        // second (4s) would overrun, so the budget stops the chain mid-flight.
+        let budget = Duration::from_millis(2_500);
         let provider = AlloyProvider::new(&url, 10)
             .await
             .expect("a provider builds against a listening endpoint")
@@ -949,9 +958,9 @@ mod tests {
                     attempt < 11,
                     "the budget, not the attempt count, ended the chain: {attempt}"
                 );
-                assert_eq!(budget_ms, 300);
+                assert_eq!(budget_ms, 2_500);
                 assert!(
-                    elapsed_ms <= 400,
+                    elapsed_ms <= 2_200,
                     "elapsed_ms tracks the measured wait, got {elapsed_ms}"
                 );
                 assert!(

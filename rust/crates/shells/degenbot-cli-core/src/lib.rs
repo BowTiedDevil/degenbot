@@ -85,15 +85,18 @@ pub use operator::{
     SIM_INTAKE_FLOOR_RESTORE, SOCKET_DEFAULT, SOCKET_ENV,
 };
 pub use path::PathCommand;
-pub use pool::{PoolCommand, PoolFamily};
+pub use pool::{
+    bootstrap_disposition, bootstrap_with_sink, BootstrapProgress, PoolCommand, PoolFamily,
+    DEFAULT_BOOTSTRAP_BATCH_SIZE,
+};
 pub use prompt::{PromptPlan, Prompter};
 pub use registrations::{ensure_supported_registrations, RegistrationReport};
 pub use report::{
     schema_state_label, AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry,
     AaveUpdateOutcome, ActivateOutcome, ClearUpdaterOutcome, CommandOutcome, CommandReport,
     ConfigReport, ConfigValue, CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind,
-    ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport, PoolReinit,
-    PoolReport, StrategyReport,
+    ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport,
+    PoolBootstrapExchange, PoolReinit, PoolReport, StrategyReport,
 };
 pub use strategy::{
     descriptor, descriptors, EndpointSummary, MutationOutcome, StrategyCommand, StrategyFacet,
