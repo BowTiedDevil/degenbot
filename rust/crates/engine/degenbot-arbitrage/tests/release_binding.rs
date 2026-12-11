@@ -567,6 +567,99 @@ fn candidate(
     }
 }
 
+// ── D4: the deployed-code verification seam ───────────────────────────────
+
+fn designated_spec(executor: Address) -> degenbot_executor::deployment_bake::BakeSpec {
+    degenbot_executor::deployment_bake::BakeSpec {
+        executor_address: executor,
+        owner: OWNER,
+        constructor_set: degenbot_executor::deployment_bake::ConstructorSet {
+            weth: WETH,
+            pool_manager: POOL_MANAGER,
+            usdc: address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
+            usdt: address!("0xdac17f958d2ee523a2206206994597c13d831ec7"),
+        },
+    }
+}
+
+fn bound_designated() -> BoundCmdExecutor {
+    let registry = registry_production();
+    BoundCmdExecutor::bind(
+        binding(EXECUTOR_2),
+        &declared_answers(&committed_manifest()),
+        None,
+        &registry,
+    )
+    .expect("a faithful cmd_executor/2 deployment binds")
+}
+
+#[test]
+fn verify_deployed_code_accepts_the_designated_bake_for_the_tuple() {
+    let bound = bound_designated();
+    let spec = designated_spec(EXECUTOR_2);
+    let code = degenbot_executor::deployment_bake::expected_runtime(&spec)
+        .expect("the designated build bakes");
+    bound
+        .verify_deployed_code(&Bytes::from(code), &spec)
+        .expect("the chain code is the designated bake");
+}
+
+#[test]
+fn verify_deployed_code_refuses_a_bake_for_a_different_owner() {
+    let bound = bound_designated();
+    let spec = designated_spec(EXECUTOR_2);
+    let impostor = degenbot_executor::deployment_bake::BakeSpec {
+        owner: Address::repeat_byte(0x77),
+        ..spec
+    };
+    let code = degenbot_executor::deployment_bake::expected_runtime(&impostor)
+        .expect("the impostor bakes");
+    match bound.verify_deployed_code(&Bytes::from(code), &spec) {
+        Err(BindingError::RuntimeMismatch {
+            address,
+            build,
+            detail,
+        }) => {
+            assert_eq!(address, EXECUTOR_2);
+            assert!(build.starts_with("cmd_executor/2@"));
+            assert!(detail.contains("OWNER_ADDR"), "got {detail}");
+        }
+        other => panic!("expected RuntimeMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn verify_deployed_code_refuses_an_address_holding_no_code() {
+    let bound = bound_designated();
+    let spec = designated_spec(EXECUTOR_2);
+    match bound.verify_deployed_code(&Bytes::new(), &spec) {
+        Err(BindingError::RuntimeMismatch { detail, .. }) => {
+            assert!(detail.contains("no code"), "got {detail}");
+        }
+        other => panic!("expected RuntimeMismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn verify_deployed_code_is_outside_the_designated_release_only() {
+    // A v1 binding has no designated build; the D4 check explicitly governs
+    // the designated release and says so rather than silently passing bytes.
+    let registry =
+        ReleaseRegistry::with_releases(vec![release_2(Bytes::new())]).expect("v2 registers");
+    let bound = BoundCmdExecutor::bind(
+        binding(EXECUTOR_V1),
+        &declared_answers(&release_2(Bytes::new()).manifest()),
+        None,
+        &registry,
+    )
+    .expect("a faithful synthetic-release deployment binds");
+    let spec = designated_spec(EXECUTOR_V1);
+    assert_eq!(bound.release().release_id(), TAG_2);
+    bound
+        .verify_deployed_code(&Bytes::new(), &spec)
+        .expect("D4 verification governs the designated release only");
+}
+
 // ── binding: the validated path ───────────────────────────────────────────
 
 #[test]

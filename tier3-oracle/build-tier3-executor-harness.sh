@@ -31,17 +31,21 @@ VYPER_SRC="${REPO_ROOT}/rust/crates/foundation/degenbot-executor/releases/v2/con
 if [[ -n "${OUT_DIR:-}" ]]; then
     OUT="${OUT_DIR}/executor"
 else
-    OUT="${REPO_ROOT}/rust/crates/foundation/degenbot-executor/releases/v2/artifacts"
+    # PUBLISH writes into the ORACLE's own artifact store. The frozen release
+    # package is append-only (ADR-101/ADR-118): build records append through
+    # scripts/executor_build_admission.py, and nothing rewrites accepted files.
+    OUT="${TD}/artifacts/executor"
 fi
 
 # The V3 topology harness (solc 0.7.6) stays oracle-side; the Vyper executor
 # source + interfaces live in the root contracts tree.
 SRC_DIR="src-executor"
 
-echo "▸ compiling ${VYPER_SRC} with pinned vyper 0.5.0b2"
+echo "▸ compiling ${VYPER_SRC} with the root toolchain (the designated build's recorded compiler)"
 mkdir -p "${OUT}"
 # `uv run --no-sync vyper` runs in the root project, whose venv owns the
-# pinned vyper 0.5.0b2 and the `ethereum` builtin package. Vyper resolves
+# pinned vyper and the `ethereum` builtin package. The lane's identity gate
+# requires the root pin to equal the designated build's recorded toolchain. Vyper resolves
 # the `.interfaces` relative import from the input file's own directory, so
 # passing the absolute contracts path works regardless of cwd.
 (

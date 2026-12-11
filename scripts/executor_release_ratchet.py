@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 """Generate and enforce the immutable cmd_executor release index.
 
-The generated index binds every accepted release package to the SHA-256 of its
-contract, manifest, artifacts, and package descriptor. ``check`` performs two
-independent checks: the committed index must exactly match regeneration, and
-every package in the base index must survive byte-for-byte unchanged. Editing a
+The generated index binds every accepted release package AND every accepted
+build record to the SHA-256 of its files. ``check`` performs two independent
+checks: the committed index must exactly match regeneration, and every package
+and build in the base index must survive byte-for-byte unchanged. Editing a
 frozen file and regenerating therefore cannot launder a semantic change.
+
+A build record (ADR-118 D2) is an immutable derivation keyed by
+``(release, toolchain identity)``: the canonical structured toolchain value --
+Python implementation/version, Vyper long version, effective codegen settings,
+bytecode-affecting distribution hashes -- hashed as the build key. Changing only
+a codegen flag changes the key. Build records append; they never rewrite.
+
+One grandfathered alias is allowed: the b2 build record may name its owning
+release package's own artifact paths (identical paths, identical hashes).
+Every other build owns disjoint files.
 
 Regeneration drift is checked unconditionally. Preservation needs a base
 independent of ``HEAD``: ``--base-index`` names one explicitly, otherwise
@@ -33,7 +43,7 @@ from typing import Any
 
 RELEASES_DIR = Path("rust/crates/foundation/degenbot-executor/releases")
 INDEX_PATH = RELEASES_DIR / "index.json"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 FIRST_TRACKED_RELEASE = 2
 BASE_ENV = "DEGENBOT_RELEASE_RATCHET_BASE"
 UPSTREAM_SELECTOR = "@{upstream}"
@@ -41,6 +51,19 @@ FALLBACK_SELECTOR = "origin/main"
 HEAD = "HEAD"
 HEAD_PARENT = "HEAD^"
 _HEX_256 = re.compile(r"^[0-9a-f]{64}$")
+
+# ADR-118 D2: the complete Vyper artifact set every build record must pin,
+# method identifiers included (F-53). The solc-built ExecutorV3Harness artifact
+# is package-owned infrastructure and never part of this set.
+BUILD_ARTIFACT_BASENAMES = frozenset({
+    "cmd_executor.abi.json",
+    "cmd_executor.creation.hex",
+    "cmd_executor.error_map.json",
+    "cmd_executor.immutables.json",
+    "cmd_executor.method_identifiers.json",
+    "cmd_executor.runtime.hex",
+})
+TOOLCHAIN_KEYS = frozenset({"python", "vyper", "codegen", "dists"})
 
 
 class GateError(Exception):
@@ -103,6 +126,107 @@ def package_descriptor(root: Path, descriptor: Path) -> dict[str, Any]:
     }
 
 
+def build_descriptor(root: Path, descriptor: Path) -> tuple[dict[str, Any], list[str]]:
+    """Validate one build record; return its index entry and declared paths.
+
+    The toolchain identity is hashed exactly as written (``canonical``), and the
+    build key embeds that hash, so two derivations that differ in any
+    bytecode-affecting input -- including a single codegen flag -- cannot collide
+    on one immutable record (ADR-118 D2).
+    """
+    try:
+        payload = json.loads(descriptor.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise GateError(f"unreadable build descriptor {descriptor}: {error}") from error
+    required = {
+        "build_id",
+        "release_id",
+        "toolchain",
+        "toolchain_sha256",
+        "source_closure_sha256",
+        "files",
+    }
+    if not isinstance(payload, dict) or not required <= set(payload) <= required | {
+        "grandfathered_alias"
+    }:
+        raise GateError(
+            f"{descriptor}: expected exactly {sorted(required)} and optional grandfathered_alias"
+        )
+    alias = payload.get("grandfathered_alias", False)
+    if type(alias) is not bool:
+        raise GateError(f"{descriptor}: grandfathered_alias must be a boolean")
+
+    release_id = payload["release_id"]
+    suffix_text = release_id.removeprefix("cmd_executor/")
+    if not suffix_text.isdigit():
+        raise GateError(
+            f"{descriptor}: release_id must be cmd_executor/<ordinal>, got {release_id!r}"
+        )
+    ordinal = int(suffix_text)
+    if descriptor.parents[2].name != f"v{ordinal}":
+        raise GateError(f"{descriptor}: directory does not match release {release_id}")
+    suffix = descriptor.parent.name
+
+    toolchain = payload["toolchain"]
+    if not isinstance(toolchain, dict) or set(toolchain) != TOOLCHAIN_KEYS:
+        raise GateError(f"{descriptor}: toolchain must have exactly {sorted(TOOLCHAIN_KEYS)}")
+    if any(
+        not isinstance(toolchain[key], str) or not toolchain[key] for key in ("python", "vyper")
+    ):
+        raise GateError(f"{descriptor}: toolchain python and vyper must be non-empty strings")
+    for key in ("codegen", "dists"):
+        value = toolchain[key]
+        if not isinstance(value, dict) or any(
+            not isinstance(name, str) or not isinstance(setting, str)
+            for name, setting in value.items()
+        ):
+            raise GateError(f"{descriptor}: toolchain {key} must map names to string values")
+
+    identity = hashlib.sha256(canonical(toolchain).encode()).hexdigest()
+    if payload["toolchain_sha256"] != identity:
+        raise GateError(f"{descriptor}: toolchain_sha256 does not match the recorded toolchain")
+    if suffix != identity[:16]:
+        raise GateError(
+            f"{descriptor}: directory {suffix!r} does not match toolchain identity {identity[:16]!r}"
+        )
+    if payload["build_id"] != f"{release_id}@{identity[:16]}":
+        raise GateError(f"{descriptor}: build_id does not match release and toolchain identity")
+    if not isinstance(payload["source_closure_sha256"], str) or not _HEX_256.fullmatch(
+        payload["source_closure_sha256"]
+    ):
+        raise GateError(f"{descriptor}: source_closure_sha256 must be a SHA-256 hex digest")
+
+    declared = payload["files"]
+    if (
+        not isinstance(declared, list)
+        or not declared
+        or any(not isinstance(value, str) or not value for value in declared)
+    ):
+        raise GateError(f"{descriptor}: files must be a non-empty string list")
+    if len(declared) != len(set(declared)):
+        raise GateError(f"{descriptor}: duplicate file declaration")
+    missing = BUILD_ARTIFACT_BASENAMES - {Path(value).name for value in declared}
+    if missing:
+        raise GateError(
+            f"{descriptor}: build must declare the complete Vyper artifact set "
+            f"(missing: {', '.join(sorted(missing))})"
+        )
+
+    descriptor_relative = descriptor.relative_to(root).as_posix()
+    paths = sorted({*declared, descriptor_relative})
+    hashes = {value: sha256(relative_file(root, value)) for value in paths}
+    return (
+        {
+            "build_id": payload["build_id"],
+            "release_id": release_id,
+            "toolchain_sha256": identity,
+            "grandfathered_alias": alias,
+            "files": hashes,
+        },
+        declared,
+    )
+
+
 def build_index(root: Path) -> dict[str, Any]:
     release_root = root / RELEASES_DIR
     descriptors = sorted(release_root.glob("v*/package.json"))
@@ -124,13 +248,69 @@ def build_index(root: Path) -> dict[str, Any]:
                     "each release owns its package files"
                 )
             owners[value] = package["release_id"]
-    return {"schema_version": SCHEMA_VERSION, "packages": packages}
+
+    build_descriptors = sorted(release_root.glob("v*/builds/*/build.json"))
+    builds: list[dict[str, Any]] = []
+    declared_by_build: dict[str, list[str]] = {}
+    for descriptor in build_descriptors:
+        entry, declared = build_descriptor(root, descriptor)
+        builds.append(entry)
+        declared_by_build[entry["build_id"]] = declared
+
+    package_file_owners = dict(owners)
+    build_owners: dict[str, str] = {}
+    aliases = [build["build_id"] for build in builds if build["grandfathered_alias"]]
+    if len(aliases) > 1:
+        raise GateError(f"at most one grandfathered build alias is allowed, got {sorted(aliases)}")
+    for build in builds:
+        alias = build["grandfathered_alias"]
+        if alias and build["release_id"] != f"cmd_executor/{FIRST_TRACKED_RELEASE}":
+            raise GateError(
+                f"grandfathered alias {build['build_id']} is only allowed on "
+                f"cmd_executor/{FIRST_TRACKED_RELEASE}"
+            )
+        for value in declared_by_build[build["build_id"]]:
+            owner = package_file_owners.get(value)
+            if alias:
+                if owner != build["release_id"]:
+                    raise GateError(
+                        f"grandfathered alias {build['build_id']} declares {value}, "
+                        f"which is not a {build['release_id']} package file"
+                    )
+                continue
+            if owner is not None:
+                raise GateError(
+                    f"build file {value} is owned by package {owner}; "
+                    "builds and packages own disjoint files"
+                )
+            previous = build_owners.get(value)
+            if previous is not None:
+                raise GateError(
+                    f"build file {value} is shared by {previous} and {build['build_id']}; "
+                    "each build owns its files"
+                )
+            build_owners[value] = build["build_id"]
+        descriptor_relative = next(
+            value for value in build["files"] if value not in declared_by_build[build["build_id"]]
+        )
+        if not alias:
+            if descriptor_relative in package_file_owners or descriptor_relative in build_owners:
+                raise GateError(
+                    f"build descriptor {descriptor_relative} collides with another owner"
+                )
+            build_owners[descriptor_relative] = build["build_id"]
+
+    builds.sort(key=lambda build: build["build_id"])
+    return {"schema_version": SCHEMA_VERSION, "packages": packages, "builds": builds}
 
 
-def validate_index(payload: Any, origin: str) -> list[dict[str, Any]]:
-    if not isinstance(payload, dict) or set(payload) != {"schema_version", "packages"}:
-        raise GateError(f"{origin}: expected exactly schema_version and packages")
-    if payload["schema_version"] != SCHEMA_VERSION:
+def validate_index(payload: Any, origin: str) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not (
+        set(payload) == {"schema_version", "packages"}
+        or set(payload) == {"schema_version", "packages", "builds"}
+    ):
+        raise GateError(f"{origin}: expected schema_version, packages, and optionally builds")
+    if payload["schema_version"] not in (1, SCHEMA_VERSION):
         raise GateError(f"{origin}: unsupported schema_version {payload['schema_version']!r}")
     packages = payload["packages"]
     if not isinstance(packages, list) or not packages:
@@ -155,10 +335,45 @@ def validate_index(payload: Any, origin: str) -> list[dict[str, Any]]:
     expected = list(range(FIRST_TRACKED_RELEASE, FIRST_TRACKED_RELEASE + len(packages)))
     if ordinals != expected:
         raise GateError(f"{origin}: release sequence must be {expected}, got {ordinals}")
-    return packages
+
+    builds = payload.get("builds", [])
+    if not isinstance(builds, list):
+        raise GateError(f"{origin}: builds must be a list")
+    for build in builds:
+        if not isinstance(build, dict) or set(build) != {
+            "build_id",
+            "release_id",
+            "toolchain_sha256",
+            "grandfathered_alias",
+            "files",
+        }:
+            raise GateError(f"{origin}: malformed build entry {build!r}")
+        build_id = build["build_id"]
+        identity = build["toolchain_sha256"]
+        if (
+            not isinstance(build_id, str)
+            or not isinstance(build["release_id"], str)
+            or not isinstance(identity, str)
+            or not _HEX_256.fullmatch(identity)
+            or build_id != f"{build['release_id']}@{identity[:16]}"
+        ):
+            raise GateError(f"{origin}: build tag/identity mismatch in {build!r}")
+        if type(build["grandfathered_alias"]) is not bool:
+            raise GateError(f"{origin}: malformed grandfathered_alias in {build!r}")
+        files = build["files"]
+        if not isinstance(files, dict) or not files:
+            raise GateError(f"{origin}: {build_id} has no file hashes")
+        for value, digest in files.items():
+            if (
+                not isinstance(value, str)
+                or not isinstance(digest, str)
+                or not _HEX_256.fullmatch(digest)
+            ):
+                raise GateError(f"{origin}: invalid file hash in {build_id}")
+    return {"packages": packages, "builds": builds}
 
 
-def read_index(path: Path) -> tuple[str, list[dict[str, Any]]]:
+def read_index(path: Path) -> tuple[str, dict[str, Any]]:
     try:
         text = path.read_text(encoding="utf-8")
         payload = json.loads(text)
@@ -217,7 +432,7 @@ def independent_base(root: Path, selector: str, revision: str) -> str:
         ) from error
 
 
-def base_index_from_git(root: Path) -> list[dict[str, Any]]:
+def base_index_from_git(root: Path) -> dict[str, Any]:
     selector, revision = base_selector(root)
     origin = f"{independent_base(root, selector, revision)}:{INDEX_PATH.as_posix()}"
     try:
@@ -225,6 +440,25 @@ def base_index_from_git(root: Path) -> list[dict[str, Any]]:
     except json.JSONDecodeError as error:
         raise GateError(f"release base index {origin} is not valid JSON: {error}") from error
     return validate_index(payload, origin)
+
+
+def _preserved(kind: str, previous: dict[str, Any], present: dict[str, Any] | None) -> list[str]:
+    label = "release package" if kind == "release_id" else "accepted build"
+    name = previous[kind]
+    if present is None:
+        return [f"{name}: {label} is missing"]
+    if present == previous:
+        return []
+    complaints = []
+    before = previous["files"]
+    after = present["files"]
+    for value in sorted(set(before) | set(after)):
+        if before.get(value) != after.get(value):
+            complaints.append(f"{name}: frozen file changed: {value}")
+    for key in sorted((set(previous) | set(present)) - {"files"}):
+        if previous.get(key) != present.get(key):
+            complaints.append(f"{name}: frozen {label} record changed: {key}")
+    return complaints
 
 
 def check(root: Path, base_index: Path | None) -> list[str]:
@@ -241,18 +475,16 @@ def check(root: Path, base_index: Path | None) -> list[str]:
         base = read_index(base_index)[1] if base_index is not None else base_index_from_git(root)
     except GateError as error:
         raise GateError(str(error), complaints) from error
-    current_by_id = {package["release_id"]: package for package in current}
-    for previous in base:
-        release_id = previous["release_id"]
-        present = current_by_id.get(release_id)
-        if present is None:
-            complaints.append(f"{release_id}: accepted release package is missing")
-        elif present != previous:
-            before = previous["files"]
-            after = present["files"]
-            for value in sorted(set(before) | set(after)):
-                if before.get(value) != after.get(value):
-                    complaints.append(f"{release_id}: frozen file changed: {value}")
+    current_packages = {package["release_id"]: package for package in current["packages"]}
+    for previous in base["packages"]:
+        complaints.extend(
+            _preserved("release_id", previous, current_packages.get(previous["release_id"]))
+        )
+    current_builds = {build["build_id"]: build for build in current["builds"]}
+    for previous in base["builds"]:
+        complaints.extend(
+            _preserved("build_id", previous, current_builds.get(previous["build_id"]))
+        )
     return complaints
 
 

@@ -42,8 +42,28 @@ SOURCES = [
     "ExttloadComparator.vy",
 ]
 
-# The release artifact family this lane's executor compile must agree with.
-RELEASE_ARTIFACTS = ROOT / "rust/crates/foundation/degenbot-executor/releases/v2/artifacts"
+# The release artifact family this lane's executor compile must agree with: the
+# DESIGNATED build (ADR-118 D3), resolved through the designator so a compiler
+# pin move flips the comparison target by moving one pointer, never by editing
+# frozen files.
+RELEASES = ROOT / "rust/crates/foundation/degenbot-executor/releases"
+
+
+def _admission():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "executor_build_admission", ROOT / "scripts" / "executor_build_admission.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _designated_record():
+    record, _ = _admission().designated_build(ROOT)
+    return record
+
 
 # The compiler revert-label vocabulary the error map can carry, and what each
 # label reverts with. The compiler-emitted checks (bare `assert`, safe-math
@@ -86,7 +106,10 @@ def _executor_error_map() -> dict:
     (same sha256, pinned in the release manifest), so this is the error map of
     the bytecode this lane deploys.
     """
-    return json.loads((RELEASE_ARTIFACTS / "cmd_executor.error_map.json").read_text())
+    admission = _admission()
+    record = _designated_record()
+    path = admission.designated_artifact(record, ROOT, "cmd_executor.error_map.json")
+    return json.loads(path.read_text())
 
 
 def _error_signature(entry: dict) -> str:
@@ -201,28 +224,61 @@ library ExecutorErrors {{
 """
 
 
-def check_release_identity() -> int:
-    """Compare the fresh `CmdExecutor` compile with the tracked release artifact.
+def _compile_vs_use(record: dict, resolve) -> int:
+    """Compare a fresh executor compile against one build record's artifacts.
 
-    A second gate on the same fact as `verify-tier3-executor-artifact` would be
-    a duplicate; this is the diagnostic that says whether THIS lane's taken
-    bytecode is the released bytecode.
+    The comparison is over the six-format Vyper artifact set (ADR-118 D2) so
+    method identifiers, the error map, and the immutable layout are proven
+    alongside the bytecodes.
     """
-    release = ROOT / "rust/crates/foundation/degenbot-executor/releases/v2/artifacts"
-    out = {
-        "creation": release / "cmd_executor.creation.hex",
-        "runtime": release / "cmd_executor.runtime.hex",
-    }
-    fresh = json.loads((OUT / "CmdExecutor.json").read_text())
-    fields = {"creation": "bytecode", "runtime": "deployedBytecode"}
+    admission = _admission()
+    fresh = admission.compile_source(VYPER_DIR / "cmd_executor.vy")
     rc = 0
-    for label, path in out.items():
-        tracked = path.read_text().strip().lower().removeprefix("0x")
-        ours = fresh[fields[label]].strip().lower().removeprefix("0x")
-        same = tracked == ours
-        print(f"{label}: {'identical' if same else 'DIVERGED'} ({len(ours)} hex chars)")
+    for name in admission.ARTIFACT_BASENAMES:
+        tracked = resolve(name)
+        same = fresh[name] == tracked
+        print(f"{name}: {'identical' if same else 'DIVERGED'}")
         rc |= 0 if same else 1
     return rc
+
+
+def check_release_identity() -> int:
+    """Compile-vs-use against the DESIGNATED build (ADR-118 D3/D5).
+
+    Two facts: the running toolchain is the designated build's recorded
+    toolchain — the pin and the designator move together — and this lane's
+    fresh compile of the working source reproduces the designated build's
+    artifacts byte-for-byte.
+    """
+    admission = _admission()
+    record = _designated_record()
+    identity = admission.identity_record()
+    if record["toolchain_sha256"] != identity["toolchain_sha256"]:
+        print(
+            f"designated build {record['build_id']} was recorded under toolchain "
+            f"{record['toolchain_sha256'][:16]}, but the running toolchain is "
+            f"{identity['toolchain_sha256'][:16]}; the pin and the designator move together",
+            file=sys.stderr,
+        )
+        return 1
+    return _compile_vs_use(
+        record,
+        lambda name: admission.designated_artifact(record, ROOT, name).read_bytes(),
+    )
+
+
+def check_candidate_identity(staging: Path) -> int:
+    """Compile-vs-use against a staged candidate (the admission probe, ADR-118 D5).
+
+    No designator rule here: a candidate is verified while absent from the
+    ledger and before any designation switch.
+    """
+    admission = _admission()
+    record = json.loads((staging / "build.json").read_text(encoding="utf-8"))
+    return _compile_vs_use(
+        record,
+        lambda name: (staging / "artifacts" / name).read_bytes(),
+    )
 
 
 def _inputs_digest() -> str:
@@ -245,7 +301,9 @@ def _inputs_digest() -> str:
     inputs = sorted(
         path for path in VYPER_DIR.rglob("*") if path.is_file() and path.suffix in (".vy", ".vyi")
     )
-    inputs.append(RELEASE_ARTIFACTS / "cmd_executor.error_map.json")
+    inputs.append(
+        _admission().designated_artifact(_designated_record(), ROOT, "cmd_executor.error_map.json")
+    )
     for path in inputs:
         digest.update(path.relative_to(ROOT).as_posix().encode("utf-8"))
         digest.update(b"\0")
@@ -307,6 +365,8 @@ def main() -> int:
         generate_errors_module()
         if "--check-release" in args:
             return check_release_identity()
+        if "--check-build" in args:
+            return check_candidate_identity(Path(args[args.index("--check-build") + 1]))
         return 0
     compiled = {}
     for src in SOURCES:
@@ -351,6 +411,8 @@ def main() -> int:
     generate_errors_module()
     if "--check-release" in args:
         return check_release_identity()
+    if "--check-build" in args:
+        return check_candidate_identity(Path(args[args.index("--check-build") + 1]))
     return 0
 
 

@@ -334,7 +334,7 @@ dev = [
     "sybil",
     "tomlkit",
     "ty",
-    "vyper == 0.5.0b2",
+    "vyper == 0.5.0b3",
 ]
 
 [tool.ty.src]
@@ -361,7 +361,7 @@ paths = ["src/degenbot"]
 exclude-newer = "14 days"
 # The executor compiler is pinned deliberately and postdates the rolling cutoff,
 # so exempt only it rather than weakening every dependency.
-exclude-newer-package = { "vyper" = "2026-11-08T00:00:00Z" }
+exclude-newer-package = { "vyper" = "2026-12-09T00:00:00Z" }
 # Preserves the pre-cutover resolver result: eth_typing is not a direct import.
 constraint-dependencies = ["eth-typing==5.2.1"]
 link-mode = "copy"

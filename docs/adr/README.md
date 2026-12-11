@@ -131,7 +131,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [098](ADR-098-executor-agnostic-production-execution.md) | Executor-agnostic production execution — `cmd_executor` is one adapter | accepted (implemented) |
 | [099](ADR-099-executor-capability-set-commitments.md) | Executor capability-set commitments — one constant-size hash, the manifest keeps the full list | accepted (implemented) |
 | [100](ADR-100-progressive-custom-adapter-validation.md) | Progressive custom-adapter validation — a declared interface, explicit cases, execution-backed certification | accepted (implemented) |
-| [101](ADR-101-immutable-typed-executor-release-packages.md) | Immutable typed executor release packages | accepted (implemented) |
+| [101](ADR-101-immutable-typed-executor-release-packages.md) | Immutable typed executor release packages | accepted (amended by [118](ADR-118-certified-compiler-builds.md)) |
 | [102](ADR-102-gate-registry-with-generated-wiring.md) | One registry for the gate tier — generated wiring, identity facts, and one validated CI coverage form per hook | accepted (implemented) |
 | [103](ADR-103-fork-spawn-failure-vocabulary.md) | The fork spawn-failure vocabulary — cause-named at the seam, typed across the FFI, retried only by typed cause | accepted (implemented) |
 | [104](ADR-104-typed-eventhub-intake-and-engine-session-stream.md) | Typed event-hub intake — a permanent head claim, an engine-owned session stream, and no named-channel seam | accepted (implemented) |
@@ -148,6 +148,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [115](ADR-115-ordered-endpoint-list-per-chain.md) | One ordered endpoint list per chain — the order is the priority; the transport-split tables and their env families are retired | accepted (implemented) |
 | [116](ADR-116-devcontainer-runs-the-distro-rust.md) | The devcontainer runs the distro's Rust at the MSRV floor instead of a rustup-managed stream | accepted (implemented) |
 | [117](ADR-117-profit-asset-set-and-the-per-shape-currency-bridge-contract.md) | The profit-asset set and the per-shape currency-bridge contract | accepted (design; implementation tracked by epic `QISN7B`) |
+| [118](ADR-118-certified-compiler-builds.md) | Certified compiler builds — the tag names semantics; a compiler bump appends a build | accepted (implemented) |
 
 ## Historical — provenance only
 

@@ -255,6 +255,39 @@ impl CmdExecutorBinding {
         Ok(runtime.bytecode)
     }
 
+    /// Verify the code the chain holds at [`Self::executor`] is the designated
+    /// build's bake for this binding's tuple (ADR-118 D4).
+    ///
+    /// The built-in binding maps to the production release, whose designated
+    /// build is the one embedded at compile time. `usdc`/`usdt` complete the
+    /// constructor set this binding does not carry (the operator's deployment
+    /// record does), so every direct construction path can run the same check
+    /// the release-bound route runs.
+    ///
+    /// # Errors
+    ///
+    /// [`degenbot_executor::deployment_bake::RuntimeVerificationError`] when
+    /// the code is absent, a different length, or differs from the designated
+    /// bake — naming the region that differs.
+    pub fn verify_deployed_code(
+        &self,
+        deployed_code: &Bytes,
+        usdc: Address,
+        usdt: Address,
+    ) -> Result<(), degenbot_executor::deployment_bake::RuntimeVerificationError> {
+        let spec = degenbot_executor::deployment_bake::BakeSpec {
+            executor_address: self.executor,
+            owner: self.owner,
+            constructor_set: degenbot_executor::deployment_bake::ConstructorSet {
+                weth: self.weth,
+                pool_manager: self.pool_manager,
+                usdc,
+                usdt,
+            },
+        };
+        degenbot_executor::deployment_bake::verify_deployed_runtime(deployed_code.as_ref(), &spec)
+    }
+
     fn build_deployment(
         &self,
         deployment_id: DeploymentId,

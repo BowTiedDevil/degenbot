@@ -111,6 +111,8 @@ interface Vm {
 
     function parseJsonUint(string calldata json, string calldata key) external pure returns (uint256);
 
+    function parseJsonBool(string calldata json, string calldata key) external pure returns (bool);
+
     // ── Hex lanes ─────────────────────────────────────────────────────────
     // Consumers: the sentinel/fail-closed and NoFePrefix ports render raw
     // revert payloads and stream bytes as `0x…` hex in failure messages.

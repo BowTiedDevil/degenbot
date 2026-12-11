@@ -96,6 +96,13 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
             "crates/engine/degenbot-bot/src/arb_engine/epoch_delta_parity.rs",
             &["DBENCH_CAPTURES"][..], // offline parity fixture dir
         );
+        // Build script: cargo-owned build-time paths (where the manifest lives
+        // and where generated code goes). The designated-build embedding
+        // (ADR-118 D3) is compile-time derivation, never runtime config.
+        m.insert(
+            "crates/foundation/degenbot-executor/build.rs",
+            &["CARGO_MANIFEST_DIR", "OUT_DIR"][..],
+        );
         m.insert(
             "crates/foundation/degenbot-executor/src/grammar_walker/shapes/two_hop_v4_led.rs",
             &["T1_CAPTURE"][..], // executor shape dev-capture gate

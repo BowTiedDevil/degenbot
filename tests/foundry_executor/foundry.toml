@@ -15,5 +15,5 @@ fs_permissions = [
     # its authority. Granting the released directory keeps the suite tied to
     # what a deployment was built from instead of a copied duplicate that could
     # drift from it.
-    { access = "read", path = "../../rust/crates/foundation/degenbot-executor/releases/v2" },
+    { access = "read", path = "../../rust/crates/foundation/degenbot-executor/releases" },
 ]

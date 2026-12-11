@@ -114,6 +114,17 @@ pub enum BindingError {
     /// The answers are not a usable identity declaration (partial, short,
     /// malformed, or self-contradictory).
     Decode(MetadataDecodeError),
+    /// The chain-held code at the executor address is not the designated
+    /// build's bake for the declared parameter tuple (ADR-118 D4).
+    RuntimeMismatch {
+        /// The deployment address.
+        address: Address,
+        /// The designated build the verification ran against.
+        build: String,
+        /// Why the chain code is not that build's bake (or why the bake could
+        /// not be reconstructed at all).
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for BindingError {
@@ -147,6 +158,14 @@ impl std::fmt::Display for BindingError {
                 f,
                 "deployment metadata is not a usable identity declaration: {error}"
             ),
+            Self::RuntimeMismatch {
+                address,
+                build,
+                detail,
+            } => write!(
+                f,
+                "deployment {address} does not run the designated build {build}: {detail}"
+            ),
         }
     }
 }
@@ -156,7 +175,10 @@ impl std::error::Error for BindingError {
         match self {
             Self::Decode(error) => Some(error),
             Self::Mismatch { mismatch, .. } => Some(mismatch),
-            Self::Node { .. } | Self::Unknown { .. } | Self::UnknownRelease { .. } => None,
+            Self::Node { .. }
+            | Self::Unknown { .. }
+            | Self::UnknownRelease { .. }
+            | Self::RuntimeMismatch { .. } => None,
         }
     }
 }
@@ -360,6 +382,71 @@ impl BoundCmdExecutor {
     ) -> Result<Self, BindingError> {
         let answers = read_metadata(provider, binding.executor()).await?;
         Self::bind(binding, &answers, legacy, registry)
+    }
+
+    /// Verify the code the chain holds at the executor address is the
+    /// DESIGNATED build baked for `spec` (ADR-118 D4).
+    ///
+    /// This is the deployment-level claim: not just "some cmd_executor", but
+    /// "the certified build with THESE parameters" — owner and constructor set
+    /// included, down to the address-derived delta slots. It governs the
+    /// designated production release; a binding to any other release tag has no
+    /// designated build to verify against, and is explicitly outside this
+    /// check (the binding's metadata validation is its own evidence).
+    ///
+    /// # Errors
+    ///
+    /// [`BindingError::RuntimeMismatch`] when the chain code is absent, is a
+    /// different length, or differs from the designated bake — naming the
+    /// region that differs.
+    pub fn verify_deployed_code(
+        &self,
+        deployed_code: &Bytes,
+        spec: &degenbot_executor::deployment_bake::BakeSpec,
+    ) -> Result<(), BindingError> {
+        let tag = match &self.source {
+            ReleaseSource::Declared(metadata) => metadata.release.ascii_tag(),
+            ReleaseSource::Legacy { release } => release.ascii_tag(),
+        };
+        if tag != degenbot_executor::deployment_bake::DESIGNATED_RELEASE_ID {
+            return Ok(());
+        }
+        degenbot_executor::deployment_bake::verify_deployed_runtime(deployed_code.as_ref(), spec)
+            .map_err(|error| BindingError::RuntimeMismatch {
+                address: self.binding.executor(),
+                build: degenbot_executor::deployment_bake::DESIGNATED_BUILD_ID.to_owned(),
+                detail: error.to_string(),
+            })
+    }
+
+    /// Discover, validate, and bind a deployment over RPC, then verify the
+    /// chain-held code is the designated build's bake for `spec`.
+    ///
+    /// The production binding path: metadata first, then the actual bytes the
+    /// chain holds, before any adapter or submission is composed from the
+    /// bound deployment.
+    ///
+    /// # Errors
+    ///
+    /// Every [`Self::discover`] refusal, and [`BindingError::RuntimeMismatch`]
+    /// when the code is not the designated bake.
+    pub async fn discover_verified(
+        binding: CmdExecutorBinding,
+        provider: &AlloyProvider,
+        legacy: Option<&LegacyReleaseMapping>,
+        registry: &ReleaseRegistry,
+        spec: &degenbot_executor::deployment_bake::BakeSpec,
+    ) -> Result<Self, BindingError> {
+        let bound = Self::discover(binding, provider, legacy, registry).await?;
+        let code = provider
+            .get_code(&bound.binding.executor(), None)
+            .await
+            .map_err(|error| BindingError::Node {
+                getter: "eth_getCode",
+                detail: error.to_string(),
+            })?;
+        bound.verify_deployed_code(&code, spec)?;
+        Ok(bound)
     }
 
     /// Set the directory the release manifest's repository-relative artifact

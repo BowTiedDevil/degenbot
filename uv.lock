@@ -12,7 +12,7 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P14D"
 
 [options.exclude-newer-package]
-vyper = "2026-11-08T00:00:00Z"
+vyper = "2026-12-09T00:00:00Z"
 
 [manifest]
 constraints = [{ name = "eth-typing", specifier = "==5.2.1" }]
@@ -476,7 +476,7 @@ dev = [
     { name = "sybil" },
     { name = "tomlkit" },
     { name = "ty" },
-    { name = "vyper", specifier = "==0.5.0b2" },
+    { name = "vyper", specifier = "==0.5.0b3" },
 ]
 
 [[package]]
@@ -1420,7 +1420,7 @@ wheels = [
 
 [[package]]
 name = "vyper"
-version = "0.5.0b2"
+version = "0.5.0b3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cbor2" },
@@ -1430,9 +1430,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "wheel" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7f/33/65f2b1263a05cb270c55333d73b64b989754cb8e05edd9f691cd09e87200/vyper-0.5.0b2.tar.gz", hash = "sha256:0be9f725ed9592d7455e07d6c363a4783961e7cba6e1736ab3e6d8cba568758d", size = 1573719, upload-time = "2026-11-06T08:28:09.551Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/99/43/f590ab783018cd60211aececd787a7fc3cadb8121e38a1dff1128be0eb19/vyper-0.5.0b3.tar.gz", hash = "sha256:d953ac954f5485b66360f853600e1cc79591da215578f6978c4c1f5bd353c489", size = 1629317, upload-time = "2026-12-07T16:37:30.562Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a8/e8/94c76fc05f91104c9110a5ef9aedbf761560faa6266eb0453c7579e5d234/vyper-0.5.0b2-py3-none-any.whl", hash = "sha256:0a7b8163a1c2dddc347cc23b02b5036e424398ffa434f91a9ac3d61c53f2c77a", size = 704342, upload-time = "2026-11-06T08:28:07.707Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/9c/9ee2b60cc9ffb016839e676cc2631a089c259089cb51c0625c6cb8ff4521/vyper-0.5.0b3-py3-none-any.whl", hash = "sha256:e3bf4f900ba0995175968825a9fb968a57fd0cd40938fd37b2d50962b0eb5729", size = 720694, upload-time = "2026-12-07T16:37:29.083Z" },
 ]
 
 [[package]]

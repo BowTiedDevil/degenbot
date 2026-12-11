@@ -1621,6 +1621,24 @@ future plans.
 How the WETH seed reaches the pool that needs it: an ERC-20 callback prefund or an
 in-unlock compact take. Set per hop where it varies.
 
+## Executor release packages (ADR-101, ADR-118)
+
+**Release package** (`cmd_executor/N`): One immutable unit of executor contract
+semantics — the contract source, its call encoding, capability set, and
+metadata declarations — named by a release tag. The tag asserts declared
+semantics only; it says nothing about which compiler produced a deployment's
+bytes.
+
+**Certified build**: One compiler derivation of a release package — the
+committed compiler artifacts of one exact compiler identity (name, version,
+codegen flags). Builds accumulate under a release tag without moving it, and an
+accepted build is as immutable as the package itself.
+
+**Designated build**: The one certified build of a release an explicit
+designator names — the build the development lanes take and new deployments
+bake from. The current toolchain pin validates the designated build's compiler
+identity; it never selects it.
+
 ## Swap simulation
 
 **Swap simulation**:

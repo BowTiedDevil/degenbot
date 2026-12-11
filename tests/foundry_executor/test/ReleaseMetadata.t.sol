@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {TestBase, ExecutorFixture} from "../src/TestBase.sol";
+import {ReleasePaths} from "../src/ReleasePaths.sol";
 import {Cmd} from "../src/Cmd.sol";
 import {ExecutorErrors} from "../src/generated/Errors.sol";
 
@@ -25,7 +26,7 @@ import {ExecutorErrors} from "../src/generated/Errors.sol";
 /// artifacts: the lane's `--check-release` step already proves the compile is
 /// byte-identical to the release, so a read of the committed files here stays
 /// an assertion about the released identity instead of a self-comparison.
-abstract contract ReleaseArtifacts is TestBase {
+abstract contract ReleaseArtifacts is TestBase, ReleasePaths {
     string internal constant RELEASE_DIR =
         "../../rust/crates/foundation/degenbot-executor/releases/v2";
 
@@ -48,13 +49,11 @@ abstract contract ReleaseArtifacts is TestBase {
     // ── Committed release access ──────────────────────────────────────────
 
     function _abiJson() internal view returns (string memory) {
-        return vm.readFile(string.concat(RELEASE_DIR, "/artifacts/cmd_executor.abi.json"));
+        return vm.readFile(_designatedArtifact("cmd_executor.abi.json"));
     }
 
     function _methodIdentifiersJson() internal view returns (string memory) {
-        return vm.readFile(
-            string.concat(RELEASE_DIR, "/artifacts/cmd_executor.method_identifiers.json")
-        );
+        return vm.readFile(_designatedArtifact("cmd_executor.method_identifiers.json"));
     }
 
     function _manifestJson() internal view returns (string memory) {

@@ -68,6 +68,7 @@ use alloy::primitives::{keccak256, Address, U256};
 pub mod compose_capability;
 pub mod composers;
 pub mod config;
+pub mod deployment_bake;
 pub mod discovery;
 pub mod encoders;
 pub mod grammar_ledger;

@@ -1,0 +1,32 @@
+{
+  "build_id": "cmd_executor/2@2861debbadaa5ee6",
+  "files": [
+    "rust/crates/foundation/degenbot-executor/releases/v2/builds/2861debbadaa5ee6/artifacts/cmd_executor.abi.json",
+    "rust/crates/foundation/degenbot-executor/releases/v2/builds/2861debbadaa5ee6/artifacts/cmd_executor.creation.hex",
+    "rust/crates/foundation/degenbot-executor/releases/v2/builds/2861debbadaa5ee6/artifacts/cmd_executor.error_map.json",
+    "rust/crates/foundation/degenbot-executor/releases/v2/builds/2861debbadaa5ee6/artifacts/cmd_executor.immutables.json",
+    "rust/crates/foundation/degenbot-executor/releases/v2/builds/2861debbadaa5ee6/artifacts/cmd_executor.method_identifiers.json",
+    "rust/crates/foundation/degenbot-executor/releases/v2/builds/2861debbadaa5ee6/artifacts/cmd_executor.runtime.hex"
+  ],
+  "release_id": "cmd_executor/2",
+  "source_closure_sha256": "e63a93262287194fbd2dc3c7b801612f23f3277b8742c66dba7553a02a6b0488",
+  "toolchain": {
+    "codegen": {
+      "compiler_version": "default",
+      "debug": "default",
+      "disable_static_exceptions": "default",
+      "enable_decimals": "default",
+      "evm_version": "default",
+      "experimental_codegen": "default",
+      "nonreentrancy_by_default": "default",
+      "optimize": "default",
+      "venom_flags": "default"
+    },
+    "dists": {
+      "cbor2": "sha256:e65035538582807b1214dff3c8ecdb33b5a3cc26d2ae6bd2f19171175d8a00c6"
+    },
+    "python": "CPython 3.15.2",
+    "vyper": "0.5.0b3+commit.a620900c"
+  },
+  "toolchain_sha256": "2861debbadaa5ee6ee17dfb182a1906945575dc2ac2eab611256b675c0bf5312"
+}

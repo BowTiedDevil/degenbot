@@ -2,6 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {TestBase} from "../src/TestBase.sol";
+import {ReleasePaths} from "../src/ReleasePaths.sol";
 
 /// Artifact identity, asserted INSIDE the suite.
 ///
@@ -22,7 +23,7 @@ import {TestBase} from "../src/TestBase.sol";
 ///
 /// Read-only against `./artifacts` and the committed release directory, both
 /// granted in `foundry.toml`; nothing is copied into the lane.
-contract ArtifactIdentityTest is TestBase {
+contract ArtifactIdentityTest is TestBase, ReleasePaths {
     /// Every product `build_artifacts.py` emits, in the manifest's own order.
     string[10] internal ARTIFACTS = [
         "CmdExecutor",
@@ -49,7 +50,6 @@ contract ArtifactIdentityTest is TestBase {
     ];
 
     string internal constant MANIFEST = "./artifacts/manifest.json";
-    string internal constant RELEASE = "../../rust/crates/foundation/degenbot-executor/releases/v2/artifacts";
 
     // ── Helpers ───────────────────────────────────────────────────────────
 
@@ -127,9 +127,9 @@ contract ArtifactIdentityTest is TestBase {
         string memory manifest = vm.readFile(MANIFEST);
 
         bytes memory releasedCreation =
-            _decodeHex(vm.readFile(string.concat(RELEASE, "/cmd_executor.creation.hex")));
+            _decodeHex(vm.readFile(_designatedArtifact("cmd_executor.creation.hex")));
         bytes memory releasedRuntime =
-            _decodeHex(vm.readFile(string.concat(RELEASE, "/cmd_executor.runtime.hex")));
+            _decodeHex(vm.readFile(_designatedArtifact("cmd_executor.runtime.hex")));
 
         assertGt(releasedCreation.length, 0, "release creation hex decoded");
         assertGt(releasedRuntime.length, 0, "release runtime hex decoded");
@@ -165,7 +165,8 @@ contract ArtifactIdentityTest is TestBase {
         bytes memory deployed = deployedExecutor.code;
         bytes memory runtime = _runtime("CmdExecutor");
 
-        string memory immutables = vm.readFile(string.concat(RELEASE, "/cmd_executor.immutables.json"));
+        string memory immutables =
+            vm.readFile(_designatedArtifact("cmd_executor.immutables.json"));
         uint256 section;
         uint256 ownerOffset;
         for (uint256 i; i < EXECUTOR_IMMUTABLES.length; ++i) {

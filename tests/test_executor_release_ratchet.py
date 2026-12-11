@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- fixtures drive fixed git argv
 import sys
 from pathlib import Path
@@ -339,3 +341,202 @@ def test_regeneration_drift_runs_without_a_base(tmp_path: Path) -> None:
     assert result.returncode == 2, result.stderr + result.stdout
     assert "generated index drift" in result.stderr
     assert "no independent release base" in result.stderr
+
+
+BUILD_ARTIFACT_BASENAMES = {
+    "cmd_executor.abi.json",
+    "cmd_executor.creation.hex",
+    "cmd_executor.error_map.json",
+    "cmd_executor.immutables.json",
+    "cmd_executor.method_identifiers.json",
+    "cmd_executor.runtime.hex",
+}
+
+
+def toolchain_identity(**overrides):
+    toolchain = {
+        "python": "CPython 3.12.11",
+        "vyper": "0.5.0b2",
+        "codegen": {"bytecode_metadata": "ipfs", "optimize": "none"},
+        "dists": {"cbor2": "sha256:" + "ab" * 32},
+    }
+    toolchain.update(overrides)
+    return toolchain
+
+
+def toolchain_sha(toolchain) -> str:
+    canonical = json.dumps(toolchain, indent=2, sort_keys=True) + "\n"
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def add_build(
+    root: Path,
+    ordinal: int = 2,
+    *,
+    toolchain=None,
+    alias: bool = False,
+    also_declare=(),
+    declare_own: bool = True,
+) -> str:
+    toolchain = toolchain or toolchain_identity()
+    digest = toolchain_sha(toolchain)
+    suffix = digest[:16]
+    build_dir = root / RELEASES / f"v{ordinal}" / "builds" / suffix
+    build_dir.mkdir(parents=True, exist_ok=True)
+    files = []
+    if declare_own:
+        for name in sorted(BUILD_ARTIFACT_BASENAMES):
+            path = build_dir / name
+            path.write_text(f"artifact {name}\n")
+            files.append(path.relative_to(root).as_posix())
+    files += list(also_declare)
+    payload = {
+        "build_id": f"cmd_executor/{ordinal}@{suffix}",
+        "release_id": f"cmd_executor/{ordinal}",
+        "toolchain": toolchain,
+        "toolchain_sha256": digest,
+        "source_closure_sha256": "cd" * 32,
+        "files": files,
+    }
+    if alias:
+        payload["grandfathered_alias"] = True
+    (build_dir / "build.json").write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return suffix
+
+
+def add_aliased_package(root: Path, ordinal: int = 2) -> list[str]:
+    package = root / RELEASES / f"v{ordinal}"
+    (package / "artifacts").mkdir(parents=True, exist_ok=True)
+    files = []
+    for name in sorted(BUILD_ARTIFACT_BASENAMES):
+        path = package / "artifacts" / name
+        path.write_text(f"artifact {name}\n")
+        files.append(path.relative_to(root).as_posix())
+    contract = package / "contract.vy"
+    contract.write_text(f"contract {ordinal}\n")
+    files.append(contract.relative_to(root).as_posix())
+    (package / "package.json").write_text(
+        json.dumps({
+            "release_id": f"cmd_executor/{ordinal}",
+            "ordinal": ordinal,
+            "files": files,
+        })
+    )
+    return files
+
+
+def build_dir(root: Path, suffix: str, ordinal: int = 2) -> Path:
+    return root / RELEASES / f"v{ordinal}" / "builds" / suffix
+
+
+def test_build_record_append_preserves_the_base(tmp_path: Path) -> None:
+    add_package(tmp_path, 2)
+    generate(tmp_path)
+    base_index = tmp_path / "base-index.json"
+    base_index.write_bytes((tmp_path / INDEX).read_bytes())
+
+    add_build(tmp_path)
+    generate(tmp_path)
+    result = run_gate(tmp_path, base_index)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_deleted_build_cannot_be_laundered_by_regeneration(tmp_path: Path) -> None:
+    add_package(tmp_path, 2)
+    suffix = add_build(tmp_path)
+    generate(tmp_path)
+    base_index = tmp_path / "base-index.json"
+    base_index.write_bytes((tmp_path / INDEX).read_bytes())
+
+    shutil.rmtree(build_dir(tmp_path, suffix))
+    generate(tmp_path)
+    result = run_gate(tmp_path, base_index)
+
+    assert result.returncode == 1, result.stderr + result.stdout
+    assert "accepted build" in result.stderr
+    assert "missing" in result.stderr
+
+
+def test_build_descriptor_tamper_is_detected(tmp_path: Path) -> None:
+    add_package(tmp_path, 2)
+    suffix = add_build(tmp_path)
+    generate(tmp_path)
+    base_index = tmp_path / "base-index.json"
+    base_index.write_bytes((tmp_path / INDEX).read_bytes())
+
+    descriptor = build_dir(tmp_path, suffix) / "build.json"
+    payload = json.loads(descriptor.read_text())
+    payload["source_closure_sha256"] = "ef" * 32
+    descriptor.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    generate(tmp_path)
+    result = run_gate(tmp_path, base_index)
+
+    assert result.returncode == 1, result.stderr + result.stdout
+    assert "build.json" in result.stderr
+
+
+def test_codegen_flag_change_changes_the_build_key(tmp_path: Path) -> None:
+    add_package(tmp_path, 2)
+    first = add_build(tmp_path)
+    second = add_build(
+        tmp_path,
+        toolchain=toolchain_identity(codegen={"bytecode_metadata": "ipfs", "optimize": "gas"}),
+    )
+    assert first != second
+    generate(tmp_path)
+    result = run_gate(tmp_path, tmp_path / INDEX)
+
+    assert result.returncode == 0, result.stderr + result.stdout
+
+
+def test_non_alias_build_cannot_share_package_files(tmp_path: Path) -> None:
+    add_package(tmp_path, 2)
+    shared = (tmp_path / RELEASES / "v2" / "contract.vy").relative_to(tmp_path).as_posix()
+    add_build(tmp_path, also_declare=[shared])
+
+    result = run_gate(tmp_path, tmp_path / INDEX)
+
+    assert result.returncode == 2, result.stderr + result.stdout
+    assert "contract.vy" in result.stderr
+
+
+def test_grandfathered_alias_must_stay_inside_the_package(tmp_path: Path) -> None:
+    add_aliased_package(tmp_path)
+    outside = tmp_path / RELEASES / "v2" / "builds" / "outside.hex"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("not a package file\n")
+    add_build(
+        tmp_path,
+        alias=True,
+        declare_own=False,
+        also_declare=[
+            (tmp_path / RELEASES / "v2" / "artifacts" / name).relative_to(tmp_path).as_posix()
+            for name in sorted(BUILD_ARTIFACT_BASENAMES)
+        ]
+        + [outside.relative_to(tmp_path).as_posix()],
+    )
+
+    result = run_gate(tmp_path, tmp_path / INDEX)
+
+    assert result.returncode == 2, result.stderr + result.stdout
+    assert "outside.hex" in result.stderr
+
+
+def test_grandfathered_alias_covers_the_complete_artifact_set(tmp_path: Path) -> None:
+    add_aliased_package(tmp_path)
+    add_build(
+        tmp_path,
+        alias=True,
+        declare_own=False,
+        also_declare=[
+            (tmp_path / RELEASES / "v2" / "artifacts" / "cmd_executor.abi.json")
+            .relative_to(tmp_path)
+            .as_posix()
+        ],
+    )
+
+    result = run_gate(tmp_path, tmp_path / INDEX)
+
+    assert result.returncode == 2, result.stderr + result.stdout
+    assert "method_identifiers" in result.stderr

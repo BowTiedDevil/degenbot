@@ -8,6 +8,12 @@ capability commitment into a complete release-lifecycle policy.
 deployment is not a member of this release series and acquires no compatibility
 adapter.
 
+> **Header note (amended by [ADR-118](ADR-118-certified-compiler-builds.md),
+> ratified).** D1's compiler row is amended as the table now reads: a compiler
+> change with unchanged sources appends a build record under the same tag; the
+> tag moves only on source, wire, or capability change. Where D2/D5 say
+> "artifact", read the designated build's artifacts.
+
 ## Context
 
 The built-in executor already pairs a validated manifest with a
@@ -62,7 +68,7 @@ from another.
 | Documentation or tests only | unchanged | unchanged | unchanged | unchanged |
 | Off-chain-only compatible planning change | unchanged | unchanged | unchanged | minor may increase |
 | Encoder conformance fix (D6) | unchanged | unchanged | unchanged | unchanged |
-| Compiler or runtime-bytecode change | **next tag** | unchanged if the wire is unchanged | unchanged | unchanged |
+| Compiler change | **unchanged — append a build record** (ADR-118) | unchanged if the wire is unchanged | unchanged | unchanged |
 | Metadata getter change | **next tag** | unchanged | changes only if the set changes | unchanged |
 | Command-stream, config, or receipt change | **next tag** | **next version** | update for affected capabilities | usually unchanged |
 | Capability removal or semantic change | **next tag** | bump when the wire changes | **new ID; old ID retired; new hash** | usually unchanged |
