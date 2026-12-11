@@ -3,8 +3,9 @@
 //! A pool bootstrap replaces history replay with a read at the head block, so a
 //! pair's whole mutable identity has to arrive in a handful of `eth_call`s
 //! instead of one call per getter. Both V2 families are read here because they
-//! share `getReserves()`'s `(uint112, uint112, uint32)` tuple and differ only in
-//! what else they answer:
+//! share `getReserves()`'s three-word `(reserve0, reserve1, blockTimestampLast)`
+//! answer and differ only in what else they answer. Reserve words are decoded at
+//! full `U256` width; the timestamp remains `uint32`.
 //!
 //! - Uniswap-V2-style: `getReserves()` + `token0()`/`token1()`.
 //! - Solidly/Aerodrome-style: the same reserves plus a `stable()` flag and a
@@ -40,7 +41,7 @@ use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::{SolCall, SolValue};
 use degenbot_core::errors::{ProviderError, ProviderResult};
 
-use crate::abi::{ContractRead, IAerodromeFactory, IPoolIdentity, IUniswapV2Pair};
+use crate::abi::{ContractRead, IAerodromeFactory, IPoolIdentity};
 use crate::multicall3::{multicall3_batch, MulticallOutcome};
 
 /// `keccak256("getReserves()")[0..4]` = `0x0902f1ac`.
@@ -86,9 +87,9 @@ pub struct V2PoolState {
     pub token0: Address,
     /// The pair's second token.
     pub token1: Address,
-    /// `getReserves()`'s first reserve, widened from `uint112`.
+    /// `getReserves()`'s first reserve word.
     pub reserve0: U256,
-    /// `getReserves()`'s second reserve, widened from `uint112`.
+    /// `getReserves()`'s second reserve word.
     pub reserve1: U256,
     /// `getReserves()`'s `blockTimestampLast`: the pair's own timestamp, which a
     /// bootstrap records but does not derive state from.
@@ -115,8 +116,8 @@ pub struct V2PoolState {
 ///   `token1()`, `factory()` or the Solidly fee reverts at `block`: the pair's
 ///   state is then not readable, and a reserve of zero would be invented state.
 /// - [`ProviderError::DecodingError`] when an answer does not decode at its
-///   declared width — a reserve word above `uint112`, a `stable()` word outside
-///   `{0, 1}`, an address word with dirty high bytes.
+///   declared width — a malformed reserve tuple or timestamp, a `stable()` word
+///   outside `{0, 1}`, an address word with dirty high bytes.
 pub async fn read_v2_pool_state(
     transport: &impl ContractRead,
     pool: Address,
@@ -142,8 +143,7 @@ pub async fn read_v2_pool_state(
         });
     };
 
-    let reserves =
-        decode_returns::<IUniswapV2Pair::getReservesCall>(reserves_outcome, pool, "getReserves()")?;
+    let (reserve0, reserve1, block_timestamp_last) = decode_reserves(reserves_outcome, pool)?;
     let token0 = decode_returns::<IPoolIdentity::token0Call>(token0_outcome, pool, "token0()")?;
     let token1 = decode_returns::<IPoolIdentity::token1Call>(token1_outcome, pool, "token1()")?;
     let factory = decode_returns::<IPoolIdentity::factoryCall>(factory_outcome, pool, "factory()")?;
@@ -181,9 +181,9 @@ pub async fn read_v2_pool_state(
         factory,
         token0,
         token1,
-        reserve0: U256::from(reserves.reserve0),
-        reserve1: U256::from(reserves.reserve1),
-        block_timestamp_last: reserves.blockTimestampLast,
+        reserve0,
+        reserve1,
+        block_timestamp_last,
         family,
     })
 }
@@ -191,6 +191,27 @@ pub async fn read_v2_pool_state(
 /// The calldata of a no-argument getter, built from its pinned selector.
 fn selector_only(selector: [u8; 4]) -> Bytes {
     Bytes::from(selector.to_vec())
+}
+
+/// Decode the three-word reserves answer at full U256 width. The timestamp keeps
+/// its declared uint32 bound; no reserve value is narrowed through uint112.
+fn decode_reserves(
+    outcome: &MulticallOutcome,
+    target: Address,
+) -> ProviderResult<(U256, U256, u32)> {
+    match outcome {
+        MulticallOutcome::Returned(data) => {
+            <(U256, U256, u32)>::abi_decode_validate(data).map_err(|e| {
+                ProviderError::DecodingError {
+                    message: format!("getReserves() on {target} decode: {e}"),
+                }
+            })
+        }
+        MulticallOutcome::Reverted(_) => Err(ProviderError::RpcError {
+            code: -1,
+            message: format!("getReserves() on {target} reverted at the read block"),
+        }),
+    }
 }
 
 /// Decode one sub-call's payload as `C`'s declared return, or name the read that
@@ -433,13 +454,17 @@ mod tests {
         );
     }
 
-    /// A reserve word above `uint112` is a decode failure rather than a
-    /// truncated reserve: the declared width is the bound.
+    /// Base has a factory-enumerated pair whose reserve1 exceeds uint112 and U128.
+    /// The three-word answer is still ABI-shaped, and V2PoolState stores U256, so
+    /// the live value must survive without truncation.
     #[tokio::test]
-    async fn an_over_wide_reserve_word_is_a_decode_failure() {
-        let mut answer = word_u256(U256::from(1u8) << 200);
-        answer.extend(word_uint(2_000));
-        answer.extend(word_uint(42));
+    async fn an_over_wide_reserve_word_is_preserved() {
+        let live_reserve =
+            <U256 as std::str::FromStr>::from_str("922225000000032467032595911500925341283")
+                .unwrap();
+        let mut answer = word_uint(11);
+        answer.extend(word_u256(live_reserve));
+        answer.extend(word_uint(1_730_200_335));
         let transport = ScriptedBootTransport::new()
             .answer(POOL, get_reserves(), answer)
             .answer(POOL, token0_call(), word_address(TOKEN0))
@@ -447,13 +472,10 @@ mod tests {
             .answer(POOL, factory_call(), word_address(FACTORY))
             .revert(POOL, stable_call());
 
-        let error = read_v2_pool_state(&transport, POOL, BLOCK)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, ProviderError::DecodingError { message } if message.contains("getReserves()")),
-            "got {error:?}"
-        );
+        let state = read_v2_pool_state(&transport, POOL, BLOCK).await.unwrap();
+        assert_eq!(state.reserve0, U256::from(11));
+        assert_eq!(state.reserve1, live_reserve);
+        assert_eq!(state.block_timestamp_last, 1_730_200_335);
     }
 
     /// A reverted fee read refuses the Solidly state: a fabricated zero fee
