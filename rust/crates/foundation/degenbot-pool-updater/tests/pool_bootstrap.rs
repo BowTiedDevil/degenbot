@@ -867,10 +867,15 @@ fn an_advanced_marker_refuses_a_snapshot_below_it() {
         ),
         "the refusal names the block and the marker: {error}"
     );
+    assert_eq!(live_registry_rows(&path), 0);
     assert_eq!(
-        live_registry_rows(&path),
+        scalar(
+            &path,
+            "SELECT COUNT(*) FROM updater_run_registry WHERE disposition = 'intervention_required'",
+            []
+        ),
         0,
-        "a refused run still terminates its registry record"
+        "a pre-acquisition refusal creates no clear-updater intervention"
     );
     assert_eq!(
         marker(&path, exchange_id),
@@ -885,6 +890,52 @@ fn an_advanced_marker_refuses_a_snapshot_below_it() {
         ),
         1
     );
+}
+
+#[test]
+fn a_completed_exchange_does_not_block_a_new_cold_boot_at_the_same_ceiling() {
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 100, Vec::new()));
+    let dir = TempDir::new().unwrap();
+    let (path, completed_id) = seeded_db(dir.path(), "aerodrome_v2", "mixed-scopes.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    run_pool_bootstrap(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(None, 1024, None, provider(&stub)),
+    )
+    .expect("the first empty exchange completes");
+    let completed_marker = marker(&path, completed_id);
+
+    let cold = db
+        .upsert_exchange(CHAIN, "uniswap_v2", V2_FACTORY, None)
+        .expect("the newly activated exchange registers");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            [cold.id],
+        )
+        .unwrap();
+
+    let mixed = run_pool_bootstrap(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(None, 1024, None, provider(&stub)),
+    )
+    .expect("a completed marker must not veto a new cold boot");
+    assert_eq!(mixed.outcome, BootstrapStop::Complete);
+    assert_eq!(mixed.batches_committed, 1);
+    assert_eq!(mixed.exchanges.len(), 1);
+    assert_eq!(mixed.exchanges[0].name, "uniswap_v2");
+    assert_eq!(mixed.exchanges[0].marker, Some(100));
+    assert_eq!(marker(&path, completed_id), completed_marker);
+    assert_eq!(
+        marker(&path, cold.id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+    assert_eq!(live_registry_rows(&path), 0);
 }
 
 /// boot-r1-05 / S-01: enumeration progress reaches the sink at every 1024-entry leg, and the

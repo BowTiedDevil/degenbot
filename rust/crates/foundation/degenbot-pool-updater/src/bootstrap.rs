@@ -149,6 +149,12 @@ pub enum BootstrapError {
     /// A zero batch size would commit no progress and never terminate the loop.
     #[error("a pool bootstrap needs a non-zero batch size")]
     InvalidBatchSize,
+    /// The caller's signed database chain id cannot name an RPC chain.
+    #[error("chain id {chain_id} cannot be represented as an RPC chain id")]
+    InvalidChainId {
+        /// The unrepresentable chain id.
+        chain_id: i64,
+    },
     /// The observed head names no block a snapshot could read (a chain at genesis, or
     /// a pin of block 0).
     #[error("the observed head names no snapshot block (ceiling {ceiling})")]
@@ -533,8 +539,8 @@ struct Body {
 /// ([`BootstrapError::PinAboveCeiling`], [`BootstrapError::Unadvanced`]), a state or
 /// enumeration read failure, a pool whose answers contradict the exchange it was
 /// enumerated from ([`BootstrapError::ShapeMismatch`]), and the coordination or
-/// relational refusals of the chunk capability. Every one of them leaves the run
-/// registry terminated and no exchange marker written by this run.
+/// relational refusals of the chunk capability. Target refusals precede writer
+/// acquisition; every later error terminates the run registry without a marker.
 pub fn run_pool_bootstrap(
     db: &PoolUpdaterDb<'_>,
     spec: PoolBootstrapSpec,
@@ -591,6 +597,39 @@ pub fn run_pool_bootstrap(
             exchanges: Vec::new(),
         });
     }
+    let started = Instant::now();
+    let mut run = BootstrapRun {
+        db,
+        provider: &provider,
+        chain_id,
+        pin,
+        batch_size,
+        max_batches,
+        cancel: &cancel,
+        progress: &progress,
+        now_ms,
+        started,
+    };
+    let chain = u64::try_from(chain_id).map_err(|_| BootstrapError::InvalidChainId { chain_id })?;
+    get_runtime().block_on(run.provider.bind_to_chain(chain))?;
+    let observations =
+        get_runtime().block_on(observe_target_ceiling(&run.provider.provider_arc()))?;
+    let marker = exchanges.iter().filter_map(spec_marker).max();
+    let block = match run.read_block(ceiling_of(&observations), marker) {
+        Ok(block) => block,
+        Err(BootstrapError::Unadvanced { observed, .. })
+            if exchanges
+                .iter()
+                .any(|exchange| spec_marker(exchange).is_none_or(|marker| marker < observed)) =>
+        {
+            observed
+        }
+        Err(error) => return Err(error),
+    };
+    // A completed marker constrains only that exchange's rerun. It takes no
+    // fence and no part in a chunk another exchange still owes at this block.
+    exchanges.retain(|exchange| spec_marker(exchange).is_none_or(|marker| marker < block));
+
     let projections: Vec<ProjectionId> = exchanges
         .iter()
         .map(|exchange| exchange.projection.clone())
@@ -612,22 +651,7 @@ pub fn run_pool_bootstrap(
             now_ms,
         },
     )?;
-    let started = Instant::now();
-    let outcome = {
-        let mut run = BootstrapRun {
-            db,
-            provider: &provider,
-            chain_id,
-            pin,
-            batch_size,
-            max_batches,
-            cancel: &cancel,
-            progress: &progress,
-            now_ms,
-            started,
-        };
-        run.drive(&mut writer, &mut exchanges)
-    };
+    let outcome = run.drive(&mut writer, &mut exchanges, block, observations.latest);
     let markers: Vec<Option<u64>> = exchanges
         .iter()
         .map(|exchange| {
@@ -722,7 +746,7 @@ struct BootstrapRun<'a> {
 }
 
 impl BootstrapRun<'_> {
-    /// Every observable step of one run, from the chain binding to the last batch.
+    /// Every observable step after the snapshot block is pinned, through the last batch.
     ///
     /// # Errors
     ///
@@ -732,11 +756,9 @@ impl BootstrapRun<'_> {
         &mut self,
         writer: &mut PoolChunkWriter,
         exchanges: &mut [Enumerable],
+        block: u64,
+        head: u64,
     ) -> Result<Body, BootstrapError> {
-        get_runtime().block_on(self.provider.bind_to_chain(writer.chain_id()))?;
-        let observations =
-            get_runtime().block_on(observe_target_ceiling(&self.provider.provider_arc()))?;
-        let block = self.read_block(ceiling_of(&observations), held_marker(writer))?;
         let mut body = Body {
             block,
             batches: 0,
@@ -771,8 +793,7 @@ impl BootstrapRun<'_> {
                 // enumeration, and a run whose last staged batch took the final pool all
                 // reach here with the row work done and the marker still behind the read
                 // block (`read_block` refuses a block at or below the marker).
-                let refreshed_maps =
-                    self.finalize(writer, exchanges, block, observations.latest)?;
+                let refreshed_maps = self.finalize(writer, exchanges, block, head)?;
                 body.batches += 1;
                 body.maps += refreshed_maps;
                 self.progress.report_batch(&BootstrapBatch {
@@ -802,7 +823,7 @@ impl BootstrapRun<'_> {
             } else {
                 PoolChunkEvidence::staged(block)
             }
-            .placed_against(observations.latest);
+            .placed_against(head);
             for (projection, first) in startings {
                 evidence = evidence.starting(projection, first);
             }
@@ -1493,12 +1514,11 @@ fn startings(writer: &PoolChunkWriter<'_>) -> Vec<(ProjectionId, u64)> {
         .collect()
 }
 
-fn held_marker(writer: &PoolChunkWriter<'_>) -> Option<u64> {
-    writer
-        .scopes()
-        .iter()
-        .filter_map(|scope| scope.cursor().height())
-        .max()
+fn spec_marker(exchange: &Enumerable) -> Option<u64> {
+    exchange
+        .spec
+        .last_update_block
+        .and_then(|marker| u64::try_from(marker).ok())
 }
 
 /// The last block a journal-free snapshot may pin: the lower of the observed tip and
