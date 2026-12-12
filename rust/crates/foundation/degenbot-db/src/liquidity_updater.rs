@@ -41,8 +41,9 @@
 //! `v3_`/`v4_` variants so each mirrors its Python callsite's exact key + table.
 
 use hashbrown::HashMap;
+use rusqlite::OptionalExtension;
 
-use alloy::primitives::{I256, U128, U256};
+use alloy::primitives::{Address, I256, U128, U256};
 use degenbot_math::concentrated_liquidity::liquidity_map::{
     ChainPosition, Feeder, LiquidityDelta, LiquidityMap,
 };
@@ -94,6 +95,10 @@ pub struct BlockLog {
     pub block: u64,
     pub log_index: u64,
 }
+
+/// One `uniswap_v4_pools` row's updater-state columns: `(managed_pool_id,
+/// tick_spacing, liquidity_update_block, liquidity_update_log_index)`.
+type V4StateColumns = (i64, i32, Option<i64>, Option<i64>);
 
 /// The event-touched (dirty) write set of one pool's apply — the O(events)
 /// shape the delta persist writes (the apply loop can only mutate each
@@ -275,7 +280,8 @@ impl DegenbotDb {
     /// `uniswap_v4_pools` × `managed_pools` × `pool_managers`).
     ///
     /// The reconstitution read: one `uniswap_v4_pools` row by pool hash, joined
-    /// through its manager's chain.
+    /// through its manager's chain (canonical text first, a mixed-case stored row
+    /// through the case-insensitive retry).
     ///
     /// # Errors
     ///
@@ -299,28 +305,38 @@ impl DegenbotDb {
         pool_hash: &str,
         pool_manager_chain: i64,
     ) -> Result<Option<PoolUpdateState>, DbError> {
-        let row: Option<(i64, i32, Option<i64>, Option<i64>)> = conn
-            .query_row(
-                &format!(
-                    "SELECT {MANAGED_POOLS}.id, {UNISWAP_V4_POOLS}.tick_spacing, \
-                     {UNISWAP_V4_POOLS}.liquidity_update_block, \
-                     {UNISWAP_V4_POOLS}.liquidity_update_log_index \
-                     FROM {UNISWAP_V4_POOLS} \
-                     JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = \
-                     {UNISWAP_V4_POOLS}.managed_pool_id \
-                     JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = \
-                     {MANAGED_POOLS}.manager_id \
-                     WHERE {UNISWAP_V4_POOLS}.pool_hash = ?1 \
-                       AND {POOL_MANAGERS}.chain = ?2 LIMIT 1"
-                ),
-                rusqlite::params![pool_hash, pool_manager_chain],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
+        Self::fetch_v4_state_on_conn(conn, pool_hash, pool_manager_chain, None)
+    }
+
+    /// The one V4 state read both entry points share, narrowed to `manager` when one
+    /// is named.
+    ///
+    /// The canonical `pool_hash` text runs first, so the index carries the read. A
+    /// row an earlier writer stored in mixed case is reachable only through the
+    /// `COLLATE NOCASE` retry, which runs solely on a miss — reading such a row as
+    /// absent would drop every `ModifyLiquidity` event for that pool.
+    fn fetch_v4_state_on_conn(
+        conn: &rusqlite::Connection,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Option<Address>,
+    ) -> Result<Option<PoolUpdateState>, DbError> {
+        let row = match Self::select_v4_state_on_conn(
+            conn,
+            pool_hash,
+            pool_manager_chain,
+            manager,
+            "",
+        )? {
+            Some(row) => Some(row),
+            None => Self::select_v4_state_on_conn(
+                conn,
+                pool_hash,
+                pool_manager_chain,
+                manager,
+                " COLLATE NOCASE",
+            )?,
+        };
         Ok(
             row.map(|(pool_id, tick_spacing, block, log_idx)| PoolUpdateState {
                 pool_id,
@@ -334,6 +350,56 @@ impl DegenbotDb {
                 },
             }),
         )
+    }
+
+    /// One `uniswap_v4_pools` row read under `collation` (the empty string is the
+    /// column's own collation), joined through its manager's chain.
+    fn select_v4_state_on_conn(
+        conn: &rusqlite::Connection,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Option<Address>,
+        collation: &str,
+    ) -> Result<Option<V4StateColumns>, DbError> {
+        let manager_filter = if manager.is_some() {
+            format!(" AND {POOL_MANAGERS}.address = ?3")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT {MANAGED_POOLS}.id, {UNISWAP_V4_POOLS}.tick_spacing, \
+             {UNISWAP_V4_POOLS}.liquidity_update_block, \
+             {UNISWAP_V4_POOLS}.liquidity_update_log_index \
+             FROM {UNISWAP_V4_POOLS} \
+             JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = \
+             {UNISWAP_V4_POOLS}.managed_pool_id \
+             JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = \
+             {MANAGED_POOLS}.manager_id \
+             WHERE {UNISWAP_V4_POOLS}.pool_hash{collation} = ?1 \
+               AND {POOL_MANAGERS}.chain = ?2{manager_filter} LIMIT 1"
+        );
+        let mut bound: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(pool_hash.to_owned()), Box::new(pool_manager_chain)];
+        if let Some(manager) = manager {
+            bound.push(Box::new(manager.to_checksum(None)));
+        }
+        Ok(conn
+            .query_row(&sql, rusqlite::params_from_iter(bound), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?)
+    }
+
+    /// The manager-qualified V4 state read used when a `PoolId` exists at more than
+    /// one `PoolManager`. The ordinary chain-and-pool-hash lookup remains
+    /// available to legacy single-manager callers; scoped follow uses this read.
+    pub(crate) fn fetch_v4_pool_update_state_for_manager_on_conn(
+        conn: &rusqlite::Connection,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Address,
+    ) -> Result<Option<PoolUpdateState>, DbError> {
+        Self::fetch_v4_state_on_conn(conn, pool_hash, pool_manager_chain, Some(manager))
     }
 
     /// Reconstitute the V3 tick-data map from the `liquidity_positions` rows
@@ -553,6 +619,39 @@ impl DegenbotDb {
         }))
     }
 
+    /// The manager-qualified V4 compute used when one `PoolId` exists at multiple
+    /// `PoolManager`s. The legacy chain-and-pool-hash entry point is unchanged.
+    pub(crate) fn compute_v4_liquidity_update_for_manager_on_conn(
+        conn: &rusqlite::Connection,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Address,
+        events: &[LiquidityDelta],
+    ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
+        let Some(state) = Self::fetch_v4_pool_update_state_for_manager_on_conn(
+            conn,
+            pool_hash,
+            pool_manager_chain,
+            manager,
+        )?
+        else {
+            return Ok(None);
+        };
+        let tick_spacing = state.tick_spacing;
+        let pool_id = state.pool_id;
+        let mut tick_data =
+            Self::fetch_v4_liquidity_map_on_conn(conn, pool_id, state.snapshot_block())?;
+
+        let last_event = apply_event_loop(&mut tick_data, state, events)?;
+
+        Ok(Some(ComputedLiquidityUpdate {
+            pool_id,
+            tick_spacing,
+            tick_data,
+            last_event,
+        }))
+    }
+
     /// The **persist** half (V4 mirror of
     /// [`Self::persist_v3_liquidity_update_on_conn`]). Delegates to the private
     /// `persist_v4` (byte-identical behavior).
@@ -621,6 +720,28 @@ impl DegenbotDb {
     ) -> Result<Option<LiquidityWriteSet>, DbError> {
         let Some(state) =
             Self::fetch_v4_pool_update_state_on_conn(conn, pool_hash, pool_manager_chain)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(compute_liquidity_delta_on_tables(
+            conn, &V4_TABLES, state, events,
+        )?))
+    }
+
+    /// The manager-qualified dirty-key delta compute for a shared `PoolId`.
+    pub(crate) fn compute_v4_liquidity_delta_for_manager_on_conn(
+        conn: &rusqlite::Connection,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Address,
+        events: &[LiquidityDelta],
+    ) -> Result<Option<LiquidityWriteSet>, DbError> {
+        let Some(state) = Self::fetch_v4_pool_update_state_for_manager_on_conn(
+            conn,
+            pool_hash,
+            pool_manager_chain,
+            manager,
+        )?
         else {
             return Ok(None);
         };
@@ -2482,5 +2603,60 @@ mod tests {
             )
             .unwrap();
         assert_eq!(marker, (Some(202), Some(0)));
+    }
+
+    // ── a stored mixed-case identity ───────────────────────────────────
+
+    /// A row stored with mixed-case `pool_hash` text is the same pool: the canonical
+    /// read reaches it through the case-insensitive retry, so its
+    /// `ModifyLiquidity` events are computed rather than silently dropped.
+    #[test]
+    fn mixed_case_v4_row_resolves_for_canonical_and_mixed_case_reads() {
+        let (db, managed_pool_id, canonical) = v4_db_with_pool();
+        let manager = address!("0xbBbBbBbbBbBbBbbBbBBBBBBBBbbbBbBbBbbBbbBb");
+        let mixed = format!("0x{}", canonical.strip_prefix("0x").unwrap().to_uppercase());
+        assert_ne!(mixed, canonical, "the mixed-case spelling differs as text");
+        {
+            let conn = db.lock();
+            let updated = conn
+                .execute(
+                    "UPDATE uniswap_v4_pools SET pool_hash = ?1 WHERE managed_pool_id = ?2",
+                    rusqlite::params![&mixed, managed_pool_id],
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "the fixture's row is the one re-spelled");
+        }
+        let events = chunk_new_mint_burn_events();
+        let conn = db.lock();
+        for lookup in [canonical.as_str(), mixed.as_str()] {
+            let state = DegenbotDb::fetch_v4_pool_update_state_on_conn(&conn, lookup, 1)
+                .unwrap()
+                .expect("a mixed-case row is the same pool");
+            assert_eq!(state.pool_id, managed_pool_id);
+            assert_eq!(state.tick_spacing, 10);
+
+            let scoped = DegenbotDb::fetch_v4_pool_update_state_for_manager_on_conn(
+                &conn, lookup, 1, manager,
+            )
+            .unwrap()
+            .expect("the manager-qualified read finds it too");
+            assert_eq!(scoped.pool_id, managed_pool_id);
+
+            let delta = DegenbotDb::compute_v4_liquidity_delta_on_conn(&conn, lookup, 1, &events)
+                .unwrap()
+                .expect("the event is not dropped for a mixed-case row");
+            assert_eq!(delta.pool_id, managed_pool_id);
+            assert!(
+                !delta.tick_data.is_empty(),
+                "the event's ticks are applied, not skipped"
+            );
+
+            let scoped_delta = DegenbotDb::compute_v4_liquidity_delta_for_manager_on_conn(
+                &conn, lookup, 1, manager, &events,
+            )
+            .unwrap()
+            .expect("the manager-qualified compute finds it too");
+            assert_eq!(scoped_delta.tick_data, delta.tick_data);
+        }
     }
 }

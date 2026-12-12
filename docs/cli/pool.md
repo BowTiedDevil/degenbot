@@ -296,6 +296,34 @@ rules as V2 initialization.
 Python's `degenbot._ffi.pool.run_pool_update(...)` accepts the same checkpoint
 as the optional `registry_manifest` keyword.
 
+### V4 cold starts from a discovered registry
+
+Uniswap V4 discovery is manager-scoped rather than factory/pool-address scoped.
+A schema-v2 manifest names `family = "uniswap_v4"` and the PoolManager. Each
+JSONL row carries the `Initialize` event's pool id and complete immutable
+`PoolKey`: currencies, fee, tick spacing, and hooks, plus creation provenance.
+
+```bash
+degenbot exchange activate --chain base --name uniswap_v4
+degenbot pool update --registry-manifest /path/to/v4-registry-manifest.json
+```
+
+The loader verifies manager and pool-id identity, currency ordering (including
+native address zero), static or exact `0x800000` dynamic fees, spacing, hooks,
+counts, ordering, and the registry digest. The pruned state provider reads every
+snapshot directly from PoolManager `extsload`: slot0 and liquidity first, then
+spacing-bounded tick bitmap slots and only the tick slots named by set bits.
+Static pools require slot0 `lpFee` to equal the key fee; dynamic pools retain the
+sentinel while current `lpFee` may differ. A zero slot0 is a refusal, not an
+uninitialized pool: V4 `Initialize` creates and initializes atomically.
+
+RPC working sets are bounded independently of the database batch: at most 1,024
+slots per `extsload` request and 16,384 transient bitmap/tick planning entries.
+Pool rows and maps commit in resumable batches with a NULL marker until the
+whole manager registry is complete. The final anchored commit publishes the
+continuous marker and target hash, after which ordinary updates follow only
+that manager's `Initialize` and `ModifyLiquidity` events.
+
 ### `degenbot pool reset`
 
 Reset ONE exchange: the pool family's disaster door (ADR-111 D15).

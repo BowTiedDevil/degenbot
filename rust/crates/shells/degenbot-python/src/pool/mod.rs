@@ -434,6 +434,7 @@ fn verify_liquidity_map(
                     db_key,
                 } => (
                     database
+                        .for_v4_manager_verification(*pool_manager, true)
                         .verification(|tx| tx.v4_verification_state(db_key, chain_id))?
                         .ok_or_else(|| {
                             RunError::Db(DbError::Decode(format!(

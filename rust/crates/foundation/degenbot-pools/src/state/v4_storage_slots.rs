@@ -58,7 +58,7 @@ pub const V4_POOLS_MAPPING_SLOT: u64 = 6;
 
 /// Mask selecting the low 160 bits of a `U256` (the V4 `Slot0` `uint160
 /// sqrtPriceX96` field width — identical to V3).
-const MASK_160: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX & 0xFF, 0]);
+const MASK_160: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX & 0xFFFF_FFFF, 0]);
 /// Mask selecting the low 128 bits of a `U256` (the V4 `liquidity uint128` +
 /// `int128 liquidityNet` field width — identical to V3).
 const MASK_128: U256 = U256::from_limbs([u64::MAX, u64::MAX, 0, 0]);
@@ -354,6 +354,17 @@ mod tests {
         // The V4 `Slot0` interface guarantees the sqrtPrice lives in the low
         // 160 bits (the swap-math entry point reads exactly those).
         assert_eq!(parts.sqrt_price_x96, pinned & MASK_160);
+    }
+
+    #[test]
+    fn v4_slot0_preserves_the_full_uint160_price() {
+        let price = (U256::from(1u8) << 159) + U256::from(0x1234u32);
+        let parts = V4Slot0Parts {
+            sqrt_price_x96: price,
+            ..V4Slot0Parts::default()
+        };
+        let decoded = decode_v4_slot0(encode_v4_slot0(parts));
+        assert_eq!(decoded.sqrt_price_x96, price);
     }
 
     /// V4 `Slot0` negative-tick placement: the int24 occupies exactly bits

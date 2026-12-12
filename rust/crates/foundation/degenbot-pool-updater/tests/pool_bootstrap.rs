@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use alloy::primitives::{address, Address, U128};
+use alloy::primitives::{address, Address, B256, U128, U256};
 use common::bootstrap_node::{
     aerodrome_v2_pool_created_log, aerodrome_v3_burn_log, block_hash, canonical_aggregate3,
-    mismatched_aggregate3, StubNode, StubPool, StubState, MULTICALL3,
+    mismatched_aggregate3, StubNode, StubPool, StubState, StubV4Pool, MULTICALL3,
 };
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
@@ -28,17 +28,21 @@ use degenbot_db::pool_lifecycle::PoolLifecycleWriter;
 use degenbot_db::sync::{ChunkRefusal, StagedClaim, StagedState, StoppingPolicy, SyncError};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_bootstrap, run_pool_sync, run_pool_sync_with_registry, BootstrapBatch,
-    BootstrapEnumeration, BootstrapError, BootstrapSink, BootstrapStop, ChunkProgress,
-    DiscoveredPool, DiscoveredPoolSet, DiscoveredPoolSets, NoBootstrapProgress, NoProgress,
-    PoolBootstrapSpec, PoolSyncError, PoolSyncSpec, ProgressSink,
+    run_pool_bootstrap, run_pool_bootstrap_with_registry, run_pool_sync,
+    run_pool_sync_with_registry, BootstrapBatch, BootstrapEnumeration, BootstrapError,
+    BootstrapSink, BootstrapStop, ChunkProgress, DiscoveredPool, DiscoveredPoolSet,
+    DiscoveredPoolSets, NoBootstrapProgress, NoProgress, PoolBootstrapSpec, PoolSyncError,
+    PoolSyncSpec, ProgressSink,
 };
+use degenbot_pools::{V4PoolKey, V4_DYNAMIC_FEE_FLAG};
 use degenbot_rpc::provider::AlloyProvider;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const CHAIN: i64 = 8453;
 const V2_FACTORY: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
 const V3_FACTORY: Address = address!("5e883F786e8bB6DB61C2D5e6b7D4A0c1b1c4c1f2");
+const V4_MANAGER: Address = address!("498581fF718922c3f8e6A244956aF099B2652b2b");
 const AERO_V3_FACTORY: Address = address!("5e7BB104d84c7CB9B682AaC2F3d509f5F406809A");
 const NOW_MS: i64 = 1_000;
 
@@ -105,6 +109,63 @@ fn seeded_db(dir: &Path, name: &str, file_name: &str) -> (PathBuf, i64) {
     )
     .expect("the seed states the cold-boot claim");
     (path, exchange.id)
+}
+
+fn seeded_v4_db(dir: &Path, file_name: &str, manager: Address) -> (PathBuf, i64) {
+    let path = dir.join(file_name);
+    let (db, _state) = FixtureDb::open_for_writes(&path).expect("the harness DB opens");
+    let exchange = db
+        .upsert_exchange(CHAIN, "uniswap_v4", V4_MANAGER, None)
+        .expect("the V4 exchange row is writable");
+    db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, exchange.id)
+        .expect("the configured PoolManager is writable");
+    let conn = rusqlite::Connection::open(&path).expect("the harness DB reopens");
+    conn.execute(
+        "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange.id],
+    )
+    .expect("the seed states the cold-boot claim");
+    (path, exchange.id)
+}
+
+fn write_v4_registry(dir: &Path, pools: &[StubV4Pool], target: u64) -> DiscoveredPoolSets {
+    let manager = pools.first().map_or(V4_MANAGER, |pool| pool.manager);
+    let rows = pools.iter().fold(String::new(), |mut encoded, pool| {
+        let row = serde_json::json!({
+            "manager": pool.manager.to_string(),
+            "poolId": pool.pool_id.to_string(),
+            "currency0": pool.key.currency0.to_string(),
+            "currency1": pool.key.currency1.to_string(),
+            "fee": pool.key.fee,
+            "tickSpacing": pool.key.tick_spacing,
+            "hooks": pool.key.hooks.to_string(),
+            "createdBlock": 50,
+            "createdBlockHash": B256::repeat_byte(0x11).to_string(),
+            "createdTx": B256::repeat_byte(0x22).to_string(),
+            "logIndex": 0,
+        });
+        encoded.push_str(&serde_json::to_string(&row).unwrap());
+        encoded.push('\n');
+        encoded
+    });
+    let registry_path = dir.join("v4-registry.jsonl");
+    std::fs::write(&registry_path, &rows).unwrap();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "family": "uniswap_v4",
+        "manager": manager.to_string(),
+        "deploymentBlock": 1,
+        "targetBlock": target,
+        "targetBlockHash": block_hash(target),
+        "rangeCount": 1,
+        "eventCount": pools.len(),
+        "uniquePoolCount": pools.len(),
+        "registryPath": registry_path,
+        "registrySha256": alloy::hex::encode(Sha256::digest(rows.as_bytes())),
+    });
+    let manifest_path = dir.join("v4-manifest.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    DiscoveredPoolSets::load_manifest(&manifest_path).expect("the V4 fixture registry loads")
 }
 
 fn bootstrap_spec(
@@ -3084,4 +3145,716 @@ fn r4_q_01_inherited_staged_map_returns_bootstrap_staged_not_suspicion() {
     )
     .expect("ordinary sync admits the completed state");
     assert_eq!(sync.committed_through, None);
+}
+
+#[test]
+fn update_initializes_a_discovered_v4_cold_boot_at_the_pinned_registry_height() {
+    let mut pool = StubV4Pool::new(
+        V4_MANAGER,
+        V4PoolKey {
+            currency0: Address::repeat_byte(0x81),
+            currency1: Address::repeat_byte(0x82),
+            fee: 500,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+        },
+    );
+    pool.ticks = vec![(-60, 10, -10), (60, 10, 10)];
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-discovered-pinned.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 90);
+
+    let initialized = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 90),
+        &registry,
+    )
+    .expect("update initializes the V4-only registry at its pinned height");
+
+    assert_eq!(initialized.total_pools_written, 1);
+    assert_eq!(initialized.total_liquidity_applies, 1);
+    assert_eq!(initialized.committed_through, Some(90));
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(90),
+            Some("continuous".to_string()),
+            Some(block_hash(90)),
+        )
+    );
+    {
+        let state = stub.state();
+        assert_eq!(state.get_logs_count(), 0);
+        assert_eq!(
+            state.v4_extsload_reads.first(),
+            Some(&(V4_MANAGER, Some(90)))
+        );
+        assert!(
+            state
+                .v4_extsload_reads
+                .iter()
+                .all(|read| *read == (V4_MANAGER, Some(90))),
+            "every manager storage read is pinned at H: {:?}",
+            state.v4_extsload_reads
+        );
+    }
+
+    let followed = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 100),
+        &registry,
+    )
+    .expect("ordinary sync resumes after the anchored registry height");
+
+    assert_eq!(followed.total_pools_written, 0);
+    assert_eq!(followed.committed_through, Some(100));
+    assert_eq!(stub.state().lowest_log_from_block(), Some(91));
+    assert!(
+        stub.state().get_logs.iter().all(|params| {
+            params[0]["fromBlock"]
+                .as_str()
+                .and_then(|block| block.strip_prefix("0x"))
+                .and_then(|block| u64::from_str_radix(block, 16).ok())
+                .is_some_and(|block| block >= 91)
+        }),
+        "ordinary sync never rescans from block 1: {:?}",
+        stub.state().get_logs
+    );
+}
+
+#[test]
+fn default_update_initializes_a_discovered_v4_cold_boot() {
+    let mut pool = StubV4Pool::new(
+        V4_MANAGER,
+        V4PoolKey {
+            currency0: Address::repeat_byte(0x83),
+            currency1: Address::repeat_byte(0x84),
+            fee: 3_000,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+        },
+    );
+    pool.ticks = vec![(-120, 20, -20), (120, 20, 20)];
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-discovered-default.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 100);
+    let mut spec = update_spec(provider(&stub), 100);
+    spec.stopping = StoppingPolicy::update_now();
+
+    let initialized =
+        run_pool_sync_with_registry(&PoolUpdaterDb::borrow_fixture(&db), spec, &registry)
+            .expect("the default update target initializes the V4-only registry");
+
+    assert_eq!(initialized.total_pools_written, 1);
+    assert_eq!(initialized.total_liquidity_applies, 1);
+    assert_eq!(initialized.to_block, 100);
+    assert_eq!(initialized.committed_through, Some(100));
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100)),
+        )
+    );
+    {
+        let state = stub.state();
+        assert_eq!(state.get_logs_count(), 0);
+        assert_eq!(
+            state.v4_extsload_reads.first(),
+            Some(&(V4_MANAGER, Some(100)))
+        );
+        assert!(
+            state
+                .v4_extsload_reads
+                .iter()
+                .all(|read| *read == (V4_MANAGER, Some(100))),
+            "every manager storage read is pinned at H: {:?}",
+            state.v4_extsload_reads
+        );
+    }
+
+    {
+        let mut state = stub.state();
+        state.finalized = 105;
+        state.latest = 107;
+    }
+    let followed = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 105),
+        &registry,
+    )
+    .expect("ordinary sync adopts the default-target checkpoint");
+
+    assert_eq!(followed.total_pools_written, 0);
+    assert_eq!(followed.committed_through, Some(105));
+    assert_eq!(stub.state().lowest_log_from_block(), Some(101));
+    assert!(
+        stub.state().get_logs.iter().all(|params| {
+            params[0]["fromBlock"]
+                .as_str()
+                .and_then(|block| block.strip_prefix("0x"))
+                .and_then(|block| u64::from_str_radix(block, 16).ok())
+                .is_some_and(|block| block >= 101)
+        }),
+        "ordinary sync never rescans from block 1: {:?}",
+        stub.state().get_logs
+    );
+}
+
+/// A native zero-fee pool, a dynamic-fee pool, and a hooked static pool all retain
+/// their complete registry identity and their complete spacing-bounded tick map.
+#[test]
+fn v4_bootstrap_persists_native_dynamic_and_hooked_identities_and_maps() {
+    let native = V4PoolKey {
+        currency0: Address::ZERO,
+        currency1: Address::repeat_byte(0x91),
+        fee: 0,
+        tick_spacing: 1,
+        hooks: Address::ZERO,
+    };
+    let dynamic = V4PoolKey {
+        currency0: Address::repeat_byte(0x92),
+        currency1: Address::repeat_byte(0x93),
+        fee: V4_DYNAMIC_FEE_FLAG,
+        tick_spacing: 60,
+        hooks: Address::ZERO,
+    };
+    let hooked = V4PoolKey {
+        currency0: Address::repeat_byte(0x94),
+        currency1: Address::repeat_byte(0x95),
+        fee: 500,
+        tick_spacing: 10,
+        hooks: Address::repeat_byte(0x96),
+    };
+    let mut native_state = StubV4Pool::new(V4_MANAGER, native.clone());
+    native_state.ticks = vec![(-1, 11, -11), (1, 11, 11)];
+    let mut dynamic_state = StubV4Pool::new(V4_MANAGER, dynamic.clone());
+    dynamic_state.lp_fee = 3_000;
+    dynamic_state.liquidity = 99;
+    dynamic_state.ticks = vec![(-60, 22, -22), (120, 22, 22)];
+    let mut hooked_state = StubV4Pool::new(V4_MANAGER, hooked.clone());
+    hooked_state.ticks = vec![(-3_000, 33, -33), (3_000, 33, 33)];
+    let pools = vec![native_state, dynamic_state, hooked_state];
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = pools.clone();
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-create.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), &pools, 100);
+
+    let report = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .expect("native, dynamic, and hooked V4 identities bootstrap");
+
+    assert_eq!(report.outcome, BootstrapStop::Complete);
+    assert_eq!(report.pools_committed, 3);
+    assert_eq!(report.liquidity_maps_committed, 3);
+    assert_eq!(report.exchanges[0].enumerated, 3);
+    assert_eq!(report.exchanges[0].remaining, 0);
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(*) FROM managed_pools WHERE manager_id IN \
+             (SELECT id FROM pool_managers WHERE exchange_id = ?1)",
+            [exchange_id],
+        ),
+        3
+    );
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100)),
+        )
+    );
+    let conn = read_only(&path);
+    let (stored_native, stored_native_fee, stored_native_hooks): (String, i64, String) = conn
+        .query_row(
+            "SELECT t0.address, v4.fee_currency0, v4.hooks \
+             FROM uniswap_v4_pools v4 \
+             JOIN erc20_tokens t0 ON t0.id = v4.currency0_id \
+             WHERE v4.pool_hash = ?1",
+            [pools[0].pool_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_native, Address::ZERO.to_checksum(None));
+    assert_eq!(stored_native_fee, 0);
+    assert_eq!(stored_native_hooks, Address::ZERO.to_checksum(None));
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT fee_currency0 FROM uniswap_v4_pools WHERE pool_hash = ?1",
+            [pools[1].pool_id.to_string()],
+        ),
+        i64::from(V4_DYNAMIC_FEE_FLAG),
+        "the dynamic sentinel is retained, not Slot0's current lpFee"
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT fee_currency0 FROM uniswap_v4_pools WHERE pool_hash = ?1",
+            [pools[2].pool_id.to_string()],
+        ),
+        500
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(*) FROM uniswap_v4_pools WHERE hooks = ?1",
+            [hooked.hooks.to_checksum(None)],
+        ),
+        1
+    );
+    drop(conn);
+
+    let handle = PoolUpdaterDb::borrow_fixture(&db);
+    for (pool, expected) in pools.iter().zip([
+        BTreeSet::from([-1, 1]),
+        BTreeSet::from([-60, 120]),
+        BTreeSet::from([-3_000, 3_000]),
+    ]) {
+        let state = handle
+            .v4_pool_update_state(&pool.pool_id.to_string(), CHAIN)
+            .unwrap()
+            .expect("the V4 row exists");
+        assert_eq!(state.snapshot_block(), 100);
+        let actual: BTreeSet<i32> = handle
+            .v4_liquidity_map(state.pool_id, 100)
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(actual, expected, "complete map for {}", pool.pool_id);
+    }
+    assert_eq!(stub.state().get_logs_count(), 0);
+}
+
+#[test]
+fn v4_bootstrap_scopes_the_same_pool_id_to_sequential_managers() {
+    let manager_a = V4_MANAGER;
+    let manager_b = Address::repeat_byte(0x42);
+    let key = V4PoolKey {
+        currency0: Address::repeat_byte(0x71),
+        currency1: Address::repeat_byte(0x72),
+        fee: 500,
+        tick_spacing: 60,
+        hooks: Address::ZERO,
+    };
+    let mut pool_a = StubV4Pool::new(manager_a, key.clone());
+    pool_a.ticks = vec![(-60, 10, -10)];
+    let mut pool_b = StubV4Pool::new(manager_b, key);
+    pool_b.ticks = vec![(120, 20, 20)];
+    pool_b.ticks_after.push((101, vec![(180, 30, 30)]));
+    assert_eq!(pool_a.pool_id, pool_b.pool_id);
+
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool_a.clone(), pool_b.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_a) = seeded_v4_db(dir.path(), "v4-two-managers.db", manager_a);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry_a = write_v4_registry(dir.path(), std::slice::from_ref(&pool_a), 100);
+
+    let first = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1_024, None, provider(&stub)),
+        &registry_a,
+    )
+    .expect("manager A bootstraps the shared PoolKey");
+    assert_eq!(first.pools_committed, 1);
+    assert_eq!(first.liquidity_maps_committed, 1);
+    assert_eq!(marker(&path, exchange_a).0, Some(100));
+
+    let exchange_b = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE exchanges SET active = 0 WHERE id = ?1",
+            [exchange_a],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (chain_id, name, active, factory, cursor_origin)              VALUES (?1, 'uniswap_v4', 1, ?2, 'cold_boot')",
+            rusqlite::params![CHAIN, manager_b.to_checksum(None)],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+    db.upsert_pool_manager(manager_b, CHAIN, "uniswap_v4", None, exchange_b)
+        .unwrap();
+    let registry_b = write_v4_registry(dir.path(), std::slice::from_ref(&pool_b), 100);
+    let second = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1_024, None, provider(&stub)),
+        &registry_b,
+    )
+    .expect("manager B independently bootstraps the same PoolKey");
+    assert_eq!(second.pools_committed, 1);
+    assert_eq!(second.liquidity_maps_committed, 1);
+    assert_eq!(marker(&path, exchange_b).0, Some(100));
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(DISTINCT pool_hash) FROM uniswap_v4_pools",
+            [],
+        ),
+        1
+    );
+
+    {
+        let mut state = stub.state();
+        state.finalized = 101;
+        state.latest = 103;
+        state.v4_extsload_reads.clear();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
+         cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_b],
+    )
+    .unwrap();
+    drop(conn);
+    let registry_b = write_v4_registry(dir.path(), std::slice::from_ref(&pool_b), 101);
+    let refreshed = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(101), 1_024, None, provider(&stub)),
+        &registry_b,
+    )
+    .expect("manager B refreshes only its own stale row");
+    assert_eq!(refreshed.pools_committed, 0);
+    assert_eq!(refreshed.liquidity_maps_committed, 1);
+    assert_eq!(marker(&path, exchange_b).0, Some(101));
+    assert_eq!(marker(&path, exchange_a).0, Some(100));
+    assert!(stub
+        .state()
+        .v4_extsload_reads
+        .iter()
+        .all(|read| *read == (manager_b, Some(101))));
+
+    let conn = read_only(&path);
+    let handle = PoolUpdaterDb::borrow_fixture(&db);
+    for (manager, expected_ticks, expected_block) in [
+        (manager_a, BTreeSet::from([-60]), 100),
+        (manager_b, BTreeSet::from([180]), 101),
+    ] {
+        let (managed_pool_id, block, log_index): (i64, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT v4.managed_pool_id, v4.liquidity_update_block,                         v4.liquidity_update_log_index                  FROM uniswap_v4_pools v4                  JOIN managed_pools managed ON managed.id = v4.managed_pool_id                  JOIN pool_managers manager ON manager.id = managed.manager_id                  WHERE manager.address = ?1 AND v4.pool_hash = ?2",
+                rusqlite::params![manager.to_checksum(None), pool_a.pool_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((block, log_index), (Some(expected_block), Some(0)));
+        let ticks = handle
+            .v4_liquidity_map(managed_pool_id, expected_block.try_into().unwrap())
+            .unwrap()
+            .into_keys()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ticks, expected_ticks, "tick map at {manager}");
+    }
+}
+
+#[test]
+fn v4_capped_resume_has_no_marker_or_duplicates_and_current_rows_skip_reads() {
+    let pools: Vec<StubV4Pool> = (1..=3)
+        .map(|index| {
+            StubV4Pool::new(
+                V4_MANAGER,
+                V4PoolKey {
+                    currency0: Address::repeat_byte(0xa0),
+                    currency1: Address::repeat_byte(0xa0 + index),
+                    fee: 500,
+                    tick_spacing: 60,
+                    hooks: Address::ZERO,
+                },
+            )
+        })
+        .collect();
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = pools.clone();
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-resume.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), &pools, 100);
+
+    let first = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 2, Some(1), provider(&stub)),
+        &registry,
+    )
+    .expect("the capped V4 bootstrap commits its first staged batch");
+    assert_eq!(first.outcome, BootstrapStop::BatchLimit);
+    assert_eq!(first.pools_committed, 2);
+    assert_eq!(first.liquidity_maps_committed, 2);
+    assert_eq!(first.pools_remaining, 1);
+    assert_eq!(first.committed_through, None);
+    assert_eq!(marker(&path, exchange_id), base_claim());
+
+    let second = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 2, None, provider(&stub)),
+        &registry,
+    )
+    .expect("the resumed V4 bootstrap finishes without duplicates");
+    assert_eq!(second.outcome, BootstrapStop::Complete);
+    assert_eq!(second.pools_committed, 1);
+    assert_eq!(second.exchanges[0].already_committed, 2);
+    assert_eq!(second.exchanges[0].committed, 1);
+    assert_eq!(second.exchanges[0].remaining, 0);
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        3
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(DISTINCT pool_hash) FROM uniswap_v4_pools",
+            []
+        ),
+        3
+    );
+    assert_eq!(marker(&path, exchange_id).0, Some(100));
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
+         cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_id],
+    )
+    .unwrap();
+    drop(conn);
+    stub.state().v4_extsload_calls = 0;
+    let current = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 2, None, provider(&stub)),
+        &registry,
+    )
+    .expect("identical current rows need only the final marker");
+    assert_eq!(current.pools_committed, 0);
+    assert_eq!(current.liquidity_maps_committed, 0);
+    assert_eq!(current.exchanges[0].already_committed, 3);
+    assert_eq!(stub.state().v4_extsload_calls, 0);
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        3
+    );
+}
+
+#[test]
+fn v4_stale_row_refreshes_and_drains_its_complete_map() {
+    let key = V4PoolKey {
+        currency0: Address::repeat_byte(0xb0),
+        currency1: Address::repeat_byte(0xb1),
+        fee: 500,
+        tick_spacing: 60,
+        hooks: Address::ZERO,
+    };
+    let mut pool = StubV4Pool::new(V4_MANAGER, key);
+    pool.ticks = vec![(-60, 10, -10), (60, 10, 10)];
+    pool.ticks_after.push((101, vec![(120, 20, 20)]));
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-stale.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 100);
+    run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .expect("the initial map commits");
+
+    {
+        let mut state = stub.state();
+        state.finalized = 101;
+        state.latest = 103;
+    }
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 101);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
+         cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let refreshed = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(101), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .expect("the stale row refreshes its map");
+    assert_eq!(refreshed.pools_committed, 0);
+    assert_eq!(refreshed.liquidity_maps_committed, 1);
+    let handle = PoolUpdaterDb::borrow_fixture(&db);
+    let state = handle
+        .v4_pool_update_state(&pool.pool_id.to_string(), CHAIN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.snapshot_block(), 101);
+    let ticks: BTreeSet<i32> = handle
+        .v4_liquidity_map(state.pool_id, 101)
+        .unwrap()
+        .into_keys()
+        .collect();
+    assert_eq!(ticks, BTreeSet::from([120]));
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        1
+    );
+}
+
+#[test]
+fn v4_stored_key_mismatch_refuses_before_state_reads() {
+    let mut pool = StubV4Pool::new(
+        V4_MANAGER,
+        V4PoolKey {
+            currency0: Address::repeat_byte(0xc0),
+            currency1: Address::repeat_byte(0xc1),
+            fee: 500,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+        },
+    );
+    pool.ticks = vec![(60, 1, 1)];
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-wrong-key.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 100);
+    run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE uniswap_v4_pools SET hooks = ?1 WHERE pool_hash = ?2",
+        rusqlite::params![
+            Address::repeat_byte(0xee).to_checksum(None),
+            pool.pool_id.to_string()
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
+         cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_id],
+    )
+    .unwrap();
+    drop(conn);
+    stub.state().v4_extsload_calls = 0;
+
+    let error = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .expect_err("a stored immutable key mismatch is not refreshed or duplicated");
+    assert!(error.to_string().contains("immutable"), "{error}");
+    assert_eq!(stub.state().v4_extsload_calls, 0);
+    assert_eq!(marker(&path, exchange_id), base_claim());
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        1
+    );
+}
+
+#[test]
+fn v4_configured_manager_must_match_the_registry_and_exchange() {
+    let pool = StubV4Pool::new(
+        V4_MANAGER,
+        V4PoolKey {
+            currency0: Address::repeat_byte(0xd0),
+            currency1: Address::repeat_byte(0xd1),
+            fee: 500,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+        },
+    );
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(
+        dir.path(),
+        "v4-wrong-manager.db",
+        Address::repeat_byte(0x99),
+    );
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 100);
+
+    let error = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .expect_err("a differently configured PoolManager is refused");
+    assert!(error.to_string().contains("PoolManager"), "{error}");
+    assert_eq!(stub.state().v4_extsload_calls, 0);
+    assert_eq!(marker(&path, exchange_id), base_claim());
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        0
+    );
+}
+
+#[test]
+fn v4_zero_slot0_refuses_without_a_row_or_marker() {
+    let mut pool = StubV4Pool::new(
+        V4_MANAGER,
+        V4PoolKey {
+            currency0: Address::ZERO,
+            currency1: Address::repeat_byte(0xe1),
+            fee: 0,
+            tick_spacing: 1,
+            hooks: Address::ZERO,
+        },
+    );
+    pool.sqrt_price_x96 = U256::ZERO;
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = vec![pool.clone()];
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-zero-slot0.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), std::slice::from_ref(&pool), 100);
+
+    let error = run_pool_bootstrap_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
+        &registry,
+    )
+    .expect_err("V4 Initialize has no deployed-uninitialized shape");
+    assert!(error.to_string().contains("zero Slot0"), "{error}");
+    assert_eq!(marker(&path, exchange_id), base_claim());
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        0
+    );
 }

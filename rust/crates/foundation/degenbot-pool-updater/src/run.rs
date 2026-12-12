@@ -216,6 +216,9 @@ pub enum PoolCreationToWrite {
     },
 }
 
+/// A V4 pool's full follow identity: emitting PoolManager and PoolId hex.
+pub type V4PoolIdentity = (Address, String);
+
 /// The decoded chunk data the driver built from RPC — the input to
 /// [`apply_chunk_relations`]. Carries NO RPC handle (the fetches
 /// already happened); the apply writes it all under ONE transaction.
@@ -226,13 +229,11 @@ pub struct ChunkInputs {
     /// V3 liquidity events grouped by emitting pool address (whole-chain
     /// scan for the chunk range; the inner fn in-scope-filters).
     pub v3_liquidity: HashMap<Address, Vec<LiquidityDelta>>,
-    /// V4 liquidity events grouped by `pool_hash` hex (per-PoolManager scan).
-    pub v4_liquidity: HashMap<String, Vec<LiquidityDelta>>,
-    /// `pool_hash` hex → the V4 `PoolManager` address that emitted each pool's
-    /// `ModifyLiquidity` events (collected during the per-PoolManager fetch
-    /// loop). The pre-commit on-chain gate needs this to call `extsload` on
-    /// the right singleton per pool.
-    pub v4_manager_addresses: HashMap<String, Address>,
+    /// V4 liquidity events grouped by emitting `(PoolManager, PoolId)`.
+    pub v4_liquidity: HashMap<V4PoolIdentity, Vec<LiquidityDelta>>,
+    /// The emitting manager recorded beside every full V4 identity. Keeping this
+    /// beside the event groups makes missing or contradictory attribution loud.
+    pub v4_manager_addresses: HashMap<V4PoolIdentity, Address>,
     /// The `pool_manager_chain` for V4 applies (the chain of the
     /// PoolManager(s) whose `ModifyLiquidity` events were scanned — equals
     /// `chain_id` for the per-chain chunk loop).
@@ -272,8 +273,11 @@ pub struct PlannedLiquidityMap {
 pub struct PreVerifiedLiquidity {
     /// V3 planned maps by pool address.
     pub v3: HashMap<Address, PlannedLiquidityMap>,
-    /// V4 planned maps by `pool_hash` hex.
+    /// Legacy PoolId-only plans for single-manager callers and the optional
+    /// market-wide verifier. Manager-scoped plans take precedence.
     pub v4: HashMap<String, PlannedLiquidityMap>,
+    /// V4 planned maps by emitting `(PoolManager, PoolId)`.
+    pub v4_by_manager: HashMap<V4PoolIdentity, PlannedLiquidityMap>,
 }
 
 /// What [`apply_chunk_relations`] wrote in the chunk.
@@ -533,16 +537,22 @@ pub fn apply_chunk_relations(
     // 3. V4 liquidity - per-pool apply (the V4 fetch is per-PoolManager,
     //    already per-exchange-scoped). Same split as the V3 loop.
     //    Deterministic per-pool order (same reason as the V3 loop above).
-    let mut v4_pools: Vec<(&String, &Vec<LiquidityDelta>)> = inputs.v4_liquidity.iter().collect();
-    v4_pools.sort_by_key(|(h, _)| *h);
-    for (pool_hash, events) in v4_pools {
-        if let Some(plan) = preverified.v4.get(pool_hash) {
+    let mut v4_pools: Vec<_> = inputs.v4_liquidity.iter().collect();
+    v4_pools.sort_by_key(|(identity, _)| *identity);
+    for (identity, events) in v4_pools {
+        let (manager, pool_hash) = identity;
+        if let Some(plan) = preverified
+            .v4_by_manager
+            .get(identity)
+            .or_else(|| preverified.v4.get(pool_hash))
+        {
             let keyed;
             let delta = if plan.is_new_pool {
                 keyed = plan.delta.with_pool_id(chunk_new_v4_pool_id(
                     apply,
                     pool_hash,
                     inputs.pool_manager_chain,
+                    *manager,
                 )?);
                 &keyed
             } else {
@@ -552,8 +562,13 @@ pub fn apply_chunk_relations(
             report.liquidity_apply_count += 1;
             continue;
         }
-        if in_scope_v4_creation_tick_spacing(pool_hash, specs_to_update, &inputs.pool_creations)
-            .is_none()
+        if in_scope_v4_creation_tick_spacing(
+            *manager,
+            pool_hash,
+            specs_to_update,
+            &inputs.pool_creations,
+        )
+        .is_none()
         {
             // Not planned and not created by this chunk - the read pass
             // filtered it (its state fetch ran pre-transaction).
@@ -562,8 +577,12 @@ pub fn apply_chunk_relations(
         let compute_started = Instant::now();
         // The fallback seam's dirty compute (the V4 mirror of the V3 arm
         // above).
-        let Some(delta) =
-            apply.compute_v4_liquidity_delta(pool_hash, inputs.pool_manager_chain, events)?
+        let Some(delta) = apply.compute_v4_liquidity_delta_for_manager(
+            pool_hash,
+            inputs.pool_manager_chain,
+            *manager,
+            events,
+        )?
         else {
             report.decode_compute_time += compute_started.elapsed();
             continue;
@@ -683,8 +702,9 @@ fn in_scope_v3_creation_tick_spacing(
     })
 }
 
-/// The V4 twin of [`in_scope_v3_creation_tick_spacing`] (keyed by `pool_hash`).
+/// The V4 twin of [`in_scope_v3_creation_tick_spacing`], keyed by manager and PoolId.
 fn in_scope_v4_creation_tick_spacing(
+    manager: Address,
     pool_hash: &str,
     specs_to_update: &[ExchangeSpec],
     pool_creations: &[PoolCreationToWrite],
@@ -692,7 +712,9 @@ fn in_scope_v4_creation_tick_spacing(
     pool_creations.iter().find_map(|c| match c {
         PoolCreationToWrite::V4 { exchange_id, row }
             if row.pool_hash == pool_hash
-                && specs_to_update.iter().any(|s| s.id == *exchange_id) =>
+                && specs_to_update
+                    .iter()
+                    .any(|s| s.id == *exchange_id && s.factory == manager) =>
         {
             Some(row.tick_spacing)
         }
@@ -724,9 +746,10 @@ fn chunk_new_v4_pool_id(
     apply: &PoolChunkApply<'_>,
     pool_hash: &str,
     pool_manager_chain: i64,
+    manager: Address,
 ) -> Result<i64, degenbot_db::DbError> {
     apply
-        .v4_pool_update_state(pool_hash, pool_manager_chain)?
+        .v4_pool_update_state_for_manager(pool_hash, pool_manager_chain, manager)?
         .map(|state| state.pool_id)
         .ok_or_else(|| {
             degenbot_db::DbError::Decode(format!(
@@ -819,12 +842,16 @@ pub(crate) fn compute_preverified_liquidity(
         );
     }
 
-    let mut v4_pools: Vec<(&String, &Vec<LiquidityDelta>)> = inputs.v4_liquidity.iter().collect();
-    v4_pools.sort_by_key(|(h, _)| *h);
-    for (pool_hash, events) in v4_pools {
-        if let Some(tick_spacing) =
-            in_scope_v4_creation_tick_spacing(pool_hash, chunk_specs, &inputs.pool_creations)
-        {
+    let mut v4_pools: Vec<_> = inputs.v4_liquidity.iter().collect();
+    v4_pools.sort_by_key(|(identity, _)| *identity);
+    for (identity, events) in v4_pools {
+        let (manager, pool_hash) = identity;
+        if let Some(tick_spacing) = in_scope_v4_creation_tick_spacing(
+            *manager,
+            pool_hash,
+            chunk_specs,
+            &inputs.pool_creations,
+        ) {
             let spacing = i32::try_from(tick_spacing).map_err(|e| {
                 degenbot_db::DbError::Decode(format!(
                     "pool_hash {pool_hash} creation tick_spacing {tick_spacing} out of i32: {e}"
@@ -832,8 +859,8 @@ pub(crate) fn compute_preverified_liquidity(
             })?;
             let computed = DegenbotDb::compute_v4_liquidity_update_for_new_pool(spacing, events)?;
             let delta = derive_liquidity_delta_from_computed(&computed, events);
-            preverified.v4.insert(
-                (*pool_hash).clone(),
+            preverified.v4_by_manager.insert(
+                identity.clone(),
                 PlannedLiquidityMap {
                     computed,
                     delta,
@@ -842,12 +869,18 @@ pub(crate) fn compute_preverified_liquidity(
             );
             continue;
         }
-        let Some(c) = db.v4_liquidity_update(pool_hash, inputs.pool_manager_chain, events)? else {
+        let Some(c) = db.v4_liquidity_update_for_manager(
+            pool_hash,
+            inputs.pool_manager_chain,
+            *manager,
+            events,
+        )?
+        else {
             continue; // unknown managed pool - the apply skips it too
         };
         let delta = derive_liquidity_delta_from_computed(&c, events);
-        preverified.v4.insert(
-            (*pool_hash).clone(),
+        preverified.v4_by_manager.insert(
+            identity.clone(),
             PlannedLiquidityMap {
                 computed: c,
                 delta,
@@ -886,21 +919,27 @@ pub(crate) fn verify_precomputed_maps(
             block_number,
         )?;
     }
-    let mut v4_hashes: Vec<&String> = preverified.v4.keys().collect();
-    v4_hashes.sort();
-    for pool_hash in v4_hashes {
-        let plan = &preverified.v4[pool_hash];
-        let pool_manager_address = inputs
+    let mut v4_identities: Vec<_> = preverified.v4_by_manager.keys().collect();
+    v4_identities.sort();
+    for identity in v4_identities {
+        let (pool_manager_address, pool_hash) = identity;
+        let plan = &preverified.v4_by_manager[identity];
+        let emitting_manager = inputs
             .v4_manager_addresses
-            .get(pool_hash)
+            .get(identity)
             .copied()
             .ok_or_else(|| {
                 RunError::Provider(ProviderError::DecodingError {
-                    message: format!(
-                        "v4 verify: no PoolManager address for pool_hash {pool_hash:?}"
-                    ),
+                    message: format!("v4 verify: no PoolManager address for identity {identity:?}"),
                 })
             })?;
+        if emitting_manager != *pool_manager_address {
+            return Err(RunError::Provider(ProviderError::DecodingError {
+                message: format!(
+                    "v4 verify: PoolManager attribution {emitting_manager} does not match {pool_manager_address}"
+                ),
+            }));
+        }
         let pool_id = B256::from_str(pool_hash).map_err(|e| ProviderError::DecodingError {
             message: format!("v4 verify: bad pool_hash {pool_hash:?}: {e}"),
         })?;
@@ -909,7 +948,7 @@ pub(crate) fn verify_precomputed_maps(
             provider,
             pool_hash,
             LiquidityMapTarget::V4 {
-                pool_manager: pool_manager_address,
+                pool_manager: *pool_manager_address,
                 pool_id,
             },
             &plan.computed,
@@ -1175,7 +1214,7 @@ pub fn run_pool_update(
 }
 
 /// The provider-injected update entry with externally discovered registries
-/// available to non-enumerable V3 factories.
+/// available to non-enumerable V3 factories and V4 PoolManagers (schema v2).
 ///
 /// # Errors
 ///

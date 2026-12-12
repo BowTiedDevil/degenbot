@@ -69,6 +69,7 @@ use alloy::primitives::{Address, Bytes, B256, U128, U256};
 use alloy::sol_types::SolCall;
 use degenbot_core::errors::{ProviderError, ProviderResult};
 use degenbot_core::runtime::get_runtime;
+use degenbot_db::pool_updater::V4PoolBootstrapState;
 use degenbot_db::sync::{
     ChunkCommitError, FinalizedWatermark, JournalFreeTarget, Mode, PoolChunkApply,
     PoolChunkEvidence, PoolChunkWriter, ProjectionId, ProjectionWriterGuard, RunOutcome, RunRecord,
@@ -76,8 +77,9 @@ use degenbot_db::sync::{
 };
 use degenbot_db::{
     ApplyLiquidityAtTick, BlockLog, DbError, LiquidityWriteSet, PoolUpdaterDb, V2PoolRowInput,
-    V3PoolRowInput,
+    V3PoolRowInput, V4PoolRowInput,
 };
+use degenbot_pools::V4PoolKey;
 use degenbot_rpc::block_target::{observe_target_ceiling, BlockTargetError, TargetObservations};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::factory_enumeration::{
@@ -86,11 +88,16 @@ use degenbot_rpc::factory_enumeration::{
 };
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_rpc::{fetch_tick_maps, read_v2_pool_states, V2PairFamily, V2PoolState};
+use degenbot_rpc::{
+    fetch_tick_maps, fetch_v4_snapshots, read_v2_pool_states, V2PairFamily, V2PoolState,
+    V4PoolSnapshotSpec,
+};
 use hashbrown::HashMap as BrownMap;
 
 use crate::fetch::PoolFamily;
-use crate::registry::{DiscoveredPool, DiscoveredPoolSets, RegistryError};
+use crate::registry::{
+    DiscoveredIdentitySet, DiscoveredPoolIdentity, DiscoveredPoolSets, RegistryError,
+};
 use crate::spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 
 alloy::sol! {
@@ -125,6 +132,11 @@ pub const POOL_BOOTSTRAP_FAMILY: &str = "pool-bootstrap";
 const BOOTSTRAP_START: u64 = 1;
 
 const V2_SNAPSHOT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
+    Some(value) => value,
+    None => NonZeroUsize::MIN,
+};
+
+const V4_SNAPSHOT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(64) {
     Some(value) => value,
     None => NonZeroUsize::MIN,
 };
@@ -212,6 +224,27 @@ pub enum BootstrapError {
         /// The family the exchange declares.
         declared: PoolFamily,
         /// What the pool's own answers named instead.
+        answered: String,
+    },
+    /// The registry/exchange manager is not the manager configured for the exchange.
+    #[error(
+        "V4 PoolManager mismatch on {exchange}: registry and exchange name {expected}, \
+         pool_managers names {configured:?}"
+    )]
+    V4ManagerMismatch {
+        exchange: String,
+        expected: Address,
+        configured: Option<Address>,
+    },
+    /// A stored row does not match the complete immutable registry identity.
+    #[error(
+        "V4 pool {pool_id} at PoolManager {manager} on {exchange} has an immutable identity \
+         mismatch: {answered}"
+    )]
+    V4IdentityMismatch {
+        exchange: String,
+        manager: Address,
+        pool_id: B256,
         answered: String,
     },
 }
@@ -437,22 +470,49 @@ enum PoolWork {
     /// A V3-family pool this run refreshes at the final anchored commit: fee columns
     /// AND a rebuilt map, bound to one read.
     V3Dynamic,
+    /// A registry V4 identity with no row: create it and hydrate its complete map.
+    V4Create,
+    /// An identical V4 row whose map belongs to another block.
+    V4Refresh,
+}
+
+#[derive(Debug, Clone)]
+enum PoolTarget {
+    Address(Address),
+    V4 {
+        manager: Address,
+        pool_id: B256,
+        key: V4PoolKey,
+    },
 }
 
 /// One enumerated pool and the work this run owes it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Pending {
-    pool: Address,
+    pool: PoolTarget,
     work: PoolWork,
+}
+
+impl Pending {
+    fn address(&self) -> Address {
+        match &self.pool {
+            PoolTarget::Address(pool) => *pool,
+            PoolTarget::V4 { .. } => unreachable!("V4 targets have no pool address"),
+        }
+    }
 }
 
 enum PoolRegistry {
     Factory(FactoryEnumerator),
     Discovered {
-        target_block: u64,
-        target_hash: B256,
-        pools: Vec<DiscoveredPool>,
+        identities: Arc<DiscoveredIdentitySet>,
     },
+}
+
+impl PoolRegistry {
+    fn discovered(identities: Arc<DiscoveredIdentitySet>) -> Self {
+        Self::Discovered { identities }
+    }
 }
 
 /// One enumerable exchange's bootstrap state.
@@ -483,11 +543,18 @@ struct Enumerable {
 struct BatchPlan {
     v2: Vec<(i64, String, i64, Vec<V2PoolRowInput>)>,
     v3: Vec<(i64, String, i64, Vec<V3PoolRowInput>)>,
+    v4: Vec<(i64, String, i64, Vec<V4PoolRowInput>)>,
     /// The maps to persist; `pool_id` 0 is the sentinel for a pool row the chunk's own
     /// upsert creates.
-    maps: Vec<(Address, LiquidityWriteSet)>,
+    maps: Vec<(PoolMapKey, LiquidityWriteSet)>,
     pools: usize,
     remaining_after: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PoolMapKey {
+    V3(Address),
+    V4 { manager: Address, pool_id: B256 },
 }
 
 /// One dynamic pool's final-commit refresh, read and validated outside the
@@ -575,6 +642,17 @@ pub fn run_pool_bootstrap(
     )
 }
 
+/// Run one bootstrap over factory enumeration and a verified discovered registry.
+/// This direct entry point exposes the same capped/resumable controls as
+/// [`run_pool_bootstrap`] while allowing V4 Initialize identities to be supplied.
+pub fn run_pool_bootstrap_with_registry(
+    db: &PoolUpdaterDb<'_>,
+    spec: PoolBootstrapSpec,
+    registry: &DiscoveredPoolSets,
+) -> Result<PoolBootstrapReport, BootstrapError> {
+    run_pool_bootstrap_impl(db, spec, None, false, registry, ColdBootSelection::All)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColdBootSelection {
     All,
@@ -628,12 +706,8 @@ fn run_pool_bootstrap_impl(
         }
         let registry = if let Some(enumerator) = enumerator_for(&spec.name) {
             PoolRegistry::Factory(enumerator)
-        } else if let Some(discovered) = registry.for_factory(spec.factory) {
-            PoolRegistry::Discovered {
-                target_block: discovered.target_block,
-                target_hash: discovered.target_hash,
-                pools: discovered.pools.clone(),
-            }
+        } else if let Some(discovered) = registry.shared_identities_for_factory(spec.factory) {
+            PoolRegistry::discovered(discovered)
         } else {
             continue;
         };
@@ -682,6 +756,7 @@ fn run_pool_bootstrap_impl(
         progress: &progress,
         now_ms,
         started,
+        v4_states: std::cell::RefCell::new(None),
     };
     let chain = u64::try_from(chain_id).map_err(|_| BootstrapError::InvalidChainId { chain_id })?;
     let observations = match observations {
@@ -823,6 +898,7 @@ struct BootstrapRun<'a> {
     progress: &'a Arc<dyn BootstrapSink>,
     now_ms: i64,
     started: Instant,
+    v4_states: std::cell::RefCell<Option<BrownMap<(Address, B256), V4PoolBootstrapState>>>,
 }
 
 impl BootstrapRun<'_> {
@@ -867,6 +943,7 @@ impl BootstrapRun<'_> {
                 body.outcome = BootstrapStop::Cancelled;
                 return Ok(body);
             }
+            let read_started = Instant::now();
             let Some((plan, startings)) = self.plan(writer, exchanges, block)? else {
                 // Nothing remains to write, but the marker this run reports must be a
                 // marker this run committed: an empty factory, a fully precommitted
@@ -907,6 +984,7 @@ impl BootstrapRun<'_> {
             for (projection, first) in startings {
                 evidence = evidence.starting(projection, first);
             }
+            let commit_started = Instant::now();
             let committed = writer.chunk(evidence)?.commit_with(
                 |apply| -> Result<(usize, usize), DbError> {
                     let mut pools = 0_usize;
@@ -930,18 +1008,52 @@ impl BootstrapRun<'_> {
                         )?;
                         pools += rows.len();
                     }
-                    for (pool, map) in &plan.maps {
-                        let keyed = if map.pool_id == 0 {
-                            let Some(row) = apply.pool_row(*pool, self.chain_id)? else {
-                                return Err(DbError::MissingRow(format!(
-                                    "the chunk's own upsert left pool {pool} without a row"
-                                )));
-                            };
-                            map.with_pool_id(row.id)
-                        } else {
-                            map.clone()
-                        };
-                        apply.persist_v3_liquidity_delta(&keyed)?;
+                    for (exchange_id, manager, fee_denominator, rows) in &plan.v4 {
+                        let _ = exchange_id;
+                        apply.upsert_v4_pools(
+                            self.chain_id,
+                            manager,
+                            *fee_denominator,
+                            rows,
+                        )?;
+                        pools += rows.len();
+                    }
+                    for (key, map) in &plan.maps {
+                        match key {
+                            PoolMapKey::V3(pool) => {
+                                let keyed = if map.pool_id == 0 {
+                                    let Some(row) = apply.pool_row(*pool, self.chain_id)? else {
+                                        return Err(DbError::MissingRow(format!(
+                                            "the chunk's own upsert left pool {pool} without a row"
+                                        )));
+                                    };
+                                    map.with_pool_id(row.id)
+                                } else {
+                                    map.clone()
+                                };
+                                apply.persist_v3_liquidity_delta(&keyed)?;
+                            }
+                            PoolMapKey::V4 { manager, pool_id } => {
+                                let pool_hash = pool_id.to_string();
+                                let keyed = if map.pool_id == 0 {
+                                                    let Some(row) = apply
+                                        .v4_pool_update_state_for_manager(
+                                            &pool_hash,
+                                            self.chain_id,
+                                            *manager,
+                                        )?
+                                    else {
+                                        return Err(DbError::MissingRow(format!(
+                                            "the chunk's own upsert left V4 pool {pool_id} at {manager} without a row"
+                                        )));
+                                    };
+                                    map.with_pool_id(row.pool_id)
+                                } else {
+                                    map.clone()
+                                };
+                                apply.persist_v4_liquidity_delta(&keyed)?;
+                            }
+                        }
                     }
                     // Dynamic refreshes ride ONLY this final anchored commit: an
                     // interrupted run's staged chunks never bind a fresh fee or a
@@ -956,6 +1068,15 @@ impl BootstrapRun<'_> {
                 elapsed_clock(self.now_ms, self.started),
             )?;
             let (pools, maps) = *committed.output();
+            degenbot_core::op_info!(
+                domain = ingest,
+                chain_id = self.chain_id,
+                block,
+                pools = plan.pools,
+                read_ms = read_started.elapsed().as_millis(),
+                commit_ms = commit_started.elapsed().as_millis(),
+                "pool bootstrap batch committed"
+            );
             body.batches += 1;
             body.pools += pools;
             body.maps += maps;
@@ -970,7 +1091,12 @@ impl BootstrapRun<'_> {
                     .iter()
                     .find(|(exchange_id, ..)| *exchange_id == exchange.spec.id)
                     .map_or(0, |(.., rows)| rows.len());
-                exchange.committed += v2 + v3;
+                let v4 = plan
+                    .v4
+                    .iter()
+                    .find(|(exchange_id, ..)| *exchange_id == exchange.spec.id)
+                    .map_or(0, |(.., rows)| rows.len());
+                exchange.committed += v2 + v3 + v4;
             }
             self.progress.report_batch(&BootstrapBatch {
                 chain_id: self.chain_id,
@@ -1204,43 +1330,101 @@ impl BootstrapRun<'_> {
     /// for, in the factory's index order.
     fn enumerate(&self, exchange: &mut Enumerable, block: u64) -> Result<bool, BootstrapError> {
         if let PoolRegistry::Discovered {
-            target_block,
-            target_hash,
-            pools,
+            identities: registry_identities,
         } = &exchange.registry
         {
-            if *target_block != block {
+            if registry_identities.target_block != block {
                 return Err(RegistryError::Shape(format!(
-                    "factory {} registry targets {target_block}, snapshot is {block}",
-                    exchange.spec.factory
+                    "factory {} registry targets {}, snapshot is {block}",
+                    exchange.spec.factory, registry_identities.target_block
                 ))
                 .into());
             }
             let anchor = get_runtime().block_on(resolve_anchor_at(self.provider, block))?;
-            if anchor.hash() != *target_hash {
+            if anchor.hash() != registry_identities.target_hash {
                 return Err(RegistryError::Shape(format!(
                     "factory {} registry hash {} does not match snapshot {}",
                     exchange.spec.factory,
-                    target_hash,
+                    registry_identities.target_hash,
                     anchor.hash()
                 ))
                 .into());
             }
-            let pools: Vec<Address> = pools
-                .iter()
-                .filter(|pool| pool.created_block <= block)
-                .map(|pool| pool.address)
-                .collect();
-            exchange.enumerated = pools.len();
+            if exchange.spec.family == PoolFamily::V4 {
+                let configured = self
+                    .db
+                    .pool_manager_for_exchange(self.chain_id, exchange.spec.id)?;
+                if configured != Some(exchange.spec.factory) {
+                    return Err(BootstrapError::V4ManagerMismatch {
+                        exchange: exchange.spec.name.clone(),
+                        expected: exchange.spec.factory,
+                        configured,
+                    });
+                }
+                let mut identities = Vec::new();
+                for identity in &registry_identities.pools {
+                    let DiscoveredPoolIdentity::V4 {
+                        manager,
+                        pool_id,
+                        key,
+                        created_block,
+                    } = identity
+                    else {
+                        return Err(RegistryError::Shape(format!(
+                            "exchange {} declares V4 but its registry contains V3",
+                            exchange.spec.name
+                        ))
+                        .into());
+                    };
+                    if *manager != exchange.spec.factory {
+                        return Err(BootstrapError::V4ManagerMismatch {
+                            exchange: exchange.spec.name.clone(),
+                            expected: exchange.spec.factory,
+                            configured: Some(*manager),
+                        });
+                    }
+                    if *created_block <= block {
+                        identities.push((*manager, *pool_id, key.clone()));
+                    }
+                }
+                exchange.enumerated = identities.len();
+                self.progress.report_enumeration(&BootstrapEnumeration {
+                    chain_id: self.chain_id,
+                    exchange_id: exchange.spec.id,
+                    name: exchange.spec.name.clone(),
+                    read: identities.len() as u64,
+                    total: identities.len() as u64,
+                    elapsed: self.started.elapsed(),
+                });
+                return self.register_v4(exchange, identities, block);
+            }
+            let mut addresses = Vec::new();
+            for identity in &registry_identities.pools {
+                let DiscoveredPoolIdentity::V3 {
+                    address,
+                    created_block,
+                } = identity
+                else {
+                    return Err(RegistryError::Shape(format!(
+                        "exchange {} declares a V3 family but its registry contains V4",
+                        exchange.spec.name
+                    ))
+                    .into());
+                };
+                if *created_block <= block {
+                    addresses.push(*address);
+                }
+            }
+            exchange.enumerated = addresses.len();
             self.progress.report_enumeration(&BootstrapEnumeration {
                 chain_id: self.chain_id,
                 exchange_id: exchange.spec.id,
                 name: exchange.spec.name.clone(),
-                read: pools.len() as u64,
-                total: pools.len() as u64,
+                read: addresses.len() as u64,
+                total: addresses.len() as u64,
                 elapsed: self.started.elapsed(),
             });
-            return self.register_enumerated(exchange, pools, block);
+            return self.register_enumerated(exchange, addresses, block);
         }
         let PoolRegistry::Factory(enumerator) = &exchange.registry else {
             unreachable!("discovered registries returned before factory enumeration");
@@ -1325,12 +1509,92 @@ impl BootstrapRun<'_> {
                     exchange.dynamic.push(pool);
                     exchange.already_committed += 1;
                 }
-                PoolWork::V2Create | PoolWork::V3Create | PoolWork::V3Refresh => {
-                    exchange.pending.push(Pending { pool, work });
+                PoolWork::V2Create
+                | PoolWork::V3Create
+                | PoolWork::V3Refresh
+                | PoolWork::V4Create
+                | PoolWork::V4Refresh => {
+                    exchange.pending.push(Pending {
+                        pool: PoolTarget::Address(pool),
+                        work,
+                    });
                 }
             }
         }
         Ok(true)
+    }
+
+    fn register_v4(
+        &self,
+        exchange: &mut Enumerable,
+        pools: Vec<(Address, B256, V4PoolKey)>,
+        block: u64,
+    ) -> Result<bool, BootstrapError> {
+        if self.v4_states.borrow().is_none() {
+            let states = self.db.v4_pool_bootstrap_states(self.chain_id)?;
+            *self.v4_states.borrow_mut() = Some(states);
+        }
+        exchange.pending.clear();
+        exchange.dynamic.clear();
+        exchange.next = 0;
+        for (manager, pool_id, key) in pools {
+            let Some(work) = self.v4_work_for(exchange, manager, pool_id, &key, block)? else {
+                exchange.already_committed += 1;
+                continue;
+            };
+            exchange.pending.push(Pending {
+                pool: PoolTarget::V4 {
+                    manager,
+                    pool_id,
+                    key,
+                },
+                work,
+            });
+        }
+        Ok(true)
+    }
+
+    fn v4_work_for(
+        &self,
+        exchange: &Enumerable,
+        manager: Address,
+        pool_id: B256,
+        key: &V4PoolKey,
+        block: u64,
+    ) -> Result<Option<PoolWork>, BootstrapError> {
+        // The committed-row map is keyed by the parsed `PoolId`, so a stored row is
+        // found however its text was cased.
+        let Some(stored) = self
+            .v4_states
+            .borrow()
+            .as_ref()
+            .and_then(|states| states.get(&(manager, pool_id)))
+            .cloned()
+        else {
+            return Ok(Some(PoolWork::V4Create));
+        };
+        if !immutable_identity_matches(&stored, manager, pool_id, key) {
+            return Err(BootstrapError::V4IdentityMismatch {
+                exchange: exchange.spec.name.clone(),
+                manager,
+                pool_id,
+                answered: format!(
+                    "stored manager {}, pool id {}, currencies {}/{}, fee {}, spacing {}, hooks {}",
+                    stored.manager,
+                    stored.key.pool_hash,
+                    stored.key.currency0_address,
+                    stored.key.currency1_address,
+                    stored.key.fee,
+                    stored.key.tick_spacing,
+                    stored.key.hooks,
+                ),
+            });
+        }
+        Ok(stored
+            .state
+            .last_update
+            .is_none_or(|last| last.block != block)
+            .then_some(PoolWork::V4Refresh))
     }
 
     /// What this run owes `pool`, or `None` when a previous run already committed it at
@@ -1424,10 +1688,11 @@ impl BootstrapRun<'_> {
         block: u64,
         plan: &mut BatchPlan,
     ) -> Result<(), BootstrapError> {
+        self.read_v4_slice(exchange, slice, block, plan)?;
         let v2_pools: Vec<Address> = slice
             .iter()
             .filter(|pending| matches!(pending.work, PoolWork::V2Create))
-            .map(|pending| pending.pool)
+            .map(|pending| pending.address())
             .collect();
         if !v2_pools.is_empty() {
             let spec = exchange.spec.clone();
@@ -1452,7 +1717,7 @@ impl BootstrapRun<'_> {
         let v3_creates: Vec<Address> = slice
             .iter()
             .filter(|pending| matches!(pending.work, PoolWork::V3Create))
-            .map(|pending| pending.pool)
+            .map(|pending| pending.address())
             .collect();
         if !v3_creates.is_empty() {
             let rows = self.v3_identity(exchange, &v3_creates, block)?;
@@ -1480,15 +1745,16 @@ impl BootstrapRun<'_> {
             if !is_v3_family(exchange.spec.family) {
                 continue;
             }
+            let pool = pending.address();
             let (spacing, pool_id) = match pending.work {
                 // A pool row this batch creates carries its spacing from the identity
                 // wave; the chunk's own upsert assigns its id (the 0 sentinel).
                 PoolWork::V3Create => {
-                    let Some(spacing) = created.get(&pending.pool) else {
+                    let Some(spacing) = created.get(&pool) else {
                         return Err(BootstrapError::ShapeMismatch {
                             exchange: exchange.spec.name.clone(),
                             factory: exchange.spec.factory,
-                            pool: pending.pool,
+                            pool,
                             declared: exchange.spec.family,
                             answered: "the identity wave named no tick spacing".to_string(),
                         });
@@ -1499,12 +1765,12 @@ impl BootstrapRun<'_> {
                 PoolWork::V3Refresh => {
                     let Some(state) = self
                         .db
-                        .v3_pool_update_state(self.chain_id, &pending.pool.to_checksum(None))?
+                        .v3_pool_update_state(self.chain_id, &pool.to_checksum(None))?
                     else {
                         return Err(BootstrapError::ShapeMismatch {
                             exchange: exchange.spec.name.clone(),
                             factory: exchange.spec.factory,
-                            pool: pending.pool,
+                            pool,
                             declared: exchange.spec.family,
                             answered: "no row exists for a V3-family map read".to_string(),
                         });
@@ -1512,14 +1778,157 @@ impl BootstrapRun<'_> {
                     (state.tick_spacing, state.pool_id)
                 }
                 // Dynamic pools never enter a staged slice: the final anchored commit
-                // owns their fee (and, for V3, map) refresh.
-                PoolWork::V2Create | PoolWork::V2Dynamic | PoolWork::V3Dynamic => continue,
+                // owns their fee (and, for V3, map) refresh. V4 work was read above.
+                PoolWork::V2Create
+                | PoolWork::V2Dynamic
+                | PoolWork::V3Dynamic
+                | PoolWork::V4Create
+                | PoolWork::V4Refresh => continue,
             };
-            reads.push((pending.pool, spacing, pool_id));
+            reads.push((pool, spacing, pool_id));
         }
         let maps = self.tick_maps(&reads, block)?;
         exchange.liquidity_maps += maps.len();
-        plan.maps.extend(maps);
+        plan.maps.extend(
+            maps.into_iter()
+                .map(|(pool, map)| (PoolMapKey::V3(pool), map)),
+        );
+        Ok(())
+    }
+
+    fn read_v4_slice(
+        &self,
+        exchange: &mut Enumerable,
+        slice: &[Pending],
+        block: u64,
+        plan: &mut BatchPlan,
+    ) -> Result<(), BootstrapError> {
+        let reads: Vec<(Address, B256, V4PoolKey, PoolWork)> = slice
+            .iter()
+            .filter_map(|pending| match &pending.pool {
+                PoolTarget::V4 {
+                    manager,
+                    pool_id,
+                    key,
+                } => Some((*manager, *pool_id, key.clone(), pending.work)),
+                PoolTarget::Address(_) => None,
+            })
+            .collect();
+        if reads.is_empty() {
+            return Ok(());
+        }
+        let specs: Vec<V4PoolSnapshotSpec> = reads
+            .iter()
+            .map(|(manager, pool_id, key, _)| V4PoolSnapshotSpec {
+                pool_manager: *manager,
+                pool_id: *pool_id,
+                pool_key: key.clone(),
+            })
+            .collect();
+        let snapshots = get_runtime().block_on(fetch_v4_snapshots(
+            self.provider,
+            &specs,
+            block,
+            V4_SNAPSHOT_READ_CONCURRENCY,
+        ))?;
+        if snapshots.len() != reads.len() {
+            return Err(BootstrapError::Provider(ProviderError::DecodingError {
+                message: format!(
+                    "the V4 snapshot wave answered {} of {} pools",
+                    snapshots.len(),
+                    reads.len()
+                ),
+            }));
+        }
+        let snapshot_count = snapshots.len();
+        let mut rows = Vec::new();
+        for ((manager, pool_id, key, work), snapshot) in
+            reads.into_iter().zip(snapshots.into_iter())
+        {
+            if snapshot.pool_manager != manager
+                || snapshot.pool_id != pool_id
+                || snapshot.pool_key != key
+            {
+                return Err(BootstrapError::V4IdentityMismatch {
+                    exchange: exchange.spec.name.clone(),
+                    manager,
+                    pool_id,
+                    answered: "the snapshot reader returned another identity".to_string(),
+                });
+            }
+            let managed_pool_id = match work {
+                PoolWork::V4Create => {
+                    rows.push(v4_row(pool_id, &key));
+                    0
+                }
+                PoolWork::V4Refresh => {
+                    let states = self.v4_states.borrow();
+                    let Some(stored) = states
+                        .as_ref()
+                        .and_then(|states| states.get(&(manager, pool_id)))
+                    else {
+                        return Err(BootstrapError::V4IdentityMismatch {
+                            exchange: exchange.spec.name.clone(),
+                            manager,
+                            pool_id,
+                            answered: "the stored row disappeared before its map refresh"
+                                .to_string(),
+                        });
+                    };
+                    stored.state.pool_id
+                }
+                _ => unreachable!("only V4 work enters the V4 snapshot wave"),
+            };
+            let existing = if managed_pool_id == 0 {
+                BrownMap::new()
+            } else {
+                self.db.v4_liquidity_map(managed_pool_id, block)?
+            };
+            let tick_data: BrownMap<i32, ApplyLiquidityAtTick> = snapshot
+                .liquidity_map
+                .ticks
+                .iter()
+                .map(|(tick, info)| {
+                    (
+                        *tick,
+                        ApplyLiquidityAtTick {
+                            liquidity_net: info.liquidity_net,
+                            liquidity_gross: U128::from(info.liquidity_gross),
+                            block,
+                        },
+                    )
+                })
+                .collect();
+            let drained_ticks: Vec<i32> = existing
+                .keys()
+                .filter(|tick| !tick_data.contains_key(*tick))
+                .copied()
+                .collect();
+            plan.maps.push((
+                PoolMapKey::V4 { manager, pool_id },
+                LiquidityWriteSet {
+                    pool_id: managed_pool_id,
+                    tick_spacing: key.tick_spacing,
+                    drained_pool: tick_data.is_empty(),
+                    tick_data,
+                    drained_ticks,
+                    last_event: Some(BlockLog {
+                        block,
+                        log_index: 0,
+                    }),
+                },
+            ));
+        }
+        exchange.liquidity_maps += snapshot_count;
+        if !rows.is_empty() {
+            plan.pools += rows.len();
+            plan.v4.push((
+                exchange.spec.id,
+                exchange.spec.factory.to_checksum(None),
+                exchange.spec.fee_denominator,
+                rows,
+            ));
+        }
         Ok(())
     }
 
@@ -1748,6 +2157,40 @@ fn terminal_exit(
     }
 }
 
+/// Whether a stored V4 row names the same immutable identity its registry entry does.
+///
+/// The pool hash is compared as a `PoolId`, not as text: a row written before the
+/// writers canonicalized can carry mixed case, and refusing it as a mismatch would
+/// disconnect a pool from its own committed row and map.
+fn immutable_identity_matches(
+    stored: &V4PoolBootstrapState,
+    manager: Address,
+    pool_id: B256,
+    key: &V4PoolKey,
+) -> bool {
+    stored.manager == manager
+        && stored
+            .key
+            .pool_hash
+            .eq_ignore_ascii_case(&pool_id.to_string())
+        && stored.key.currency0_address == key.currency0
+        && stored.key.currency1_address == key.currency1
+        && stored.key.fee == i64::from(key.fee)
+        && stored.key.tick_spacing == i64::from(key.tick_spacing)
+        && stored.key.hooks == key.hooks
+}
+
+fn v4_row(pool_id: B256, key: &V4PoolKey) -> V4PoolRowInput {
+    V4PoolRowInput {
+        pool_hash: pool_id.to_string(),
+        hooks: key.hooks,
+        currency0_address: key.currency0,
+        currency1_address: key.currency1,
+        fee: i64::from(key.fee),
+        tick_spacing: i64::from(key.tick_spacing),
+    }
+}
+
 /// The V2 row one enumerated pool's answers state.
 fn v2_row(spec: &ExchangeSpec, state: &V2PoolState) -> Result<V2PoolRowInput, BootstrapError> {
     let pool = state.pool;
@@ -1889,6 +2332,92 @@ fn decode_i24(outcome: &MulticallOutcome, pool: Address, read: &str) -> Provider
 #[expect(clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::registry::{DiscoveredPool, DiscoveredPoolSet};
+    use std::sync::Arc;
+
+    #[test]
+    #[expect(clippy::panic)]
+    fn discovered_pool_registry_shares_the_loaded_identity_set() {
+        let factory = Address::repeat_byte(0x42);
+        let sets = DiscoveredPoolSets::from_set(
+            factory,
+            DiscoveredPoolSet {
+                target_block: 100,
+                target_hash: B256::repeat_byte(0x24),
+                pools: vec![DiscoveredPool {
+                    address: Address::repeat_byte(0x84),
+                    created_block: 50,
+                }],
+            },
+        );
+        let loaded = sets
+            .shared_identities_for_factory(factory)
+            .expect("the loaded identity set is shareable");
+
+        let registry = PoolRegistry::discovered(Arc::clone(&loaded));
+
+        let PoolRegistry::Discovered { identities } = registry else {
+            panic!("the discovered constructor preserves its registry kind");
+        };
+        assert!(Arc::ptr_eq(&identities, &loaded));
+        assert_eq!(identities.pools.len(), 1);
+    }
+
+    /// A stored row's pool hash is an identity, not text: the mixed-case spelling an
+    /// earlier writer stored is the same `PoolId` the registry names.
+    #[test]
+    fn mixed_case_stored_pool_hash_is_the_same_immutable_identity() {
+        let manager = Address::repeat_byte(0x42);
+        let pool_id = B256::repeat_byte(0xab);
+        let key = V4PoolKey {
+            currency0: Address::repeat_byte(0x11),
+            currency1: Address::repeat_byte(0x22),
+            fee: 500,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+        };
+        let stored = V4PoolBootstrapState {
+            manager,
+            key: V4PoolRowInput {
+                pool_hash: format!(
+                    "0x{}",
+                    pool_id
+                        .to_string()
+                        .get(2..)
+                        .unwrap_or_default()
+                        .to_uppercase()
+                ),
+                hooks: key.hooks,
+                currency0_address: key.currency0,
+                currency1_address: key.currency1,
+                fee: i64::from(key.fee),
+                tick_spacing: i64::from(key.tick_spacing),
+            },
+            state: degenbot_db::PoolUpdateState {
+                pool_id: 7,
+                tick_spacing: key.tick_spacing,
+                last_update: None,
+            },
+        };
+
+        assert!(immutable_identity_matches(&stored, manager, pool_id, &key));
+        assert!(
+            !immutable_identity_matches(&stored, manager, B256::repeat_byte(0xcd), &key),
+            "another PoolId is still a mismatch"
+        );
+        assert!(
+            !immutable_identity_matches(
+                &stored,
+                manager,
+                pool_id,
+                &V4PoolKey {
+                    fee: 3000,
+                    ..key.clone()
+                }
+            ),
+            "another immutable key field is still a mismatch"
+        );
+    }
 
     #[test]
     fn decode_i24_accepts_canonical_signed_values() {

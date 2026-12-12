@@ -101,9 +101,11 @@
 //! so an admitted run is never abandoned. The multi-scope acquire/chunk/commit
 //! form above stays the native driver's loop.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
@@ -1044,6 +1046,7 @@ where
 #[derive(Debug)]
 pub struct PoolChunkApply<'tx> {
     transaction: &'tx Connection,
+    created_v4_states: RefCell<HashMap<(Address, B256), PoolUpdateState>>,
 }
 
 // The creation upserts are the write substrate's: their `DegenbotDb` bodies carry
@@ -1152,13 +1155,42 @@ impl PoolChunkApply<'_> {
         fee_denominator: i64,
         rows: &[V4PoolRowInput],
     ) -> Result<(), DbError> {
-        DegenbotDb::upsert_v4_pools_on_conn(
+        let ids = DegenbotDb::upsert_v4_pools_on_conn(
             self.transaction,
             chain,
             manager_address,
             fee_denominator,
             rows,
-        )
+        )?;
+        let manager: Address = manager_address.parse().map_err(|error| {
+            DbError::Decode(format!(
+                "invalid V4 PoolManager address {manager_address:?}: {error}"
+            ))
+        })?;
+        // Keyed by the identity, never its text: `v4_pool_update_state_for_manager`
+        // resolves a discovery row this same chunk created, and a mixed-case spelling
+        // of one PoolId must reach the same entry.
+        let created = rows
+            .iter()
+            .zip(ids)
+            .map(|(row, pool_id)| {
+                let pool_id_hash: B256 = row.pool_hash.parse().map_err(|error| {
+                    DbError::Decode(format!("invalid V4 pool hash {:?}: {error}", row.pool_hash))
+                })?;
+                Ok((
+                    (manager, pool_id_hash),
+                    PoolUpdateState {
+                        pool_id,
+                        tick_spacing: i32::try_from(row.tick_spacing).map_err(|_| {
+                            DbError::Decode("V4 tick spacing exceeds i32".to_owned())
+                        })?,
+                        last_update: None,
+                    },
+                ))
+            })
+            .collect::<Result<HashMap<_, _>, DbError>>()?;
+        self.created_v4_states.borrow_mut().extend(created);
+        Ok(())
     }
 }
 
@@ -1192,6 +1224,31 @@ impl PoolChunkApply<'_> {
             self.transaction,
             pool_hash,
             pool_manager_chain,
+        )
+    }
+
+    /// A V4 pool's state at one explicit `PoolManager`, including a row upserted
+    /// earlier in this chunk.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the row cannot be read or decoded.
+    pub fn v4_pool_update_state_for_manager(
+        &self,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Address,
+    ) -> Result<Option<PoolUpdateState>, DbError> {
+        if let Ok(identity) = pool_hash.parse::<B256>() {
+            if let Some(state) = self.created_v4_states.borrow().get(&(manager, identity)) {
+                return Ok(Some(*state));
+            }
+        }
+        DegenbotDb::fetch_v4_pool_update_state_for_manager_on_conn(
+            self.transaction,
+            pool_hash,
+            pool_manager_chain,
+            manager,
         )
     }
 
@@ -1230,6 +1287,27 @@ impl PoolChunkApply<'_> {
             self.transaction,
             pool_hash,
             pool_manager_chain,
+            events,
+        )
+    }
+
+    /// The V4 dirty delta at one explicit `PoolManager`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the pool's state or tick rows cannot be read.
+    pub fn compute_v4_liquidity_delta_for_manager(
+        &self,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Address,
+        events: &[LiquidityDelta],
+    ) -> Result<Option<LiquidityWriteSet>, DbError> {
+        DegenbotDb::compute_v4_liquidity_delta_for_manager_on_conn(
+            self.transaction,
+            pool_hash,
+            pool_manager_chain,
+            manager,
             events,
         )
     }
@@ -1394,6 +1472,7 @@ impl PoolChunkTx<'_, '_> {
             .map_err(ChunkCommitError::Sync)?;
         let output = apply(&PoolChunkApply {
             transaction: &transaction,
+            created_v4_states: RefCell::new(HashMap::new()),
         })
         .map_err(ChunkCommitError::Apply)?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;

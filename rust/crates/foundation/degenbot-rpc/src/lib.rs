@@ -37,6 +37,8 @@
 //!   `aggregate3`, two for a Solidly pair.
 //! - [`tick_map_bootstrap`] — a V3-family pool's COMPLETE tick map at one block:
 //!   seven bitmap-word batches plus `ceil(set_bits / 1024)` tick batches.
+//! - [`v4_tick_map_bootstrap`] — manager-direct Slot0/liquidity and complete V4
+//!   tick maps through bounded `extsload` and Multicall3 waves.
 //! - [`observation`] — [`AlloyObservationProvider`], the production
 //!   `degenbot-db` `ObservationProvider`: the raw head pair and exact-height
 //!   hash read every read family's injected evidence is minted from (ADR-112
@@ -77,6 +79,7 @@ pub mod tick_map_bootstrap;
 pub mod tx_evidence;
 pub mod txpool_feed;
 pub mod v2_state;
+pub mod v4_tick_map_bootstrap;
 /// The verifier suites' shared support (see the module docs): the crate's own
 /// verifier tests and its consumers' tests reach the same helpers through the
 /// `test-utils` feature, because `#[cfg(test)]` is invisible across crates.
@@ -94,3 +97,6 @@ pub use observation::AlloyObservationProvider;
 pub use tick_bootstrap::AlloyTickWordSource;
 pub use tick_map_bootstrap::{fetch_tick_map, fetch_tick_maps};
 pub use v2_state::{read_v2_pool_state, read_v2_pool_states, V2PairFamily, V2PoolState};
+pub use v4_tick_map_bootstrap::{
+    fetch_v4_snapshot, fetch_v4_snapshots, V4PoolSnapshot, V4PoolSnapshotSpec,
+};

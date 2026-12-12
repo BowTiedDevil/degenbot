@@ -25,10 +25,10 @@ use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::sync::{
-    CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RecordOrigin, RunRecord,
-    RunRegistry, StopReason, SyncError, TerminalDisposition,
+    ChunkRefusal, CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RunRecord,
+    RunRegistry, StagedClaim, StagedState, StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::{PoolUpdaterDb, V2PoolRowInput};
+use degenbot_db::{PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput};
 use degenbot_pool_updater::{
     run_pool_sync, LiquidityDivergence, NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec,
     RunError,
@@ -1091,6 +1091,48 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
         fixture.pool_rows(),
         1,
         "the other exchange's row is the only one: the refused chunk wrote nothing"
+    );
+}
+
+#[test]
+fn v3_bootstrap_staged_row_keeps_its_original_typed_refusal() {
+    let fixture = Fixture::create("v3-staged-row-regression.db");
+    let exchange = fixture.add_exchange("uniswap_v3", V3_FACTORY);
+    fixture
+        .db
+        .upsert_v3_pools(
+            CHAIN,
+            "uniswap_v3",
+            exchange,
+            1_000_000,
+            &[V3PoolRowInput {
+                address: V3_POOL,
+                token0_address: TOKEN0,
+                token1_address: TOKEN1,
+                fee: 500,
+                tick_spacing: i64::from(TICK_SPACING),
+            }],
+        )
+        .unwrap();
+    let stub = StubNode::spawn(head(), vec![v3_pool_created_log()]);
+
+    let error = run(&fixture, &stub, numeric(5), 5).unwrap_err();
+
+    let PoolSyncError::Sync(SyncError::Refused { refusal, .. }) = error else {
+        panic!("V3 staged state must remain a typed chunk refusal, got {error:?}");
+    };
+    assert_eq!(
+        refusal,
+        ChunkRefusal::BootstrapStaged {
+            pool: V3_POOL,
+            staged: StagedState::Row,
+            claim: StagedClaim::Marker(0),
+        }
+    );
+    assert_eq!(
+        fixture.cursor_row(exchange),
+        (Some(0), Some("forward".to_string())),
+        "the V3 refusal moved no marker"
     );
 }
 

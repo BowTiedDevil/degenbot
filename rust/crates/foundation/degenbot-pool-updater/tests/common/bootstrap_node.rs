@@ -5,6 +5,7 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,12 @@ use std::thread;
 use std::time::Duration;
 
 use alloy::dyn_abi::{DynSolType, DynSolValue};
-use alloy::primitives::{keccak256, Address, B256, I256, U256};
+use alloy::primitives::{keccak256, Address, B256, I256, U128, U256};
+use degenbot_pools::{
+    encode_v4_liquidity_slot, encode_v4_slot0, encode_v4_tick_info_slot, v4_pool_id,
+    v4_pool_state_base_slot, v4_tick_bitmap_word_slot, v4_tick_mapping_slot, TickInfo, V4PoolKey,
+    V4Slot0Parts,
+};
 use serde_json::{json, Value};
 
 /// The canonical Multicall3 deployment address.
@@ -83,6 +89,37 @@ pub struct StubPool {
     pub v3_fee: Option<u32>,
 }
 
+/// One PoolManager-owned V4 identity and its complete storage-backed state.
+#[derive(Debug, Clone)]
+pub struct StubV4Pool {
+    pub manager: Address,
+    pub pool_id: B256,
+    pub key: V4PoolKey,
+    pub sqrt_price_x96: U256,
+    pub slot0_tick: i32,
+    pub lp_fee: u32,
+    pub liquidity: u128,
+    pub ticks: Vec<(i32, u128, i128)>,
+    /// Tick maps that replace `ticks` for block-tagged reads at or after a height.
+    pub ticks_after: Vec<(u64, Vec<(i32, u128, i128)>)>,
+}
+
+impl StubV4Pool {
+    pub fn new(manager: Address, key: V4PoolKey) -> Self {
+        Self {
+            manager,
+            pool_id: v4_pool_id(&key),
+            sqrt_price_x96: U256::from(1_u8) << 96,
+            slot0_tick: 0,
+            lp_fee: key.fee,
+            liquidity: 0,
+            ticks: Vec::new(),
+            ticks_after: Vec::new(),
+            key,
+        }
+    }
+}
+
 /// The stub's whole mutable state.
 #[derive(Debug)]
 pub struct StubState {
@@ -95,8 +132,12 @@ pub struct StubState {
     /// Factory deployment heights; enumeration calls before one revert.
     pub factory_deployments: Vec<(Address, u64)>,
     pub pools: Vec<StubPool>,
+    pub v4_pools: Vec<StubV4Pool>,
     /// Every log the stub serves on `eth_getLogs`, in configuration order.
     pub logs: Vec<Value>,
+    /// Whether `eth_getLogs` honors the request's address filter. Tests that do
+    /// not exercise manager routing retain the historical unfiltered leftovers.
+    pub honor_log_address_filter: bool,
     /// Tick answers that replace a pool's `ticks` for block-tagged reads at or
     /// after a height: `(pool, from_block, ticks)`. A burn at block B changes what
     /// `ticks()` answers from B on; reads below B keep the configured set.
@@ -109,6 +150,10 @@ pub struct StubState {
     pub block_tags: Vec<String>,
     /// Every sub-call target the driver named inside a Multicall3 batch.
     pub sub_calls: Vec<Address>,
+    /// Manager-direct V4 storage reads, including reads made through Multicall3.
+    pub v4_extsload_calls: usize,
+    /// Every manager-direct V4 storage read and its explicit block pin.
+    pub v4_extsload_reads: Vec<(Address, Option<u64>)>,
     /// How many `eth_call` requests the driver issued (one per Multicall3 batch when
     /// the batch decoded, one per sub-call when it degraded).
     pub eth_calls: usize,
@@ -126,12 +171,16 @@ impl StubState {
             advance: false,
             factory_deployments: Vec::new(),
             pools,
+            v4_pools: Vec::new(),
             logs: Vec::new(),
+            honor_log_address_filter: false,
             ticks_after: Vec::new(),
             get_logs: Vec::new(),
             methods: Vec::new(),
             block_tags: Vec::new(),
             sub_calls: Vec::new(),
+            v4_extsload_calls: 0,
+            v4_extsload_reads: Vec::new(),
             eth_calls: 0,
             requests: 0,
         }
@@ -367,11 +416,34 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
             // leftovers would be.
             let from = block_number_of(&params[0]["fromBlock"]).unwrap_or(0);
             let to = block_number_of(&params[0]["toBlock"]).unwrap_or(u64::MAX);
+            let addresses: Vec<String> = if held.honor_log_address_filter {
+                params[0]["address"]
+                    .as_str()
+                    .map(|address| vec![address.to_string()])
+                    .or_else(|| {
+                        params[0]["address"].as_array().map(|addresses| {
+                            addresses
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let served: Vec<Value> = held
                 .logs
                 .iter()
                 .filter(|log| {
                     block_number_of(&log["blockNumber"]).is_none_or(|at| (from..=to).contains(&at))
+                        && (addresses.is_empty()
+                            || log["address"].as_str().is_some_and(|address| {
+                                addresses
+                                    .iter()
+                                    .any(|candidate| candidate.eq_ignore_ascii_case(address))
+                            }))
                 })
                 .cloned()
                 .collect();
@@ -604,8 +676,131 @@ fn ticks_at<'a>(
     &pool.ticks
 }
 
+fn v4_ticks_at(pool: &StubV4Pool, block: Option<u64>) -> &Vec<(i32, u128, i128)> {
+    if let Some(block) = block {
+        if let Some((_, ticks)) = pool.ticks_after.iter().find(|(from, _)| block >= *from) {
+            return ticks;
+        }
+    }
+    &pool.ticks
+}
+
+/// Materialize every slot the production V4 reader can name for one identity.
+/// Zero bitmap words are included explicitly, so a missing answer is always a
+/// wrong-manager/wrong-slot refusal rather than an accidental empty map.
+fn v4_storage(pool: &StubV4Pool, block: Option<u64>) -> HashMap<B256, U256> {
+    let state = v4_pool_state_base_slot(pool.pool_id);
+    let ticks = v4_ticks_at(pool, block);
+    let mut storage = HashMap::new();
+    storage.insert(
+        B256::from(state.to_be_bytes::<32>()),
+        encode_v4_slot0(V4Slot0Parts {
+            sqrt_price_x96: pool.sqrt_price_x96,
+            tick: pool.slot0_tick,
+            protocol_fee: 0,
+            lp_fee: pool.lp_fee,
+        }),
+    );
+    storage.insert(
+        B256::from((state + U256::from(3_u8)).to_be_bytes::<32>()),
+        encode_v4_liquidity_slot(pool.liquidity),
+    );
+    for (tick, gross, net) in ticks {
+        storage.insert(
+            B256::from(v4_tick_mapping_slot(*tick, state).to_be_bytes::<32>()),
+            encode_v4_tick_info_slot(&TickInfo {
+                liquidity_gross: U128::from(*gross),
+                liquidity_net: *net,
+                block: 0,
+            }),
+        );
+    }
+
+    // V4's inclusive int24 tick domain. These constants keep the test node
+    // independent of the production reader's private bitmap-bound helper.
+    const MIN_TICK: i32 = -887_272;
+    const MAX_TICK: i32 = 887_272;
+    let spacing = pool.key.tick_spacing;
+    let min_compressed =
+        MIN_TICK.div_euclid(spacing) + i32::from(MIN_TICK.rem_euclid(spacing) != 0);
+    let max_compressed = MAX_TICK.div_euclid(spacing);
+    let lowest = min_compressed.div_euclid(256);
+    let highest = max_compressed.div_euclid(256);
+    for word_pos in lowest..=highest {
+        let word_pos = i16::try_from(word_pos).expect("V4 bitmap word fits int16");
+        let mut bitmap = U256::ZERO;
+        for (tick, _, _) in ticks {
+            let compressed = tick.div_euclid(spacing);
+            if compressed.div_euclid(256) == i32::from(word_pos) {
+                bitmap |= U256::ONE << compressed.rem_euclid(256).unsigned_abs();
+            }
+        }
+        storage.insert(
+            B256::from(v4_tick_bitmap_word_slot(word_pos, state).to_be_bytes::<32>()),
+            bitmap,
+        );
+    }
+    storage
+}
+
+fn v4_extsload(
+    state: &mut StubState,
+    target: Address,
+    calldata: &[u8],
+    block: Option<u64>,
+) -> Option<(bool, Vec<u8>)> {
+    if calldata.get(..4) != Some(&selector("extsload(bytes32[])")) {
+        return None;
+    }
+    state.v4_extsload_calls += 1;
+    state.v4_extsload_reads.push((target, block));
+    // extsload(bytes32[]) has one dynamic argument: offset, length, then
+    // exactly `length` fixed-width words. Decode that narrow envelope directly.
+    let (Some(offset), Some(length)) = (calldata.get(4..36), calldata.get(36..68)) else {
+        return Some((false, Vec::new()));
+    };
+    if U256::from_be_slice(offset) != U256::from(32_u8) {
+        return Some((false, Vec::new()));
+    }
+    let Ok(count) = usize::try_from(U256::from_be_slice(length)) else {
+        return Some((false, Vec::new()));
+    };
+    let Some(body_len) = count.checked_mul(32) else {
+        return Some((false, Vec::new()));
+    };
+    if calldata.len() != 68 + body_len {
+        return Some((false, Vec::new()));
+    }
+    let slots: Vec<B256> = calldata[68..]
+        .chunks_exact(32)
+        .map(B256::from_slice)
+        .collect();
+    let storage: Vec<HashMap<B256, U256>> = state
+        .v4_pools
+        .iter()
+        .filter(|pool| pool.manager == target)
+        .map(|pool| v4_storage(pool, block))
+        .collect();
+    let mut words = Vec::with_capacity(slots.len());
+    for slot in slots {
+        // One manager-scoped tick request may combine slots from several pools.
+        let Some(word) = storage.iter().find_map(|storage| storage.get(&slot)) else {
+            return Some((false, Vec::new()));
+        };
+        words.push(*word);
+    }
+    let answer = DynSolValue::Array(
+        words
+            .into_iter()
+            .map(|word| DynSolValue::FixedBytes(B256::from(word.to_be_bytes::<32>()), 32))
+            .collect(),
+    )
+    .abi_encode();
+    Some((true, answer))
+}
+
 /// The per-selector answers: the V2 state batch, the Solidly fee read, the factory
-/// enumeration accessors, and the V3 tick accessors.
+/// enumeration accessors, and the V3/V4 tick accessors.
 fn dispatch(
     state: &mut StubState,
     target: Address,
@@ -680,6 +875,9 @@ fn dispatch(
             Some((_, fee)) => (true, word(U256::from(fee))),
             None => (false, Vec::new()),
         };
+    }
+    if let Some(answer) = v4_extsload(state, target, calldata, block) {
+        return answer;
     }
     let Some(pool) = pool else {
         return (false, Vec::new());

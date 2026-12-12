@@ -73,7 +73,7 @@
 
 use std::path::{Path, PathBuf};
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use hashbrown::HashMap;
 use parking_lot::MutexGuard;
 use rusqlite::Connection;
@@ -84,25 +84,33 @@ use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::migrate::SchemaState;
 use crate::read::ExchangeResumeState;
+use crate::rows::decode::decode_address;
 use crate::rows::{ExchangeRow, LiquidityPoolRow};
 use crate::sync::error::SyncError;
 use crate::sync::fence::PreviewGuard;
 use crate::sync::identity::ProjectionId;
 use crate::sync::registry::{DiagnosticWrite, RunRecord, RunRegistry};
 use crate::verification::{self, VerificationPass, VerificationPassKind};
-use crate::{ComputedLiquidityUpdate, LiquidityDelta, PoolUpdateState};
+use crate::{BlockLog, ComputedLiquidityUpdate, LiquidityDelta, PoolUpdateState};
 
 /// Where the handle's connection comes from.
 enum PoolUpdaterConnection<'db> {
     /// A connection this handle opened and owns.
     Owned(DegenbotDb),
-    /// The fixture lane's borrowed write handle, whose statement ledger (when
-    /// the caller armed one) records every statement this handle issues.
-    #[cfg_attr(
-        not(feature = "sql-ledger"),
-        expect(dead_code, reason = "the fixture borrow is the sql-ledger lane's door")
-    )]
+    /// A borrowed write handle, used by fixture ledgers and by production
+    /// per-manager verification views.
     Fixture(&'db DegenbotDb),
+}
+
+/// The complete immutable V4 identity and liquidity stamp used by bootstrap resume.
+#[derive(Debug, Clone)]
+pub struct V4PoolBootstrapState {
+    /// The manager that owns this managed-pool row.
+    pub manager: Address,
+    /// The stored pool id, currencies, fee, spacing, and hooks.
+    pub key: crate::discovery::V4PoolRowInput,
+    /// The managed-pool id and the map's committed stamp.
+    pub state: PoolUpdateState,
 }
 
 /// A run's write handle, or a diagnostic's read-only handle.
@@ -112,6 +120,13 @@ enum PoolUpdaterConnection<'db> {
 pub struct PoolUpdaterDb<'db> {
     connection: PoolUpdaterConnection<'db>,
     database: Option<PathBuf>,
+    verification_scope: Option<VerificationScope>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VerificationScope {
+    manager: Address,
+    include_v3: bool,
 }
 
 impl std::fmt::Debug for PoolUpdaterDb<'_> {
@@ -122,6 +137,32 @@ impl std::fmt::Debug for PoolUpdaterDb<'_> {
             .finish_non_exhaustive()
     }
 }
+
+/// The columns and joins every V4 bootstrap read shares; the caller appends the
+/// predicate its own read is scoped by.
+const V4_BOOTSTRAP_ROWS: &str = "SELECT manager.address, managed.id, v4.pool_hash, v4.hooks, \
+            currency0.address, currency1.address, v4.fee_currency0, \
+            v4.fee_currency1, v4.tick_spacing, v4.liquidity_update_block, \
+            v4.liquidity_update_log_index \
+     FROM uniswap_v4_pools v4 \
+     JOIN managed_pools managed ON managed.id = v4.managed_pool_id \
+     JOIN pool_managers manager ON manager.id = managed.manager_id \
+     JOIN erc20_tokens currency0 ON currency0.id = v4.currency0_id \
+     JOIN erc20_tokens currency1 ON currency1.id = v4.currency1_id";
+
+type V4BootstrapRow = (
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i32,
+    Option<i64>,
+    Option<i64>,
+);
 
 // With sql-ledger off no method names 'db, so clippy suggests eliding it;
 // borrow_fixture (gated) needs the name to tie the handle to the db's lifetime.
@@ -158,6 +199,7 @@ impl<'db> PoolUpdaterDb<'db> {
             Self {
                 connection: PoolUpdaterConnection::Owned(db),
                 database,
+                verification_scope: None,
             },
             state,
         ))
@@ -192,6 +234,7 @@ impl<'db> PoolUpdaterDb<'db> {
             Self {
                 connection: PoolUpdaterConnection::Owned(db),
                 database,
+                verification_scope: None,
             },
             state,
         ))
@@ -211,6 +254,26 @@ impl<'db> PoolUpdaterDb<'db> {
         Self {
             connection: PoolUpdaterConnection::Fixture(db),
             database: db.main_database_file(),
+            verification_scope: None,
+        }
+    }
+
+    /// A verification-only view over the same connection. V4 pool lists, state
+    /// reads, and computes name exactly `manager`; `include_v3` lets a per-manager
+    /// verification loop run the V3 pass only once. Ordinary handles are unscoped.
+    #[must_use]
+    pub fn for_v4_manager_verification<'scope>(
+        &'scope self,
+        manager: Address,
+        include_v3: bool,
+    ) -> PoolUpdaterDb<'scope> {
+        PoolUpdaterDb {
+            connection: PoolUpdaterConnection::Fixture(self.connection.db()),
+            database: self.database.clone(),
+            verification_scope: Some(VerificationScope {
+                manager,
+                include_v3,
+            }),
         }
     }
 
@@ -302,6 +365,12 @@ impl<'db> PoolUpdaterDb<'db> {
     ///
     /// See [`DegenbotDb::fetch_v3_pool_addresses_on_conn`].
     pub fn v3_pool_addresses(&self, chain_id: i64) -> Result<Vec<Address>, DbError> {
+        if self
+            .verification_scope
+            .is_some_and(|scope| !scope.include_v3)
+        {
+            return Ok(Vec::new());
+        }
         let conn = self.connection.lock();
         DegenbotDb::fetch_v3_pool_addresses_on_conn(&conn, chain_id)
     }
@@ -316,6 +385,12 @@ impl<'db> PoolUpdaterDb<'db> {
         chain_id: i64,
         pool_address: &str,
     ) -> Result<Option<PoolUpdateState>, DbError> {
+        if self
+            .verification_scope
+            .is_some_and(|scope| !scope.include_v3)
+        {
+            return Ok(None);
+        }
         let conn = self.connection.lock();
         DegenbotDb::fetch_v3_pool_update_state_on_conn(&conn, chain_id, pool_address)
     }
@@ -358,7 +433,14 @@ impl<'db> PoolUpdaterDb<'db> {
     /// See [`DegenbotDb::fetch_v4_pool_hashes_on_conn`].
     pub fn v4_pool_hashes(&self, chain_id: i64) -> Result<Vec<(String, Address)>, DbError> {
         let conn = self.connection.lock();
-        DegenbotDb::fetch_v4_pool_hashes_on_conn(&conn, chain_id)
+        let pools = DegenbotDb::fetch_v4_pool_hashes_on_conn(&conn, chain_id)?;
+        if let Some(scope) = self.verification_scope {
+            return Ok(pools
+                .into_iter()
+                .filter(|(_, manager)| *manager == scope.manager)
+                .collect());
+        }
+        Ok(pools)
     }
 
     /// The V4 pool's updater state, read through this handle.
@@ -372,7 +454,215 @@ impl<'db> PoolUpdaterDb<'db> {
         pool_manager_chain: i64,
     ) -> Result<Option<PoolUpdateState>, DbError> {
         let conn = self.connection.lock();
+        if let Some(scope) = self.verification_scope {
+            return DegenbotDb::fetch_v4_pool_update_state_for_manager_on_conn(
+                &conn,
+                pool_hash,
+                pool_manager_chain,
+                scope.manager,
+            );
+        }
         DegenbotDb::fetch_v4_pool_update_state_on_conn(&conn, pool_hash, pool_manager_chain)
+    }
+
+    /// The PoolManager configured for one exchange, or `None` when no manager names it.
+    /// Multiple managers for one exchange are ambiguous and refused.
+    pub fn pool_manager_for_exchange(
+        &self,
+        chain_id: i64,
+        exchange_id: i64,
+    ) -> Result<Option<Address>, DbError> {
+        let conn = self.connection.lock();
+        let mut stmt = conn
+            .prepare("SELECT address FROM pool_managers WHERE chain = ?1 AND exchange_id = ?2")?;
+        let rows = stmt
+            .query_map(rusqlite::params![chain_id, exchange_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.len() > 1 {
+            return Err(DbError::Decode(format!(
+                "exchange {exchange_id} has {} configured PoolManagers",
+                rows.len()
+            )));
+        }
+        rows.first()
+            .map(|address| decode_address(address))
+            .transpose()
+    }
+
+    /// Load every committed V4 row once, keyed by `(PoolManager, PoolId)`.
+    /// Bootstrap uses this map instead of issuing one query per discovered pool.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when a row cannot be read, or [`DbError::Decode`] when
+    /// an exact duplicate, address, fee, hash, or stamp is malformed.
+    pub fn v4_pool_bootstrap_states(
+        &self,
+        chain_id: i64,
+    ) -> Result<HashMap<(Address, B256), V4PoolBootstrapState>, DbError> {
+        let conn = self.connection.lock();
+        let rows = Self::read_v4_bootstrap_rows(
+            &conn,
+            &format!("{V4_BOOTSTRAP_ROWS} WHERE manager.chain = ?1"),
+            [chain_id],
+        )?;
+        let mut states = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let state = Self::decode_v4_bootstrap_row(row)?;
+            let manager = state.manager;
+            let pool_hash = state.key.pool_hash.clone();
+            let pool_id = pool_hash.parse::<B256>().map_err(|error| {
+                DbError::Decode(format!("invalid V4 pool hash {pool_hash}: {error}"))
+            })?;
+            if states.insert((manager, pool_id), state).is_some() {
+                return Err(DbError::Decode(format!(
+                    "V4 pool {pool_hash} at PoolManager {manager} has duplicate rows on chain {chain_id}"
+                )));
+            }
+        }
+        Ok(states)
+    }
+
+    /// Read ONE V4 row by chain, `PoolManager`, and pool id, including its complete
+    /// immutable key.
+    ///
+    /// The statement names the manager and the stored hash, so a per-pool gate
+    /// reads the one row it judges and never decodes the chain's other V4 rows:
+    /// an unrelated malformed row costs that row's own read, not this one. The
+    /// row decodes through the same body the whole-chain prefetch uses, so its
+    /// identity, fee pair, tick spacing, and stamp are judged identically, and
+    /// an exact duplicate at one manager is refused rather than silently picked.
+    ///
+    /// A hash stored in another case is reached by one folded retry AFTER the
+    /// exact match misses, so a row written before the canonical
+    /// `B256::to_string` spelling existed still answers here and its identity
+    /// comparison stays the caller's to refuse, instead of reading as a pool that
+    /// was never committed.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the row cannot be read, or [`DbError::Decode`] when
+    /// the asked-for pool id is not a `B256` or the row's exact duplicate, address,
+    /// fee, or stamp is malformed.
+    pub fn v4_pool_bootstrap_state(
+        &self,
+        chain_id: i64,
+        manager: Address,
+        pool_hash: &str,
+    ) -> Result<Option<V4PoolBootstrapState>, DbError> {
+        pool_hash.parse::<B256>().map_err(|error| {
+            DbError::Decode(format!("invalid V4 pool hash {pool_hash}: {error}"))
+        })?;
+        let conn = self.connection.lock();
+        let manager_address = manager.to_checksum(None);
+        let mut rows = Self::read_v4_bootstrap_rows(
+            &conn,
+            &format!(
+                "{V4_BOOTSTRAP_ROWS} WHERE manager.chain = ?1 \
+                 AND manager.address = ?2 AND v4.pool_hash = ?3"
+            ),
+            rusqlite::params![chain_id, manager_address, pool_hash],
+        )?;
+        if rows.is_empty() {
+            rows = Self::read_v4_bootstrap_rows(
+                &conn,
+                &format!(
+                    "{V4_BOOTSTRAP_ROWS} WHERE manager.chain = ?1 \
+                     AND manager.address = ?2 AND v4.pool_hash COLLATE NOCASE = ?3"
+                ),
+                rusqlite::params![chain_id, manager_address, pool_hash],
+            )?;
+        }
+        if rows.len() > 1 {
+            return Err(DbError::Decode(format!(
+                "V4 pool {pool_hash} at PoolManager {manager} has {} duplicate rows on chain {chain_id}",
+                rows.len()
+            )));
+        }
+        rows.pop().map(Self::decode_v4_bootstrap_row).transpose()
+    }
+
+    fn read_v4_bootstrap_rows(
+        conn: &rusqlite::Connection,
+        statement: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Vec<V4BootstrapRow>, DbError> {
+        let mut stmt = conn.prepare(statement)?;
+        let rows = stmt
+            .query_map(params, |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i32>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    fn decode_v4_bootstrap_row(row: V4BootstrapRow) -> Result<V4PoolBootstrapState, DbError> {
+        let (
+            manager,
+            pool_id,
+            pool_hash,
+            hooks,
+            currency0,
+            currency1,
+            fee0,
+            fee1,
+            tick_spacing,
+            block,
+            log_index,
+        ) = row;
+        if fee0 != fee1 {
+            return Err(DbError::Decode(format!(
+                "V4 pool {pool_hash} has asymmetric fees {fee0}/{fee1}"
+            )));
+        }
+        let last_update = match (block, log_index) {
+            (Some(block), Some(log_index)) => Some(BlockLog {
+                block: u64::try_from(block).map_err(|_| {
+                    DbError::Decode(format!("V4 pool {pool_hash} has negative block {block}"))
+                })?,
+                log_index: u64::try_from(log_index).map_err(|_| {
+                    DbError::Decode(format!(
+                        "V4 pool {pool_hash} has negative log index {log_index}"
+                    ))
+                })?,
+            }),
+            (None, None) => None,
+            (block, log_index) => {
+                return Err(DbError::Decode(format!(
+                    "V4 pool {pool_hash} has partial liquidity stamp {block:?}/{log_index:?}"
+                )));
+            }
+        };
+        Ok(V4PoolBootstrapState {
+            manager: decode_address(&manager)?,
+            key: crate::discovery::V4PoolRowInput {
+                pool_hash,
+                hooks: decode_address(&hooks)?,
+                currency0_address: decode_address(&currency0)?,
+                currency1_address: decode_address(&currency1)?,
+                fee: fee0,
+                tick_spacing: i64::from(tick_spacing),
+            },
+            state: PoolUpdateState {
+                pool_id,
+                tick_spacing,
+                last_update,
+            },
+        })
     }
 
     /// The V4 pool's committed tick map at `block`, read through this handle.
@@ -402,10 +692,41 @@ impl<'db> PoolUpdaterDb<'db> {
         events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         let conn = self.connection.lock();
+        if let Some(scope) = self.verification_scope {
+            return DegenbotDb::compute_v4_liquidity_update_for_manager_on_conn(
+                &conn,
+                pool_hash,
+                pool_manager_chain,
+                scope.manager,
+                events,
+            );
+        }
         DegenbotDb::compute_v4_liquidity_update_on_conn(
             &conn,
             pool_hash,
             pool_manager_chain,
+            events,
+        )
+    }
+
+    /// The V4 delta at one explicit PoolManager, computed through this handle.
+    ///
+    /// # Errors
+    ///
+    /// See [`DegenbotDb::compute_v4_liquidity_update_for_manager_on_conn`].
+    pub fn v4_liquidity_update_for_manager(
+        &self,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        manager: Address,
+        events: &[LiquidityDelta],
+    ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
+        let conn = self.connection.lock();
+        DegenbotDb::compute_v4_liquidity_update_for_manager_on_conn(
+            &conn,
+            pool_hash,
+            pool_manager_chain,
+            manager,
             events,
         )
     }
@@ -498,6 +819,7 @@ impl<'db> PoolUpdaterDb<'db> {
         let transaction = connection.unchecked_transaction()?;
         let value = read(&PoolDiagnosticTx {
             transaction: &transaction,
+            verification_scope: self.verification_scope,
         })?;
         transaction.rollback()?;
         Ok(value)
@@ -622,6 +944,7 @@ impl PoolVerificationState {
 #[derive(Debug)]
 pub struct PoolDiagnosticTx<'tx> {
     transaction: &'tx Connection,
+    verification_scope: Option<VerificationScope>,
 }
 
 impl PoolDiagnosticTx<'_> {
@@ -689,11 +1012,19 @@ impl PoolDiagnosticTx<'_> {
         pool_hash: &str,
         pool_manager_chain: i64,
     ) -> Result<Option<PoolVerificationState>, DbError> {
-        let Some(state) = DegenbotDb::fetch_v4_pool_update_state_on_conn(
-            self.transaction,
-            pool_hash,
-            pool_manager_chain,
-        )?
+        let Some(state) = (match self.verification_scope {
+            Some(scope) => DegenbotDb::fetch_v4_pool_update_state_for_manager_on_conn(
+                self.transaction,
+                pool_hash,
+                pool_manager_chain,
+                scope.manager,
+            ),
+            None => DegenbotDb::fetch_v4_pool_update_state_on_conn(
+                self.transaction,
+                pool_hash,
+                pool_manager_chain,
+            ),
+        })?
         else {
             return Ok(None);
         };
@@ -873,7 +1204,7 @@ mod tests {
         let manager = Address::repeat_byte(0x44);
         db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, v4_exchange.id)
             .unwrap();
-        let v4_hash = format!("0x{}", alloy::primitives::B256::from([0xAB; 32]));
+        let v4_hash = alloy::primitives::B256::from([0xAB; 32]).to_string();
         db.upsert_v4_pools(
             CHAIN,
             &manager.to_checksum(None),
@@ -966,6 +1297,61 @@ mod tests {
         assert_eq!(view.state.snapshot_block(), SNAPSHOT_BLOCK);
         assert_eq!(view.liquidity[&120].block, SNAPSHOT_BLOCK);
         assert_eq!(view.into_update().tick_data.len(), 1);
+    }
+
+    #[test]
+    fn v4_verification_state_honors_its_manager_scope() {
+        use crate::discovery::V4PoolRowInput;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verify-v4-manager.db");
+        let seeded = seed_verification_database(&path);
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v4", Address::repeat_byte(0xf1), None)
+            .unwrap();
+        let manager = Address::repeat_byte(0x55);
+        db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, exchange.id)
+            .unwrap();
+        let ids = db
+            .upsert_v4_pools(
+                CHAIN,
+                &manager.to_checksum(None),
+                1_000_000,
+                &[V4PoolRowInput {
+                    pool_hash: seeded.v4_hash.clone(),
+                    hooks: Address::ZERO,
+                    currency0_address: Address::repeat_byte(0x22),
+                    currency1_address: Address::repeat_byte(0x33),
+                    fee: 0,
+                    tick_spacing: 200,
+                }],
+            )
+            .unwrap();
+        let second_id = ids[0];
+        let ticks = HashMap::from([(200, tick(7, 7))]);
+        db.upsert_v4_liquidity_positions(second_id, &ticks).unwrap();
+        db.set_v4_liquidity_update_marker(second_id, SNAPSHOT_BLOCK, 0)
+            .unwrap();
+
+        let (handle, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+        let second = handle
+            .for_v4_manager_verification(manager, true)
+            .verification(|tx| tx.v4_verification_state(&seeded.v4_hash, CHAIN))
+            .unwrap()
+            .expect("the second manager's pool is committed");
+        assert_eq!(second.state.pool_id, second_id);
+        assert_eq!(second.state.tick_spacing, 200);
+        assert_eq!(second.liquidity[&200].block, SNAPSHOT_BLOCK);
+
+        let first = handle
+            .for_v4_manager_verification(Address::repeat_byte(0x44), true)
+            .verification(|tx| tx.v4_verification_state(&seeded.v4_hash, CHAIN))
+            .unwrap()
+            .expect("the first manager's pool is committed");
+        assert_eq!(first.state.pool_id, seeded.v4_pool_id);
+        assert_eq!(first.state.tick_spacing, 60);
+        assert_eq!(first.liquidity[&120].block, SNAPSHOT_BLOCK);
     }
 
     /// A key that names no committed pool answers `None` inside the one
@@ -1068,5 +1454,371 @@ mod tests {
         );
         assert_eq!(cursors[1].last_update_block, Some(1_000));
         assert_eq!(handle.exchange_resume_cursors(CHAIN + 2).unwrap(), []);
+    }
+
+    /// The canonical stored spelling of a V4 pool id: what `B256::to_string`
+    /// writes into `uniswap_v4_pools.pool_hash`.
+    fn v4_pool_id_text(byte: u8) -> String {
+        B256::from([byte; 32]).to_string()
+    }
+
+    /// One committed V4 managed pool: `row` at `manager` on `chain`, answering the
+    /// managed-pool id its reads and liquidity marker key by.
+    fn seed_v4_pool_row(
+        db: &crate::fixture::FixtureDb,
+        chain: i64,
+        manager: Address,
+        row: &crate::discovery::V4PoolRowInput,
+    ) -> i64 {
+        let exchange = db
+            .upsert_exchange(chain, "uniswap_v4", Address::repeat_byte(0xf1), None)
+            .unwrap();
+        db.upsert_pool_manager(manager, chain, "uniswap_v4", None, exchange.id)
+            .unwrap();
+        db.upsert_v4_pools(
+            chain,
+            &manager.to_checksum(None),
+            1_000_000,
+            std::slice::from_ref(row),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+    }
+
+    fn v4_pool_row(
+        pool_hash: &str,
+        fee: i64,
+        tick_spacing: i64,
+    ) -> crate::discovery::V4PoolRowInput {
+        crate::discovery::V4PoolRowInput {
+            pool_hash: pool_hash.to_string(),
+            hooks: Address::ZERO,
+            currency0_address: Address::repeat_byte(0x22),
+            currency1_address: Address::repeat_byte(0x33),
+            fee,
+            tick_spacing,
+        }
+    }
+
+    /// A per-pool gate reads its own row: rows belonging to another manager on the
+    /// same chain, or to the same manager on another chain, are never decoded, so
+    /// their malformed identity, fees, or stamp cannot refuse it.
+    #[test]
+    fn a_v4_bootstrap_gate_reads_its_own_pool_past_unrelated_malformed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-gate-isolation.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let manager = Address::repeat_byte(0x71);
+        let pool_hash = v4_pool_id_text(0xa1);
+
+        let managed_id = seed_v4_pool_row(&db, CHAIN, manager, &v4_pool_row(&pool_hash, 500, 60));
+        db.set_v4_liquidity_update_marker(managed_id, SNAPSHOT_BLOCK, 4)
+            .unwrap();
+
+        let asymmetric = seed_v4_pool_row(
+            &db,
+            CHAIN,
+            Address::repeat_byte(0x72),
+            &v4_pool_row(&v4_pool_id_text(0xa2), 500, 10),
+        );
+        let unparseable = seed_v4_pool_row(
+            &db,
+            CHAIN,
+            Address::repeat_byte(0x73),
+            &v4_pool_row(&v4_pool_id_text(0xa3), 500, 10),
+        );
+        let foreign_chain = seed_v4_pool_row(
+            &db,
+            CHAIN + 1,
+            manager,
+            &v4_pool_row(&v4_pool_id_text(0xa4), 500, 10),
+        );
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE uniswap_v4_pools SET fee_currency1 = fee_currency0 + 1 \
+                 WHERE managed_pool_id = ?1",
+                [asymmetric],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uniswap_v4_pools SET pool_hash = 'not-a-pool-id' WHERE managed_pool_id = ?1",
+                [unparseable],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE uniswap_v4_pools SET liquidity_update_block = 5, \
+                 liquidity_update_log_index = NULL WHERE managed_pool_id = ?1",
+                [foreign_chain],
+            )
+            .unwrap();
+        }
+
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+        let state = handle
+            .v4_pool_bootstrap_state(CHAIN, manager, &pool_hash)
+            .unwrap()
+            .expect("a correctly committed pool answers past the chain's malformed rows");
+        assert_eq!(state.manager, manager);
+        assert_eq!(state.key.pool_hash, pool_hash);
+        assert_eq!(state.key.fee, 500);
+        assert_eq!(state.key.tick_spacing, 60);
+        assert_eq!(state.state.pool_id, managed_id);
+        assert_eq!(state.state.snapshot_block(), SNAPSHOT_BLOCK);
+        assert!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN, manager, &v4_pool_id_text(0xa4))
+                .unwrap()
+                .is_none(),
+            "a pool id committed on another chain is not this chain's answer"
+        );
+
+        assert!(
+            matches!(
+                handle.v4_pool_bootstrap_states(CHAIN),
+                Err(DbError::Decode(_))
+            ),
+            "the malformed rows are real: the whole-chain prefetch still refuses them"
+        );
+    }
+
+    /// Scoping the read does not weaken duplicate detection: two rows for one
+    /// `(PoolManager, PoolId)` stay a malformed identity, while another manager's
+    /// ordinary row is untouched by them.
+    #[test]
+    fn a_v4_bootstrap_gate_still_refuses_duplicate_rows_at_its_own_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-gate-duplicates.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let manager = Address::repeat_byte(0x74);
+        let other_manager = Address::repeat_byte(0x75);
+        let pool_hash = v4_pool_id_text(0xb1);
+
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v4", Address::repeat_byte(0xf1), None)
+            .unwrap();
+        db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, exchange.id)
+            .unwrap();
+        let row = v4_pool_row(&pool_hash, 500, 60);
+        db.upsert_v4_pools(
+            CHAIN,
+            &manager.to_checksum(None),
+            1_000_000,
+            &[row.clone(), row],
+        )
+        .unwrap();
+        let sibling_hash = v4_pool_id_text(0xb2);
+        let sibling = seed_v4_pool_row(
+            &db,
+            CHAIN,
+            other_manager,
+            &v4_pool_row(&sibling_hash, 500, 10),
+        );
+
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+        let refused = handle.v4_pool_bootstrap_state(CHAIN, manager, &pool_hash);
+        assert!(
+            matches!(&refused, Err(DbError::Decode(message)) if message.contains("duplicate rows")),
+            "two rows at one manager are a malformed identity: {refused:?}"
+        );
+        let answer = handle
+            .v4_pool_bootstrap_state(CHAIN, other_manager, &sibling_hash)
+            .unwrap()
+            .expect("the sibling manager's single row still answers");
+        assert_eq!(answer.state.pool_id, sibling);
+    }
+
+    /// A pool id is one half of a `(PoolManager, PoolId)` identity: the same id at
+    /// two managers keeps each manager's own identity, tick spacing, and stamp.
+    #[test]
+    fn a_v4_bootstrap_gate_keeps_the_same_pool_id_at_two_managers_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-gate-two-managers.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let manager_a = Address::repeat_byte(0x76);
+        let manager_b = Address::repeat_byte(0x77);
+        let pool_hash = v4_pool_id_text(0xc1);
+
+        let a = seed_v4_pool_row(&db, CHAIN, manager_a, &v4_pool_row(&pool_hash, 500, 60));
+        db.set_v4_liquidity_update_marker(a, SNAPSHOT_BLOCK, 1)
+            .unwrap();
+        let b = seed_v4_pool_row(&db, CHAIN, manager_b, &v4_pool_row(&pool_hash, 0, 10));
+
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+        let state_a = handle
+            .v4_pool_bootstrap_state(CHAIN, manager_a, &pool_hash)
+            .unwrap()
+            .expect("A's row");
+        assert_eq!(state_a.manager, manager_a);
+        assert_eq!(state_a.state.pool_id, a);
+        assert_eq!(state_a.key.fee, 500);
+        assert_eq!(state_a.key.tick_spacing, 60);
+        assert_eq!(state_a.state.snapshot_block(), SNAPSHOT_BLOCK);
+
+        let state_b = handle
+            .v4_pool_bootstrap_state(CHAIN, manager_b, &pool_hash)
+            .unwrap()
+            .expect("B's row, at the same pool id");
+        assert_eq!(state_b.manager, manager_b);
+        assert_eq!(state_b.state.pool_id, b);
+        assert_eq!(state_b.key.fee, 0);
+        assert_eq!(state_b.key.tick_spacing, 10);
+        assert!(
+            state_b.state.last_update.is_none(),
+            "B's row is still bootstrap-staged while A's map is stamped"
+        );
+
+        assert!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN, Address::repeat_byte(0x78), &pool_hash)
+                .unwrap()
+                .is_none(),
+            "a manager that owns no pool never answers another manager's row"
+        );
+        assert!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN + 1, manager_a, &pool_hash)
+                .unwrap()
+                .is_none(),
+            "the same manager address on another chain is a different pool"
+        );
+    }
+
+    /// The scoped read and the whole-chain prefetch decode one row through one
+    /// body: a staged row (no stamp) and a current row (stamped) answer the same
+    /// fields either way.
+    #[test]
+    fn a_v4_bootstrap_gate_answers_staged_and_current_rows_like_the_whole_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-gate-staged-current.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let staged_manager = Address::repeat_byte(0x79);
+        let current_manager = Address::repeat_byte(0x7a);
+        let staged_hash = v4_pool_id_text(0xd1);
+        let current_hash = v4_pool_id_text(0xd2);
+
+        let staged = seed_v4_pool_row(
+            &db,
+            CHAIN,
+            staged_manager,
+            &v4_pool_row(&staged_hash, 500, 60),
+        );
+        let current = seed_v4_pool_row(
+            &db,
+            CHAIN,
+            current_manager,
+            &v4_pool_row(&current_hash, 3_000, 1),
+        );
+        db.set_v4_liquidity_update_marker(current, SNAPSHOT_BLOCK, 7)
+            .unwrap();
+
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+        let prefetched = handle.v4_pool_bootstrap_states(CHAIN).unwrap();
+        for (manager, hash) in [
+            (staged_manager, staged_hash.as_str()),
+            (current_manager, current_hash.as_str()),
+        ] {
+            let single = handle
+                .v4_pool_bootstrap_state(CHAIN, manager, hash)
+                .unwrap()
+                .expect("the gate answers the committed row");
+            let pooled = prefetched
+                .get(&(manager, hash.parse::<B256>().unwrap()))
+                .expect("the prefetch keyed the same row");
+            assert_eq!(single.manager, pooled.manager);
+            assert_eq!(single.key.pool_hash, pooled.key.pool_hash);
+            assert_eq!(single.key.hooks, pooled.key.hooks);
+            assert_eq!(single.key.currency0_address, pooled.key.currency0_address);
+            assert_eq!(single.key.currency1_address, pooled.key.currency1_address);
+            assert_eq!(single.key.fee, pooled.key.fee);
+            assert_eq!(single.key.tick_spacing, pooled.key.tick_spacing);
+            assert_eq!(single.state.pool_id, pooled.state.pool_id);
+            assert_eq!(single.state.tick_spacing, pooled.state.tick_spacing);
+            let single_stamp = single.state.last_update;
+            let pooled_stamp = pooled.state.last_update;
+            assert_eq!(
+                single_stamp.is_none(),
+                pooled_stamp.is_none(),
+                "the two reads disagree on whether the row is staged"
+            );
+            if let (Some(left), Some(right)) = (single_stamp, pooled_stamp) {
+                assert_eq!(left.block, right.block);
+                assert_eq!(left.log_index, right.log_index);
+            }
+        }
+
+        assert_eq!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN, staged_manager, &staged_hash)
+                .unwrap()
+                .unwrap()
+                .state
+                .pool_id,
+            staged
+        );
+        assert!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN, staged_manager, &staged_hash)
+                .unwrap()
+                .unwrap()
+                .state
+                .last_update
+                .is_none(),
+            "a bootstrap-staged row answers with no stamp"
+        );
+        assert_eq!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN, current_manager, &current_hash)
+                .unwrap()
+                .unwrap()
+                .state
+                .snapshot_block(),
+            SNAPSHOT_BLOCK
+        );
+    }
+
+    /// The exact-text query is the fast path; a hash stored in another case is
+    /// reached by the miss-only folded retry, so the row still answers and carries
+    /// its STORED spelling for the caller's identity comparison.
+    #[test]
+    fn a_v4_bootstrap_gate_reaches_a_hash_stored_in_another_case_after_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4-gate-hash-case.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let manager = Address::repeat_byte(0x7b);
+        let canonical = v4_pool_id_text(0xe1);
+        let stored = canonical.to_uppercase();
+
+        // The writer stores the canonical lowercase text, so a mixed-case row is
+        // reachable only for a database written before that spelling was fixed.
+        let managed_id = seed_v4_pool_row(&db, CHAIN, manager, &v4_pool_row(&canonical, 500, 60));
+        db.set_v4_liquidity_update_marker(managed_id, SNAPSHOT_BLOCK, 2)
+            .unwrap();
+        db.lock()
+            .execute(
+                "UPDATE uniswap_v4_pools SET pool_hash = ?1 WHERE managed_pool_id = ?2",
+                rusqlite::params![stored, managed_id],
+            )
+            .unwrap();
+
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+        let state = handle
+            .v4_pool_bootstrap_state(CHAIN, manager, &canonical)
+            .unwrap()
+            .expect("the folded retry finds the row the exact match misses");
+        assert_eq!(
+            state.key.pool_hash, stored,
+            "the answer carries the stored spelling, so the caller's identity comparison sees it"
+        );
+        assert_eq!(state.state.pool_id, managed_id);
+        assert_eq!(state.state.snapshot_block(), SNAPSHOT_BLOCK);
+        assert!(
+            handle
+                .v4_pool_bootstrap_state(CHAIN, manager, &v4_pool_id_text(0xe2))
+                .unwrap()
+                .is_none(),
+            "the folded retry stays scoped to the manager and the asked-for id"
+        );
     }
 }

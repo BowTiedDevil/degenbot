@@ -246,7 +246,7 @@ pub enum PoolSub {
         /// cap the `eth_getLogs` block range (e.g. dRPC's free plan).
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
+        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 PoolManager (schema v2).
         #[arg(long = "registry-manifest", value_name = "PATH")]
         registry_manifest: Option<PathBuf>,
         /// The last block in the update range. Must be a valid block
@@ -285,7 +285,7 @@ pub enum PoolSub {
         /// span, independent of `--chunk`.
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
+        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 PoolManager (schema v2).
         #[arg(long = "registry-manifest", value_name = "PATH")]
         registry_manifest: Option<PathBuf>,
         /// Capture a checkpoint every this many blocks.

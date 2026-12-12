@@ -20,7 +20,9 @@
 //! `kind='uniswap_v4'`, `manager_id`) + the `uniswap_v4_pools` detail row
 //! (`managed_pool_id` = the base id). [`DegenbotDb::upsert_v4_pools`]
 //! resolves the `PoolManagerTable` id from the manager address (one `SELECT`)
-//! then per-row: `INSERT INTO managed_pools …` → `INSERT INTO uniswap_v4_pools …`.
+//! then writes both tables as two multi-row `INSERT`s over the same row chunks,
+//! taking each base id from `INSERT … RETURNING id` so an id is always the id its
+//! own row received.
 //!
 //! # Address storage
 //!
@@ -34,7 +36,14 @@
 //! write-capable connection (the established pattern from
 //! [`crate::liquidity_updater`]); no explicit `BEGIN`/`COMMIT` wrapper.
 
+#[cfg(any(test, feature = "writer"))]
+use std::collections::HashMap;
+
 use alloy::primitives::Address;
+#[cfg(any(test, feature = "writer"))]
+use alloy::primitives::B256;
+#[cfg(any(test, feature = "writer"))]
+use rusqlite::params_from_iter;
 use rusqlite::{params, OptionalExtension};
 
 use crate::connection::DegenbotDb;
@@ -83,7 +92,8 @@ pub struct V3PoolRowInput {
 /// PoolManagerTable).where(address == exchange.factory))` lookup.
 #[derive(Debug, Clone)]
 pub struct V4PoolRowInput {
-    /// The V4 pool id as a 0x-prefixed 66-char hex string.
+    /// The V4 pool id as a 0x-prefixed 66-char hex string. The writer stores its
+    /// canonical lowercase `B256` text.
     pub pool_hash: String,
     /// The hooks contract address.
     pub hooks: Address,
@@ -92,6 +102,22 @@ pub struct V4PoolRowInput {
     /// Swap fee (stored in both `fee_currency0` + `fee_currency1`).
     pub fee: i64,
     pub tick_spacing: i64,
+}
+
+/// One textual form per V4 `PoolId`: the canonical lowercase `B256` text the
+/// `pool_hash` index, the readers, and every identity comparison agree on — so a
+/// mixed-case spelling arriving through a writer seam cannot split one pool
+/// across two keys.
+///
+/// Text that is no `PoolId` is stored lowercased as given: the readers that must
+/// interpret it as an identity refuse it loudly (`v4_pool_bootstrap_states`), and
+/// this writer never drops a caller's row over its own spelling.
+#[cfg(any(test, feature = "writer"))]
+fn canonical_pool_hash(pool_hash: &str) -> String {
+    pool_hash.parse::<B256>().map_or_else(
+        |_| pool_hash.to_ascii_lowercase(),
+        |pool_id| pool_id.to_string(),
+    )
 }
 
 // ── the writer substrate ───────────────────────────────────────────────────
@@ -408,17 +434,22 @@ impl DegenbotDb {
     ///
     /// Resolves the `PoolManagerTable` id from `manager_address` (one
     /// `SELECT`); returns [`DbError::Decode`] if no manager row matches (the
-    /// Python path `assert manager_in_db is not None`). For each row:
-    /// get-or-create the two currency tokens, `INSERT INTO managed_pools
-    /// (kind, manager_id)` → `INSERT INTO uniswap_v4_pools (managed_pool_id,
-    /// pool_hash, hooks, currency0_id, currency1_id, fee_currency0,
-    /// fee_currency1, fee_denominator, tick_spacing)` (the
-    /// `liquidity_update_block`/`log_index` left `NULL`).
+    /// Python path `assert manager_in_db is not None`). The rows are written in
+    /// chunks: get-or-create the chunk's currency tokens, `INSERT INTO
+    /// managed_pools (kind, manager_id) … RETURNING id`, then one `INSERT INTO
+    /// uniswap_v4_pools (managed_pool_id, pool_hash, hooks, currency0_id,
+    /// currency1_id, fee_currency0, fee_currency1, fee_denominator,
+    /// tick_spacing)` over the same chunk (the
+    /// `liquidity_update_block`/`log_index` left `NULL`). Each stored
+    /// `pool_hash` is the canonical lowercase `B256` text.
+    ///
+    /// The returned ids are the `managed_pools` ids in row order.
     ///
     /// # Errors
     ///
-    /// Returns [`DbError::Sqlite`] on an insert failure or
-    /// [`DbError::Decode`] if the manager is not found.
+    /// Returns [`DbError::Sqlite`] on an insert failure or [`DbError::Decode`]
+    /// if the manager is not found or the base insert does not answer one id per
+    /// row.
     #[cfg(any(test, feature = "writer"))]
     pub fn upsert_v4_pools(
         &self,
@@ -426,7 +457,7 @@ impl DegenbotDb {
         manager_address: &str,
         fee_denominator: i64,
         rows: &[V4PoolRowInput],
-    ) -> Result<(), DbError> {
+    ) -> Result<Vec<i64>, DbError> {
         let conn = self.lock();
         Self::upsert_v4_pools_on_conn(&conn, chain, manager_address, fee_denominator, rows)
     }
@@ -443,7 +474,7 @@ impl DegenbotDb {
         manager_address: &str,
         fee_denominator: i64,
         rows: &[V4PoolRowInput],
-    ) -> Result<(), DbError> {
+    ) -> Result<Vec<i64>, DbError> {
         let manager_id =
             Self::fetch_pool_manager_id_by_address_on_conn(conn, chain, manager_address)?
                 .ok_or_else(|| {
@@ -451,46 +482,91 @@ impl DegenbotDb {
                         "no pool_manager for chain {chain} address {manager_address:?}"
                     ))
                 })?;
-        for r in rows {
-            let currency0_id = Self::get_or_create_erc20_token_on_conn(
+        let mut token_ids = HashMap::new();
+        let mut token_id = |address: Address| {
+            if let Some(id) = token_ids.get(&address) {
+                return Ok::<i64, DbError>(*id);
+            }
+            let id = Self::get_or_create_erc20_token_on_conn(
                 conn,
                 chain,
-                &r.currency0_address.to_checksum(None),
+                &address.to_checksum(None),
                 None,
                 None,
                 None,
             )?;
-            let currency1_id = Self::get_or_create_erc20_token_on_conn(
-                conn,
-                chain,
-                &r.currency1_address.to_checksum(None),
-                None,
-                None,
-                None,
-            )?;
+            token_ids.insert(address, id);
+            Ok(id)
+        };
+        let pool_hashes: Vec<String> = rows
+            .iter()
+            .map(|row| canonical_pool_hash(&row.pool_hash))
+            .collect();
+        // SQLite accepts 999 bind parameters: nine detail columns bound per row
+        // keeps both managed-pool and detail inserts in the same 111-row chunks.
+        let mut managed_ids = Vec::with_capacity(rows.len());
+        for (chunk, chunk_hashes) in rows.chunks(111).zip(pool_hashes.chunks(111)) {
+            let values = std::iter::repeat_n("(?1, ?2)", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            // The ids are the insert's own answer, never `last_insert_rowid` minus
+            // the batch length. Require the returned ids in ascending insertion
+            // order so an unexpected result shape fails instead of cross-wiring
+            // a base row to another row's detail.
+            let mut statement = conn.prepare_cached(&format!(
+                "INSERT INTO managed_pools (kind, manager_id) VALUES {values} RETURNING id"
+            ))?;
+            let ids = statement
+                .query_map(params!["uniswap_v4", manager_id], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            let consecutive = ids.windows(2).all(|pair| pair[1] == pair[0] + 1);
+            if ids.len() != chunk.len() || !consecutive {
+                return Err(DbError::Decode(format!(
+                    "the managed_pools insert returned {} non-sequential ids for {} rows",
+                    ids.len(),
+                    chunk.len()
+                )));
+            }
+            let mut detail_values = Vec::with_capacity(chunk.len() * 9);
+            let mut detail_params: Vec<Box<dyn rusqlite::ToSql>> =
+                Vec::with_capacity(chunk.len() * 9);
+            for (offset, (r, managed_pool_id)) in chunk.iter().zip(ids.iter().copied()).enumerate()
+            {
+                let currency0_id = token_id(r.currency0_address)?;
+                let currency1_id = token_id(r.currency1_address)?;
+                let first = offset * 9 + 1;
+                detail_values.push(format!(
+                    "({})",
+                    (first..first + 9)
+                        .map(|index| format!("?{index}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+                detail_params.extend([
+                    Box::new(managed_pool_id) as Box<dyn rusqlite::ToSql>,
+                    Box::new(chunk_hashes[offset].clone()),
+                    Box::new(r.hooks.to_checksum(None)),
+                    Box::new(currency0_id),
+                    Box::new(currency1_id),
+                    Box::new(r.fee),
+                    Box::new(r.fee),
+                    Box::new(fee_denominator),
+                    Box::new(r.tick_spacing),
+                ]);
+            }
             conn.execute(
-                "INSERT INTO managed_pools (kind, manager_id) VALUES (?1, ?2)",
-                params!["uniswap_v4", manager_id],
+                &format!(
+                    "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, \
+                     currency0_id, currency1_id, fee_currency0, fee_currency1, fee_denominator, \
+                     tick_spacing) VALUES {}",
+                    detail_values.join(",")
+                ),
+                params_from_iter(detail_params),
             )?;
-            let managed_pool_id = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, \
-                 currency0_id, currency1_id, fee_currency0, fee_currency1, fee_denominator, \
-                 tick_spacing) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    managed_pool_id,
-                    &r.pool_hash,
-                    r.hooks.to_checksum(None),
-                    currency0_id,
-                    currency1_id,
-                    r.fee,
-                    r.fee,
-                    fee_denominator,
-                    r.tick_spacing,
-                ],
-            )?;
+            managed_ids.extend(ids);
         }
-        Ok(())
+        Ok(managed_ids)
     }
 
     /// Stamp an `ExchangeTable.last_update_block`. Port of the
@@ -695,5 +771,162 @@ mod tests {
             .fetch_pool_by_address(pool1.address, 1)
             .unwrap()
             .is_some());
+    }
+
+    // ── the V4 base-id mapping ────────────────
+
+    /// Every row's id is the id its own row received: a batch larger than the
+    /// 111-row bind chunk still pairs each `pool_hash` with its own
+    /// `managed_pool_id`, currencies, and tick spacing.
+    #[test]
+    fn upsert_v4_pools_pairs_every_row_across_the_bind_chunk_boundary() {
+        let db = write_db();
+        let manager = address!("0xbBbBbBbbBbBbBbbBbBBBBBBBBbbbBbBbBbbBbbBb");
+        db.upsert_exchange(1, "uniswap_v4", manager, None).unwrap();
+        db.upsert_pool_manager(manager, 1, "uniswap_v4", None, 1)
+            .unwrap();
+
+        let word = |tag: u64| B256::left_padding_from(&tag.to_be_bytes());
+        let token = |tag: u64| Address::from_word(word(tag));
+        let rows: Vec<V4PoolRowInput> = (0..230_u64)
+            .map(|index| V4PoolRowInput {
+                pool_hash: word(index + 1).to_string(),
+                hooks: token(900_000 + index),
+                currency0_address: token(2 * index + 1),
+                currency1_address: token(2 * index + 2),
+                fee: i64::try_from(index).unwrap() * 100,
+                tick_spacing: i64::try_from(index % 50).unwrap() + 1,
+            })
+            .collect();
+
+        let ids = db
+            .upsert_v4_pools(1, &manager.to_checksum(None), 1_000_000, &rows)
+            .unwrap();
+
+        assert_eq!(ids.len(), rows.len(), "one id per row");
+        assert_eq!(
+            ids.iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            rows.len(),
+            "every row received its own id"
+        );
+
+        let conn = db.lock();
+        for (row, id) in rows.iter().zip(&ids) {
+            let stored = conn
+                .query_row(
+                    "SELECT v4.pool_hash, v4.hooks, v4.tick_spacing, v4.fee_currency0, \
+                            c0.address, c1.address \
+                     FROM uniswap_v4_pools v4 \
+                     JOIN erc20_tokens c0 ON c0.id = v4.currency0_id \
+                     JOIN erc20_tokens c1 ON c1.id = v4.currency1_id \
+                     WHERE v4.managed_pool_id = ?1",
+                    params![id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                stored.0, row.pool_hash,
+                "managed pool {id} keeps its own identity, not a neighbour's"
+            );
+            assert_eq!(stored.1, row.hooks.to_checksum(None));
+            assert_eq!(stored.2, row.tick_spacing);
+            assert_eq!(stored.3, row.fee);
+            assert_eq!(stored.4, row.currency0_address.to_checksum(None));
+            assert_eq!(stored.5, row.currency1_address.to_checksum(None));
+        }
+        let bases: i64 = conn
+            .query_row("SELECT COUNT(*) FROM managed_pools", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bases, i64::try_from(rows.len()).unwrap());
+        let pools: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pools", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pools, 0, "V4 writes no V2/V3 base row");
+    }
+
+    /// One textual form per identity: a mixed-case `pool_hash` is stored as its
+    /// canonical lowercase text, so the same pool cannot occupy two keys.
+    #[test]
+    fn upsert_v4_pools_canonicalizes_the_stored_hash() {
+        let db = write_db();
+        let manager = address!("0xbBbBbBbbBbBbBbbBbBBBBBBBBbbbBbBbBbbBbbBb");
+        db.upsert_exchange(1, "uniswap_v4", manager, None).unwrap();
+        db.upsert_pool_manager(manager, 1, "uniswap_v4", None, 1)
+            .unwrap();
+        assert!(
+            db.upsert_v4_pools(1, &manager.to_checksum(None), 1_000_000, &[])
+                .unwrap()
+                .is_empty(),
+            "an empty batch writes nothing and names no id"
+        );
+
+        let canonical = B256::repeat_byte(0xab).to_string();
+        let mixed = format!("0x{}", canonical.strip_prefix("0x").unwrap().to_uppercase());
+        assert_ne!(mixed, canonical, "the mixed-case spelling differs as text");
+        let row = V4PoolRowInput {
+            pool_hash: mixed,
+            hooks: Address::repeat_byte(1),
+            currency0_address: Address::repeat_byte(2),
+            currency1_address: Address::repeat_byte(3),
+            fee: 500,
+            tick_spacing: 60,
+        };
+        let ids = db
+            .upsert_v4_pools(
+                1,
+                &manager.to_checksum(None),
+                1_000_000,
+                std::slice::from_ref(&row),
+            )
+            .unwrap();
+        let stored: String = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT pool_hash FROM uniswap_v4_pools WHERE managed_pool_id = ?1",
+                params![ids[0]],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            stored, canonical,
+            "the writer stores the canonical identity text"
+        );
+
+        // Text that is no PoolId keeps the caller's row (this writer never drops a
+        // row over its own spelling); the readers that must parse an identity are
+        // where such a row fails loudly.
+        let mut legacy = row;
+        legacy.pool_hash = "0xnot-a-pool-id".to_string();
+        let ids = db
+            .upsert_v4_pools(
+                1,
+                &manager.to_checksum(None),
+                1_000_000,
+                std::slice::from_ref(&legacy),
+            )
+            .unwrap();
+        let stored: String = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT pool_hash FROM uniswap_v4_pools WHERE managed_pool_id = ?1",
+                params![ids[0]],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stored, "0xnot-a-pool-id", "the text is kept, lowercased");
     }
 }

@@ -468,29 +468,37 @@ mod tests {
         let state = v4_state_base_slot(pool_id);
         let ticks_base = state + U256::from(4);
         let bitmap_base = state + U256::from(5);
-        let words: Vec<i32> = (-2..=2).collect();
-        let bitmap_slots: Vec<B256> = words
-            .iter()
-            .map(|word| v4_nested_slot(*word, bitmap_base))
-            .collect();
-        let bitmap_values: Vec<B256> = words
-            .iter()
-            .map(|word| {
-                if *word == 1 {
-                    B256::with_last_byte(1)
-                } else {
-                    B256::ZERO
-                }
-            })
-            .collect();
+        let words: Vec<i32> = (-3466..=3465).collect();
+        let mut calls = serde_json::Map::new();
+        for wave in words.chunks(1024) {
+            let bitmap_slots: Vec<B256> = wave
+                .iter()
+                .map(|word| v4_nested_slot(*word, bitmap_base))
+                .collect();
+            let bitmap_values: Vec<B256> = wave
+                .iter()
+                .map(|word| {
+                    if *word == 1 {
+                        B256::with_last_byte(1)
+                    } else {
+                        B256::ZERO
+                    }
+                })
+                .collect();
+            calls.insert(
+                call_key(pool_manager, &extsload_calldata(&bitmap_slots)),
+                serde_json::Value::String(extsload_return(&bitmap_values)),
+            );
+        }
         let tick_slots = [v4_nested_slot(256, ticks_base)];
         let mut packed = [0u8; 32];
         packed[..16].copy_from_slice(&4i128.to_be_bytes());
         packed[16..].copy_from_slice(&9u128.to_be_bytes());
-        serde_json::json!({
-            call_key(pool_manager, &extsload_calldata(&bitmap_slots)): extsload_return(&bitmap_values),
-            call_key(pool_manager, &extsload_calldata(&tick_slots)): extsload_return(&[B256::from(packed)]),
-        })
+        calls.insert(
+            call_key(pool_manager, &extsload_calldata(&tick_slots)),
+            serde_json::Value::String(extsload_return(&[B256::from(packed)])),
+        );
+        serde_json::Value::Object(calls)
     }
 
     /// The mismatch label spells the registry family tag, the one family

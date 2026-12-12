@@ -15,6 +15,10 @@
 //! creation) and the workspace's one [`LiquidityDelta`] (for liquidity), so the
 //! chunk loop never touches raw `alloy::Log`s itself.
 //!
+//! The `run_pool_update_with_registry`, `run_pool_sync_with_registry`, and
+//! `run_pool_bootstrap_with_registry` entry points accept verified schema-v1
+//! V3 factory registries and schema-v2 V4 PoolManager registries.
+//!
 //! The `PoolCreated` decoders themselves live in `degenbot-decoders`
 //! (`pool_created_decoder`) — pure alloy-only leaves (this crate wraps them;
 //! it does not re-implement decode logic). The decoder-struct →
@@ -45,8 +49,8 @@ pub use boot_gap::{
     DEFAULT_MAX_BOOT_GAP,
 };
 pub use bootstrap::{
-    run_pool_bootstrap, BootstrapBatch, BootstrapEnumeration, BootstrapError,
-    BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
+    run_pool_bootstrap, run_pool_bootstrap_with_registry, BootstrapBatch, BootstrapEnumeration,
+    BootstrapError, BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
     NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
     POOL_BOOTSTRAP_FAMILY,
 };
@@ -58,12 +62,15 @@ pub use fetch::{
     fetch_v4_liquidity_logs_grouped, group_v4_liquidity_logs, AlloyLiquidityLogSource,
     DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
-pub use registry::{DiscoveredPool, DiscoveredPoolSet, DiscoveredPoolSets, RegistryError};
+pub use registry::{
+    DiscoveredIdentitySet, DiscoveredPool, DiscoveredPoolIdentity, DiscoveredPoolSet,
+    DiscoveredPoolSets, RegistryError,
+};
 pub use run::{
     apply_chunk_relations, map_pool_creation, run_pool_update, run_pool_update_with_registry,
     ChunkInputs, ChunkProgress, ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap,
     PoolCreationToWrite, PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal,
-    UpdateReport,
+    UpdateReport, V4PoolIdentity,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use verify::{

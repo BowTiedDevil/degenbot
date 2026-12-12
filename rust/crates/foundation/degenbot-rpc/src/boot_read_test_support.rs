@@ -9,7 +9,12 @@
 //! number of round trips the read actually spent.
 //!
 //! An unscripted call is an error, never a zero: a test that forgot a call site
-//! fails loudly instead of passing on invented chain state.
+//! fails loudly instead of passing on invented chain state. Answers are keyed by
+//! the whole `(target, calldata)` pair, including the full slot list of an
+//! `extsload`, so a read that regroups calls or changes its slot count cannot be
+//! served by an answer scripted for a different shape — the lookup misses and
+//! the test fails. A per-slot fallback would answer any superset or subset of
+//! the scripted slots and hide exactly that regression.
 
 use std::collections::HashMap;
 use std::future::{ready, Future};
@@ -110,8 +115,8 @@ impl ScriptedBootTransport {
         }
     }
 
-    fn lookup(&self, to: Address, data: &Bytes) -> Option<&Answer> {
-        self.answers.get(&(to, data.clone()))
+    fn lookup(&self, to: Address, data: &Bytes) -> Option<Answer> {
+        self.answers.get(&(to, data.clone())).cloned()
     }
 
     /// Answer one batch envelope. A stock Multicall3 serves ONLY the canonical

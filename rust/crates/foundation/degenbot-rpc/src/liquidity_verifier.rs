@@ -7,7 +7,7 @@
 
 use alloy::dyn_abi::{DynSolType, DynSolValue};
 use alloy::primitives::{keccak256, Address, Bytes, B256, U128, U256};
-use degenbot_core::errors::ProviderError;
+use degenbot_core::errors::{ProviderError, ProviderResult};
 use degenbot_math::concentrated_liquidity::tick_math::{MAX_TICK, MIN_TICK};
 use degenbot_pools::PoolTickCoverage;
 use degenbot_pools::TickInfo;
@@ -34,6 +34,16 @@ pub enum LiquidityMapTarget {
 }
 
 /// A complete concentrated-liquidity map supplied to the verifier.
+///
+/// Two shapes reach the verifier, and they make different claims:
+///
+/// - **bitmap-bearing** (`bitmaps` non-empty): the map claims a spacing-bounded
+///   bitmap domain. V4 verification then reads EVERY word of that domain, so a
+///   word the map omitted cannot hide chain ticks, and the map itself must be
+///   internally complete — every stored tick is named by its own word's bit.
+/// - **rows-only** (`bitmaps` empty): the map claims nothing about bitmaps, so
+///   only the supplied tick rows are read. This is the snapshot lifecycle's
+///   mode; it cannot prove the absence of ticks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiquidityMap {
     /// Coverage provenance. Only [`PoolTickCoverage::Tracked`] is a valid
@@ -41,9 +51,11 @@ pub struct LiquidityMap {
     pub coverage: PoolTickCoverage,
     /// Initialized tick rows.
     pub ticks: HashMap<i32, TickInfo>,
-    /// Bitmap words, keyed by their V3/V4 signed word position.
+    /// Bitmap words, keyed by their V3/V4 signed word position. Absence from a
+    /// bitmap-bearing map means a decoded zero word, never an unread word.
     pub bitmaps: HashMap<i32, U256>,
-    /// Tick spacing used to expand bitmap words into tick keys.
+    /// Tick spacing used to expand bitmap words into tick keys, and to bound
+    /// the bitmap word domain verification reads.
     pub tick_spacing: i32,
 }
 
@@ -108,11 +120,12 @@ pub enum LiquidityMapDivergence {
         /// Chain net liquidity.
         actual: i128,
     },
-    /// A supplied bitmap word differs from chain state.
+    /// A bitmap word differs from chain state. A word the supplied map omits
+    /// reports `expected: U256::ZERO`, so an on-chain-only word is still named.
     BitmapWord {
         /// Signed bitmap word position.
         word: i32,
-        /// Supplied bitmap.
+        /// Supplied bitmap, or zero when the map omits the word.
         expected: U256,
         /// Chain bitmap.
         actual: U256,
@@ -153,11 +166,24 @@ impl LiquidityMapVerifyError {
 ///
 /// V3 reads supplied tick rows and bitmap words through the existing V3 ABI +
 /// Multicall3 read behavior, then batch-reads any on-chain-only ticks discovered
-/// from those words. V4 derives canonical `Pool.State` slots and uses one
-/// `PoolManager.extsload(bytes32[])` call for supplied slots, with a second
-/// batched call only when bitmap discovery finds additional ticks.
-/// The function does not read mutable slot0 scalars and has no verification
-/// policy argument: callers decide whether and when to invoke it.
+/// from those words. V4 derives canonical `Pool.State` slots, reads the
+/// supplied tick rows, then reads EVERY word of the spacing-bounded bitmap
+/// domain — not only `map.bitmaps.keys()` — so a word the map omits still
+/// surfaces its chain ticks as divergences, and a final batched call reads any
+/// on-chain-only ticks those words name. The function does not read mutable
+/// slot0 scalars and has no verification policy argument: callers decide
+/// whether and when to invoke it.
+///
+/// V3 keeps its supplied-words read set: a V3 word costs one `tickBitmap`
+/// sub-call, so a spacing-1 full domain (6932 words) is not the same read as
+/// one batched V4 `extsload`. V4 is therefore the family that proves domain
+/// completeness.
+///
+/// A map whose `bitmaps` are empty is the rows-only mode: it makes no bitmap
+/// claim, so no domain is read and only the supplied rows are compared. An
+/// entirely empty map is the vacuous case of that mode and returns no facts
+/// without a read — proving a pool holds no initialized ticks needs a
+/// bitmap-bearing map.
 ///
 /// # Errors
 ///
@@ -174,8 +200,14 @@ pub async fn verify_liquidity_map(
         return Err(LiquidityMapVerifyError::SparseInput);
     }
     validate_map_domains(map)?;
-    if map.ticks.is_empty() && map.bitmaps.is_empty() {
-        return Ok(Vec::new());
+    if map.bitmaps.is_empty() {
+        // Rows-only mode: no bitmap claim, so no domain to bound or read.
+        if map.ticks.is_empty() {
+            return Ok(Vec::new());
+        }
+    } else {
+        let (lowest, highest) = bitmap_word_domain(map.tick_spacing)?;
+        validate_bitmap_domain(map, lowest, highest)?;
     }
 
     match target {
@@ -259,30 +291,36 @@ async fn verify_v4(
 ) -> Result<Vec<LiquidityMapDivergence>, LiquidityMapVerifyError> {
     let mut ticks: Vec<i32> = map.ticks.keys().copied().collect();
     ticks.sort_unstable();
-    let mut words: Vec<i32> = map.bitmaps.keys().copied().collect();
-    words.sort_unstable();
 
     let state_base = v4_state_base_slot(pool_id);
     let ticks_base = state_base + U256::from(4);
     let bitmap_base = state_base + U256::from(5);
-    let mut slots = Vec::with_capacity(ticks.len() + words.len());
-    for &tick in &ticks {
-        slots.push(v4_nested_slot(tick, ticks_base));
-    }
-    for &word in &words {
-        slots.push(v4_nested_slot(word, bitmap_base));
-    }
-    let values = read_v4_slots(provider, pool_manager, &slots, block_number).await?;
+    let tick_slots: Vec<B256> = ticks
+        .iter()
+        .map(|&tick| v4_nested_slot(tick, ticks_base))
+        .collect();
+    let values = read_v4_slots(provider, pool_manager, &tick_slots, block_number).await?;
     let mut observed_ticks = HashMap::with_capacity(ticks.len());
-    for (index, &tick) in ticks.iter().enumerate() {
-        observed_ticks.insert(tick, decode_v4_tick_slot(values[index]));
+    for (&tick, value) in ticks.iter().zip(&values) {
+        observed_ticks.insert(tick, decode_v4_tick_slot(*value));
     }
-    let mut observed_bitmaps = HashMap::with_capacity(words.len());
-    for (index, &word) in words.iter().enumerate() {
-        observed_bitmaps.insert(
-            word,
-            U256::from_be_bytes::<32>(values[ticks.len() + index].0),
-        );
+
+    // Read the whole spacing-bounded domain, seeded with the map's own words
+    // (validated inside the domain above). A word the map omitted is read as a
+    // zero expectation, so its chain ticks become named divergences instead of
+    // unasked questions.
+    let mut observed_bitmaps = HashMap::new();
+    if !map.bitmaps.is_empty() {
+        let (lowest, highest) = bitmap_word_domain(map.tick_spacing)?;
+        let domain: Vec<i32> = (lowest..=highest).collect();
+        let slots: Vec<B256> = domain
+            .iter()
+            .map(|&word| v4_nested_slot(word, bitmap_base))
+            .collect();
+        let values = read_v4_slots(provider, pool_manager, &slots, block_number).await?;
+        for (&word, value) in domain.iter().zip(&values) {
+            observed_bitmaps.insert(word, U256::from_be_bytes::<32>(value.0));
+        }
     }
 
     let mut discovered = HashSet::new();
@@ -307,30 +345,28 @@ async fn verify_v4(
     Ok(compare_maps(map, &observed_ticks, &observed_bitmaps))
 }
 
+/// The extsload chunk width for full-domain reads: a spacing-1 domain is 6932
+/// words, so the read is split into calls no larger than this many slots.
+pub(crate) const EXTSLOAD_DOMAIN_SLOT_BATCH: usize = 1024;
+
 async fn read_v4_slots(
     provider: &AlloyProvider,
     pool_manager: Address,
     slots: &[B256],
     block_number: Option<u64>,
 ) -> Result<Vec<B256>, LiquidityMapVerifyError> {
-    if slots.is_empty() {
-        return Ok(Vec::new());
+    let mut out = Vec::with_capacity(slots.len());
+    for chunk in slots.chunks(EXTSLOAD_DOMAIN_SLOT_BATCH) {
+        let return_data = provider
+            .eth_call(&pool_manager, encode_extsload(chunk), block_number)
+            .await
+            .map_err(LiquidityMapVerifyError::provider)?;
+        out.extend(
+            decode_extsload(&return_data, chunk.len())
+                .map_err(LiquidityMapVerifyError::provider)?,
+        );
     }
-    let return_data = provider
-        .eth_call(&pool_manager, encode_extsload(slots), block_number)
-        .await
-        .map_err(LiquidityMapVerifyError::provider)?;
-    let values = decode_extsload(&return_data, slots.len())?;
-    if values.len() != slots.len() {
-        return Err(LiquidityMapVerifyError::Decode {
-            reason: format!(
-                "extsload returned {} values for {} slots",
-                values.len(),
-                slots.len()
-            ),
-        });
-    }
-    Ok(values)
+    Ok(out)
 }
 
 fn compare_maps(
@@ -375,18 +411,23 @@ fn compare_maps(
             }
         }
     }
-    let mut words: Vec<i32> = map.bitmaps.keys().copied().collect();
+    let mut words: Vec<i32> = map
+        .bitmaps
+        .keys()
+        .chain(observed_bitmaps.keys())
+        .copied()
+        .collect();
     words.sort_unstable();
+    words.dedup();
     for word in words {
-        if let Some(actual) = observed_bitmaps.get(&word) {
-            let expected = map.bitmaps[&word];
-            if expected != *actual {
-                out.push(LiquidityMapDivergence::BitmapWord {
-                    word,
-                    expected,
-                    actual: *actual,
-                });
-            }
+        let expected = map.bitmaps.get(&word).copied().unwrap_or_default();
+        let actual = observed_bitmaps.get(&word).copied().unwrap_or_default();
+        if expected != actual {
+            out.push(LiquidityMapDivergence::BitmapWord {
+                word,
+                expected,
+                actual,
+            });
         }
     }
     out
@@ -403,6 +444,87 @@ fn validate_map_domains(map: &LiquidityMap) -> Result<(), LiquidityMapVerifyErro
     }
     for &word in map.bitmaps.keys() {
         validate_word(word, "V3/V4")?;
+    }
+    Ok(())
+}
+
+/// The spacing-bounded bitmap word domain: every word that can hold a tick at
+/// `tick_spacing`, and nothing else. Word `w` covers compressed ticks
+/// `[w*256, w*256+255]`.
+pub(crate) fn bitmap_word_domain(tick_spacing: i32) -> Result<(i32, i32), LiquidityMapVerifyError> {
+    if !(1..=32_767).contains(&tick_spacing) {
+        return Err(LiquidityMapVerifyError::Decode {
+            reason: format!("tick spacing {tick_spacing} is outside [1, 32767]"),
+        });
+    }
+    let min_compressed =
+        MIN_TICK.div_euclid(tick_spacing) + i32::from(MIN_TICK.rem_euclid(tick_spacing) != 0);
+    let max_compressed = MAX_TICK.div_euclid(tick_spacing);
+    Ok((
+        min_compressed.div_euclid(256),
+        max_compressed.div_euclid(256),
+    ))
+}
+
+/// Structural completeness a bitmap-bearing map must satisfy before any read:
+/// its words live inside the spacing-bounded domain, and every stored tick is
+/// named by its own word's bit.
+///
+/// A map that fails this is not incomplete *coverage* to be reported as a
+/// divergence — it is a shape the map's own read path cannot produce, so it is
+/// refused instead of compared against chain words.
+fn validate_bitmap_domain(
+    map: &LiquidityMap,
+    lowest: i32,
+    highest: i32,
+) -> Result<(), LiquidityMapVerifyError> {
+    for &word in map.bitmaps.keys() {
+        if !(lowest..=highest).contains(&word) {
+            return Err(LiquidityMapVerifyError::Decode {
+                reason: format!(
+                    "bitmap word {word} is outside the spacing-{}-bounded word domain [{lowest}, {highest}]",
+                    map.tick_spacing
+                ),
+            });
+        }
+    }
+    let mut ticks: Vec<i32> = map.ticks.keys().copied().collect();
+    ticks.sort_unstable();
+    for tick in ticks {
+        if tick.rem_euclid(map.tick_spacing) != 0 {
+            return Err(LiquidityMapVerifyError::Decode {
+                reason: format!(
+                    "stored tick {tick} is not a multiple of tick spacing {}",
+                    map.tick_spacing
+                ),
+            });
+        }
+        let compressed = tick.div_euclid(map.tick_spacing);
+        let word = compressed >> 8;
+        // The euclidean remainder of a 256 modulus is in [0, 255]; converting to
+        // the bit index type here keeps the shift operand exact.
+        let bit = u8::try_from(compressed.rem_euclid(256)).map_err(|_| {
+            LiquidityMapVerifyError::Decode {
+                reason: format!("stored tick {tick} produced bit index outside [0, 255]"),
+            }
+        })?;
+        match map.bitmaps.get(&word) {
+            None => {
+                return Err(LiquidityMapVerifyError::Decode {
+                    reason: format!(
+                        "stored tick {tick} is named by bitmap word {word}, which the map omits; a bitmap-bearing map must carry every word that sets its own ticks"
+                    ),
+                });
+            }
+            Some(bitmap) if !bitmap.bit(usize::from(bit)) => {
+                return Err(LiquidityMapVerifyError::Decode {
+                    reason: format!(
+                        "stored tick {tick} expects bit {bit} set in bitmap word {word}, but the supplied word leaves it clear"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }
@@ -511,15 +633,11 @@ fn bitmap_calldata(word: i16) -> Bytes {
     Bytes::from(IUniswapV3Pool::tickBitmapCall { wordPosition: word }.abi_encode())
 }
 
-const V4_POOLS_BASE_SLOT: u8 = 6;
 const EXTSLOAD_SELECTOR: [u8; 4] = [0xdb, 0xd0, 0x35, 0xff];
 
 #[must_use]
 pub fn v4_state_base_slot(pool_id: B256) -> U256 {
-    let mut encoded = [0u8; 64];
-    encoded[..32].copy_from_slice(pool_id.as_slice());
-    encoded[63] = V4_POOLS_BASE_SLOT;
-    U256::from_be_bytes(keccak256(encoded).0)
+    degenbot_pools::v4_pool_state_base_slot(pool_id)
 }
 
 #[must_use]
@@ -533,7 +651,7 @@ pub fn v4_nested_slot(key: i32, base: U256) -> B256 {
     keccak256(encoded)
 }
 
-fn encode_extsload(slots: &[B256]) -> Bytes {
+pub(crate) fn encode_extsload(slots: &[B256]) -> Bytes {
     let values: Vec<DynSolValue> = slots
         .iter()
         .map(|slot| DynSolValue::FixedBytes(*slot, 32))
@@ -545,38 +663,39 @@ fn encode_extsload(slots: &[B256]) -> Bytes {
     Bytes::from(calldata)
 }
 
-fn decode_extsload(data: &[u8], expected: usize) -> Result<Vec<B256>, LiquidityMapVerifyError> {
+pub(crate) fn decode_extsload(data: &[u8], expected: usize) -> ProviderResult<Vec<B256>> {
     if expected == 0 {
         return Ok(Vec::new());
     }
+    let decode = |message: String| ProviderError::DecodingError { message };
     let ty: DynSolType = "bytes32[]"
         .parse()
-        .map_err(|e| LiquidityMapVerifyError::Decode {
-            reason: format!("bytes32[] type: {e}"),
-        })?;
+        .map_err(|e| decode(format!("bytes32[] type: {e}")))?;
     let decoded = ty
         .abi_decode(data)
-        .map_err(|e| LiquidityMapVerifyError::Decode {
-            reason: format!("extsload return: {e}"),
-        })?;
+        .map_err(|e| decode(format!("extsload return: {e}")))?;
     let DynSolValue::Array(values) = decoded else {
-        return Err(LiquidityMapVerifyError::Decode {
-            reason: "extsload return was not an array".into(),
-        });
+        return Err(decode("extsload return was not an array".into()));
     };
+    if values.len() != expected {
+        return Err(decode(format!(
+            "extsload returned {} values for {expected} slots",
+            values.len()
+        )));
+    }
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         let DynSolValue::FixedBytes(bytes, 32) = value else {
-            return Err(LiquidityMapVerifyError::Decode {
-                reason: "extsload return contained a non-bytes32 value".into(),
-            });
+            return Err(decode(
+                "extsload return contained a non-bytes32 value".into(),
+            ));
         };
         out.push(bytes);
     }
     Ok(out)
 }
 
-fn decode_v4_tick_slot(word: B256) -> (U128, i128) {
+pub(crate) fn decode_v4_tick_slot(word: B256) -> (U128, i128) {
     let bytes = word.0;
     let mut gross = [0u8; 16];
     gross.copy_from_slice(&bytes[16..]);
@@ -586,7 +705,7 @@ fn decode_v4_tick_slot(word: B256) -> (U128, i128) {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use alloy::primitives::{address, hex_literal::hex};
@@ -638,6 +757,115 @@ mod tests {
             to.to_checksum(None).to_lowercase(),
             alloy::hex::encode(calldata)
         )
+    }
+
+    /// The spacing-bounded bitmap word domain, from an independent oracle rather
+    /// than the production formula.
+    fn domain_bounds_oracle(tick_spacing: i32) -> (i32, i32) {
+        match tick_spacing {
+            1 => (-3466, 3465),
+            10 => (-347, 346),
+            60 => (-58, 57),
+            200 => (-18, 17),
+            _ => panic!("test has no independent domain oracle for spacing {tick_spacing}"),
+        }
+    }
+
+    fn domain_words(tick_spacing: i32) -> Vec<i32> {
+        let (lowest, highest) = domain_bounds_oracle(tick_spacing);
+        (lowest..=highest).collect()
+    }
+
+    fn bytes32_array(words: &[B256]) -> String {
+        let values: Vec<DynSolValue> = words
+            .iter()
+            .map(|word| DynSolValue::FixedBytes(*word, 32))
+            .collect();
+        alloy::hex::encode(DynSolValue::Array(values).abi_encode())
+    }
+
+    fn packed_tick(gross: u128, net: i128) -> B256 {
+        let mut packed = [0u8; 32];
+        packed[..16].copy_from_slice(&net.to_be_bytes());
+        packed[16..].copy_from_slice(&gross.to_be_bytes());
+        B256::from(packed)
+    }
+
+    /// Recorded answers for one pool's tick rows in one extsload call: the
+    /// verifier's read shape for a row set of 1024 slots or fewer.
+    fn v4_tick_row_calls(
+        manager: Address,
+        pool_id: B256,
+        rows: &[(i32, B256)],
+    ) -> Vec<(String, String)> {
+        let base = v4_state_base_slot(pool_id) + U256::from(4);
+        let slots: Vec<B256> = rows
+            .iter()
+            .map(|(tick, _)| v4_nested_slot(*tick, base))
+            .collect();
+        let values: Vec<B256> = rows.iter().map(|(_, packed)| *packed).collect();
+        vec![(
+            call_key(manager, &encode_extsload(&slots)),
+            bytes32_array(&values),
+        )]
+    }
+
+    /// Recorded answers for every word of a spacing-bounded bitmap domain,
+    /// chunked exactly as the verifier reads them: an unrecorded or differently
+    /// shaped chunk is a hard read failure, so this pins the read shape too.
+    fn v4_bitmap_domain_calls(
+        manager: Address,
+        pool_id: B256,
+        tick_spacing: i32,
+        chain: &[(i32, U256)],
+    ) -> Vec<(String, String)> {
+        let base = v4_state_base_slot(pool_id) + U256::from(5);
+        domain_words(tick_spacing)
+            .chunks(EXTSLOAD_DOMAIN_SLOT_BATCH)
+            .map(|chunk| {
+                let slots: Vec<B256> = chunk
+                    .iter()
+                    .map(|word| v4_nested_slot(*word, base))
+                    .collect();
+                let values: Vec<B256> = chunk
+                    .iter()
+                    .map(|word| {
+                        chain
+                            .iter()
+                            .find(|(position, _)| position == word)
+                            .map_or(B256::ZERO, |(_, bitmap)| {
+                                B256::from(bitmap.to_be_bytes::<32>())
+                            })
+                    })
+                    .collect();
+                (
+                    call_key(manager, &encode_extsload(&slots)),
+                    bytes32_array(&values),
+                )
+            })
+            .collect()
+    }
+
+    fn v4_provider(manager: Address, calls: Vec<(String, String)>) -> AlloyProvider {
+        let _ = manager;
+        let recorded: std::collections::HashMap<String, String> = calls.into_iter().collect();
+        let json = serde_json::json!({
+            "chain_id": 1,
+            "block_number": 42,
+            "timestamp": 0,
+            "calls": recorded,
+            "code": {}
+        });
+        crate::offline::OfflineProvider::from_json_str(&json.to_string())
+            .expect("recorded chain parses")
+            .as_alloy_provider()
+    }
+
+    fn v4_target(manager: Address, pool_id: B256) -> LiquidityMapTarget {
+        LiquidityMapTarget::V4 {
+            pool_manager: manager,
+            pool_id,
+        }
     }
 
     fn aggregate_return(results: &[(bool, Vec<u8>)]) -> String {
@@ -699,46 +927,171 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v4_discovers_onchain_only_tick_from_supplied_bitmap_word() {
+    async fn v4_reads_the_whole_domain_and_names_the_ticks_of_an_omitted_word() {
         let manager = address!("0000000000000000000000000000000000000002");
         let pool_id = B256::with_last_byte(1);
-        let state = v4_state_base_slot(pool_id);
-        let bitmap_calldata = encode_extsload(&[v4_nested_slot(0, state + U256::from(5))]);
-        let tick_calldata = encode_extsload(&[v4_nested_slot(0, state + U256::from(4))]);
-        let mut packed = [0u8; 32];
-        packed[16..32].copy_from_slice(&7u128.to_be_bytes());
-        packed[31] = 3;
-        let json = serde_json::json!({
-            "chain_id": 1,
-            "block_number": 42,
-            "timestamp": 0,
-            "calls": {
-                call_key(manager, &bitmap_calldata): alloy::hex::encode(DynSolValue::Array(vec![DynSolValue::FixedBytes(B256::with_last_byte(1), 32)]).abi_encode()),
-                call_key(manager, &tick_calldata): alloy::hex::encode(DynSolValue::Array(vec![DynSolValue::FixedBytes(B256::from(packed), 32)]).abi_encode())
-            },
-            "code": {}
-        });
-        let provider = crate::offline::OfflineProvider::from_json_str(&json.to_string())
-            .unwrap()
-            .as_alloy_provider();
-        let map =
-            LiquidityMap::tracked_with_spacing(HashMap::new(), HashMap::from([(0, U256::ZERO)]), 1);
-        let facts = verify_liquidity_map(
+        // The supplied map carries word 0 only. Word 5 is inside the spacing-10
+        // domain, absent from the map, and initialized on chain.
+        let map = LiquidityMap::tracked_with_spacing(
+            HashMap::from([(120, tick(500, -100))]),
+            HashMap::from([(0, U256::from(1u8) << 12)]),
+            10,
+        );
+        let mut calls = v4_tick_row_calls(manager, pool_id, &[(120, packed_tick(500, -100))]);
+        calls.extend(v4_bitmap_domain_calls(
+            manager,
+            pool_id,
+            10,
+            &[(0, U256::from(1u8) << 12), (5, U256::from(1u8))],
+        ));
+        calls.extend(v4_tick_row_calls(
+            manager,
+            pool_id,
+            &[(12_800, packed_tick(7, 3))],
+        ));
+        let provider = v4_provider(manager, calls);
+
+        let facts = verify_liquidity_map(&provider, v4_target(manager, pool_id), &map, Some(42))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            facts,
+            vec![
+                LiquidityMapDivergence::TickPresence {
+                    tick: 12_800,
+                    stored: false,
+                    observed: true,
+                },
+                LiquidityMapDivergence::BitmapWord {
+                    word: 5,
+                    expected: U256::ZERO,
+                    actual: U256::from(1u8),
+                },
+            ],
+            "an omitted domain word still reports the ticks it initializes"
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_bitmap_domain_reads_chunk_at_the_slot_batch() {
+        let manager = address!("0000000000000000000000000000000000000002");
+        let pool_id = B256::with_last_byte(1);
+        // Spacing 1 spans 6932 words: seven extsload calls of at most 1024 slots.
+        let map = LiquidityMap::tracked_with_spacing(
+            HashMap::from([(0, tick(1, 2))]),
+            HashMap::from([(0, U256::from(1u8))]),
+            1,
+        );
+        let mut calls = v4_tick_row_calls(manager, pool_id, &[(0, packed_tick(1, 2))]);
+        let domain_calls = v4_bitmap_domain_calls(manager, pool_id, 1, &[(0, U256::from(1u8))]);
+        assert_eq!(domain_calls.len(), 7, "6932 words in 1024-slot chunks");
+        calls.extend(domain_calls);
+        let provider = v4_provider(manager, calls);
+
+        let facts = verify_liquidity_map(&provider, v4_target(manager, pool_id), &map, Some(42))
+            .await
+            .unwrap();
+
+        assert_eq!(facts, Vec::<LiquidityMapDivergence>::new());
+    }
+
+    #[tokio::test]
+    async fn v4_stored_tick_without_its_bitmap_word_is_refused_before_any_read() {
+        let manager = address!("0000000000000000000000000000000000000002");
+        let pool_id = B256::with_last_byte(1);
+        let provider = v4_provider(manager, Vec::new());
+
+        let missing_word = LiquidityMap::tracked_with_spacing(
+            HashMap::from([(120, tick(1, 0))]),
+            HashMap::from([(1, U256::from(1u8) << 12)]),
+            10,
+        );
+        let error = verify_liquidity_map(
             &provider,
-            LiquidityMapTarget::V4 {
-                pool_manager: manager,
-                pool_id,
-            },
-            &map,
+            v4_target(manager, pool_id),
+            &missing_word,
             Some(42),
         )
         .await
-        .unwrap();
-        assert!(facts.contains(&LiquidityMapDivergence::TickPresence {
-            tick: 0,
-            stored: false,
-            observed: true,
-        }));
+        .unwrap_err();
+        assert!(
+            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("tick 120") && reason.contains("word 0")),
+            "a stored tick whose bitmap word the map omits is incomplete coverage, got {error:?}"
+        );
+
+        let missing_bit = LiquidityMap::tracked_with_spacing(
+            HashMap::from([(120, tick(1, 0))]),
+            HashMap::from([(0, U256::from(1u8) << 13)]),
+            10,
+        );
+        let error = verify_liquidity_map(
+            &provider,
+            v4_target(manager, pool_id),
+            &missing_bit,
+            Some(42),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("tick 120") && reason.contains("bit 12")),
+            "a stored tick whose bit the map's word does not set is incomplete coverage, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_off_grid_stored_tick_and_out_of_domain_word_are_refused() {
+        let manager = address!("0000000000000000000000000000000000000002");
+        let pool_id = B256::with_last_byte(1);
+        let provider = v4_provider(manager, Vec::new());
+
+        let off_grid = LiquidityMap::tracked_with_spacing(
+            HashMap::from([(125, tick(1, 0))]),
+            HashMap::from([(0, U256::from(1u8) << 12)]),
+            10,
+        );
+        let error =
+            verify_liquidity_map(&provider, v4_target(manager, pool_id), &off_grid, Some(42))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("125") && reason.contains("spacing 10")),
+            "got {error:?}"
+        );
+
+        let outside = LiquidityMap::tracked_with_spacing(
+            HashMap::new(),
+            HashMap::from([(3466, U256::from(1u8))]),
+            60,
+        );
+        let error =
+            verify_liquidity_map(&provider, v4_target(manager, pool_id), &outside, Some(42))
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&error, LiquidityMapVerifyError::Decode { reason } if reason.contains("3466") && reason.contains("[-58, 57]")),
+            "a bitmap word outside the spacing-bounded domain is not a Tracked map, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rows_only_map_reads_supplied_rows_and_no_bitmap_domain() {
+        let manager = address!("0000000000000000000000000000000000000002");
+        let pool_id = B256::with_last_byte(1);
+        // Empty bitmaps is the rows-only mode: it makes no bitmap claim, so it
+        // never requests a domain word (an unrecorded call would fail loudly).
+        let map =
+            LiquidityMap::tracked_with_spacing(HashMap::from([(0, tick(1, 2))]), HashMap::new(), 1);
+        let provider = v4_provider(
+            manager,
+            v4_tick_row_calls(manager, pool_id, &[(0, packed_tick(1, 2))]),
+        );
+
+        let facts = verify_liquidity_map(&provider, v4_target(manager, pool_id), &map, Some(42))
+            .await
+            .unwrap();
+
+        assert_eq!(facts, Vec::<LiquidityMapDivergence>::new());
     }
 
     #[tokio::test]
@@ -944,51 +1297,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v4_targets_pool_manager_and_uses_one_batched_extsload() {
+    async fn v4_targets_the_pool_manager_for_rows_and_the_bitmap_domain() {
         let manager = address!("0000000000000000000000000000000000000002");
         let pool_id = B256::with_last_byte(1);
-        let state = v4_state_base_slot(pool_id);
-        let slots = [
-            v4_nested_slot(120, state + U256::from(4)),
-            v4_nested_slot(0, state + U256::from(5)),
-        ];
-        let mut packed = [0u8; 32];
-        packed[..16].fill(0xff);
-        packed[15] = 0x9c;
-        packed[30] = 1;
-        packed[31] = 0xf4;
-        let values = [
-            B256::from(packed),
-            B256::from((U256::from(1u16) << 12usize).to_be_bytes::<32>()),
-        ];
-        let return_data = DynSolValue::Array(
-            values
-                .iter()
-                .map(|value| DynSolValue::FixedBytes(*value, 32))
-                .collect(),
-        )
-        .abi_encode();
-        let calldata = encode_extsload(&slots);
-        let json = serde_json::json!({
-            "chain_id": 1,
-            "block_number": 42,
-            "timestamp": 0,
-            "calls": {call_key(manager, &calldata): alloy::hex::encode(return_data)},
-            "code": {}
-        });
-        let provider = crate::offline::OfflineProvider::from_json_str(&json.to_string())
-            .unwrap()
-            .as_alloy_provider();
-        let result = verify_liquidity_map(
-            &provider,
-            LiquidityMapTarget::V4 {
-                pool_manager: manager,
-                pool_id,
-            },
-            &v3_map(),
-            Some(42),
-        )
-        .await;
+        let mut calls = v4_tick_row_calls(manager, pool_id, &[(120, packed_tick(500, -100))]);
+        calls.extend(v4_bitmap_domain_calls(
+            manager,
+            pool_id,
+            10,
+            &[(0, U256::from(1u16) << 12usize)],
+        ));
+        let provider = v4_provider(manager, calls);
+
+        let result =
+            verify_liquidity_map(&provider, v4_target(manager, pool_id), &v3_map(), Some(42)).await;
+
         assert_eq!(result.unwrap(), Vec::<LiquidityMapDivergence>::new());
     }
 

@@ -39,7 +39,7 @@ impl std::fmt::Display for StagedClaim {
 pub enum StagedState {
     /// A pool ROW the base upsert would insert a second time.
     Row,
-    /// A V3 liquidity MAP stamped ahead of the chunk's first event: the events cannot
+    /// A pool liquidity MAP stamped ahead of the chunk's first event: the events cannot
     /// be ordered after the stamp, so the map may be bootstrap-staged above the marker
     /// this run resumes from.
     Map {
@@ -126,6 +126,23 @@ pub enum ChunkRefusal {
         pool: Address,
         /// What the database holds: a row awaiting its claiming commit, or a map
         /// stamped ahead of this run's events.
+        staged: StagedState,
+        /// The completeness claim the exchange still states.
+        claim: StagedClaim,
+    },
+
+    /// The V4 twin of [`Self::BootstrapStaged`]. A PoolManager/pool-id pair is not
+    /// a V3 pool address, so the managed identity stays typed instead of being
+    /// truncated or rendered into the V3 field.
+    #[error(
+        "the exchange holds {staged} for V4 PoolManager {manager} pool {pool_hash} while it states {claim} - this run cannot be ordered after it; remedy: resume initialization (`degenbot pool update`) or reset the exchange (`degenbot pool reset`)"
+    )]
+    BootstrapStagedV4 {
+        /// The PoolManager that owns the staged pool.
+        manager: Address,
+        /// The managed pool's bytes32 PoolId (its database `pool_hash`).
+        pool_hash: B256,
+        /// A staged row or a map stamped ahead of this run's events.
         staged: StagedState,
         /// The completeness claim the exchange still states.
         claim: StagedClaim,
@@ -258,7 +275,9 @@ impl ChunkRefusal {
             // (`pool update`) or cleared (`pool reset`), and both are a DIFFERENT
             // request, so the record must not be the intervention that locks the door the
             // remedy comes through.
-            Self::BootstrapStaged { .. } => StopReason::ModeMismatch,
+            Self::BootstrapStaged { .. } | Self::BootstrapStagedV4 { .. } => {
+                StopReason::ModeMismatch
+            }
             Self::ColdBootClaim { .. }
             | Self::ForwardClaim { .. }
             | Self::PoolMarkerMissing
@@ -712,6 +731,15 @@ mod tests {
             (
                 ChunkRefusal::PoolMarkerStamped { marker: 40 },
                 StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::BootstrapStagedV4 {
+                    manager: Address::ZERO,
+                    pool_hash: B256::ZERO,
+                    staged: StagedState::Row,
+                    claim: StagedClaim::ColdBoot,
+                },
+                StopReason::ModeMismatch,
             ),
             (
                 ChunkRefusal::NotForward {

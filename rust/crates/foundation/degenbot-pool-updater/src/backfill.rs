@@ -47,7 +47,7 @@ use std::time::Instant;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::network::Ethereum;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
@@ -84,8 +84,8 @@ use crate::run::{
 };
 use crate::spec::{load_active_exchange_specs, ExchangeSpec};
 use crate::verify::{
-    inherited_map_present, inherited_pass_due, should_run_full_verify_at_interval,
-    verify_all_pools_pre_commit, verify_inherited_map, PoolMapDivergence, PreCommitFullVerifyCtx,
+    inherited_pass_due, should_run_full_verify_at_interval, verify_all_pools_pre_commit,
+    verify_inherited_map, InheritedMapCtx, PoolMapDivergence, PreCommitFullVerifyCtx,
 };
 
 /// The command family a unified pool run's admission records: the registry
@@ -182,8 +182,8 @@ pub fn run_pool_sync(
     run_pool_sync_with_registry(db, spec, &DiscoveredPoolSets::default())
 }
 
-/// Advance a run with any verified, externally discovered registries available
-/// to non-enumerable V3 factories.
+/// Advance a run with verified, externally discovered registries available to
+/// non-enumerable V3 factories and V4 PoolManagers (schema-v2 registries).
 ///
 /// # Errors
 ///
@@ -355,7 +355,10 @@ fn initialize_cold_exchanges(
             exchange.last_update_block.is_none()
                 && exchange.cursor_origin.as_deref() == Some("cold_boot")
                 && (enumerator_for(&exchange.name).is_some()
-                    || ctx.discovered.for_factory(exchange.factory).is_some())
+                    || ctx
+                        .discovered
+                        .identities_for_factory(exchange.factory)
+                        .is_some())
         })
     {
         return Ok(ColdInitialization::NotRequired);
@@ -376,7 +379,7 @@ fn initialize_cold_exchanges(
             exchange.last_update_block.is_none()
                 && exchange.cursor_origin.as_deref() == Some("cold_boot")
         })
-        .filter_map(|exchange| ctx.discovered.for_factory(exchange.factory))
+        .filter_map(|exchange| ctx.discovered.identities_for_factory(exchange.factory))
         .map(|registry| registry.target_block)
         .min();
     let mut discovered_report = None;
@@ -596,7 +599,7 @@ fn touched_pools(inputs: &ChunkInputs) -> Vec<TouchedPool> {
     for address in inputs.v3_liquidity.keys() {
         touched.push(TouchedPool::Pool { address: *address });
     }
-    for pool_hash in inputs.v4_liquidity.keys() {
+    for (_, pool_hash) in inputs.v4_liquidity.keys() {
         touched.push(TouchedPool::ManagedPool {
             pool_hash: pool_hash.clone(),
         });
@@ -1165,11 +1168,15 @@ impl SyncFlow<'_> {
             v4_manager_addresses: &std::collections::HashMap::new(),
             scope_cursors: &scope_cursors,
         };
-        let map_present = inherited_map_present(self.db, self.chain_id)?;
+        let (map_present, v4_pools) = inherited_map_presence(
+            self.db,
+            self.chain_id,
+            specs.iter().any(|spec| spec.family == PoolFamily::V4),
+        )?;
         if !inherited_pass_due(false, inherited_block, map_present) {
             return Ok(());
         }
-        let divergences = verify_inherited_map(&ctx)?;
+        let divergences = verify_inherited_map_per_manager(&ctx, v4_pools.as_deref())?;
         let pass = VerificationPass {
             chain_id: self.chain_id,
             kind: VerificationPassKind::FirstRunInherited,
@@ -1231,6 +1238,7 @@ impl SyncFlow<'_> {
                     writer,
                     scopes,
                     &divergence.pool,
+                    None,
                     stamp.block,
                     cursor.saturating_add(1),
                 ) {
@@ -1276,6 +1284,7 @@ impl SyncFlow<'_> {
         self.filter_precursor_v3_events(scopes, &mut inputs)?;
         let fetch_time = fetch_started.elapsed();
         self.refuse_bootstrap_staged_rows(writer, scopes, &inputs)?;
+        self.refuse_bootstrap_staged_v4_maps(writer, scopes, &inputs)?;
 
         let specs: Vec<ExchangeSpec> = scopes.iter().map(|scope| scope.spec.clone()).collect();
         let compute_started = Instant::now();
@@ -1298,6 +1307,7 @@ impl SyncFlow<'_> {
                             writer,
                             scopes,
                             pool,
+                            emitting_v4_manager(&inputs, pool),
                             *stamp_block,
                             *event_block,
                         ) {
@@ -1320,17 +1330,16 @@ impl SyncFlow<'_> {
                 || (self.verify_all_at_completion && chunk_end >= target);
         if run_full {
             let full_started = Instant::now();
-            verify_all_pools_pre_commit(&PreCommitFullVerifyCtx {
-                db: self.db,
-                chain_id: self.chain_id,
-                pool_manager_chain: self.chain_id,
-                block_number: chunk_end,
-                provider: self.alloy_provider,
+            verify_all_pools_pre_commit_per_manager(
+                self.db,
+                self.chain_id,
+                chunk_end,
+                self.alloy_provider,
                 rt,
-                preverified: &preverified,
-                v4_manager_addresses: &inputs.v4_manager_addresses,
-                scope_cursors: None,
-            })?;
+                &preverified,
+                &inputs,
+                specs.iter().any(|spec| spec.family == PoolFamily::V4),
+            )?;
             verify_time += full_started.elapsed();
         }
 
@@ -1371,7 +1380,7 @@ impl SyncFlow<'_> {
                     apply_time: std::time::Duration::ZERO,
                     write_lock_hold_time,
                 });
-                return Err(self.commit_chunk_error(error, writer, scopes));
+                return Err(self.commit_chunk_error(error, writer, scopes, &inputs));
             }
         };
         let progress = ChunkProgress {
@@ -1470,47 +1479,126 @@ impl SyncFlow<'_> {
             .filter_map(|creation| match creation {
                 PoolCreationToWrite::V2 { exchange_id, row } => Some((*exchange_id, row.address)),
                 PoolCreationToWrite::V3 { exchange_id, row } => Some((*exchange_id, row.address)),
-                // A bootstrap enumerates factories' append-only pool arrays, so a managed
-                // (V4) pool row is never bootstrap-staged: this gate cannot be what a V4
-                // collision means.
                 PoolCreationToWrite::V4 { .. } => None,
             })
             .collect();
-        if creations.is_empty() {
-            return Ok(());
+        let v4_creations: Vec<(i64, &str)> = inputs
+            .pool_creations
+            .iter()
+            .filter_map(|creation| match creation {
+                PoolCreationToWrite::V4 { exchange_id, row } => {
+                    Some((*exchange_id, row.pool_hash.as_str()))
+                }
+                PoolCreationToWrite::V2 { .. } | PoolCreationToWrite::V3 { .. } => None,
+            })
+            .collect();
+        if !creations.is_empty() {
+            let addresses: Vec<Address> = creations.iter().map(|(_, pool)| *pool).collect();
+            let owners = self.db.pool_owners(self.chain_id, &addresses)?;
+            for (exchange_id, pool) in creations {
+                let Some((_, owner)) = owners.iter().find(|(address, _)| *address == pool) else {
+                    continue;
+                };
+                // A row another exchange owns is not this exchange's staged state: the base
+                // upsert's own uniqueness refusal is the honest answer to two exchanges naming
+                // one pool, and no bootstrap produced that row.
+                if *owner != exchange_id {
+                    continue;
+                }
+                let scope = scopes
+                    .iter()
+                    .find(|scope| scope.spec.id == exchange_id)
+                    .ok_or_else(|| {
+                        PoolSyncError::from(DbError::MissingRow(format!(
+                            "no held scope for exchange {exchange_id}"
+                        )))
+                    })?;
+                return Err(refused(
+                    &scope.projection,
+                    ChunkRefusal::BootstrapStaged {
+                        pool,
+                        staged: StagedState::Row,
+                        claim: match writer
+                            .cursor(&scope.projection)
+                            .and_then(PoolCursor::height)
+                        {
+                            None => StagedClaim::ColdBoot,
+                            Some(marker) => StagedClaim::Marker(marker),
+                        },
+                    },
+                ));
+            }
         }
-        let addresses: Vec<Address> = creations.iter().map(|(_, pool)| *pool).collect();
-        let owners = self.db.pool_owners(self.chain_id, &addresses)?;
-        for (exchange_id, pool) in creations {
-            let Some((_, owner)) = owners.iter().find(|(address, _)| *address == pool) else {
+        if !v4_creations.is_empty() {
+            for (exchange_id, pool_hash) in v4_creations {
+                let scope = scopes
+                    .iter()
+                    .find(|scope| scope.spec.id == exchange_id)
+                    .ok_or_else(|| {
+                        PoolSyncError::from(DbError::MissingRow(format!(
+                            "no held scope for exchange {exchange_id}"
+                        )))
+                    })?;
+                let owned = self
+                    .db
+                    .v4_pool_bootstrap_state(self.chain_id, scope.spec.factory, pool_hash)?
+                    .is_some();
+                if !owned {
+                    continue;
+                }
+                let pool_hash = pool_hash.parse::<B256>().map_err(|error| {
+                    DbError::Decode(format!("invalid V4 pool hash {pool_hash:?}: {error}"))
+                })?;
+                return Err(refused_v4(writer, scope, pool_hash, StagedState::Row));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a future-stamped V4 map before the full-map compute can surface its
+    /// pool-less position refusal. The state read names the `PoolId`; the ordinary
+    /// map translator then proves its `PoolManager` belongs to a held scope.
+    fn refuse_bootstrap_staged_v4_maps(
+        &self,
+        writer: &PoolChunkWriter<'_>,
+        scopes: &[ScopeStart],
+        inputs: &ChunkInputs,
+    ) -> Result<(), PoolSyncError> {
+        let mut pools: Vec<_> = inputs.v4_liquidity.iter().collect();
+        pools.sort_by(|(left, _), (right, _)| left.cmp(right));
+        for ((manager, pool_hash), events) in pools {
+            let Some(first) = events.iter().find(|event| !event.liquidity_delta.is_zero()) else {
                 continue;
             };
-            // A row another exchange owns is not this exchange's staged state: the base
-            // upsert's own uniqueness refusal is the honest answer to two exchanges naming
-            // one pool, and no bootstrap produced that row.
-            if *owner != exchange_id {
+            let Ok(pool_id) = pool_hash.parse::<B256>() else {
+                continue;
+            };
+            let Some(scope) = scopes.iter().find(|scope| {
+                scope.spec.family == PoolFamily::V4 && scope.spec.factory == *manager
+            }) else {
+                continue;
+            };
+            let Some(staged) =
+                self.db
+                    .v4_pool_bootstrap_state(inputs.pool_manager_chain, *manager, pool_hash)?
+            else {
+                continue;
+            };
+            let Some(last) = staged.state.last_update else {
+                continue;
+            };
+            let event_block = first.position.block();
+            let event_log_index = first.position.log_index().unwrap_or(0);
+            if (last.block, last.log_index) < (event_block, event_log_index) {
                 continue;
             }
-            let scope = scopes
-                .iter()
-                .find(|scope| scope.spec.id == exchange_id)
-                .ok_or_else(|| {
-                    PoolSyncError::from(DbError::MissingRow(format!(
-                        "no held scope for exchange {exchange_id}"
-                    )))
-                })?;
-            return Err(refused(
-                &scope.projection,
-                ChunkRefusal::BootstrapStaged {
-                    pool,
-                    staged: StagedState::Row,
-                    claim: match writer
-                        .cursor(&scope.projection)
-                        .and_then(PoolCursor::height)
-                    {
-                        None => StagedClaim::ColdBoot,
-                        Some(marker) => StagedClaim::Marker(marker),
-                    },
+            return Err(refused_v4(
+                writer,
+                scope,
+                pool_id,
+                StagedState::Map {
+                    stamp: last.block,
+                    event: event_block,
                 },
             ));
         }
@@ -1527,6 +1615,7 @@ impl SyncFlow<'_> {
         error: ChunkCommitError<DbError>,
         writer: &PoolChunkWriter<'_>,
         scopes: &[ScopeStart],
+        inputs: &ChunkInputs,
     ) -> PoolSyncError {
         if let ChunkCommitError::Apply(DbError::StagedLiquidityMap {
             pool,
@@ -1535,7 +1624,14 @@ impl SyncFlow<'_> {
             ..
         }) = &error
         {
-            match self.staged_map_refusal(writer, scopes, pool, *stamp_block, *event_block) {
+            match self.staged_map_refusal(
+                writer,
+                scopes,
+                pool,
+                emitting_v4_manager(inputs, pool),
+                *stamp_block,
+                *event_block,
+            ) {
                 Ok(Some(refusal)) => return refusal,
                 Ok(None) => {}
                 Err(error) => return error,
@@ -1556,34 +1652,62 @@ impl SyncFlow<'_> {
         writer: &PoolChunkWriter<'_>,
         scopes: &[ScopeStart],
         pool: &str,
+        manager: Option<Address>,
         stamp_block: u64,
         event_block: u64,
     ) -> Result<Option<PoolSyncError>, PoolSyncError> {
-        let Ok(address) = <Address as std::str::FromStr>::from_str(pool) else {
-            return Ok(None);
-        };
-        let owners = self.db.pool_owners(self.chain_id, &[address])?;
-        let Some((_, owner)) = owners.first() else {
-            return Ok(None);
-        };
-        let Some(scope) = scopes.iter().find(|scope| scope.spec.id == *owner) else {
-            return Ok(None);
-        };
-        Ok(Some(refused(
-            &scope.projection,
-            ChunkRefusal::BootstrapStaged {
-                pool: address,
-                staged: StagedState::Map {
-                    stamp: stamp_block,
-                    event: event_block,
+        if let Ok(address) = <Address as std::str::FromStr>::from_str(pool) {
+            let owners = self.db.pool_owners(self.chain_id, &[address])?;
+            let Some((_, owner)) = owners.first() else {
+                return Ok(None);
+            };
+            let Some(scope) = scopes.iter().find(|scope| scope.spec.id == *owner) else {
+                return Ok(None);
+            };
+            return Ok(Some(refused(
+                &scope.projection,
+                ChunkRefusal::BootstrapStaged {
+                    pool: address,
+                    staged: StagedState::Map {
+                        stamp: stamp_block,
+                        event: event_block,
+                    },
+                    claim: match writer
+                        .cursor(&scope.projection)
+                        .and_then(PoolCursor::height)
+                    {
+                        None => StagedClaim::ColdBoot,
+                        Some(marker) => StagedClaim::Marker(marker),
+                    },
                 },
-                claim: match writer
-                    .cursor(&scope.projection)
-                    .and_then(PoolCursor::height)
-                {
-                    None => StagedClaim::ColdBoot,
-                    Some(marker) => StagedClaim::Marker(marker),
-                },
+            )));
+        }
+        let Ok(pool_hash) = pool.parse::<B256>() else {
+            return Ok(None);
+        };
+        let Some(manager) = manager else {
+            return Ok(None);
+        };
+        let Some(scope) = scopes
+            .iter()
+            .find(|scope| scope.spec.family == PoolFamily::V4 && scope.spec.factory == manager)
+        else {
+            return Ok(None);
+        };
+        if self
+            .db
+            .v4_pool_bootstrap_state(self.chain_id, manager, pool)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(refused_v4(
+            writer,
+            scope,
+            pool_hash,
+            StagedState::Map {
+                stamp: stamp_block,
+                event: event_block,
             },
         )))
     }
@@ -1633,11 +1757,12 @@ impl SyncFlow<'_> {
                 )
                 .await?;
                 for (pool_hash, events) in per_manager {
+                    let identity = (scope.spec.factory, pool_hash);
                     v4_manager_addresses
-                        .entry(pool_hash.clone())
+                        .entry(identity.clone())
                         .or_insert(scope.spec.factory);
                     v4_liquidity
-                        .entry(pool_hash)
+                        .entry(identity)
                         .or_insert_with(Vec::new)
                         .extend(events);
                 }
@@ -1762,6 +1887,176 @@ fn refused(projection: &ProjectionId, refusal: ChunkRefusal) -> PoolSyncError {
         projection: projection.key(),
         refusal,
     })
+}
+
+fn verify_all_pools_pre_commit_per_manager(
+    db: &PoolUpdaterDb<'_>,
+    chain_id: i64,
+    block_number: u64,
+    provider: &AlloyProvider,
+    rt: &'static tokio::runtime::Runtime,
+    preverified: &crate::run::PreVerifiedLiquidity,
+    inputs: &ChunkInputs,
+    verify_v4: bool,
+) -> Result<(), RunError> {
+    if !verify_v4 {
+        let legacy = crate::run::PreVerifiedLiquidity {
+            v3: preverified.v3.clone(),
+            ..Default::default()
+        };
+        return verify_all_pools_pre_commit(&PreCommitFullVerifyCtx {
+            db,
+            chain_id,
+            pool_manager_chain: chain_id,
+            block_number,
+            provider,
+            rt,
+            preverified: &legacy,
+            v4_manager_addresses: &std::collections::HashMap::new(),
+            scope_cursors: None,
+        });
+    }
+    let mut managers: std::collections::BTreeSet<Address> = db
+        .v4_pool_hashes(chain_id)?
+        .into_iter()
+        .map(|(_, manager)| manager)
+        .collect();
+    managers.extend(
+        inputs
+            .v4_manager_addresses
+            .keys()
+            .map(|(manager, _)| *manager),
+    );
+    if managers.is_empty() {
+        let legacy = crate::run::PreVerifiedLiquidity {
+            v3: preverified.v3.clone(),
+            ..Default::default()
+        };
+        return verify_all_pools_pre_commit(&PreCommitFullVerifyCtx {
+            db,
+            chain_id,
+            pool_manager_chain: chain_id,
+            block_number,
+            provider,
+            rt,
+            preverified: &legacy,
+            v4_manager_addresses: &std::collections::HashMap::new(),
+            scope_cursors: None,
+        });
+    }
+    for (index, manager) in managers.into_iter().enumerate() {
+        let scoped_db = db.for_v4_manager_verification(manager, index == 0);
+        let mut legacy = crate::run::PreVerifiedLiquidity {
+            v3: if index == 0 {
+                preverified.v3.clone()
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        };
+        for ((candidate, pool_hash), plan) in &preverified.v4_by_manager {
+            if *candidate == manager {
+                legacy.v4.insert(pool_hash.clone(), plan.clone());
+            }
+        }
+        let mut legacy_managers: std::collections::HashMap<String, Address> =
+            scoped_db.v4_pool_hashes(chain_id)?.into_iter().collect();
+        for ((candidate, pool_hash), emitting) in &inputs.v4_manager_addresses {
+            if *candidate == manager {
+                legacy_managers.insert(pool_hash.clone(), *emitting);
+            }
+        }
+        verify_all_pools_pre_commit(&PreCommitFullVerifyCtx {
+            db: &scoped_db,
+            chain_id,
+            pool_manager_chain: chain_id,
+            block_number,
+            provider,
+            rt,
+            preverified: &legacy,
+            v4_manager_addresses: &legacy_managers,
+            scope_cursors: None,
+        })?;
+    }
+    Ok(())
+}
+
+fn inherited_map_presence(
+    db: &PoolUpdaterDb<'_>,
+    chain_id: i64,
+    verify_v4: bool,
+) -> Result<(bool, Option<Vec<(String, Address)>>), RunError> {
+    let v3_present = !db.v3_pool_addresses(chain_id)?.is_empty();
+    let v4_pools = if verify_v4 || !v3_present {
+        Some(db.v4_pool_hashes(chain_id)?)
+    } else {
+        None
+    };
+    let map_present = v3_present || v4_pools.as_ref().is_some_and(|pools| !pools.is_empty());
+    Ok((map_present, v4_pools))
+}
+
+fn verify_inherited_map_per_manager(
+    ctx: &InheritedMapCtx<'_>,
+    v4_pools: Option<&[(String, Address)]>,
+) -> Result<Vec<PoolMapDivergence>, RunError> {
+    let Some(v4_pools) = v4_pools else {
+        return verify_inherited_map(ctx);
+    };
+    let managers: std::collections::BTreeSet<Address> =
+        v4_pools.iter().map(|(_, manager)| *manager).collect();
+    if managers.is_empty() {
+        return verify_inherited_map(ctx);
+    }
+    let mut report = Vec::new();
+    for (index, manager) in managers.into_iter().enumerate() {
+        let scoped_db = ctx.db.for_v4_manager_verification(manager, index == 0);
+        let scoped = InheritedMapCtx {
+            db: &scoped_db,
+            chain_id: ctx.chain_id,
+            pool_manager_chain: ctx.pool_manager_chain,
+            block_number: ctx.block_number,
+            provider: ctx.provider,
+            rt: ctx.rt,
+            v4_manager_addresses: ctx.v4_manager_addresses,
+            scope_cursors: ctx.scope_cursors,
+        };
+        report.extend(verify_inherited_map(&scoped)?);
+    }
+    Ok(report)
+}
+
+fn emitting_v4_manager(inputs: &ChunkInputs, pool_hash: &str) -> Option<Address> {
+    let mut managers = inputs
+        .v4_manager_addresses
+        .iter()
+        .filter(|((_, candidate), _)| candidate == pool_hash)
+        .map(|((manager, _), emitting)| (*manager, *emitting));
+    let (manager, emitting) = managers.next()?;
+    (manager == emitting && managers.next().is_none()).then_some(manager)
+}
+
+fn refused_v4(
+    writer: &PoolChunkWriter<'_>,
+    scope: &ScopeStart,
+    pool_hash: B256,
+    staged: StagedState,
+) -> PoolSyncError {
+    refused(
+        &scope.projection,
+        ChunkRefusal::BootstrapStagedV4 {
+            manager: scope.spec.factory,
+            pool_hash,
+            staged,
+            claim: match writer
+                .cursor(&scope.projection)
+                .and_then(PoolCursor::height)
+            {
+                None => StagedClaim::ColdBoot,
+                Some(marker) => StagedClaim::Marker(marker),
+            },
+        },
+    )
 }
 
 fn exchange_id_of(projection: &ProjectionId) -> Result<i64, PoolSyncError> {

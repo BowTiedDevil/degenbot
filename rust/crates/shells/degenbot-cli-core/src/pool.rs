@@ -799,6 +799,7 @@ fn resolve_verify_target(
             let pool_id =
                 B256::from_str(pool).map_err(|_| CliError::InvalidAddress(pool.to_string()))?;
             let computed = database
+                .for_v4_manager_verification(manager, true)
                 .verification(|tx| tx.v4_verification_state(pool, chain_id))?
                 .ok_or_else(|| {
                     CliError::InvalidArgument(format!(

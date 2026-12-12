@@ -513,6 +513,20 @@ pub struct V4Slot0 {
 }
 
 impl V4Slot0 {
+    /// Widen a packed PoolManager Slot0 storage word through the canonical V4
+    /// storage-layout decoder. Reserved-bit and state-domain validation belong
+    /// to the snapshot reader that establishes whether the word is initialized.
+    #[must_use]
+    pub fn from_storage_word(word: U256) -> Self {
+        let parts = degenbot_pools::decode_v4_slot0(word);
+        Self {
+            sqrt_price_x96: parts.sqrt_price_x96,
+            tick: widen_int24(parts.tick),
+            protocol_fee: U256::from(parts.protocol_fee),
+            lp_fee: U256::from(parts.lp_fee),
+        }
+    }
+
     /// Read `getSlot0(bytes32)` from the `state_view` contract.
     ///
     /// # Errors
