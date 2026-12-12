@@ -17,7 +17,8 @@
 //!   subscriber), and **progress** ([`progress`]): the `indicatif` bar, which
 //!   exists only here (D9).
 //! - **SIGINT ownership** ([`signal`], D7): first Ctrl+C feeds cli-core's
-//!   [`CancelHandle`](degenbot_cli_core::CancelHandle); a second aborts.
+//!   [`CancelHandle`](degenbot_cli_core::CancelHandle); a second re-raises
+//!   SIGINT with its default disposition.
 //!
 //! cli-core stays clap-free and indicatif-free (asserted by
 //! `just check-cli-core-purity`); this crate stays free of every domain-engine

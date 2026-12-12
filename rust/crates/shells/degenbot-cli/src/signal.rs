@@ -8,7 +8,8 @@
 //! - **first Ctrl+C** -> [`Action::Cancel`]: set the handle. The in-flight
 //!   chunk completes (commit OR rollback), the run returns a friendly
 //!   `cancelled` report, and committed chunks stay durable.
-//! - **second Ctrl+C** -> [`Action::Abort`]: abort the process.
+//! - **second Ctrl+C** -> [`Action::Terminate`]: restore SIGINT's default
+//!   disposition and re-raise it, terminating immediately without a core dump.
 //!
 //! The chained handler is the host's: on the Python entry path that is the
 //! interpreter's own, which leaves a `KeyboardInterrupt` pending in it even
@@ -31,14 +32,14 @@ use degenbot_cli_core::CancelHandle;
 pub enum Action {
     /// Feed the cooperative cancel flag.
     Cancel,
-    /// Restore the default disposition and abort.
-    Abort,
+    /// Restore SIGINT's default disposition and re-raise it.
+    Terminate,
 }
 
-/// The policy: the first interrupt cancels, the second aborts.
+/// The policy: the first interrupt cancels, the second terminates by SIGINT.
 pub const fn action(already_cancelled: bool) -> Action {
     if already_cancelled {
-        Action::Abort
+        Action::Terminate
     } else {
         Action::Cancel
     }
@@ -179,16 +180,21 @@ async fn listen(cancel: CancelHandle, ready: std::sync::mpsc::Sender<bool>) {
                 cancel.cancel();
                 degenbot_core::op_warn!(
                     domain = pump,
-                    "interrupt received: finishing the in-flight chunk, then stopping (press Ctrl+C again to abort)"
+                    "interrupt received: finishing the in-flight chunk, then stopping (press Ctrl+C again to stop immediately)"
                 );
             }
-            Action::Abort => {
-                // Abort is the outcome D7 names; there is no subsequent
-                // disposition to restore because the process dies here. The
-                // default backtrace-less abort skips destructors, which is the
-                // point: the run is already unwinding under a cooperative stop.
-                degenbot_core::op_warn!(domain = pump, "second interrupt received: aborting");
-                std::process::abort();
+            Action::Terminate => {
+                degenbot_core::op_warn!(
+                    domain = pump,
+                    "second interrupt received: restoring default SIGINT disposition"
+                );
+                // SAFETY: SIGINT is a valid signal and SIG_DFL is its valid
+                // disposition. Restoring and raising it terminates this process
+                // immediately, without destructors or a SIGABRT core dump.
+                unsafe {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::raise(libc::SIGINT);
+                }
             }
         }
     }
@@ -199,8 +205,8 @@ mod tests {
     use super::{action, Action};
 
     #[test]
-    fn first_interrupt_cancels_and_second_aborts() {
+    fn first_interrupt_cancels_and_second_restores_default_disposition() {
         assert_eq!(action(false), Action::Cancel);
-        assert_eq!(action(true), Action::Abort);
+        assert_eq!(action(true), Action::Terminate);
     }
 }

@@ -2423,6 +2423,7 @@ dependencies = [
  "degenbot-core",
  "degenbot-substrate",
  "indicatif",
+ "libc",
  "tokio",
  "tracing",
  "tracing-subscriber",

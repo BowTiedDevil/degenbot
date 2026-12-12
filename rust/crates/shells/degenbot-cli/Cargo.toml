@@ -46,12 +46,15 @@ clap = { version = "4.6", features = ["derive"] }
 # Progress rendering lives at the facade only (ADR-051 D9).
 indicatif = "0.18"
 # The SIGINT policy owner (ADR-051 D7): first Ctrl+C -> `CancelHandle`, second
-# Ctrl+C -> abort. The listener owns one one-thread current-thread runtime; no
+# Ctrl+C -> default-disposition SIGINT. The listener owns one one-thread current-thread runtime; no
 # shared runtime (`degenbot_core::runtime`) is built for it.
 tokio = { version = "^1.54", features = ["signal", "rt"] }
 # The console sink + the progress layer.
 tracing = "^0.1"
 tracing-subscriber = { version = "^0.3", features = ["env-filter", "fmt", "registry"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "^0.2"
 
 [features]
 default = []
