@@ -18,7 +18,7 @@
 //!   GREEN / the named divergence list.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,14 +26,14 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{PoolChainScope, ReadError};
-use degenbot_db::sync::{RunStop, StoppingPolicy, TerminalDisposition};
+use degenbot_db::sync::{RunStop, StoppingPolicy};
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
 };
 use degenbot_pool_updater::{
-    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolSyncError, PoolSyncReport,
-    PoolSyncSpec, RunError,
+    run_pool_sync_with_registry, verify_liquidity_map_on_chain, DiscoveredPoolSets, NoProgress,
+    PoolSyncError, PoolSyncReport, PoolSyncSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -77,6 +77,8 @@ pub enum PoolCommand {
         /// The widest block range a single `eth_getLogs` request may
         /// span (independent of `chunk_size`).
         max_block_range: u64,
+        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
+        registry_manifest: Option<PathBuf>,
         /// The raw `--to-block` identifier (tag / tag:offset / integer);
         /// `None` when the operator supplied none, which selects the
         /// finalized-bounded default target.
@@ -92,6 +94,8 @@ pub enum PoolCommand {
         chunk_size: u64,
         /// The widest block range a single `eth_getLogs` request may span.
         max_block_range: u64,
+        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
+        registry_manifest: Option<PathBuf>,
         /// Capture a checkpoint every this many followed blocks.
         checkpoint_cadence: u64,
         /// Run the pre-commit market-wide verification at the interval + completion.
@@ -147,6 +151,7 @@ pub(crate) fn execute(
         PoolCommand::Update {
             chunk_size,
             max_block_range,
+            registry_manifest,
             to_block,
             verify_all,
             verify_all_interval,
@@ -155,6 +160,7 @@ pub(crate) fn execute(
             cancel,
             *chunk_size,
             *max_block_range,
+            registry_manifest.as_deref(),
             to_block.as_deref(),
             *verify_all,
             *verify_all_interval,
@@ -162,6 +168,7 @@ pub(crate) fn execute(
         PoolCommand::Sync {
             chunk_size,
             max_block_range,
+            registry_manifest,
             checkpoint_cadence,
             verify_all,
             verify_all_interval,
@@ -170,6 +177,7 @@ pub(crate) fn execute(
             cancel,
             *chunk_size,
             *max_block_range,
+            registry_manifest.as_deref(),
             *checkpoint_cadence,
             *verify_all,
             *verify_all_interval,
@@ -199,11 +207,13 @@ pub(crate) fn execute(
 }
 
 /// `pool update`.
+#[expect(clippy::too_many_arguments)]
 fn update(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
     chunk_size: u64,
     max_block_range: u64,
+    registry_manifest: Option<&Path>,
     to_block: Option<&str>,
     verify_all: bool,
     verify_all_interval: u64,
@@ -281,8 +291,9 @@ fn update(
         poll_ms: 0,
         checkpoint_cadence: 0,
     };
+    let registry = load_registry(registry_manifest, &cancel.flag())?;
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-    match run_pool_sync(&database, spec) {
+    match run_pool_sync_with_registry(&database, spec, &registry) {
         Ok(report) => {
             // The durable trust mark the run left behind (ADR-111 D13/Q16): the
             // first pass over an inherited map is what makes a previously
@@ -302,6 +313,23 @@ fn update(
                 &database_path,
             ),
         }),
+    }
+}
+
+fn load_registry(
+    path: Option<&Path>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<DiscoveredPoolSets, CliError> {
+    let Some(path) = path else {
+        return Ok(DiscoveredPoolSets::default());
+    };
+    match DiscoveredPoolSets::load_manifest_with_cancel(path, cancel) {
+        Ok(registry) => Ok(registry),
+        Err(degenbot_pool_updater::RegistryError::Cancelled) => Ok(DiscoveredPoolSets::default()),
+        Err(error) => Err(CliError::InvalidArgument(format!(
+            "pool registry manifest {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -381,11 +409,13 @@ const POOL_SYNC_POLL_MS: u64 = 1_000;
 /// policy (ADR-111 D1): the observed head bounds each pass and the run ends only
 /// on the caller's interrupt. Every width is a block count, so zero selects no
 /// block at all and is refused before anything is acquired.
+#[expect(clippy::too_many_arguments)]
 fn sync(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
     chunk_size: u64,
     max_block_range: u64,
+    registry_manifest: Option<&Path>,
     checkpoint_cadence: u64,
     verify_all: bool,
     verify_all_interval: u64,
@@ -440,8 +470,9 @@ fn sync(
         poll_ms: POOL_SYNC_POLL_MS,
         checkpoint_cadence,
     };
+    let registry = load_registry(registry_manifest, &cancel.flag())?;
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-    match run_pool_sync(&database, spec) {
+    match run_pool_sync_with_registry(&database, spec, &registry) {
         Ok(report) => Ok(pool_sync_report(report)),
         Err(error) => Err(sync_failure(error, &rpc_url, chain, &database_path)),
     }

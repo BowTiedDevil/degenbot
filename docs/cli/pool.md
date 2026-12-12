@@ -60,7 +60,7 @@ The command vocabulary is **Rust-owned**: [`degenbot-cli`](../../rust/crates/she
 Update pool metadata and liquidity positions for all activated exchanges.
 
 ```bash
-degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--to-block BLOCK] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
+degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--registry-manifest PATH] [--to-block BLOCK] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
 ```
 
 #### Parameters
@@ -69,6 +69,7 @@ degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--to-block BLOCK
 |-----------|---------|-------------|
 | `--chunk` | 10,000 | Maximum number of blocks to process per database commit |
 | `--max-block-range` | 10,000 | Maximum block range a single `eth_getLogs` request may span, independent of `--chunk`. Lower it for RPC providers that cap the `eth_getLogs` block range |
+| `--registry-manifest` | none | Verified discovered-pool registry manifest for non-enumerable V3 factories |
 | `--to-block` | the observed finalized watermark (see below) | Last block in update range. Format: `TAG[:OFFSET]`. Omitted, the target is the chain's actual finalized block |
 
 #### Block Identifiers
@@ -192,7 +193,7 @@ needs its own decision).
 Follow the activated exchanges' liquidity state in the foreground.
 
 ```bash
-degenbot pool sync [--chunk SIZE] [--max-block-range BLOCKS] [--checkpoint-cadence BLOCKS] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
+degenbot pool sync [--chunk SIZE] [--max-block-range BLOCKS] [--registry-manifest PATH] [--checkpoint-cadence BLOCKS] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
 ```
 
 `pool update` and `pool sync` are ONE engine under two stopping policies
@@ -230,8 +231,9 @@ For a factory with an append-only `allPairs`/`allPools` array, initialization
 pins one block at the run's journal-free target, enumerates the factory as a
 READ, and fetches each pool's `getReserves`/`token0`/`token1`/`stable`/`factory`
 state at that block. It issues no `eth_getLogs` during initialization, so a
-pruned node needs only factory and state `eth_call` support. V3/V4 cold starts
-keep their existing event-based behavior; their discovery design is separate.
+pruned node needs only factory and state `eth_call` support. Non-enumerable V3
+cold starts can instead use a verified discovered registry, described below;
+without one they keep their existing event-based behavior.
 
 The snapshot and the subsequent update or sync share one chain/finality
 observation. A default update snapshots at the observed finalized block `F` and
@@ -257,6 +259,42 @@ An exchange whose marker already covers the snapshot block does not constrain a
 new cold-start exchange: completed exchanges take no fence and no part in the
 new snapshot. A run with no uninitialized V2 exchange pays no initialization
 pass at all.
+
+### V3 cold starts from a discovered registry
+
+A non-enumerable V3 factory can initialize from an external `PoolCreated`
+checkpoint while every mutable state read still runs against the pruned state
+provider. Supply the checkpoint manifest to either command:
+
+```bash
+degenbot exchange activate --chain base --name uniswap_v3
+degenbot pool update --registry-manifest /path/to/registry-manifest.json
+```
+
+The manifest uses `schemaVersion = 1` and names the factory, deployment and
+target blocks, target block hash, event and unique-pool counts, normalized JSONL
+path, and that file's SHA-256. Each JSONL row carries the pool, token pair, fee,
+tick spacing, creation block/hash, transaction hash, and log index. Loading
+refuses schema, address, ordering, duplicate, count, or digest mismatches. The
+snapshot must name the same block and hash as the manifest; no earlier or
+unrelated snapshot is silently accepted.
+
+Discovery and state have separate trust roles. The checkpoint provider attests
+to registry completeness. The pruned node independently proves every included
+pool's `factory`/`token0`/`token1`/`tickSpacing`/`fee` identity and supplies all
+liquidity state at the snapshot block. Candidate verification cannot prove an external
+source omitted no creation events, so retain the manifest and digest as
+provenance evidence.
+
+The V3 state builder batches `slot0`, bitmap, and tick reads across pools with
+bounded Multicall3 concurrency. Bitmap bounds derive from tick spacing rather
+than always reading all 6,932 words. A pool whose `sqrtPriceX96` is zero keeps
+its identity with a complete empty map and pays no bitmap or tick reads. Batch
+commits, interruption, resume, and final marker publication follow the same
+rules as V2 initialization.
+
+Python's `degenbot._ffi.pool.run_pool_update(...)` accepts the same checkpoint
+as the optional `registry_manifest` keyword.
 
 ### `degenbot pool reset`
 

@@ -30,11 +30,15 @@ pub mod backfill;
 pub mod boot_gap;
 pub mod bootstrap;
 pub mod fetch;
+pub mod registry;
 pub mod run;
 pub mod spec;
 pub mod verify;
 
-pub use backfill::{run_pool_sync, PoolSyncError, PoolSyncReport, PoolSyncSpec, POOL_SYNC_FAMILY};
+pub use backfill::{
+    run_pool_sync, run_pool_sync_with_registry, PoolSyncError, PoolSyncReport, PoolSyncSpec,
+    POOL_SYNC_FAMILY,
+};
 pub use boot_gap::{
     BootClocks, BootGapDisposition, BootGapInflation, BootGapPolicy, BootGapReading,
     BootGapRefusal, FamilyClock, OverrideSource, BOOT_GAP_OVERRIDE_ENV, BOOT_GAP_OVERRIDE_FLAG,
@@ -54,10 +58,12 @@ pub use fetch::{
     fetch_v4_liquidity_logs_grouped, group_v4_liquidity_logs, AlloyLiquidityLogSource,
     DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
+pub use registry::{DiscoveredPool, DiscoveredPoolSet, DiscoveredPoolSets, RegistryError};
 pub use run::{
-    apply_chunk_relations, map_pool_creation, run_pool_update, ChunkInputs, ChunkProgress,
-    ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap, PoolCreationToWrite,
-    PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal, UpdateReport,
+    apply_chunk_relations, map_pool_creation, run_pool_update, run_pool_update_with_registry,
+    ChunkInputs, ChunkProgress, ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap,
+    PoolCreationToWrite, PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal,
+    UpdateReport,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use verify::{

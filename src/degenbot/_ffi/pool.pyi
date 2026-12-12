@@ -26,6 +26,7 @@ def run_pool_update(
     verify_all_interval: SupportsIndex | None = None,
     verify_all_at_completion: bool = False,
     max_block_range: SupportsIndex = 10000,
+    registry_manifest: str | None = None,
 ) -> dict:
     """
     `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,

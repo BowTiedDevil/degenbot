@@ -92,5 +92,5 @@ pub use fees::{fetch_priority_fee_percentiles, BlockPriorityFees};
 pub use head_watch::{HeadWatch, HeadWatchConfig, HeadWatchError};
 pub use observation::AlloyObservationProvider;
 pub use tick_bootstrap::AlloyTickWordSource;
-pub use tick_map_bootstrap::fetch_tick_map;
+pub use tick_map_bootstrap::{fetch_tick_map, fetch_tick_maps};
 pub use v2_state::{read_v2_pool_state, read_v2_pool_states, V2PairFamily, V2PoolState};

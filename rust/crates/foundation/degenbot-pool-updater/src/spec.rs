@@ -109,7 +109,7 @@ pub struct ExchangeSpec {
     /// `working_start_block` derivation read this; a restarted run resumes
     /// exactly where the last committed chunk left off (restart-invariant).
     pub last_update_block: Option<i64>,
-    /// The stored cursor origin; only cold_boot plus a NULL marker initializes.
+    /// The stored cursor origin; only `cold_boot` plus a NULL marker initializes.
     pub cursor_origin: Option<String>,
 }
 

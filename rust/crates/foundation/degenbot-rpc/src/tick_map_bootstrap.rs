@@ -1,20 +1,22 @@
-//! The bootstrap read for a V3-family pool's whole tick map: every initialized
+//! Bootstrap reads for V3-family pools' whole tick maps: every initialized
 //! tick at one pinned block, with the bitmap word that names it.
 //!
 //! [`crate::tick_bootstrap`] answers ONE word at a time — the shape a live walker
 //! needs when it discovers a region mid-solve. A pool bootstrap needs the same
 //! facts for the whole tick domain at one block, and a round trip per word is
-//! the difference between a snapshot and a sweep. So both phases batch through
-//! [`multicall3_batch`], which chunks at
-//! [`MULTICALL3_BATCH_SIZE`](crate::multicall3::MULTICALL3_BATCH_SIZE):
+//! the difference between a snapshot and a sweep. [`fetch_tick_maps`] flattens
+//! three phases across pools through bounded Multicall3 concurrency:
 //!
-//! 1. `tickBitmap(int16)` for every word from [`LOWEST_BITMAP_WORD`] to
-//!    [`HIGHEST_BITMAP_WORD`] — 6932 words, 7 `aggregate3` round trips,
-//!    independent of how many ticks the pool holds;
-//! 2. `ticks(int24)` for every set bit those words name —
-//!    `ceil(set_bits / 1024)` round trips.
+//! 1. `slot0()` identifies deployed-but-uninitialized pools, which need no
+//!    bitmap or tick reads;
+//! 2. `tickBitmap(int16)` covers only words that can contain a tick at each
+//!    pool's spacing — 6932 words at spacing 1, 694 at 10, 116 at 60, and 36 at
+//!    200;
+//! 3. `ticks(int24)` resolves every set bit those words name.
 //!
-//! An empty pool therefore costs 7 round trips and reads no tick at all.
+//! Calls from every pool fill each 1024-sub-call envelope. An empty initialized
+//! pool reads only its spacing-bounded words and no tick rows; an uninitialized
+//! pool costs only its slot0 sub-call.
 //!
 //! ## What an answer means
 //!
@@ -38,9 +40,10 @@
 //! snapshot can be checked against chain state through the seam that checks a
 //! replay-built one.
 //!
-//! Only nonzero words appear in `bitmaps`: every word in
-//! [`LOWEST_BITMAP_WORD`]`..=`[`HIGHEST_BITMAP_WORD`] that is absent from that
-//! map was read at `block` and answered zero.
+//! Only nonzero words appear in `bitmaps`: every spacing-admissible word absent
+//! from that map was read at `block` and answered zero.
+
+use std::num::NonZeroUsize;
 
 use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::SolCall;
@@ -49,9 +52,9 @@ use degenbot_math::concentrated_liquidity::tick_math::{MAX_TICK, MIN_TICK};
 use degenbot_pools::TickInfo;
 use hashbrown::HashMap;
 
-use crate::abi::{ContractRead, IUniswapV3Pool, TickLiquidity};
+use crate::abi::{ContractRead, IUniswapV3Pool, Slot0Prefix, TickLiquidity};
 use crate::liquidity_verifier::LiquidityMap;
-use crate::multicall3::{multicall3_batch, MulticallOutcome};
+use crate::multicall3::{multicall3_batch_with_concurrency, MulticallOutcome};
 
 /// `keccak256("tickBitmap(int16)")[0..4]` = `0x5339c296`.
 pub const TICK_BITMAP_SELECTOR: [u8; 4] = [0x53, 0x39, 0xc2, 0x96];
@@ -67,10 +70,11 @@ pub const HIGHEST_BITMAP_WORD: i16 = 3465;
 
 /// Read `pool`'s complete tick map at `block`.
 ///
-/// The map is COMPLETE for the tick domain, not sparse: every bitmap word in
-/// [`LOWEST_BITMAP_WORD`]`..=`[`HIGHEST_BITMAP_WORD`] is read, and every set bit
-/// in them is resolved to its `(liquidityGross, liquidityNet)` row. `block` is
-/// the snapshot height, named by every sub-call, so the map is one block's map.
+/// The map is COMPLETE for the tick domain, not sparse: `slot0` skips a
+/// deployed-but-uninitialized pool, every bitmap word that can contain a tick at
+/// `tick_spacing` is read otherwise, and every set bit is resolved to its
+/// `(liquidityGross, liquidityNet)` row. `block` is the snapshot height, named by
+/// every sub-call, so the map is one block's map.
 ///
 /// # Errors
 ///
@@ -92,76 +96,246 @@ pub async fn fetch_tick_map(
     tick_spacing: i32,
     block: u64,
 ) -> ProviderResult<LiquidityMap> {
-    if !(1..=32_767).contains(&tick_spacing) {
-        return Err(ProviderError::InvalidParams {
-            message: format!(
-                "tick spacing {tick_spacing} is outside [1, 32767]: bitmap bits would not name distinct ticks"
-            ),
-        });
-    }
+    let mut maps =
+        fetch_tick_maps(transport, &[(pool, tick_spacing)], block, NonZeroUsize::MIN).await?;
+    maps.pop().ok_or_else(|| ProviderError::DecodingError {
+        message: format!("tick-map batch on {pool} returned no map"),
+    })
+}
 
-    let words: Vec<i16> = (LOWEST_BITMAP_WORD..=HIGHEST_BITMAP_WORD).collect();
-    let word_calls: Vec<(Address, Bytes)> = words
-        .iter()
-        .map(|&word| (pool, tick_bitmap_calldata(word)))
-        .collect();
-    let word_outcomes = multicall3_batch(transport, &word_calls, Some(block)).await?;
-    if word_outcomes.len() != word_calls.len() {
-        return Err(ProviderError::DecodingError {
-            message: format!(
-                "tickBitmap batch on {pool} answered {} of {} words",
-                word_outcomes.len(),
-                word_calls.len()
-            ),
-        });
-    }
+/// Read complete maps for many pools through bounded RPC working sets.
+///
+/// The slot0 wave identifies deployed-but-uninitialized pools. Only initialized
+/// pools contribute spacing-bounded bitmap calls, and only set bitmap bits
+/// contribute tick calls. Calls flatten across pools into full Multicall3
+/// envelopes, while transient word/tick vectors never exceed the wave budget
+/// (apart from one pool whose own bitmap domain exceeds it).
+///
+/// # Errors
+///
+/// Returns [`ProviderError::InvalidParams`] for invalid spacing or tick math,
+/// [`ProviderError::DecodingError`] for malformed or missing answers, and the
+/// transport's own error when any required read fails.
+pub async fn fetch_tick_maps(
+    transport: &impl ContractRead,
+    pools: &[(Address, i32)],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+) -> ProviderResult<Vec<LiquidityMap>> {
+    let bounds = read_initialized_bounds(transport, pools, block, max_in_flight).await?;
 
-    let mut bitmaps: HashMap<i32, U256> = HashMap::new();
-    let mut tick_keys: Vec<i32> = Vec::new();
-    for (word, outcome) in words.iter().zip(&word_outcomes) {
-        let bitmap = decode_bitmap_word(outcome, pool, *word)?;
-        if bitmap.is_zero() {
+    let mut bitmaps: Vec<HashMap<i32, U256>> = (0..pools.len()).map(|_| HashMap::new()).collect();
+    let mut ticks: Vec<HashMap<i32, TickInfo>> = (0..pools.len()).map(|_| HashMap::new()).collect();
+    let mut tick_keys = Vec::with_capacity(READ_WAVE_CALL_BUDGET);
+    for (start, end) in bitmap_wave_ranges(&bounds) {
+        let mut word_keys = Vec::new();
+        let mut word_calls = Vec::new();
+        for (index, bound) in bounds.iter().enumerate().take(end).skip(start) {
+            let Some((lowest, highest)) = bound else {
+                continue;
+            };
+            let (pool, tick_spacing) = pools[index];
+            for word in *lowest..=*highest {
+                word_keys.push((index, pool, tick_spacing, word));
+                word_calls.push((pool, tick_bitmap_calldata(word)));
+            }
+        }
+        if word_calls.is_empty() {
             continue;
         }
-        let word_key = i32::from(*word);
-        bitmaps.insert(word_key, bitmap);
-        tick_keys.extend(initialized_ticks(word_key, bitmap, tick_spacing)?);
-    }
-
-    let mut ticks: HashMap<i32, TickInfo> = HashMap::with_capacity(tick_keys.len());
-    if !tick_keys.is_empty() {
-        let tick_calls: Vec<(Address, Bytes)> = tick_keys
-            .iter()
-            .map(|&tick| Ok((pool, tick_calldata(tick)?)))
-            .collect::<ProviderResult<Vec<_>>>()?;
-        let tick_outcomes = multicall3_batch(transport, &tick_calls, Some(block)).await?;
-        if tick_outcomes.len() != tick_calls.len() {
+        let word_outcomes =
+            multicall3_batch_with_concurrency(transport, &word_calls, Some(block), max_in_flight)
+                .await?;
+        if word_outcomes.len() != word_calls.len() {
             return Err(ProviderError::DecodingError {
                 message: format!(
-                    "ticks(int24) batch on {pool} answered {} of {} ticks",
-                    tick_outcomes.len(),
-                    tick_calls.len()
+                    "tickBitmap batch answered {} of {} words",
+                    word_outcomes.len(),
+                    word_calls.len()
                 ),
             });
         }
-        for (tick, outcome) in tick_keys.iter().zip(&tick_outcomes) {
-            let liquidity = decode_tick_liquidity(outcome, pool, *tick)?;
-            ticks.insert(
-                *tick,
-                TickInfo {
-                    liquidity_gross: liquidity.gross,
-                    liquidity_net: liquidity.net,
-                    block,
-                },
-            );
+        for ((index, pool, tick_spacing, word), outcome) in word_keys.iter().zip(&word_outcomes) {
+            let bitmap = decode_bitmap_word(outcome, *pool, *word)?;
+            if bitmap.is_zero() {
+                continue;
+            }
+            let word_key = i32::from(*word);
+            bitmaps[*index].insert(word_key, bitmap);
+            for tick in initialized_ticks(word_key, bitmap, *tick_spacing)? {
+                tick_keys.push((*index, *pool, tick));
+                if tick_keys.len() == READ_WAVE_CALL_BUDGET {
+                    flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight)
+                        .await?;
+                }
+            }
         }
     }
+    flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight).await?;
 
-    Ok(LiquidityMap::tracked_with_spacing(
-        ticks,
-        bitmaps,
-        tick_spacing,
-    ))
+    Ok(pools
+        .iter()
+        .enumerate()
+        .map(|(index, (_, tick_spacing))| {
+            LiquidityMap::tracked_with_spacing(
+                std::mem::take(&mut ticks[index]),
+                std::mem::take(&mut bitmaps[index]),
+                *tick_spacing,
+            )
+        })
+        .collect())
+}
+
+/// Validate spacing and read slot0, returning compact bitmap bounds for every
+/// initialized pool and `None` for every uninitialized pool.
+async fn read_initialized_bounds(
+    transport: &impl ContractRead,
+    pools: &[(Address, i32)],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+) -> ProviderResult<Vec<Option<(i16, i16)>>> {
+    for (_, tick_spacing) in pools {
+        if !(1..=32_767).contains(tick_spacing) {
+            return Err(ProviderError::InvalidParams {
+                message: format!(
+                    "tick spacing {tick_spacing} is outside [1, 32767]: bitmap bits would not name distinct ticks"
+                ),
+            });
+        }
+    }
+    if pools.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot0_calls: Vec<(Address, Bytes)> = pools
+        .iter()
+        .map(|(pool, _)| {
+            (
+                *pool,
+                Bytes::from(IUniswapV3Pool::slot0Call {}.abi_encode()),
+            )
+        })
+        .collect();
+    let slot0_outcomes =
+        multicall3_batch_with_concurrency(transport, &slot0_calls, Some(block), max_in_flight)
+            .await?;
+    if slot0_outcomes.len() != slot0_calls.len() {
+        return Err(ProviderError::DecodingError {
+            message: format!(
+                "slot0 batch answered {} of {} calls",
+                slot0_outcomes.len(),
+                slot0_calls.len()
+            ),
+        });
+    }
+    pools
+        .iter()
+        .zip(&slot0_outcomes)
+        .map(|((pool, tick_spacing), outcome)| {
+            Ok(if decode_slot0_initialized(outcome, *pool)? {
+                Some(bitmap_word_bounds(*tick_spacing)?)
+            } else {
+                None
+            })
+        })
+        .collect()
+}
+
+/// Maximum transient bitmap or tick sub-calls held by one read wave. The
+/// database batch may be wider; this bounds RPC calldata, keys, and outcomes.
+const READ_WAVE_CALL_BUDGET: usize = 16 * 1024;
+
+type TickKey = (usize, Address, i32);
+
+/// Pool-index ranges whose combined bitmap domains fit the transient call
+/// budget. A single spacing-1 pool is permitted to exceed it because its domain
+/// cannot be split without losing cross-pool call ordering simplicity.
+fn bitmap_wave_ranges(bounds: &[Option<(i16, i16)>]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    let mut used = 0_usize;
+    for (index, bound) in bounds.iter().enumerate() {
+        let count = bound.map_or(0, |(lowest, highest)| {
+            usize::try_from(i32::from(highest) - i32::from(lowest) + 1).unwrap_or_default()
+        });
+        if used > 0 && used.saturating_add(count) > READ_WAVE_CALL_BUDGET {
+            ranges.push((start, index));
+            start = index;
+            used = 0;
+        }
+        used = used.saturating_add(count);
+    }
+    if start < bounds.len() {
+        ranges.push((start, bounds.len()));
+    }
+    ranges
+}
+
+/// Execute and drain one bounded tick wave directly into its per-pool maps.
+async fn flush_tick_wave(
+    transport: &impl ContractRead,
+    keys: &mut Vec<TickKey>,
+    ticks: &mut [HashMap<i32, TickInfo>],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+) -> ProviderResult<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let calls: Vec<(Address, Bytes)> = keys
+        .iter()
+        .map(|(_, pool, tick)| Ok((*pool, tick_calldata(*tick)?)))
+        .collect::<ProviderResult<Vec<_>>>()?;
+    let outcomes =
+        multicall3_batch_with_concurrency(transport, &calls, Some(block), max_in_flight).await?;
+    if outcomes.len() != calls.len() {
+        return Err(ProviderError::DecodingError {
+            message: format!(
+                "ticks(int24) batch answered {} of {} ticks",
+                outcomes.len(),
+                calls.len()
+            ),
+        });
+    }
+    for ((index, pool, tick), outcome) in keys.drain(..).zip(outcomes) {
+        let liquidity = decode_tick_liquidity(&outcome, pool, tick)?;
+        ticks[index].insert(
+            tick,
+            TickInfo {
+                liquidity_gross: liquidity.gross,
+                liquidity_net: liquidity.net,
+                block,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Whether slot0 proves the pool has been initialized.
+fn decode_slot0_initialized(outcome: &MulticallOutcome, pool: Address) -> ProviderResult<bool> {
+    let data = returned_data(outcome, pool, "slot0()")?;
+    Ok(!Slot0Prefix::decode(data)?.sqrt_price_x96.is_zero())
+}
+
+/// The bitmap words that can contain a valid tick at `tick_spacing`.
+///
+/// The first and last usable ticks are rounded INTO the tick-math domain before
+/// their word positions are derived with Euclidean (floor) division. Words
+/// outside that interval cannot name a tick at this spacing and are not read.
+/// Inclusive bitmap-word bounds for one spacing, without materializing every
+/// word before the reader has formed a bounded wave.
+fn bitmap_word_bounds(tick_spacing: i32) -> ProviderResult<(i16, i16)> {
+    let min_compressed =
+        MIN_TICK.div_euclid(tick_spacing) + i32::from(MIN_TICK.rem_euclid(tick_spacing) != 0);
+    let max_compressed = MAX_TICK.div_euclid(tick_spacing);
+    let lowest = min_compressed.div_euclid(256);
+    let highest = max_compressed.div_euclid(256);
+    let lowest = i16::try_from(lowest).map_err(|_| ProviderError::InvalidParams {
+        message: format!("lowest bitmap word {lowest} does not fit int16"),
+    })?;
+    let highest = i16::try_from(highest).map_err(|_| ProviderError::InvalidParams {
+        message: format!("highest bitmap word {highest} does not fit int16"),
+    })?;
+    Ok((lowest, highest))
 }
 
 /// The `tickBitmap(int16)` calldata for `word`.
@@ -253,7 +427,7 @@ fn returned_data<'a>(
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::abi::selector;
@@ -261,6 +435,7 @@ mod tests {
     use crate::multicall3::MULTICALL3_BATCH_SIZE;
     use alloy::primitives::{address, U128};
     use degenbot_pools::PoolTickCoverage;
+    use std::num::NonZeroUsize;
 
     /// The Uniswap V2 pair `allPairs(0)` names on Base, reused here only as a
     /// stable pool address for the scripted transports.
@@ -279,10 +454,27 @@ mod tests {
         Bytes::from(IUniswapV3Pool::tickBitmapCall { wordPosition: word }.abi_encode())
     }
 
+    fn slot0_call() -> Bytes {
+        Bytes::from(IUniswapV3Pool::slot0Call {}.abi_encode())
+    }
+
+    fn slot0_answer(sqrt_price: u128) -> Vec<u8> {
+        [
+            word_uint(sqrt_price),
+            word_int(0),
+            word_uint(0),
+            word_uint(0),
+            word_uint(0),
+            word_uint(0),
+            word_uint(1),
+        ]
+        .concat()
+    }
+
     fn tick_call(tick: i32) -> Bytes {
         Bytes::from(
             IUniswapV3Pool::ticksCall {
-                tick: tick.try_into().unwrap(),
+                tick: tick.try_into().expect("test tick must fit int24"),
             }
             .abi_encode(),
         )
@@ -291,7 +483,8 @@ mod tests {
     /// Script every bitmap word: `bitmaps` names the nonzero ones, every other
     /// word answers a decoded zero.
     fn scripted_words(bitmaps: &[(i16, U256)]) -> ScriptedBootTransport {
-        let mut transport = ScriptedBootTransport::new();
+        let mut transport =
+            ScriptedBootTransport::new().answer(POOL, slot0_call(), slot0_answer(1));
         for word in words() {
             let bitmap = bitmaps
                 .iter()
@@ -327,12 +520,14 @@ mod tests {
     /// An empty pool is 7 word batches and no tick read: the all-zero words are
     /// decoded empty, so nothing is charged for liquidity that does not exist.
     #[tokio::test]
-    async fn an_empty_pool_reads_seven_word_batches_and_no_ticks() {
+    async fn an_empty_pool_reads_slot0_and_seven_word_batches_and_no_ticks() {
         let transport = scripted_words(&[]);
 
-        let map = fetch_tick_map(&transport, POOL, 1, BLOCK).await.unwrap();
+        let map = fetch_tick_map(&transport, POOL, 1, BLOCK)
+            .await
+            .expect("scripted tick-map read");
 
-        assert_eq!(transport.batch_calls(), 7);
+        assert_eq!(transport.batch_calls(), 8);
         assert_eq!(
             transport.calls_to(POOL),
             0,
@@ -347,11 +542,46 @@ mod tests {
         assert_eq!(map.tick_spacing, 1);
     }
 
-    /// The batch counts are the same for every tick spacing, because a bitmap
-    /// word is a tick-domain region and not a spacing region — only the ticks a
-    /// set bit names move.
+    /// A multi-pool read shares every phase. A zero sqrtPrice names a
+    /// deployed-but-uninitialized pool: its complete map is empty and it spends
+    /// no bitmap or tick sub-calls.
     #[tokio::test]
-    async fn batch_counts_are_independent_of_tick_spacing() {
+    async fn multi_pool_reads_skip_uninitialized_maps() {
+        let other = Address::repeat_byte(0x11);
+        let mut transport = ScriptedBootTransport::new()
+            .answer(POOL, slot0_call(), slot0_answer(0))
+            .answer(other, slot0_call(), slot0_answer(1));
+        for word in -18..=17 {
+            let bitmap = if word == 0 {
+                U256::from(2u8)
+            } else {
+                U256::ZERO
+            };
+            transport = transport.answer(other, tick_bitmap_call(word), word_u256(bitmap));
+        }
+        transport = transport.answer(other, tick_call(200), [word_uint(7), word_int(-7)].concat());
+
+        let maps = fetch_tick_maps(
+            &transport,
+            &[(POOL, 200), (other, 200)],
+            BLOCK,
+            NonZeroUsize::MIN,
+        )
+        .await
+        .expect("scripted tick-map read");
+
+        assert_eq!(transport.batch_calls(), 3);
+        assert!(maps[0].ticks.is_empty());
+        assert!(maps[0].bitmaps.is_empty());
+        assert_eq!(maps[1].ticks.len(), 1);
+        assert_eq!(maps[1].bitmaps.get(&0), Some(&U256::from(2u8)));
+    }
+
+    /// Bitmap reads cover only words that can contain a tick at the pool's
+    /// spacing: 6932 words at spacing 1, 694 at spacing 10, and 36 at spacing
+    /// 200. All three spacing classes still fit one tick-read batch here.
+    #[tokio::test]
+    async fn batch_counts_follow_the_spacing_bounded_domain() {
         // Two set bits in word 0: bits 1 and 2.
         let bitmap = U256::from(0b110u8);
         for tick_spacing in [1, 10, 200] {
@@ -367,12 +597,13 @@ mod tests {
 
             let map = fetch_tick_map(&transport, POOL, tick_spacing, BLOCK)
                 .await
-                .unwrap();
+                .expect("scripted tick-map read");
 
+            let expected_batches = if tick_spacing == 1 { 9 } else { 3 };
             assert_eq!(
                 transport.batch_calls(),
-                8,
-                "seven word batches plus one tick batch for spacing {tick_spacing}"
+                expected_batches,
+                "spacing-bounded word batches plus one tick batch for spacing {tick_spacing}"
             );
             let mut ticks: Vec<i32> = map.ticks.keys().copied().collect();
             ticks.sort_unstable();
@@ -403,16 +634,18 @@ mod tests {
             }
         }
 
-        let map = fetch_tick_map(&transport, POOL, 10, BLOCK).await.unwrap();
+        let map = fetch_tick_map(&transport, POOL, 10, BLOCK)
+            .await
+            .expect("scripted tick-map read");
 
         assert_eq!(
             transport.batch_calls(),
-            7 + 2,
-            "seven word batches plus ceil(1280 / 1024) = two tick batches"
+            1 + 1 + 2,
+            "one slot0 batch, one spacing-10 word batch, and two tick batches"
         );
         assert_eq!(map.ticks.len(), expected.len());
         for tick in &expected {
-            let row = map.ticks.get(tick).unwrap();
+            let row = &map.ticks[tick];
             assert_eq!(row.liquidity_gross, U128::from(1_000u64));
             assert_eq!(row.liquidity_net, -500);
             assert_eq!(row.block, BLOCK);
@@ -436,7 +669,9 @@ mod tests {
             [word_uint(42), word_int(-7)].concat(),
         );
 
-        let map = fetch_tick_map(&transport, POOL, 1, BLOCK).await.unwrap();
+        let map = fetch_tick_map(&transport, POOL, 1, BLOCK)
+            .await
+            .expect("scripted tick-map read");
 
         assert_eq!(map.bitmaps.len(), 1, "only the nonzero word is recorded");
         assert_eq!(map.bitmaps.get(&0), Some(&(U256::from(1u8) << 1)));
@@ -445,9 +680,46 @@ mod tests {
         assert_eq!(map.ticks[&1].liquidity_net, -7);
         assert_eq!(
             transport.batch_calls(),
-            8,
-            "the empty words cost no tick read at all"
+            9,
+            "slot0 and the empty words cost no tick read at all"
         );
+    }
+
+    #[tokio::test]
+    async fn slipstream_six_word_slot0_is_accepted() {
+        let six_word_slot0 = slot0_answer(1)[..6 * 32].to_vec();
+        let mut transport = ScriptedBootTransport::new().answer(POOL, slot0_call(), six_word_slot0);
+        for word in -18..=17 {
+            transport = transport.answer(POOL, tick_bitmap_call(word), word_u256(U256::ZERO));
+        }
+
+        let map = fetch_tick_map(&transport, POOL, 200, BLOCK)
+            .await
+            .expect("Slipstream six-word slot0 prefix reads");
+
+        assert!(map.ticks.is_empty());
+        assert!(map.bitmaps.is_empty());
+        assert_eq!(transport.batch_calls(), 2);
+    }
+
+    #[test]
+    fn dense_spacing_one_waves_bound_transient_call_vectors() {
+        let bounds = vec![bitmap_word_bounds(1).ok(); 1_024];
+        let waves = bitmap_wave_ranges(&bounds);
+        assert_eq!(waves.len(), 512);
+        for (start, end) in waves {
+            assert_eq!(end - start, 2);
+            let calls: usize = bounds[start..end]
+                .iter()
+                .map(|bound| {
+                    let (lowest, highest) = bound.expect("initialized spacing bound");
+                    usize::try_from(i32::from(highest) - i32::from(lowest) + 1)
+                        .expect("positive word domain")
+                })
+                .sum();
+            assert_eq!(calls, 13_864);
+            assert!(calls <= READ_WAVE_CALL_BUDGET);
+        }
     }
 
     /// A malformed word is a refusal: 31 bytes is a decode failure, never a
@@ -455,7 +727,8 @@ mod tests {
     /// may hold liquidity in.
     #[tokio::test]
     async fn a_malformed_word_answer_is_a_refusal_never_an_empty_map() {
-        let mut transport = ScriptedBootTransport::new();
+        let mut transport =
+            ScriptedBootTransport::new().answer(POOL, slot0_call(), slot0_answer(1));
         for word in words() {
             let answer = if word == 0 {
                 vec![0u8; 31]

@@ -28,8 +28,9 @@ use degenbot_db::pool_lifecycle::PoolLifecycleWriter;
 use degenbot_db::sync::{ChunkRefusal, StagedClaim, StagedState, StoppingPolicy, SyncError};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_bootstrap, run_pool_sync, BootstrapBatch, BootstrapEnumeration, BootstrapError,
-    BootstrapSink, BootstrapStop, ChunkProgress, NoBootstrapProgress, NoProgress,
+    run_pool_bootstrap, run_pool_sync, run_pool_sync_with_registry, BootstrapBatch,
+    BootstrapEnumeration, BootstrapError, BootstrapSink, BootstrapStop, ChunkProgress,
+    DiscoveredPool, DiscoveredPoolSet, DiscoveredPoolSets, NoBootstrapProgress, NoProgress,
     PoolBootstrapSpec, PoolSyncError, PoolSyncSpec, ProgressSink,
 };
 use degenbot_rpc::provider::AlloyProvider;
@@ -38,6 +39,7 @@ use tempfile::TempDir;
 const CHAIN: i64 = 8453;
 const V2_FACTORY: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
 const V3_FACTORY: Address = address!("5e883F786e8bB6DB61C2D5e6b7D4A0c1b1c4c1f2");
+const AERO_V3_FACTORY: Address = address!("5e7BB104d84c7CB9B682AaC2F3d509f5F406809A");
 const NOW_MS: i64 = 1_000;
 
 fn stub_pool(index: u8, factory: Address) -> StubPool {
@@ -50,6 +52,7 @@ fn stub_pool(index: u8, factory: Address) -> StubPool {
         solidly: Some((index % 2 == 0, 30)),
         ticks: Vec::new(),
         tick_spacing: 10,
+        sqrt_price: 1,
         v3_fee: None,
     }
 }
@@ -72,6 +75,7 @@ fn stub_v3_pool() -> StubPool {
         solidly: None,
         ticks: vec![(0, 1_000, -1_000), (3_000, 2_000, 500)],
         tick_spacing: 10,
+        sqrt_price: 1,
         v3_fee: Some(100),
     }
 }
@@ -118,6 +122,24 @@ fn bootstrap_spec(
         progress: Arc::new(NoBootstrapProgress) as Arc<dyn BootstrapSink>,
         provider,
         now_ms: NOW_MS,
+    }
+}
+
+fn update_spec(provider: AlloyProvider, block: u64) -> PoolSyncSpec {
+    PoolSyncSpec {
+        chain_id: CHAIN,
+        stopping: StoppingPolicy::update_at(block),
+        chunk_size: 500,
+        max_block_range: 1_000,
+        max_chunks: None,
+        verify_all_interval: None,
+        verify_all_at_completion: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+        provider,
+        now_ms: NOW_MS,
+        poll_ms: 1,
+        checkpoint_cadence: 0,
     }
 }
 
@@ -736,6 +758,478 @@ fn a3_an_interrupted_run_leaves_the_marker_unchanged_and_resumes() {
     assert_eq!(stub.state().get_logs_count(), 0);
 }
 
+#[test]
+fn update_initializes_a_discovered_v3_cold_boot() {
+    let pool = stub_v3_pool();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 100, vec![pool.clone()]));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "uniswap_v3", "discovered-v3.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 100,
+            target_hash: block_hash(100).parse().unwrap(),
+            pools: vec![DiscoveredPool {
+                address: pool.pool,
+                created_block: 50,
+            }],
+        },
+    );
+
+    let report = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        PoolSyncSpec {
+            chain_id: CHAIN,
+            stopping: StoppingPolicy::update_at(100),
+            chunk_size: 500,
+            max_block_range: 1_000,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+            provider: provider(&stub),
+            now_ms: NOW_MS,
+            poll_ms: 1,
+            checkpoint_cadence: 0,
+        },
+        &registry,
+    )
+    .expect("update initializes the discovered V3 registry");
+
+    assert_eq!(report.total_pools_written, 1);
+    assert_eq!(report.total_liquidity_applies, 1);
+    assert_eq!(report.to_block, 100);
+    assert_eq!(report.committed_through, Some(100));
+    assert_eq!(stub.state().get_logs_count(), 0);
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+    let pool_id = scalar(
+        &path,
+        "SELECT id FROM pools WHERE exchange_id = ?1",
+        [exchange_id],
+    );
+    let map = PoolUpdaterDb::borrow_fixture(&db)
+        .v3_liquidity_map(pool_id, 100)
+        .expect("the discovered pool's committed map is readable");
+    assert_eq!(map.len(), 2);
+}
+
+#[test]
+fn canonical_v3_resume_skips_current_immutable_rows() {
+    let pool_a = stub_v3_pool();
+    let mut pool_b = stub_v3_pool();
+    pool_b.pool = Address::repeat_byte(8);
+    pool_b.token1 = Address::repeat_byte(0xb8);
+    let stub = StubNode::spawn(StubState::new(
+        CHAIN as u64,
+        100,
+        vec![pool_a.clone(), pool_b.clone()],
+    ));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "uniswap_v3", "settled-resume.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 100,
+            target_hash: block_hash(100).parse().unwrap(),
+            pools: [pool_a, pool_b]
+                .into_iter()
+                .map(|pool| DiscoveredPool {
+                    address: pool.pool,
+                    created_block: 50,
+                })
+                .collect(),
+        },
+    );
+    let first = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 100),
+        &registry,
+    )
+    .expect("the initial discovered bootstrap completes");
+    assert_eq!(first.total_pools_written, 2);
+    assert_eq!(first.total_liquidity_applies, 2);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
+         cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_id],
+    )
+    .unwrap();
+    drop(conn);
+    {
+        let mut state = stub.state();
+        state.sub_calls.clear();
+        state.eth_calls = 0;
+    }
+
+    let resumed = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 100),
+        &registry,
+    )
+    .expect("the settled rows need only the final marker");
+    assert_eq!(resumed.total_pools_written, 0);
+    assert_eq!(resumed.total_liquidity_applies, 0);
+    assert_eq!(stub.state().eth_calls, 0);
+    assert!(stub.state().sub_calls.is_empty());
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+}
+
+#[test]
+fn dynamic_v3_resume_batches_identity_and_map_reads() {
+    let pool_a = stub_v3_pool();
+    let mut pool_b = stub_v3_pool();
+    pool_b.pool = Address::repeat_byte(8);
+    pool_b.token1 = Address::repeat_byte(0xb8);
+    let stub = StubNode::spawn(StubState::new(
+        CHAIN as u64,
+        100,
+        vec![pool_a.clone(), pool_b.clone()],
+    ));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "aerodrome_v3", "dynamic-batch.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let first = run_pool_bootstrap(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1_024, None, provider(&stub)),
+    )
+    .expect("the dynamic pools initialize");
+    assert_eq!(first.pools_committed, 2);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
+         cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_id],
+    )
+    .unwrap();
+    drop(conn);
+    {
+        let mut state = stub.state();
+        state.sub_calls.clear();
+        state.eth_calls = 0;
+    }
+
+    let resumed = run_pool_bootstrap(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(100), 1_024, None, provider(&stub)),
+    )
+    .expect("the dynamic final refresh completes");
+    assert_eq!(resumed.pools_committed, 0);
+    assert_eq!(resumed.liquidity_maps_committed, 2);
+    assert_eq!(
+        stub.state().eth_calls,
+        7,
+        "factory count + enumeration + shared identity + slot0 + two bitmap waves + shared ticks"
+    );
+}
+
+#[test]
+fn discovered_v3_pool_must_answer_the_manifest_factory() {
+    let mut pool = stub_v3_pool();
+    pool.factory = Address::repeat_byte(0x99);
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 100, vec![pool.clone()]));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "uniswap_v3", "foreign-discovered-v3.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 100,
+            target_hash: block_hash(100).parse().unwrap(),
+            pools: vec![DiscoveredPool {
+                address: pool.pool,
+                created_block: 50,
+            }],
+        },
+    );
+
+    let error = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        PoolSyncSpec {
+            chain_id: CHAIN,
+            stopping: StoppingPolicy::update_at(100),
+            chunk_size: 500,
+            max_block_range: 1_000,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+            provider: provider(&stub),
+            now_ms: NOW_MS,
+            poll_ms: 1,
+            checkpoint_cadence: 0,
+        },
+        &registry,
+    )
+    .expect_err("a discovered pool from a foreign factory is refused");
+
+    assert!(
+        matches!(
+            error,
+            PoolSyncError::Bootstrap(BootstrapError::ShapeMismatch { .. })
+        ),
+        "the factory mismatch is a typed shape refusal: {error}"
+    );
+    assert_eq!(marker(&path, exchange_id), base_claim());
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(*) FROM pools WHERE exchange_id = ?1",
+            [exchange_id]
+        ),
+        0
+    );
+}
+
+#[test]
+fn mixed_cold_boot_uses_the_registry_height_then_catches_up() {
+    let v2 = stub_pool(1, V2_FACTORY);
+    let v3 = stub_v3_pool();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 100, vec![v2, v3.clone()]));
+    stub.state().factory_deployments.push((V2_FACTORY, 95));
+    let dir = TempDir::new().unwrap();
+    let (path, v2_id) = seeded_db(dir.path(), "aerodrome_v2", "mixed-discovered.db");
+    let (_, v3_id) = seeded_db(dir.path(), "uniswap_v3", "mixed-discovered.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 90,
+            target_hash: block_hash(90).parse().unwrap(),
+            pools: vec![DiscoveredPool {
+                address: v3.pool,
+                created_block: 50,
+            }],
+        },
+    );
+
+    let report = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        PoolSyncSpec {
+            chain_id: CHAIN,
+            stopping: StoppingPolicy::update_at(100),
+            chunk_size: 500,
+            max_block_range: 1_000,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+            provider: provider(&stub),
+            now_ms: NOW_MS,
+            poll_ms: 1,
+            checkpoint_cadence: 0,
+        },
+        &registry,
+    )
+    .expect("both families snapshot at the registry height and then catch up");
+
+    assert_eq!(report.total_pools_written, 2);
+    assert_eq!(report.to_block, 100);
+    assert_eq!(stub.state().lowest_log_from_block(), Some(91));
+    for exchange_id in [v2_id, v3_id] {
+        assert_eq!(
+            marker(&path, exchange_id),
+            (
+                Some(100),
+                Some("continuous".to_string()),
+                Some(block_hash(100))
+            )
+        );
+    }
+}
+
+#[test]
+fn mixed_v3_heights_do_not_verify_a_later_map_against_the_registry_block() {
+    let canonical = stub_v3_pool();
+    let mut dynamic = stub_v3_pool();
+    dynamic.pool = Address::repeat_byte(8);
+    dynamic.token1 = Address::repeat_byte(0xb8);
+    dynamic.factory = AERO_V3_FACTORY;
+    let mut state = StubState::new(CHAIN as u64, 100, vec![canonical.clone(), dynamic.clone()]);
+    state.factory_deployments.push((AERO_V3_FACTORY, 95));
+    state
+        .ticks_after
+        .push((dynamic.pool, 95, vec![(0, 900, -900), (3_000, 1_900, 600)]));
+    state.logs.push(aerodrome_v3_burn_log(
+        dynamic.pool,
+        Address::repeat_byte(0x01),
+        0,
+        3_000,
+        100,
+        95,
+    ));
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, canonical_id) = seeded_db(dir.path(), "uniswap_v3", "mixed-v3-heights.db");
+    let (_, dynamic_id) = seeded_db(dir.path(), "aerodrome_v3", "mixed-v3-heights.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET factory = ?1 WHERE id = ?2",
+        rusqlite::params![AERO_V3_FACTORY.to_string(), dynamic_id],
+    )
+    .unwrap();
+    drop(conn);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 90,
+            target_hash: block_hash(90).parse().unwrap(),
+            pools: vec![DiscoveredPool {
+                address: canonical.pool,
+                created_block: 50,
+            }],
+        },
+    );
+
+    let report = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 100),
+        &registry,
+    )
+    .expect("a valid later dynamic map is outside the block-90 inherited check");
+
+    assert_eq!(report.to_block, 100);
+    assert_eq!(report.committed_through, Some(100));
+    for exchange_id in [canonical_id, dynamic_id] {
+        assert_eq!(
+            marker(&path, exchange_id),
+            (
+                Some(100),
+                Some("continuous".to_string()),
+                Some(block_hash(100))
+            )
+        );
+    }
+}
+
+#[test]
+fn default_update_reports_discovered_cold_only_progress() {
+    let pool = stub_v3_pool();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 100, vec![pool.clone()]));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "uniswap_v3", "default-discovered.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 100,
+            target_hash: block_hash(100).parse().unwrap(),
+            pools: vec![DiscoveredPool {
+                address: pool.pool,
+                created_block: 50,
+            }],
+        },
+    );
+    let mut spec = update_spec(provider(&stub), 100);
+    spec.stopping = StoppingPolicy::update_now();
+
+    let report = run_pool_sync_with_registry(&PoolUpdaterDb::borrow_fixture(&db), spec, &registry)
+        .expect("the default update initializes at the observed finalized checkpoint");
+
+    assert_eq!(report.to_block, 100);
+    assert_eq!(report.committed_through, Some(100));
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+}
+
+#[test]
+fn settled_checkpoint_is_not_staged_beside_a_lagging_continuous_exchange() {
+    let mut older = stub_v3_pool();
+    older.factory = AERO_V3_FACTORY;
+    let mut discovered = stub_v3_pool();
+    discovered.pool = Address::repeat_byte(8);
+    discovered.token1 = Address::repeat_byte(0xb8);
+    let mut state = StubState::new(CHAIN as u64, 150, vec![older.clone(), discovered.clone()]);
+    state.ticks_after.push((
+        discovered.pool,
+        75,
+        vec![(0, 900, -900), (3_000, 1_900, 600)],
+    ));
+    state.logs.push(aerodrome_v3_burn_log(
+        discovered.pool,
+        Address::repeat_byte(0x01),
+        0,
+        3_000,
+        100,
+        75,
+    ));
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, older_id) = seeded_db(dir.path(), "aerodrome_v3", "lagging-plus-checkpoint.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET factory = ?1 WHERE id = ?2",
+        rusqlite::params![AERO_V3_FACTORY.to_string(), older_id],
+    )
+    .unwrap();
+    drop(conn);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    run_pool_bootstrap(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        bootstrap_spec(Some(50), 1_024, None, provider(&stub)),
+    )
+    .expect("the continuous exchange commits its valid map at 50");
+    let (_, discovered_id) = seeded_db(dir.path(), "uniswap_v3", "lagging-plus-checkpoint.db");
+    let registry = DiscoveredPoolSets::from_set(
+        V3_FACTORY,
+        DiscoveredPoolSet {
+            target_block: 100,
+            target_hash: block_hash(100).parse().unwrap(),
+            pools: vec![DiscoveredPool {
+                address: discovered.pool,
+                created_block: 60,
+            }],
+        },
+    );
+
+    let report = run_pool_sync_with_registry(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        update_spec(provider(&stub), 150),
+        &registry,
+    )
+    .expect("the settled 100 map is not inheritance at the older marker 50");
+
+    assert_eq!(report.committed_through, Some(150));
+    for exchange_id in [older_id, discovered_id] {
+        assert_eq!(
+            marker(&path, exchange_id),
+            (
+                Some(150),
+                Some("continuous".to_string()),
+                Some(block_hash(150))
+            )
+        );
+    }
+}
+
 /// A4: a V3 family CREATES its row from the pool's own identity, routes its map through
 /// the tick-map read, and persists the ABSOLUTE map at the run's block - the full-map
 /// read after the bootstrap equals the fetched map, and a tick the snapshot does not
@@ -1336,7 +1830,8 @@ fn boot_r1_06_ordinary_sync_resumes_bootstrap_staged_rows() {
     )
     .expect("update completes the staged V2 initialization and advances to the target");
     assert_eq!(initialized.total_pools_written, 2);
-    assert_eq!(initialized.committed_through, None);
+    assert_eq!(initialized.to_block, 150);
+    assert_eq!(initialized.committed_through, Some(150));
     assert_eq!(
         marker(&path, exchange_id),
         (

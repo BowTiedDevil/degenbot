@@ -37,7 +37,9 @@ use alloy::primitives::{Address, B256};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use degenbot_core::errors::ProviderError;
 use degenbot_pool_updater::run::{self, NoProgress, RunError, UpdateReport};
+use degenbot_pool_updater::{DiscoveredPoolSets, RegistryError};
 
 /// Build the `UpdateReport` return `dict`.
 ///
@@ -135,6 +137,7 @@ fn update_report_to_dict(py: Python<'_>, r: &UpdateReport) -> PyResult<Py<PyDict
     verify_all_interval = None,
     verify_all_at_completion = false,
     max_block_range = 10000,
+    registry_manifest = None,
 ))]
 #[expect(clippy::too_many_arguments)]
 fn run_pool_update(
@@ -148,15 +151,29 @@ fn run_pool_update(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
     max_block_range: u64,
+    registry_manifest: Option<&str>,
 ) -> PyResult<Py<PyDict>> {
     let path = PathBuf::from(database_path);
     let cancel = cancel_handle.flag.clone();
+    let registry_path = registry_manifest.map(PathBuf::from);
 
     // GIL released across the WHOLE run — including the live transport's
     // build, which runs on the runtime the seam edge owns. The core only
     // injects the built provider, and the seam never re-enters Python.
     let report = py
         .detach(move || {
+            let registry = match registry_path.as_deref() {
+                Some(path) => match DiscoveredPoolSets::load_manifest_with_cancel(path, &cancel) {
+                    Ok(registry) => registry,
+                    Err(RegistryError::Cancelled) => DiscoveredPoolSets::default(),
+                    Err(error) => {
+                        return Err(RunError::Provider(ProviderError::InvalidParams {
+                            message: format!("pool registry manifest {}: {error}", path.display()),
+                        }));
+                    }
+                },
+                None => DiscoveredPoolSets::default(),
+            };
             // The thin live-provider wrapper (ADR-068 D5): the shell builds
             // the live transport from `rpc_url` and the core only injects it.
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
@@ -164,7 +181,7 @@ fn run_pool_update(
                 crate::provider_seam::UPDATER_MAX_RETRIES,
             ))
             .map_err(RunError::from)?;
-            run_pool_update_injected(
+            run_pool_update_injected_with_registry(
                 &path,
                 chain_id,
                 to_block,
@@ -174,6 +191,7 @@ fn run_pool_update(
                 cancel,
                 verify_all_interval,
                 verify_all_at_completion,
+                &registry,
             )
         })
         .map_err(|err| run_err_to_py(&err))?;
@@ -191,6 +209,7 @@ fn run_pool_update(
 ///
 /// The core emits its own throttled operator progress lines, so the seam
 /// keeps a silent sink for the core's programmatic `ProgressSink`.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 fn run_pool_update_injected(
     database_path: &Path,
@@ -203,9 +222,36 @@ fn run_pool_update_injected(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
+    run_pool_update_injected_with_registry(
+        database_path,
+        chain_id,
+        to_block,
+        chunk_size,
+        max_block_range,
+        provider,
+        cancel,
+        verify_all_interval,
+        verify_all_at_completion,
+        &DiscoveredPoolSets::default(),
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn run_pool_update_injected_with_registry(
+    database_path: &Path,
+    chain_id: i64,
+    to_block: Option<u64>,
+    chunk_size: u64,
+    max_block_range: u64,
+    provider: degenbot_rpc::provider::AlloyProvider,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    verify_all_interval: Option<u64>,
+    verify_all_at_completion: bool,
+    registry: &DiscoveredPoolSets,
+) -> Result<UpdateReport, RunError> {
     let (handle, _state) =
         degenbot_db::PoolUpdaterDb::open(database_path).map_err(RunError::from)?;
-    run::run_pool_update(
+    run::run_pool_update_with_registry(
         &handle,
         chain_id,
         to_block,
@@ -216,6 +262,7 @@ fn run_pool_update_injected(
         Arc::new(NoProgress),
         verify_all_interval,
         verify_all_at_completion,
+        registry,
     )
 }
 

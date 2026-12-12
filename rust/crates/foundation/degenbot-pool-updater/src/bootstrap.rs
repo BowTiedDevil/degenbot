@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy::primitives::{Address, Bytes, U128, U256};
+use alloy::primitives::{Address, Bytes, B256, U128, U256};
 use alloy::sol_types::SolCall;
 use degenbot_core::errors::{ProviderError, ProviderResult};
 use degenbot_core::runtime::get_runtime;
@@ -84,21 +84,22 @@ use degenbot_rpc::factory_enumeration::{
     enumerate_factory_pools_with_concurrency, EnumerationOutcome, EnumerationProgress,
     FactoryEnumerator,
 };
-use degenbot_rpc::liquidity_verifier::LiquidityMap as FetchedLiquidityMap;
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_rpc::{fetch_tick_map, read_v2_pool_states, V2PairFamily, V2PoolState};
+use degenbot_rpc::{fetch_tick_maps, read_v2_pool_states, V2PairFamily, V2PoolState};
 use hashbrown::HashMap as BrownMap;
 
 use crate::fetch::PoolFamily;
+use crate::registry::{DiscoveredPool, DiscoveredPoolSets, RegistryError};
 use crate::spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 
 alloy::sol! {
     /// The V3-family pool reads a bootstrap needs to CREATE a row without a creation
-    /// event. The three immutable fields are the row's identity; `fee` is the
-    /// canonical-V3 per-pool numerator and is left unread for a family whose fee
-    /// lives on its factory.
+    /// event. Factory, tokens, and spacing bind the pool to the activated exchange;
+    /// `fee` is the canonical-V3 per-pool numerator and is left unread for a family
+    /// whose fee lives on its factory.
     interface IBootstrapV3Pool {
+        function factory() external view returns (address);
         function token0() external view returns (address);
         function token1() external view returns (address);
         function tickSpacing() external view returns (int24);
@@ -143,6 +144,9 @@ pub enum BootstrapError {
     /// not be resolved.
     #[error("chain evidence: {0}")]
     Chain(#[from] ChainEvidenceError),
+    /// An externally discovered registry is malformed or names another snapshot.
+    #[error("pool registry: {0}")]
+    Registry(#[from] RegistryError),
     /// The fence hierarchy, the typed chunk capability, or the run registry refused.
     /// The refused chunk rolled back, so nothing advanced.
     #[error("coordination: {0}")]
@@ -343,8 +347,8 @@ pub struct BootstrapExchangeReport {
     pub exchange_id: i64,
     /// The exchange `name` discriminator.
     pub name: String,
-    /// The append-only array the factory answers.
-    pub enumerator: FactoryEnumerator,
+    /// The append-only array the factory answers, or `None` for a discovered registry.
+    pub enumerator: Option<FactoryEnumerator>,
     /// The count the factory reported at this run's read block: the size of the pool set,
     /// not a claim about how many this run read (a cancelled enumeration still names it).
     pub enumerated: usize,
@@ -400,7 +404,7 @@ pub struct PoolBootstrapReport {
 /// The append-only array an exchange's factory answers, or `None` for a family with
 /// no enumerator: the canonical V3 factories answer neither accessor, and a V4 pool
 /// is named by its manager's `Initialize` event and nothing else.
-const fn enumerator_for(name: &str) -> Option<FactoryEnumerator> {
+pub(crate) fn enumerator_for(name: &str) -> Option<FactoryEnumerator> {
     match name.as_bytes() {
         b"uniswap_v2" | b"pancakeswap_v2" | b"sushiswap_v2" | b"swapbased_v2" => {
             Some(FactoryEnumerator::AllPairs)
@@ -442,10 +446,19 @@ struct Pending {
     work: PoolWork,
 }
 
+enum PoolRegistry {
+    Factory(FactoryEnumerator),
+    Discovered {
+        target_block: u64,
+        target_hash: B256,
+        pools: Vec<DiscoveredPool>,
+    },
+}
+
 /// One enumerable exchange's bootstrap state.
 struct Enumerable {
     spec: ExchangeSpec,
-    enumerator: FactoryEnumerator,
+    registry: PoolRegistry,
     projection: ProjectionId,
     /// The enumerated pools this run has still to process, in index order.
     pending: Vec<Pending>,
@@ -552,22 +565,39 @@ pub fn run_pool_bootstrap(
     db: &PoolUpdaterDb<'_>,
     spec: PoolBootstrapSpec,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
-    run_pool_bootstrap_impl(db, spec, None, false)
+    run_pool_bootstrap_impl(
+        db,
+        spec,
+        None,
+        false,
+        &DiscoveredPoolSets::default(),
+        ColdBootSelection::All,
+    )
 }
 
-pub(crate) fn run_v2_cold_bootstrap(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColdBootSelection {
+    All,
+    DiscoveredOnly,
+}
+
+pub(crate) fn run_cold_bootstrap(
     db: &PoolUpdaterDb<'_>,
     spec: PoolBootstrapSpec,
     observations: TargetObservations,
+    registry: &DiscoveredPoolSets,
+    selection: ColdBootSelection,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
-    run_pool_bootstrap_impl(db, spec, Some(observations), true)
+    run_pool_bootstrap_impl(db, spec, Some(observations), true, registry, selection)
 }
 
 fn run_pool_bootstrap_impl(
     db: &PoolUpdaterDb<'_>,
     spec: PoolBootstrapSpec,
     observations: Option<TargetObservations>,
-    v2_cold_only: bool,
+    automatic_cold: bool,
+    registry: &DiscoveredPoolSets,
+    selection: ColdBootSelection,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
     let PoolBootstrapSpec {
         chain_id,
@@ -590,20 +620,32 @@ fn run_pool_bootstrap_impl(
     let specs = load_active_exchange_specs(db, chain_id)?;
     let mut exchanges = Vec::new();
     for spec in specs {
-        if v2_cold_only
+        if automatic_cold
             && (spec.last_update_block.is_some()
-                || spec.cursor_origin.as_deref() != Some("cold_boot")
-                || !matches!(spec.family, PoolFamily::V2 | PoolFamily::AerodromeV2))
+                || spec.cursor_origin.as_deref() != Some("cold_boot"))
         {
             continue;
         }
-        let Some(enumerator) = enumerator_for(&spec.name) else {
+        let registry = if let Some(enumerator) = enumerator_for(&spec.name) {
+            PoolRegistry::Factory(enumerator)
+        } else if let Some(discovered) = registry.for_factory(spec.factory) {
+            PoolRegistry::Discovered {
+                target_block: discovered.target_block,
+                target_hash: discovered.target_hash,
+                pools: discovered.pools.clone(),
+            }
+        } else {
             continue;
         };
+        if selection == ColdBootSelection::DiscoveredOnly
+            && !matches!(registry, PoolRegistry::Discovered { .. })
+        {
+            continue;
+        }
         let projection = ProjectionId::pool_exchange(database, chain_id, spec.id)?;
         exchanges.push(Enumerable {
             spec,
-            enumerator,
+            registry,
             projection,
             pending: Vec::new(),
             dynamic: Vec::new(),
@@ -742,7 +784,10 @@ fn run_pool_bootstrap_impl(
             .map(|(exchange, marker)| BootstrapExchangeReport {
                 exchange_id: exchange.spec.id,
                 name: exchange.spec.name.clone(),
-                enumerator: exchange.enumerator,
+                enumerator: match &exchange.registry {
+                    PoolRegistry::Factory(enumerator) => Some(*enumerator),
+                    PoolRegistry::Discovered { .. } => None,
+                },
                 enumerated: exchange.enumerated,
                 committed: exchange.committed,
                 liquidity_maps: exchange.liquidity_maps,
@@ -1020,60 +1065,62 @@ impl BootstrapRun<'_> {
                     });
                 }
             } else {
-                for pool in pools {
-                    let Some(state) = self
-                        .db
-                        .v3_pool_update_state(self.chain_id, &pool.to_checksum(None))?
-                    else {
-                        return Err(BootstrapError::ShapeMismatch {
-                            exchange: exchange.spec.name.clone(),
-                            factory: exchange.spec.factory,
-                            pool,
-                            declared: exchange.spec.family,
-                            answered: "no row exists for a dynamic V3 refresh".to_string(),
-                        });
-                    };
-                    let identity = self.v3_identity(exchange, &[pool], block)?;
-                    let identity = identity.into_iter().next().ok_or_else(|| {
-                        BootstrapError::ShapeMismatch {
-                            exchange: exchange.spec.name.clone(),
-                            factory: exchange.spec.factory,
-                            pool,
-                            declared: exchange.spec.family,
-                            answered: "no identity row for a dynamic V3 refresh".to_string(),
+                for pools in pools.chunks(BOOTSTRAP_BATCH_SIZE) {
+                    let identities = self.v3_identity(exchange, pools, block)?;
+                    let mut reads = Vec::with_capacity(pools.len());
+                    let mut stored = Vec::with_capacity(pools.len());
+                    for pool in pools {
+                        let Some(state) = self
+                            .db
+                            .v3_pool_update_state(self.chain_id, &pool.to_checksum(None))?
+                        else {
+                            return Err(BootstrapError::ShapeMismatch {
+                                exchange: exchange.spec.name.clone(),
+                                factory: exchange.spec.factory,
+                                pool: *pool,
+                                declared: exchange.spec.family,
+                                answered: "no row exists for a dynamic V3 refresh".to_string(),
+                            });
+                        };
+                        let (pool_id, token0, token1) = self.stored_identity(exchange, *pool)?;
+                        reads.push((*pool, state.tick_spacing, pool_id));
+                        stored.push((token0, token1, state.tick_spacing));
+                    }
+                    let maps = self.tick_maps(&reads, block)?;
+                    exchange.liquidity_maps += maps.len();
+                    for (index, ((pool, map), identity)) in
+                        maps.into_iter().zip(&identities).enumerate()
+                    {
+                        let (token0, token1, tick_spacing) = stored[index];
+                        if (token0, token1) != (identity.token0_address, identity.token1_address) {
+                            return Err(self.identity_mismatch(
+                                exchange,
+                                pool,
+                                token0,
+                                token1,
+                                identity.token0_address,
+                                identity.token1_address,
+                            ));
                         }
-                    })?;
-                    let (pool_id, token0, token1) = self.stored_identity(exchange, pool)?;
-                    if (token0, token1) != (identity.token0_address, identity.token1_address) {
-                        return Err(self.identity_mismatch(
-                            exchange,
-                            pool,
-                            token0,
-                            token1,
-                            identity.token0_address,
-                            identity.token1_address,
-                        ));
-                    }
-                    if identity.tick_spacing != i64::from(state.tick_spacing) {
-                        return Err(BootstrapError::ShapeMismatch {
-                            exchange: exchange.spec.name.clone(),
-                            factory: exchange.spec.factory,
-                            pool,
-                            declared: exchange.spec.family,
-                            answered: format!(
-                                "tick spacing moved from {} to {}",
-                                state.tick_spacing, identity.tick_spacing
-                            ),
+                        if identity.tick_spacing != i64::from(tick_spacing) {
+                            return Err(BootstrapError::ShapeMismatch {
+                                exchange: exchange.spec.name.clone(),
+                                factory: exchange.spec.factory,
+                                pool,
+                                declared: exchange.spec.family,
+                                answered: format!(
+                                    "tick spacing moved from {} to {}",
+                                    tick_spacing, identity.tick_spacing
+                                ),
+                            });
+                        }
+                        refreshes.push(FinalRefresh::V3 {
+                            kind: exchange.spec.name.clone(),
+                            pool_id: map.pool_id,
+                            fee: identity.fee,
+                            map,
                         });
                     }
-                    let map = self.tick_map(pool, state.tick_spacing, pool_id, block)?;
-                    exchange.liquidity_maps += 1;
-                    refreshes.push(FinalRefresh::V3 {
-                        kind: exchange.spec.name.clone(),
-                        pool_id,
-                        fee: identity.fee,
-                        map,
-                    });
                 }
             }
         }
@@ -1156,6 +1203,48 @@ impl BootstrapRun<'_> {
     /// Enumerate `exchange`'s factory at `block` and keep the pools this run owes work
     /// for, in the factory's index order.
     fn enumerate(&self, exchange: &mut Enumerable, block: u64) -> Result<bool, BootstrapError> {
+        if let PoolRegistry::Discovered {
+            target_block,
+            target_hash,
+            pools,
+        } = &exchange.registry
+        {
+            if *target_block != block {
+                return Err(RegistryError::Shape(format!(
+                    "factory {} registry targets {target_block}, snapshot is {block}",
+                    exchange.spec.factory
+                ))
+                .into());
+            }
+            let anchor = get_runtime().block_on(resolve_anchor_at(self.provider, block))?;
+            if anchor.hash() != *target_hash {
+                return Err(RegistryError::Shape(format!(
+                    "factory {} registry hash {} does not match snapshot {}",
+                    exchange.spec.factory,
+                    target_hash,
+                    anchor.hash()
+                ))
+                .into());
+            }
+            let pools: Vec<Address> = pools
+                .iter()
+                .filter(|pool| pool.created_block <= block)
+                .map(|pool| pool.address)
+                .collect();
+            exchange.enumerated = pools.len();
+            self.progress.report_enumeration(&BootstrapEnumeration {
+                chain_id: self.chain_id,
+                exchange_id: exchange.spec.id,
+                name: exchange.spec.name.clone(),
+                read: pools.len() as u64,
+                total: pools.len() as u64,
+                elapsed: self.started.elapsed(),
+            });
+            return self.register_enumerated(exchange, pools, block);
+        }
+        let PoolRegistry::Factory(enumerator) = &exchange.registry else {
+            unreachable!("discovered registries returned before factory enumeration");
+        };
         let sink = self.progress;
         let started = self.started;
         let chain_id = self.chain_id;
@@ -1165,7 +1254,7 @@ impl BootstrapRun<'_> {
         let outcome = get_runtime().block_on(enumerate_factory_pools_with_concurrency(
             self.provider,
             exchange.spec.factory,
-            exchange.enumerator,
+            *enumerator,
             Some(block),
             V2_SNAPSHOT_READ_CONCURRENCY,
             self.cancel,
@@ -1210,11 +1299,20 @@ impl BootstrapRun<'_> {
             exchange.interrupted = Some((read, total));
             return Ok(false);
         };
-        exchange.enumerated = enumerated.len();
+        self.register_enumerated(exchange, enumerated, block)
+    }
+
+    fn register_enumerated(
+        &self,
+        exchange: &mut Enumerable,
+        pools: Vec<Address>,
+        block: u64,
+    ) -> Result<bool, BootstrapError> {
+        exchange.enumerated = pools.len();
         exchange.pending.clear();
         exchange.dynamic.clear();
         exchange.next = 0;
-        for pool in enumerated {
+        for pool in pools {
             let Some(work) = self.work_for(exchange, pool, block)? else {
                 exchange.already_committed += 1;
                 continue;
@@ -1262,21 +1360,22 @@ impl BootstrapRun<'_> {
         let state = self
             .db
             .v3_pool_update_state(self.chain_id, &pool.to_checksum(None))?;
-        let stale = state
+        let map_stale = state
             .as_ref()
             .and_then(|state| state.last_update)
             .is_none_or(|last| last.block != block);
         let Some(_state) = state else {
             // A row with no subclass state: the map read refuses it in read_slice,
             // exactly as before the dynamic refresh existed.
-            return Ok(stale.then_some(PoolWork::V3Refresh));
+            return Ok(map_stale.then_some(PoolWork::V3Refresh));
         };
-        // A dynamic row's fee is factory-owned mutable state: it owes the
-        // identity/fee read at this block even when its map is already stamped
-        // here (R4-C-01) - stamp staleness selects only the non-dynamic refresh
-        // above. The read and write ride the final anchored commit like every
-        // dynamic refresh, so an interrupted run still binds nothing.
-        Ok(Some(PoolWork::V3Dynamic))
+        // Factory-owned fees stay mutable even when the map is current (R4-C-01).
+        // Canonical V3 fees are immutable, so a current row owes no final refresh
+        // and a stale row owes only its map rebuild.
+        if exchange.spec.rpc_fee_call == Some(RpcFeeCall::AerodromeV3) {
+            return Ok(Some(PoolWork::V3Dynamic));
+        }
+        Ok(map_stale.then_some(PoolWork::V3Refresh))
     }
 
     /// Take this batch's pools - at most `batch_size` ACROSS every exchange - and read
@@ -1376,6 +1475,7 @@ impl BootstrapRun<'_> {
                 )
             })
             .collect();
+        let mut reads = Vec::new();
         for pending in slice {
             if !is_v3_family(exchange.spec.family) {
                 continue;
@@ -1415,10 +1515,11 @@ impl BootstrapRun<'_> {
                 // owns their fee (and, for V3, map) refresh.
                 PoolWork::V2Create | PoolWork::V2Dynamic | PoolWork::V3Dynamic => continue,
             };
-            let map = self.tick_map(pending.pool, spacing, pool_id, block)?;
-            plan.maps.push((pending.pool, map));
-            exchange.liquidity_maps += 1;
+            reads.push((pending.pool, spacing, pool_id));
         }
+        let maps = self.tick_maps(&reads, block)?;
+        exchange.liquidity_maps += maps.len();
+        plan.maps.extend(maps);
         Ok(())
     }
 
@@ -1431,8 +1532,12 @@ impl BootstrapRun<'_> {
         block: u64,
     ) -> Result<Vec<V3PoolRowInput>, BootstrapError> {
         let fee_on_factory = exchange.spec.rpc_fee_call == Some(RpcFeeCall::AerodromeV3);
-        let mut calls: Vec<(Address, Bytes)> = Vec::with_capacity(pools.len() * 4);
+        let mut calls: Vec<(Address, Bytes)> = Vec::with_capacity(pools.len() * 5);
         for pool in pools {
+            calls.push((
+                *pool,
+                Bytes::from(IBootstrapV3Pool::factoryCall {}.abi_encode()),
+            ));
             calls.push((
                 *pool,
                 Bytes::from(IBootstrapV3Pool::token0Call {}.abi_encode()),
@@ -1470,11 +1575,21 @@ impl BootstrapRun<'_> {
         }
         let mut rows = Vec::with_capacity(pools.len());
         for (index, pool) in pools.iter().enumerate() {
-            let base = index * 4;
-            let token0 = decode_address(&outcomes[base], *pool, "token0()")?;
-            let token1 = decode_address(&outcomes[base + 1], *pool, "token1()")?;
-            let tick_spacing = decode_i32(&outcomes[base + 2], *pool, "tickSpacing()")?;
-            let fee = decode_uint24_fee(&outcomes[base + 3], *pool, "the family's fee accessor")?;
+            let base = index * 5;
+            let factory = decode_address(&outcomes[base], *pool, "factory()")?;
+            if factory != exchange.spec.factory {
+                return Err(BootstrapError::ShapeMismatch {
+                    exchange: exchange.spec.name.clone(),
+                    factory: exchange.spec.factory,
+                    pool: *pool,
+                    declared: exchange.spec.family,
+                    answered: format!("factory {}", factory.to_checksum(None)),
+                });
+            }
+            let token0 = decode_address(&outcomes[base + 1], *pool, "token0()")?;
+            let token1 = decode_address(&outcomes[base + 2], *pool, "token1()")?;
+            let tick_spacing = decode_i24(&outcomes[base + 3], *pool, "tickSpacing()")?;
+            let fee = decode_uint24_fee(&outcomes[base + 4], *pool, "the family's fee accessor")?;
             rows.push(V3PoolRowInput {
                 address: *pool,
                 token0_address: token0,
@@ -1486,54 +1601,63 @@ impl BootstrapRun<'_> {
         Ok(rows)
     }
 
-    /// The absolute map `pool`'s committed rows must state after the run's read block.
-    ///
-    /// `pool_id` 0 is the sentinel for a row this batch's own upsert assigns: the chunk
-    /// keys it before persisting, and no committed rows exist to drain.
-    fn tick_map(
+    fn tick_maps(
         &self,
-        pool: Address,
-        spacing: i32,
-        pool_id: i64,
+        reads: &[(Address, i32, i64)],
         block: u64,
-    ) -> Result<LiquidityWriteSet, BootstrapError> {
-        let fetched: FetchedLiquidityMap =
-            get_runtime().block_on(fetch_tick_map(self.provider, pool, spacing, block))?;
-        let existing = if pool_id == 0 {
-            BrownMap::new()
-        } else {
-            self.db.v3_liquidity_map(pool_id, block)?
-        };
-        let tick_data: BrownMap<i32, ApplyLiquidityAtTick> = fetched
-            .ticks
+    ) -> Result<Vec<(Address, LiquidityWriteSet)>, BootstrapError> {
+        let pools: Vec<(Address, i32)> = reads
             .iter()
-            .map(|(tick, info)| {
-                (
-                    *tick,
-                    ApplyLiquidityAtTick {
-                        liquidity_net: info.liquidity_net,
-                        liquidity_gross: U128::from(info.liquidity_gross),
+            .map(|(pool, spacing, _)| (*pool, *spacing))
+            .collect();
+        let fetched = get_runtime().block_on(fetch_tick_maps(
+            self.provider,
+            &pools,
+            block,
+            V2_SNAPSHOT_READ_CONCURRENCY,
+        ))?;
+        let mut maps = Vec::with_capacity(reads.len());
+        for ((pool, spacing, pool_id), fetched) in reads.iter().zip(fetched) {
+            let existing = if *pool_id == 0 {
+                BrownMap::new()
+            } else {
+                self.db.v3_liquidity_map(*pool_id, block)?
+            };
+            let tick_data: BrownMap<i32, ApplyLiquidityAtTick> = fetched
+                .ticks
+                .iter()
+                .map(|(tick, info)| {
+                    (
+                        *tick,
+                        ApplyLiquidityAtTick {
+                            liquidity_net: info.liquidity_net,
+                            liquidity_gross: U128::from(info.liquidity_gross),
+                            block,
+                        },
+                    )
+                })
+                .collect();
+            let drained_ticks: Vec<i32> = existing
+                .keys()
+                .filter(|tick| !tick_data.contains_key(*tick))
+                .copied()
+                .collect();
+            maps.push((
+                *pool,
+                LiquidityWriteSet {
+                    pool_id: *pool_id,
+                    tick_spacing: *spacing,
+                    drained_pool: tick_data.is_empty(),
+                    tick_data,
+                    drained_ticks,
+                    last_event: Some(BlockLog {
                         block,
-                    },
-                )
-            })
-            .collect();
-        let drained_ticks: Vec<i32> = existing
-            .keys()
-            .filter(|tick| !tick_data.contains_key(*tick))
-            .copied()
-            .collect();
-        Ok(LiquidityWriteSet {
-            pool_id,
-            tick_spacing: spacing,
-            drained_pool: tick_data.is_empty(),
-            tick_data,
-            drained_ticks,
-            last_event: Some(BlockLog {
-                block,
-                log_index: 0,
-            }),
-        })
+                        log_index: 0,
+                    }),
+                },
+            ));
+        }
+        Ok(maps)
     }
 }
 
@@ -1740,7 +1864,7 @@ fn decode_uint24_fee(outcome: &MulticallOutcome, pool: Address, read: &str) -> P
     Ok(u32::from_be_bytes(word))
 }
 
-fn decode_i32(outcome: &MulticallOutcome, pool: Address, read: &str) -> ProviderResult<i32> {
+fn decode_i24(outcome: &MulticallOutcome, pool: Address, read: &str) -> ProviderResult<i32> {
     let data = returned_data(outcome, pool, read)?;
     if data.len() != 32 {
         return Err(ProviderError::DecodingError {
@@ -1750,10 +1874,10 @@ fn decode_i32(outcome: &MulticallOutcome, pool: Address, read: &str) -> Provider
             ),
         });
     }
-    let fill = if data[31] & 0x80 == 0 { 0x00 } else { 0xff };
+    let fill = if data[28] & 0x80 == 0 { 0x00 } else { 0xff };
     if data[..28].iter().any(|byte| *byte != fill) {
         return Err(ProviderError::DecodingError {
-            message: format!("{read} on {pool} is not a sign-extended 32-bit word"),
+            message: format!("{read} on {pool} is not a sign-extended 24-bit word"),
         });
     }
     let mut word = [0_u8; 4];
@@ -1762,9 +1886,26 @@ fn decode_i32(outcome: &MulticallOutcome, pool: Address, read: &str) -> Provider
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used)]
+#[expect(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_i24_accepts_canonical_signed_values() {
+        for (value, expected) in [(200_i32, 200_i32), (3_000, 3_000), (-200, -200)] {
+            let mut word = if value < 0 {
+                vec![0xff_u8; 32]
+            } else {
+                vec![0_u8; 32]
+            };
+            word[29..].copy_from_slice(&value.to_be_bytes()[1..]);
+            let outcome = MulticallOutcome::Returned(Bytes::from(word));
+            assert_eq!(
+                decode_i24(&outcome, Address::ZERO, "tickSpacing()").expect("test setup"),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn decode_address_refuses_a_word_with_nonzero_high_bytes() {
@@ -1786,7 +1927,7 @@ mod tests {
         word[12..].copy_from_slice(pool.as_slice());
         let outcome = MulticallOutcome::Returned(Bytes::from(word));
         assert_eq!(
-            decode_address(&outcome, Address::ZERO, "read").unwrap(),
+            decode_address(&outcome, Address::ZERO, "read").expect("test setup"),
             pool
         );
     }

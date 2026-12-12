@@ -76,6 +76,8 @@ pub struct StubPool {
     /// The initialized ticks: `(tick, liquidity_gross, liquidity_net)`.
     pub ticks: Vec<(i32, u128, i128)>,
     pub tick_spacing: i32,
+    /// Zero is a deployed-but-uninitialized V3 pool; nonzero initializes slot0.
+    pub sqrt_price: u128,
     /// The V3-family per-pool fee the canonical `fee()` accessor answers, and the
     /// factory's `getSwapFee(pool)` answer. `None` reverts both.
     pub v3_fee: Option<u32>,
@@ -90,6 +92,8 @@ pub struct StubState {
     /// Advance `finalized` (and the tip above it) by one on every `finalized` tag
     /// read, so a multi-batch run sees a strictly advancing ceiling.
     pub advance: bool,
+    /// Factory deployment heights; enumeration calls before one revert.
+    pub factory_deployments: Vec<(Address, u64)>,
     pub pools: Vec<StubPool>,
     /// Every log the stub serves on `eth_getLogs`, in configuration order.
     pub logs: Vec<Value>,
@@ -120,6 +124,7 @@ impl StubState {
             latest: ceils + 2,
             finalized: ceils,
             advance: false,
+            factory_deployments: Vec::new(),
             pools,
             logs: Vec::new(),
             ticks_after: Vec::new(),
@@ -163,9 +168,9 @@ pub struct StubNode {
 impl StubNode {
     /// Serve `state` until the handle drops.
     pub fn spawn(state: StubState) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test setup");
+        let url = format!("http://{}", listener.local_addr().expect("test setup"));
+        listener.set_nonblocking(true).expect("test setup");
         let state = Arc::new(Mutex::new(state));
         let shared = Arc::clone(&state);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -192,7 +197,7 @@ impl StubNode {
 
     /// The stub's state, locked for an assertion or a mutation.
     pub fn state(&self) -> MutexGuard<'_, StubState> {
-        self.state.lock().unwrap()
+        self.state.lock().expect("test setup")
     }
 
     /// POST one `eth_call` to the node and return its raw result bytes, so a suite can
@@ -327,7 +332,7 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
     let id = request["id"].clone();
     let method = request["method"].as_str().unwrap_or_default().to_string();
     let params = request["params"].clone();
-    let mut held = state.lock().unwrap();
+    let mut held = state.lock().expect("test setup");
     held.requests += 1;
     held.methods.push(method.clone());
     let result: Result<Value, String> = match method.as_str() {
@@ -551,7 +556,7 @@ fn call(state: &mut StubState, to: &str, calldata: &[u8], block: Option<u64>) ->
     if to.eq_ignore_ascii_case(&MULTICALL3.to_string())
         && selector == Some(degenbot_rpc::multicall3::AGGREGATE3_SELECTOR)
     {
-        let ty: DynSolType = "(address,bool,bytes)[]".parse().unwrap();
+        let ty: DynSolType = "(address,bool,bytes)[]".parse().expect("test setup");
         let Ok(DynSolValue::Array(items)) = ty.abi_decode(&calldata[4..]) else {
             return (false, Vec::new());
         };
@@ -611,15 +616,37 @@ fn dispatch(
         return (false, Vec::new());
     };
     let pool = state.pools.iter().find(|pool| pool.pool == target).cloned();
+    let mut enumerated: Vec<StubPool> = state
+        .pools
+        .iter()
+        .filter(|pool| pool.factory == target)
+        .cloned()
+        .collect();
+    // A wholly foreign fixture stays enumerable so the production identity check,
+    // rather than an empty factory, is what exercises the factory-mismatch refusal.
+    if enumerated.is_empty() {
+        enumerated.clone_from(&state.pools);
+    }
+    let enumeration = sel == selector("allPairsLength()")
+        || sel == selector("allPoolsLength()")
+        || sel == selector("allPairs(uint256)")
+        || sel == selector("allPools(uint256)");
+    if enumeration
+        && state.factory_deployments.iter().any(|(factory, deployed)| {
+            *factory == target && block.is_none_or(|block| block < *deployed)
+        })
+    {
+        return (false, Vec::new());
+    }
     if sel == selector("allPairsLength()") || sel == selector("allPoolsLength()") {
-        return (true, word(U256::from(state.pools.len())));
+        return (true, word(U256::from(enumerated.len())));
     }
     if sel == selector("allPairs(uint256)") || sel == selector("allPools(uint256)") {
         let index = U256::from_be_slice(&calldata[4..36]);
         let Ok(index) = usize::try_from(index) else {
             return (false, Vec::new());
         };
-        let Some(pool) = state.pools.get(index) else {
+        let Some(pool) = enumerated.get(index) else {
             return (false, Vec::new());
         };
         return (true, word_address(pool.pool));
@@ -678,6 +705,21 @@ fn dispatch(
             Some((stable, _)) => (true, word_bool(stable)),
             None => (false, Vec::new()),
         };
+    }
+    if sel == selector("slot0()") {
+        return (
+            true,
+            [
+                word(U256::from(pool.sqrt_price)),
+                word_i32(0),
+                word(U256::ZERO),
+                word(U256::ZERO),
+                word(U256::ZERO),
+                word(U256::ZERO),
+                word_bool(true),
+            ]
+            .concat(),
+        );
     }
     if sel == selector("tickSpacing()") {
         return (true, word_i32(pool.tick_spacing));

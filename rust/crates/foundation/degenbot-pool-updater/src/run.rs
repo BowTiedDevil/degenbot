@@ -1159,6 +1159,42 @@ pub fn run_pool_update(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
+    run_pool_update_with_registry(
+        db,
+        chain_id,
+        to_block,
+        chunk_size,
+        max_block_range,
+        provider,
+        cancel,
+        progress,
+        verify_all_interval,
+        verify_all_at_completion,
+        &crate::registry::DiscoveredPoolSets::default(),
+    )
+}
+
+/// The provider-injected update entry with externally discovered registries
+/// available to non-enumerable V3 factories.
+///
+/// # Errors
+///
+/// Returns the same driver, coordination, RPC, verification, and database
+/// errors as [`run_pool_update`].
+#[expect(clippy::too_many_arguments)]
+pub fn run_pool_update_with_registry(
+    db: &PoolUpdaterDb<'_>,
+    chain_id: i64,
+    to_block: Option<u64>,
+    chunk_size: u64,
+    max_block_range: u64,
+    provider: AlloyProvider,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<dyn ProgressSink>,
+    verify_all_interval: Option<u64>,
+    verify_all_at_completion: bool,
+    registry: &crate::registry::DiscoveredPoolSets,
+) -> Result<UpdateReport, RunError> {
     let spec = crate::backfill::PoolSyncSpec {
         chain_id,
         stopping: to_block.map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
@@ -1174,7 +1210,7 @@ pub fn run_pool_update(
         poll_ms: 0,
         checkpoint_cadence: 0,
     };
-    let report = crate::backfill::run_pool_sync(db, spec)?;
+    let report = crate::backfill::run_pool_sync_with_registry(db, spec, registry)?;
     let stop = RunStop::of(report.outcome);
     Ok(update_report(report, stop))
 }

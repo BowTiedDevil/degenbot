@@ -34,6 +34,7 @@
 //!   vocabulary the console owns is the driver-domain set of ADR-051 D8.
 
 use std::io::Write as _;
+use std::path::PathBuf;
 
 use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use degenbot_cli_core::{
@@ -245,6 +246,9 @@ pub enum PoolSub {
         /// cap the `eth_getLogs` block range (e.g. dRPC's free plan).
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
+        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
+        #[arg(long = "registry-manifest", value_name = "PATH")]
+        registry_manifest: Option<PathBuf>,
         /// The last block in the update range. Must be a valid block
         /// identifier: 'earliest', 'finalized', 'safe', 'latest', 'pending'.
         /// An identifier can be given with an optional offset, e.g. 'latest:-64'
@@ -281,6 +285,9 @@ pub enum PoolSub {
         /// span, independent of `--chunk`.
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
+        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
+        #[arg(long = "registry-manifest", value_name = "PATH")]
+        registry_manifest: Option<PathBuf>,
         /// Capture a checkpoint every this many blocks.
         #[arg(
             long = "checkpoint-cadence",
@@ -999,12 +1006,14 @@ fn pool(command: &PoolSub) -> PoolCommand {
         PoolSub::Update {
             chunk_size,
             max_block_range,
+            registry_manifest,
             to_block,
             verify,
             verify_all_interval,
         } => PoolCommand::Update {
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
+            registry_manifest: registry_manifest.clone(),
             to_block: to_block.clone(),
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,
@@ -1012,12 +1021,14 @@ fn pool(command: &PoolSub) -> PoolCommand {
         PoolSub::Sync {
             chunk_size,
             max_block_range,
+            registry_manifest,
             checkpoint_cadence,
             verify,
             verify_all_interval,
         } => PoolCommand::Sync {
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
+            registry_manifest: registry_manifest.clone(),
             checkpoint_cadence: *checkpoint_cadence,
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,

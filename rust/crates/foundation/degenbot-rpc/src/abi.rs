@@ -483,7 +483,7 @@ impl Slot0Prefix {
     ///
     /// Returns [`ProviderError::DecodingError`] when the bytes are shorter than
     /// the pair or either word is not canonical for its declared width.
-    fn decode(bytes: &[u8]) -> ProviderResult<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> ProviderResult<Self> {
         type Prefix = (U160, alloy::primitives::aliases::I24);
         let (sqrt_price_x96, tick) =
             <Prefix as SolValue>::abi_decode_validate(bytes).map_err(|e| {

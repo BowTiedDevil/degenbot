@@ -63,6 +63,7 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block: Some("bogus".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -100,6 +101,7 @@ fn pool_update_default_and_latest_take_no_target_read() {
             &Command::Pool(PoolCommand::Update {
                 chunk_size: 100,
                 max_block_range: 10_000,
+                registry_manifest: None,
                 to_block: to_block.clone(),
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -140,6 +142,7 @@ fn pool_update_with_no_active_exchanges_is_a_noop_without_rpc() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -182,6 +185,7 @@ fn pool_update_cancel_returns_a_cancelled_report_carrying_the_report_counts() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -228,6 +232,7 @@ fn pool_update_without_a_chain_id_is_a_config_failure() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -322,6 +327,7 @@ fn prompt_plans_are_none_for_both_pool_arms() {
         PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -514,6 +520,7 @@ fn pool_sync_refuses_a_zero_width_before_any_rpc() {
             PoolCommand::Sync {
                 chunk_size: 0,
                 max_block_range: 10_000,
+                registry_manifest: None,
                 checkpoint_cadence: 32,
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -524,6 +531,7 @@ fn pool_sync_refuses_a_zero_width_before_any_rpc() {
             PoolCommand::Sync {
                 chunk_size: 10_000,
                 max_block_range: 10_000,
+                registry_manifest: None,
                 checkpoint_cadence: 0,
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -590,6 +598,7 @@ fn drop_failure_message(db_path: &Path) -> String {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 100,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -899,6 +908,7 @@ fn run_pool_update_against_with_seed(
         &Command::Pool(PoolCommand::Update {
             chunk_size: 100,
             max_block_range: 10_000,
+            registry_manifest: None,
             to_block,
             verify_all: false,
             verify_all_interval: 1_000_000,

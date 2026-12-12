@@ -287,6 +287,8 @@ pub struct InheritedMapCtx<'a> {
     pub rt: &'static tokio::runtime::Runtime,
     /// V4 `pool_hash` hex -> the `PoolManager` address.
     pub v4_manager_addresses: &'a std::collections::HashMap<String, Address>,
+    /// Exchange ids whose maps belong to the current run's selected scopes.
+    pub scope_cursors: &'a std::collections::HashMap<i64, u64>,
 }
 
 /// Context for the pre-transaction market-wide gate (Perf A): everything the
@@ -311,6 +313,9 @@ pub struct PreCommitFullVerifyCtx<'a> {
     /// V4 `pool_hash` hex -> the `PoolManager` address (chunk-new pools ride
     /// this - they have no committed manager row yet).
     pub v4_manager_addresses: &'a std::collections::HashMap<String, Address>,
+    /// Selected exchange ids for inherited verification; ordinary full-map
+    /// verification leaves this unset.
+    pub scope_cursors: Option<&'a std::collections::HashMap<i64, u64>>,
 }
 
 /// The check set for [`verify_all_pools_pre_commit`]: one
@@ -336,6 +341,13 @@ fn collect_pre_commit_checks(
         let Some(state) = ctx.db.v3_pool_update_state(ctx.chain_id, &addr_str)? else {
             continue;
         };
+        // A later out-of-scope snapshot cannot be evidence at this run's earlier
+        // verification height. Mixed cold starts legitimately create that shape.
+        if state.snapshot_block() > ctx.block_number
+            && !staged_ahead_of_scope(ctx, *addr, state.snapshot_block())?
+        {
+            continue;
+        }
         let tick_data = ctx
             .db
             .v3_liquidity_map(state.pool_id, state.snapshot_block())?;
@@ -372,6 +384,9 @@ fn collect_pre_commit_checks(
         else {
             continue;
         };
+        if state.snapshot_block() > ctx.block_number {
+            continue;
+        }
         let tick_data = ctx
             .db
             .v4_liquidity_map(state.pool_id, state.snapshot_block())?;
@@ -440,6 +455,7 @@ pub fn verify_inherited_map(ctx: &InheritedMapCtx<'_>) -> Result<Vec<PoolMapDive
         rt: ctx.rt,
         preverified: &planned,
         v4_manager_addresses: ctx.v4_manager_addresses,
+        scope_cursors: Some(ctx.scope_cursors),
     };
     let (v3_checks, v4_checks) = collect_pre_commit_checks(&full)?;
     let mut report: Vec<PoolMapDivergence> = Vec::new();
@@ -473,6 +489,24 @@ pub fn verify_inherited_map(ctx: &InheritedMapCtx<'_>) -> Result<Vec<PoolMapDive
         }
     }
     Ok(report)
+}
+
+/// Whether a future V3 map is ahead of its selected owner's cursor. Settled
+/// snapshots at or below that cursor are not inheritance at an older run height;
+/// staged-ahead maps must remain visible to the typed refusal.
+fn staged_ahead_of_scope(
+    ctx: &PreCommitFullVerifyCtx<'_>,
+    pool: Address,
+    snapshot: u64,
+) -> Result<bool, RunError> {
+    let Some(cursors) = ctx.scope_cursors else {
+        return Ok(false);
+    };
+    Ok(ctx
+        .db
+        .pool_owners(ctx.chain_id, &[pool])?
+        .into_iter()
+        .any(|(_, owner)| cursors.get(&owner).is_some_and(|cursor| snapshot > *cursor)))
 }
 
 /// The V4 verifier target a `pool_hash` names: the managed pool's `PoolId` at

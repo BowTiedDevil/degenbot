@@ -68,13 +68,15 @@ use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use crate::bootstrap::{
-    run_v2_cold_bootstrap, stop_reason as bootstrap_stop_reason, BootstrapError, BootstrapStop,
-    NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
+    enumerator_for, run_cold_bootstrap, stop_reason as bootstrap_stop_reason, BootstrapError,
+    BootstrapStop, ColdBootSelection, NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec,
+    BOOTSTRAP_BATCH_SIZE,
 };
 use crate::fetch::{
     fetch_pool_created_logs_for_spec, fetch_v3_liquidity_logs_grouped,
     fetch_v4_liquidity_logs_grouped, PoolFamily,
 };
+use crate::registry::DiscoveredPoolSets;
 use crate::run::{
     apply_chunk_relations, compute_preverified_liquidity, map_pool_creations,
     verify_precomputed_maps, ChunkInputs, ChunkProgress, PoolCreationToWrite, ProgressSink,
@@ -177,6 +179,21 @@ pub fn run_pool_sync(
     db: &PoolUpdaterDb<'_>,
     spec: PoolSyncSpec,
 ) -> Result<PoolSyncReport, PoolSyncError> {
+    run_pool_sync_with_registry(db, spec, &DiscoveredPoolSets::default())
+}
+
+/// Advance a run with any verified, externally discovered registries available
+/// to non-enumerable V3 factories.
+///
+/// # Errors
+///
+/// Returns the same target, chain-binding, coordination, bootstrap, and shared
+/// pipeline refusals as [`run_pool_sync`].
+pub fn run_pool_sync_with_registry(
+    db: &PoolUpdaterDb<'_>,
+    spec: PoolSyncSpec,
+    discovered: &DiscoveredPoolSets,
+) -> Result<PoolSyncReport, PoolSyncError> {
     let PoolSyncSpec {
         chain_id,
         stopping,
@@ -213,50 +230,21 @@ pub fn run_pool_sync(
             outcome: StopReason::AlreadyAdvanced,
         });
     }
-    let initialization = if !cancel.load(Ordering::Acquire)
-        && specs.iter().any(|exchange| {
-            matches!(exchange.family, PoolFamily::V2 | PoolFamily::AerodromeV2)
-                && exchange.last_update_block.is_none()
-                && exchange.cursor_origin.as_deref() == Some("cold_boot")
-        }) {
-        let chain = u64::try_from(chain_id)
-            .map_err(|_| PoolSyncError::Bootstrap(BootstrapError::InvalidChainId { chain_id }))?;
-        get_runtime()
-            .block_on(provider.bind_to_chain(chain))
-            .map_err(|error| PoolSyncError::Chain(ChainEvidenceError::from(error)))?;
-        let observations =
-            get_runtime().block_on(observe_target_ceiling(&provider.provider_arc()))?;
-        let initialized = run_v2_cold_bootstrap(
+    let initialization = match initialize_cold_exchanges(
+        &mut specs,
+        ColdInitContext {
             db,
-            PoolBootstrapSpec {
-                chain_id,
-                block: stopping.named_block(),
-                batch_size: BOOTSTRAP_BATCH_SIZE,
-                max_batches: None,
-                cancel: cancel.clone(),
-                progress: Arc::new(NoBootstrapProgress),
-                provider: provider.clone(),
-                now_ms,
-            },
-            observations,
-        )?;
-        if initialized.outcome == BootstrapStop::Cancelled {
-            return Ok(PoolSyncReport {
-                chain_id,
-                from_block: 1,
-                to_block: initialized.block.unwrap_or(0),
-                deferred_above: None,
-                committed_through: initialized.committed_through,
-                chunks_committed: 0,
-                total_pools_written: initialized.pools_committed,
-                total_liquidity_applies: initialized.liquidity_maps_committed,
-                outcome: StopReason::Cancelled,
-            });
-        }
-        specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
-        Some((observations, initialized))
-    } else {
-        None
+            chain_id,
+            stopping: &stopping,
+            cancel: &cancel,
+            provider: &provider,
+            now_ms,
+            discovered,
+        },
+    )? {
+        ColdInitialization::NotRequired => None,
+        ColdInitialization::Completed(observations, report) => Some((observations, report)),
+        ColdInitialization::Cancelled(report) => return Ok(report),
     };
 
     // A policy that names its block filters the scope set before the fence is
@@ -273,13 +261,17 @@ pub fn run_pool_sync(
         })
         .collect();
     if specs.is_empty() {
+        let (to_block, committed_through) =
+            initialization.as_ref().map_or((1, None), |(_, report)| {
+                (report.block.unwrap_or(1), report.committed_through)
+            });
         return Ok(with_initialization(
             PoolSyncReport {
                 chain_id,
                 from_block: 1,
-                to_block: 1,
+                to_block,
                 deferred_above: None,
-                committed_through: None,
+                committed_through,
                 chunks_committed: 0,
                 total_pools_written: 0,
                 total_liquidity_applies: 0,
@@ -325,6 +317,142 @@ pub fn run_pool_sync(
     Ok(with_initialization(report, initialization.as_ref()))
 }
 
+struct ColdInitContext<'a> {
+    db: &'a PoolUpdaterDb<'a>,
+    chain_id: i64,
+    stopping: &'a StoppingPolicy,
+    cancel: &'a Arc<AtomicBool>,
+    provider: &'a AlloyProvider,
+    now_ms: i64,
+    discovered: &'a DiscoveredPoolSets,
+}
+
+enum ColdInitialization {
+    NotRequired,
+    Completed(TargetObservations, PoolBootstrapReport),
+    Cancelled(PoolSyncReport),
+}
+
+fn cold_bootstrap_spec(ctx: &ColdInitContext<'_>, block: Option<u64>) -> PoolBootstrapSpec {
+    PoolBootstrapSpec {
+        chain_id: ctx.chain_id,
+        block,
+        batch_size: BOOTSTRAP_BATCH_SIZE,
+        max_batches: None,
+        cancel: ctx.cancel.clone(),
+        progress: Arc::new(NoBootstrapProgress),
+        provider: ctx.provider.clone(),
+        now_ms: ctx.now_ms,
+    }
+}
+
+fn initialize_cold_exchanges(
+    specs: &mut Vec<ExchangeSpec>,
+    ctx: ColdInitContext<'_>,
+) -> Result<ColdInitialization, PoolSyncError> {
+    if ctx.cancel.load(Ordering::Acquire)
+        || !specs.iter().any(|exchange| {
+            exchange.last_update_block.is_none()
+                && exchange.cursor_origin.as_deref() == Some("cold_boot")
+                && (enumerator_for(&exchange.name).is_some()
+                    || ctx.discovered.for_factory(exchange.factory).is_some())
+        })
+    {
+        return Ok(ColdInitialization::NotRequired);
+    }
+    let chain = u64::try_from(ctx.chain_id).map_err(|_| {
+        PoolSyncError::Bootstrap(BootstrapError::InvalidChainId {
+            chain_id: ctx.chain_id,
+        })
+    })?;
+    get_runtime()
+        .block_on(ctx.provider.bind_to_chain(chain))
+        .map_err(|error| PoolSyncError::Chain(ChainEvidenceError::from(error)))?;
+    let observations =
+        get_runtime().block_on(observe_target_ceiling(&ctx.provider.provider_arc()))?;
+    let discovered_target = specs
+        .iter()
+        .filter(|exchange| {
+            exchange.last_update_block.is_none()
+                && exchange.cursor_origin.as_deref() == Some("cold_boot")
+        })
+        .filter_map(|exchange| ctx.discovered.for_factory(exchange.factory))
+        .map(|registry| registry.target_block)
+        .min();
+    let mut discovered_report = None;
+    if let Some(target) = discovered_target {
+        let block = ctx
+            .stopping
+            .named_block()
+            .map_or(target, |stop| stop.min(target));
+        let report = run_cold_bootstrap(
+            ctx.db,
+            cold_bootstrap_spec(&ctx, Some(block)),
+            observations,
+            ctx.discovered,
+            ColdBootSelection::DiscoveredOnly,
+        )?;
+        if report.outcome == BootstrapStop::Cancelled {
+            return Ok(ColdInitialization::Cancelled(cancelled_initialization(
+                ctx.chain_id,
+                &report,
+            )));
+        }
+        discovered_report = Some(report);
+    }
+    // A later-deployed enumerable factory reads at the requested stop, not below
+    // its deployment. Discovered rows already carry their checkpoint marker.
+    let remaining = run_cold_bootstrap(
+        ctx.db,
+        cold_bootstrap_spec(&ctx, ctx.stopping.named_block()),
+        observations,
+        ctx.discovered,
+        ColdBootSelection::All,
+    )?;
+    let initialized = if let Some(mut first) = discovered_report {
+        merge_bootstrap_report(&mut first, remaining);
+        first
+    } else {
+        remaining
+    };
+    if initialized.outcome == BootstrapStop::Cancelled {
+        return Ok(ColdInitialization::Cancelled(cancelled_initialization(
+            ctx.chain_id,
+            &initialized,
+        )));
+    }
+    *specs = load_active_exchange_specs(ctx.db, ctx.chain_id).map_err(RunError::from)?;
+    Ok(ColdInitialization::Completed(observations, initialized))
+}
+
+fn merge_bootstrap_report(total: &mut PoolBootstrapReport, next: PoolBootstrapReport) {
+    total.batches_committed += next.batches_committed;
+    total.pools_committed += next.pools_committed;
+    total.liquidity_maps_committed += next.liquidity_maps_committed;
+    total.pools_remaining = next.pools_remaining;
+    total.block = next.block.or(total.block);
+    total.committed_through = match (total.committed_through, next.committed_through) {
+        (Some(current), Some(next)) => Some(current.min(next)),
+        (current, next) => current.or(next),
+    };
+    total.outcome = next.outcome;
+    total.exchanges.extend(next.exchanges);
+}
+
+fn cancelled_initialization(chain_id: i64, initialized: &PoolBootstrapReport) -> PoolSyncReport {
+    PoolSyncReport {
+        chain_id,
+        from_block: 1,
+        to_block: initialized.block.unwrap_or(0),
+        deferred_above: None,
+        committed_through: initialized.committed_through,
+        chunks_committed: 0,
+        total_pools_written: initialized.pools_committed,
+        total_liquidity_applies: initialized.liquidity_maps_committed,
+        outcome: StopReason::Cancelled,
+    }
+}
+
 fn with_initialization(
     mut report: PoolSyncReport,
     initialization: Option<&(TargetObservations, PoolBootstrapReport)>,
@@ -332,6 +460,7 @@ fn with_initialization(
     if let Some((_, initialized)) = initialization {
         report.total_pools_written += initialized.pools_committed;
         report.total_liquidity_applies += initialized.liquidity_maps_committed;
+        report.committed_through = report.committed_through.or(initialized.committed_through);
     }
     report
 }
@@ -1022,6 +1151,10 @@ impl SyncFlow<'_> {
         if trust_mark_recorded {
             return Ok(());
         }
+        let scope_cursors: std::collections::HashMap<i64, u64> = scopes
+            .iter()
+            .map(|scope| (scope.spec.id, scope.start.saturating_sub(1)))
+            .collect();
         let ctx = crate::verify::InheritedMapCtx {
             db: self.db,
             chain_id: self.chain_id,
@@ -1030,6 +1163,7 @@ impl SyncFlow<'_> {
             provider: self.alloy_provider,
             rt: get_runtime(),
             v4_manager_addresses: &std::collections::HashMap::new(),
+            scope_cursors: &scope_cursors,
         };
         let map_present = inherited_map_present(self.db, self.chain_id)?;
         if !inherited_pass_due(false, inherited_block, map_present) {
@@ -1138,7 +1272,8 @@ impl SyncFlow<'_> {
             .unwrap_or(chunk_end);
         let rpc_round_trips_start = degenbot_rpc::provider::rpc_round_trips();
         let fetch_started = Instant::now();
-        let inputs = self.fetch_chunk(scopes, chunk_end)?;
+        let mut inputs = self.fetch_chunk(scopes, chunk_end)?;
+        self.filter_precursor_v3_events(scopes, &mut inputs)?;
         let fetch_time = fetch_started.elapsed();
         self.refuse_bootstrap_staged_rows(writer, scopes, &inputs)?;
 
@@ -1194,6 +1329,7 @@ impl SyncFlow<'_> {
                 rt,
                 preverified: &preverified,
                 v4_manager_addresses: &inputs.v4_manager_addresses,
+                scope_cursors: None,
             })?;
             verify_time += full_started.elapsed();
         }
@@ -1272,6 +1408,52 @@ impl SyncFlow<'_> {
     /// the half-finished bootstrap that caused it.
     ///
     /// A creation whose row already exists IS that collision, and it is decidable here —
+    /// Drop shared-scan V3 events that predate the emitting pool owner's own
+    /// cursor. A lagging owner still receives its events; a settled checkpoint
+    /// does not replay the history its snapshot already includes.
+    fn filter_precursor_v3_events(
+        &self,
+        scopes: &[ScopeStart],
+        inputs: &mut ChunkInputs,
+    ) -> Result<(), PoolSyncError> {
+        let Some(first) = scopes.first() else {
+            return Ok(());
+        };
+        if scopes.iter().all(|scope| scope.start == first.start) {
+            return Ok(());
+        }
+        let starts: std::collections::HashMap<i64, u64> = scopes
+            .iter()
+            .map(|scope| (scope.spec.id, scope.start))
+            .collect();
+        let mut filtered = std::collections::HashMap::with_capacity(inputs.v3_liquidity.len());
+        for (pool, events) in std::mem::take(&mut inputs.v3_liquidity) {
+            let owner_starts: Vec<u64> = self
+                .db
+                .pool_owners(self.chain_id, &[pool])?
+                .into_iter()
+                .filter_map(|(_, owner)| starts.get(&owner).copied())
+                .collect();
+            if owner_starts.is_empty() {
+                filtered.insert(pool, events);
+                continue;
+            }
+            let events: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    owner_starts
+                        .iter()
+                        .any(|start| event.position.block() >= *start)
+                })
+                .collect();
+            if !events.is_empty() {
+                filtered.insert(pool, events);
+            }
+        }
+        inputs.v3_liquidity = filtered;
+        Ok(())
+    }
+
     /// on the pre-transaction read pass, before any write — so the run refuses with the
     /// remedy the operator needs. It holds under either marker state a staged bootstrap
     /// can leave: a cold-boot claim (a first, interrupted bootstrap) and an earlier marker
