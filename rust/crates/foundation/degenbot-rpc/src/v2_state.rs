@@ -37,12 +37,14 @@
 //! encoder this crate does not share — and a test asserts the module's own
 //! calldata reproduces them.
 
+use std::num::NonZeroUsize;
+
 use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::{SolCall, SolValue};
 use degenbot_core::errors::{ProviderError, ProviderResult};
 
 use crate::abi::{ContractRead, IAerodromeFactory, IPoolIdentity};
-use crate::multicall3::{multicall3_batch, MulticallOutcome};
+use crate::multicall3::{multicall3_batch_with_concurrency, MulticallOutcome};
 
 /// `keccak256("getReserves()")[0..4]` = `0x0902f1ac`.
 pub const GET_RESERVES_SELECTOR: [u8; 4] = [0x09, 0x02, 0xf1, 0xac];
@@ -123,69 +125,154 @@ pub async fn read_v2_pool_state(
     pool: Address,
     block: u64,
 ) -> ProviderResult<V2PoolState> {
-    let calls = vec![
-        (pool, selector_only(GET_RESERVES_SELECTOR)),
-        (pool, selector_only(TOKEN0_SELECTOR)),
-        (pool, selector_only(TOKEN1_SELECTOR)),
-        (pool, selector_only(STABLE_SELECTOR)),
-        (pool, selector_only(FACTORY_SELECTOR)),
-    ];
-    let outcomes = multicall3_batch(transport, &calls, Some(block)).await?;
-    let [reserves_outcome, token0_outcome, token1_outcome, stable_outcome, factory_outcome] =
-        outcomes.as_slice()
-    else {
+    let mut states = read_v2_pool_states(transport, &[pool], block, NonZeroUsize::MIN).await?;
+    states.pop().ok_or_else(|| ProviderError::DecodingError {
+        message: format!("V2 state batch on {pool} returned no state"),
+    })
+}
+
+/// Read many pairs at one block with two ordered, concurrency-bounded waves.
+/// The first wave answers identity, reserves, and the family probe; the second
+/// answers fees only for pairs whose stable flag exists.
+///
+/// # Errors
+///
+/// Returns the transport, revert, and decoding errors documented for a single
+/// pair, identifying the pair or factory whose answer failed.
+pub async fn read_v2_pool_states(
+    transport: &impl ContractRead,
+    pools: &[Address],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+) -> ProviderResult<Vec<V2PoolState>> {
+    let mut calls = Vec::with_capacity(pools.len() * 5);
+    for pool in pools {
+        calls.extend([
+            (*pool, selector_only(GET_RESERVES_SELECTOR)),
+            (*pool, selector_only(TOKEN0_SELECTOR)),
+            (*pool, selector_only(TOKEN1_SELECTOR)),
+            (*pool, selector_only(STABLE_SELECTOR)),
+            (*pool, selector_only(FACTORY_SELECTOR)),
+        ]);
+    }
+    let outcomes =
+        multicall3_batch_with_concurrency(transport, &calls, Some(block), max_in_flight).await?;
+    if outcomes.len() != calls.len() {
         return Err(ProviderError::DecodingError {
             message: format!(
-                "V2 state batch on {pool} answered {} of {} calls",
+                "V2 state batch answered {} of {} calls",
                 outcomes.len(),
                 calls.len()
             ),
         });
-    };
+    }
 
-    let (reserve0, reserve1, block_timestamp_last) = decode_reserves(reserves_outcome, pool)?;
-    let token0 = decode_returns::<IPoolIdentity::token0Call>(token0_outcome, pool, "token0()")?;
-    let token1 = decode_returns::<IPoolIdentity::token1Call>(token1_outcome, pool, "token1()")?;
-    let factory = decode_returns::<IPoolIdentity::factoryCall>(factory_outcome, pool, "factory()")?;
-
-    let family = match stable_outcome {
-        // A V2 pair has no `stable()`: the revert IS the family verdict.
-        MulticallOutcome::Reverted(_) => V2PairFamily::UniswapV2,
-        MulticallOutcome::Returned(data) => {
-            let stable =
-                bool::abi_decode_validate(data).map_err(|e| ProviderError::DecodingError {
+    let mut partials = Vec::with_capacity(pools.len());
+    let mut fee_indexes = Vec::new();
+    let mut fee_calls = Vec::new();
+    for (pool, outcomes) in pools.iter().zip(outcomes.chunks_exact(5)) {
+        let [reserves_outcome, token0_outcome, token1_outcome, stable_outcome, factory_outcome] =
+            outcomes
+        else {
+            return Err(ProviderError::DecodingError {
+                message: format!("V2 state batch on {pool} did not answer five calls"),
+            });
+        };
+        let (reserve0, reserve1, block_timestamp_last) = decode_reserves(reserves_outcome, *pool)?;
+        let token0 =
+            decode_returns::<IPoolIdentity::token0Call>(token0_outcome, *pool, "token0()")?;
+        let token1 =
+            decode_returns::<IPoolIdentity::token1Call>(token1_outcome, *pool, "token1()")?;
+        let factory =
+            decode_returns::<IPoolIdentity::factoryCall>(factory_outcome, *pool, "factory()")?;
+        let stable = match stable_outcome {
+            MulticallOutcome::Reverted(_) => None,
+            MulticallOutcome::Returned(data) => Some(bool::abi_decode_validate(data).map_err(
+                |e| ProviderError::DecodingError {
                     message: format!("stable() on {pool} decode: {e}"),
-                })?;
-            let call = IAerodromeFactory::getFeeCall { pool, stable };
-            let fee_calls = vec![(factory, Bytes::from(call.abi_encode()))];
-            let fee_outcomes = multicall3_batch(transport, &fee_calls, Some(block)).await?;
-            let [fee_outcome] = fee_outcomes.as_slice() else {
-                return Err(ProviderError::DecodingError {
-                    message: format!(
-                        "Solidly fee batch on {factory} answered {} of 1 call",
-                        fee_outcomes.len()
-                    ),
-                });
+                },
+            )?),
+        };
+        if let Some(stable) = stable {
+            let call = IAerodromeFactory::getFeeCall {
+                pool: *pool,
+                stable,
             };
-            let fee = decode_returns::<IAerodromeFactory::getFeeCall>(
-                fee_outcome,
+            fee_indexes.push(partials.len());
+            fee_calls.push((factory, Bytes::from(call.abi_encode())));
+        }
+        partials.push(PendingV2State {
+            pool: *pool,
+            factory,
+            token0,
+            token1,
+            reserve0,
+            reserve1,
+            block_timestamp_last,
+            stable,
+            fee: None,
+        });
+    }
+
+    if !fee_calls.is_empty() {
+        let fee_outcomes =
+            multicall3_batch_with_concurrency(transport, &fee_calls, Some(block), max_in_flight)
+                .await?;
+        if fee_outcomes.len() != fee_calls.len() {
+            return Err(ProviderError::DecodingError {
+                message: format!(
+                    "Solidly fee batch answered {} of {} calls",
+                    fee_outcomes.len(),
+                    fee_calls.len()
+                ),
+            });
+        }
+        for (index, outcome) in fee_indexes.into_iter().zip(fee_outcomes.iter()) {
+            let factory = partials[index].factory;
+            partials[index].fee = Some(decode_returns::<IAerodromeFactory::getFeeCall>(
+                outcome,
                 factory,
                 "getFee(address,bool)",
-            )?;
-            V2PairFamily::Solidly { stable, fee }
+            )?);
         }
-    };
+    }
+    partials.into_iter().map(PendingV2State::finish).collect()
+}
 
-    Ok(V2PoolState {
-        pool,
-        factory,
-        token0,
-        token1,
-        reserve0,
-        reserve1,
-        block_timestamp_last,
-        family,
-    })
+struct PendingV2State {
+    pool: Address,
+    factory: Address,
+    token0: Address,
+    token1: Address,
+    reserve0: U256,
+    reserve1: U256,
+    block_timestamp_last: u32,
+    stable: Option<bool>,
+    fee: Option<U256>,
+}
+
+impl PendingV2State {
+    fn finish(self) -> ProviderResult<V2PoolState> {
+        let family = match self.stable {
+            None => V2PairFamily::UniswapV2,
+            Some(stable) => V2PairFamily::Solidly {
+                stable,
+                fee: self.fee.ok_or_else(|| ProviderError::DecodingError {
+                    message: format!("Solidly fee batch on {} returned no fee", self.factory),
+                })?,
+            },
+        };
+        Ok(V2PoolState {
+            pool: self.pool,
+            factory: self.factory,
+            token0: self.token0,
+            token1: self.token1,
+            reserve0: self.reserve0,
+            reserve1: self.reserve1,
+            block_timestamp_last: self.block_timestamp_last,
+            family,
+        })
+    }
 }
 
 /// The calldata of a no-argument getter, built from its pinned selector.
@@ -410,6 +497,59 @@ mod tests {
         // instead of answering 30.
     }
 
+    #[tokio::test]
+    async fn multiple_pools_share_state_and_fee_batches_in_input_order() {
+        let other = Address::repeat_byte(0x99);
+        let fee_call = IAerodromeFactory::getFeeCall {
+            pool: other,
+            stable: true,
+        };
+        let transport = ScriptedBootTransport::new()
+            .answer(POOL, get_reserves(), reserves_answer(1_000, 2_000, 42))
+            .answer(POOL, token0_call(), word_address(TOKEN0))
+            .answer(POOL, token1_call(), word_address(TOKEN1))
+            .answer(POOL, factory_call(), word_address(FACTORY))
+            .revert(POOL, stable_call())
+            .answer(other, get_reserves(), reserves_answer(3_000, 4_000, 43))
+            .answer(other, token0_call(), word_address(TOKEN1))
+            .answer(other, token1_call(), word_address(TOKEN0))
+            .answer(other, factory_call(), word_address(FACTORY))
+            .answer(other, stable_call(), word_bool(true))
+            .answer(
+                FACTORY,
+                Bytes::from(fee_call.abi_encode()),
+                word_u256(U256::from(40u8)),
+            );
+
+        let states = read_v2_pool_states(
+            &transport,
+            &[POOL, other],
+            BLOCK,
+            std::num::NonZeroUsize::MIN,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].pool, POOL);
+        assert_eq!(states[0].family, V2PairFamily::UniswapV2);
+        assert_eq!(states[1].pool, other);
+        assert_eq!(states[1].reserve0, U256::from(3_000u16));
+        assert_eq!(states[1].reserve1, U256::from(4_000u16));
+        assert_eq!(
+            states[1].family,
+            V2PairFamily::Solidly {
+                stable: true,
+                fee: U256::from(40u8)
+            }
+        );
+        assert_eq!(
+            transport.batch_calls(),
+            2,
+            "ten state getters share one batch and the Solidly fee shares another"
+        );
+    }
+
     /// A reverted `getReserves()` refuses the read: returning zero reserves
     /// would be invented state, and a drained pool reads the same as a dead one.
     #[tokio::test]
@@ -455,7 +595,7 @@ mod tests {
     }
 
     /// Base has a factory-enumerated pair whose reserve1 exceeds uint112 and U128.
-    /// The three-word answer is still ABI-shaped, and V2PoolState stores U256, so
+    /// The three-word answer is still ABI-shaped, and `V2PoolState` stores U256, so
     /// the live value must survive without truncation.
     #[tokio::test]
     async fn an_over_wide_reserve_word_is_preserved() {

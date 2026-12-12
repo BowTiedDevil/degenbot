@@ -16,6 +16,9 @@
 //! boundary is a thin `eth_call` to [`MULTICALL3_ADDRESS`].
 
 use std::future::Future;
+use std::num::NonZeroUsize;
+
+use futures_util::{stream, StreamExt};
 
 use alloy::dyn_abi::{DynSolType, DynSolValue};
 use alloy::primitives::{address, Address, Bytes};
@@ -296,6 +299,61 @@ pub async fn multicall3_batch(
         }
     }
     Ok(results)
+}
+
+/// Run ordered Multicall3 chunks with at most max_in_flight requests pending.
+/// Results retain input order; each failed batch keeps the sequential fallback.
+///
+/// # Errors
+///
+/// Returns the same transport and decoding errors as multicall3_batch.
+pub async fn multicall3_batch_with_concurrency(
+    transport: &impl ContractRead,
+    calls: &[(Address, Bytes)],
+    block_number: Option<u64>,
+    max_in_flight: NonZeroUsize,
+) -> ProviderResult<Vec<MulticallOutcome>> {
+    let chunks: Vec<_> = calls.chunks(MULTICALL3_BATCH_SIZE).collect();
+    let mut pending = stream::iter(
+        chunks
+            .into_iter()
+            .map(|chunk| multicall3_chunk(transport, chunk, block_number)),
+    )
+    .buffered(max_in_flight.get());
+    let mut results = Vec::with_capacity(calls.len());
+    while let Some(chunk) = pending.next().await {
+        results.extend(chunk?);
+    }
+    Ok(results)
+}
+
+async fn multicall3_chunk(
+    transport: &impl ContractRead,
+    chunk: &[(Address, Bytes)],
+    block_number: Option<u64>,
+) -> ProviderResult<Vec<MulticallOutcome>> {
+    match async {
+        let calldata = encode_aggregate3(chunk)?;
+        let data = transport
+            .call(MULTICALL3_ADDRESS, calldata, block_number)
+            .await?;
+        decode_aggregate3_results(&data, chunk.len())
+    }
+    .await
+    {
+        Ok(rows) => Ok(rows.into_iter().map(MulticallOutcome::from).collect()),
+        Err(_) => {
+            let mut results = Vec::with_capacity(chunk.len());
+            for (target, calldata) in chunk {
+                results.push(classify_sub_call(
+                    transport
+                        .call(*target, calldata.clone(), block_number)
+                        .await,
+                )?);
+            }
+            Ok(results)
+        }
+    }
 }
 
 /// A read transport BOUND to one exact block: every call names the snapshot's
@@ -768,6 +826,66 @@ mod tests {
                 MulticallOutcome::Returned(Bytes::from(vec![0x2a])),
                 MulticallOutcome::Reverted(Bytes::from(revert_payload)),
             ]
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct ConcurrencyProbe {
+        active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ContractRead for ConcurrencyProbe {
+        fn call(
+            &self,
+            _to: Address,
+            _data: Bytes,
+            _block: Option<u64>,
+        ) -> impl std::future::Future<Output = ProviderResult<Bytes>> + Send {
+            use std::sync::atomic::Ordering;
+
+            let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak.fetch_max(active, Ordering::AcqRel);
+            let active = std::sync::Arc::clone(&self.active);
+            let mut pending = true;
+            std::future::poll_fn(move |cx| {
+                if pending {
+                    pending = false;
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+                std::task::Poll::Ready(Ok(aggregate3_return(&vec![
+                    (true, vec![0x2a]);
+                    MULTICALL3_BATCH_SIZE
+                ])))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_batches_obey_the_bound_and_preserve_result_order() {
+        let transport = ConcurrencyProbe::default();
+        let calls = vec![sub_call(1); 8 * MULTICALL3_BATCH_SIZE];
+
+        let rows = multicall3_batch_with_concurrency(
+            &transport,
+            &calls,
+            Some(9),
+            std::num::NonZeroUsize::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rows.len(), calls.len());
+        assert!(rows.iter().all(|row| matches!(
+            row,
+            MulticallOutcome::Returned(data) if data.as_ref() == [0x2a]
+        )));
+        assert_eq!(transport.peak.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(
+            transport.active.load(std::sync::atomic::Ordering::Acquire),
+            0
         );
     }
 }

@@ -60,6 +60,7 @@
 //! a state read, a chunk commit - returns through ONE terminal stop, mirroring the
 //! unified engine's own epilogue, so the run registry never stays active.
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -80,12 +81,13 @@ use degenbot_db::{
 use degenbot_rpc::block_target::{observe_target_ceiling, BlockTargetError, TargetObservations};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::factory_enumeration::{
-    enumerate_factory_pools_with, EnumerationOutcome, EnumerationProgress, FactoryEnumerator,
+    enumerate_factory_pools_with_concurrency, EnumerationOutcome, EnumerationProgress,
+    FactoryEnumerator,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMap as FetchedLiquidityMap;
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_rpc::{fetch_tick_map, read_v2_pool_state, V2PairFamily, V2PoolState};
+use degenbot_rpc::{fetch_tick_map, read_v2_pool_states, V2PairFamily, V2PoolState};
 use hashbrown::HashMap as BrownMap;
 
 use crate::fetch::PoolFamily;
@@ -120,6 +122,11 @@ pub const POOL_BOOTSTRAP_FAMILY: &str = "pool-bootstrap";
 /// The first block a cold-boot exchange's first chunk starts: block 1, one past the
 /// genesis marker an `exchanges` row cannot state as "processed".
 const BOOTSTRAP_START: u64 = 1;
+
+const V2_SNAPSHOT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
+    Some(value) => value,
+    None => NonZeroUsize::MIN,
+};
 
 /// The cadence of the operator-facing enumeration line. A leg is 1024 entries, so a
 /// 3M-pair scan would otherwise print 3000 lines; the throttle keeps the console readable
@@ -954,13 +961,16 @@ impl BootstrapRun<'_> {
             let pools = std::mem::take(&mut exchange.dynamic);
             if !is_v3_family(exchange.spec.family) {
                 let spec = exchange.spec.clone();
-                let rows = get_runtime().block_on(async {
-                    let mut rows = Vec::with_capacity(pools.len());
-                    for pool in &pools {
-                        rows.push(v2_row(self.provider, &spec, *pool, block).await?);
-                    }
-                    Ok::<_, BootstrapError>(rows)
-                })?;
+                let states = get_runtime().block_on(read_v2_pool_states(
+                    self.provider,
+                    &pools,
+                    block,
+                    V2_SNAPSHOT_READ_CONCURRENCY,
+                ))?;
+                let rows = states
+                    .iter()
+                    .map(|state| v2_row(&spec, state))
+                    .collect::<Result<Vec<_>, _>>()?;
                 for row in rows {
                     let (pool_id, token0, token1) = self.stored_identity(exchange, row.address)?;
                     if (token0, token1) != (row.token0_address, row.token1_address) {
@@ -1124,11 +1134,12 @@ impl BootstrapRun<'_> {
         let exchange_id = exchange.spec.id;
         let name = exchange.spec.name.clone();
         let last_log = std::cell::Cell::new(Instant::now());
-        let outcome = get_runtime().block_on(enumerate_factory_pools_with(
+        let outcome = get_runtime().block_on(enumerate_factory_pools_with_concurrency(
             self.provider,
             exchange.spec.factory,
             exchange.enumerator,
             Some(block),
+            V2_SNAPSHOT_READ_CONCURRENCY,
             self.cancel,
             &|progress: EnumerationProgress| {
                 let elapsed = started.elapsed();
@@ -1293,13 +1304,16 @@ impl BootstrapRun<'_> {
             .collect();
         if !v2_pools.is_empty() {
             let spec = exchange.spec.clone();
-            let rows = get_runtime().block_on(async {
-                let mut rows = Vec::with_capacity(v2_pools.len());
-                for pool in &v2_pools {
-                    rows.push(v2_row(self.provider, &spec, *pool, block).await?);
-                }
-                Ok::<_, BootstrapError>(rows)
-            })?;
+            let states = get_runtime().block_on(read_v2_pool_states(
+                self.provider,
+                &v2_pools,
+                block,
+                V2_SNAPSHOT_READ_CONCURRENCY,
+            ))?;
+            let rows = states
+                .iter()
+                .map(|state| v2_row(&spec, state))
+                .collect::<Result<Vec<_>, _>>()?;
             plan.v2.push((
                 exchange.spec.id,
                 exchange.spec.name.clone(),
@@ -1583,13 +1597,8 @@ fn terminal_exit(
 }
 
 /// The V2 row one enumerated pool's answers state.
-async fn v2_row(
-    provider: &AlloyProvider,
-    spec: &ExchangeSpec,
-    pool: Address,
-    block: u64,
-) -> Result<V2PoolRowInput, BootstrapError> {
-    let state: V2PoolState = read_v2_pool_state(provider, pool, block).await?;
+fn v2_row(spec: &ExchangeSpec, state: &V2PoolState) -> Result<V2PoolRowInput, BootstrapError> {
+    let pool = state.pool;
     if state.factory != spec.factory || state.pool != pool {
         return Err(BootstrapError::ShapeMismatch {
             exchange: spec.name.clone(),

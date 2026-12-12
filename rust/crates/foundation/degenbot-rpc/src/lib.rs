@@ -93,4 +93,4 @@ pub use head_watch::{HeadWatch, HeadWatchConfig, HeadWatchError};
 pub use observation::AlloyObservationProvider;
 pub use tick_bootstrap::AlloyTickWordSource;
 pub use tick_map_bootstrap::fetch_tick_map;
-pub use v2_state::{read_v2_pool_state, V2PairFamily, V2PoolState};
+pub use v2_state::{read_v2_pool_state, read_v2_pool_states, V2PairFamily, V2PoolState};

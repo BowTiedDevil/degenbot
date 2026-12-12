@@ -33,8 +33,11 @@
 //! reached — a partial set is never returned as the whole set, because the caller
 //! must not advance a chain-completeness marker over an unread tail.
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures_util::{stream, StreamExt};
 
 use alloy::primitives::{Address, Bytes, U256};
 use degenbot_core::errors::{ProviderError, ProviderResult};
@@ -222,33 +225,74 @@ pub async fn enumerate_factory_pools_with(
     cancel: &AtomicBool,
     on_progress: &impl Fn(EnumerationProgress),
 ) -> ProviderResult<EnumerationOutcome> {
+    enumerate_factory_pools_with_concurrency(
+        transport,
+        factory,
+        kind,
+        block_number,
+        NonZeroUsize::MIN,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Enumerate ordered factory legs with a bounded number of requests in flight.
+/// Progress and decoded addresses retain index order; cancellation stops new
+/// work at the next completed leg boundary.
+///
+/// # Errors
+///
+/// Returns the same transport and entry-decoding errors as the serial entry.
+pub async fn enumerate_factory_pools_with_concurrency(
+    transport: &impl ContractRead,
+    factory: Address,
+    kind: FactoryEnumerator,
+    block_number: Option<u64>,
+    max_in_flight: NonZeroUsize,
+    cancel: &AtomicBool,
+    on_progress: &impl Fn(EnumerationProgress),
+) -> ProviderResult<EnumerationOutcome> {
     let total = factory_pool_count(transport, factory, kind, block_number).await?;
     // One leg is one batch. Reserved as one leg rather than as `total`: the count
     // is untrusted input, so a bogus billions-entry count must not become a
     // billions-entry allocation before the first leg answers.
     let mut pools = Vec::with_capacity(MULTICALL3_BATCH_SIZE);
     let leg_width = u64::try_from(MULTICALL3_BATCH_SIZE).unwrap_or(u64::MAX);
-    let mut read: u64 = 0;
-    while read < total {
+    let legs = (0..total).step_by(MULTICALL3_BATCH_SIZE).map(|start| {
+        let end = start.saturating_add(leg_width).min(total);
+        async move {
+            let calls = enumeration_calls(factory, kind, start..end);
+            let outcomes = multicall3_batch(transport, &calls, block_number).await?;
+            Ok::<_, ProviderError>((start, end, calls.len(), outcomes))
+        }
+    });
+    let mut pending = stream::iter(legs).buffered(max_in_flight.get());
+    let mut read = 0;
+    loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(EnumerationOutcome::Cancelled { read, total });
         }
-        let end = read.saturating_add(leg_width).min(total);
-        let calls = enumeration_calls(factory, kind, read..end);
-        let outcomes = multicall3_batch(transport, &calls, block_number).await?;
-        if outcomes.len() != calls.len() {
+        let Some(leg) = pending.next().await else {
+            break;
+        };
+        let (start, end, expected, outcomes) = leg?;
+        if outcomes.len() != expected {
             return Err(ProviderError::DecodingError {
                 message: format!(
-                    "{} on {factory}: leg {read}..{end} answered {} of {} entries",
+                    "{} on {factory}: leg {start}..{end} answered {} of {} entries",
                     kind.name(),
                     outcomes.len(),
-                    calls.len()
+                    expected
                 ),
             });
         }
-        pools.extend(decode_entries(&outcomes, kind, factory, read..end, total)?);
+        pools.extend(decode_entries(&outcomes, kind, factory, start..end, total)?);
         read = end;
         on_progress(EnumerationProgress { read, total });
+        if read >= total {
+            break;
+        }
     }
     Ok(EnumerationOutcome::Complete(pools))
 }

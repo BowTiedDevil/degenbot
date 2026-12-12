@@ -242,8 +242,8 @@ fn a1_enumeration_populates_pools_without_logs() {
         "a bootstrap reads no logs: enumeration + state reads only"
     );
     assert_eq!(
-        stub_state.eth_calls, 8,
-        "the count read, one enumeration batch, and two batches per pool: every batch decoded"
+        stub_state.eth_calls, 4,
+        "the count, one enumeration batch, one shared state batch, and one shared fee batch"
     );
     drop(stub_state);
 
