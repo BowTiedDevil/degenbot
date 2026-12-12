@@ -101,6 +101,8 @@ pub struct StubState {
     pub get_logs: Vec<Value>,
     /// Every method name the driver issued, in order.
     pub methods: Vec<String>,
+    /// Every block tag or number the driver named.
+    pub block_tags: Vec<String>,
     /// Every sub-call target the driver named inside a Multicall3 batch.
     pub sub_calls: Vec<Address>,
     /// How many `eth_call` requests the driver issued (one per Multicall3 batch when
@@ -123,6 +125,7 @@ impl StubState {
             ticks_after: Vec::new(),
             get_logs: Vec::new(),
             methods: Vec::new(),
+            block_tags: Vec::new(),
             sub_calls: Vec::new(),
             eth_calls: 0,
             requests: 0,
@@ -332,6 +335,7 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
         "eth_blockNumber" => Ok(json!(format!("0x{:x}", held.latest))),
         "eth_getBlockByNumber" => {
             let tag = params[0].as_str().unwrap_or_default().to_string();
+            held.block_tags.push(tag.clone());
             let height = match tag.as_str() {
                 "latest" => held.latest,
                 "finalized" => {

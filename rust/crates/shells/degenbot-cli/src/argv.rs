@@ -39,9 +39,9 @@ use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use degenbot_cli_core::{
     AaveCommand, CliContext, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand,
     FleetCommand, PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry,
-    StrategyCommand, StrategyFacet, DEFAULT_BOOTSTRAP_BATCH_SIZE, DEFAULT_CHECKPOINT_CADENCE,
-    DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE, DEFAULT_MAX_EVIDENCE_BYTES,
-    DEFAULT_MAX_UNFINALIZED_BLOCKS, DEFAULT_VERIFY_ALL_INTERVAL,
+    StrategyCommand, StrategyFacet, DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
+    DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{EnvVars, NodeTransport, ProcessEnv, DEFAULT_CHAIN_ID_ENV};
 
@@ -301,38 +301,6 @@ pub enum PoolSub {
             value_parser = clap::value_parser!(u64).range(1..)
         )]
         verify_all_interval: u64,
-    },
-    /// Populate every enumerable exchange from a factory SNAPSHOT: enumerate its
-    /// pools and read each pool's state at the pinned block, committing them as
-    /// synthesized chunks. Issues no `eth_getLogs`, so it needs a node that
-    /// answers factory enumeration and state reads (a pruned node will do),
-    /// never a log scan.
-    Bootstrap {
-        /// The number of pools ONE transaction commits, summed across every
-        /// exchange the run holds.
-        #[arg(
-            long = "batch-size",
-            value_name = "POOLS",
-            default_value_t = DEFAULT_BOOTSTRAP_BATCH_SIZE,
-            value_parser = positive_count
-        )]
-        batch_size: usize,
-        /// The block the snapshot reads: 'earliest', 'finalized', 'safe',
-        /// 'latest', 'pending', or an identifier with an offset
-        /// ('latest:-64'). ONE block is pinned for the whole run — every
-        /// enumerated pool and every state read answers at it. Omitted (or a bare
-        /// 'latest') pins the lower of the run's observed chain tip and its
-        /// finalized block, with no reorg-horizon term; a pin above that ceiling
-        /// is refused rather than committed above finality.
-        #[arg(long = "block", value_name = "BLOCK")]
-        block: Option<String>,
-        /// Commit at most this many batches, then stop at the batch boundary.
-        #[arg(
-            long = "max-batches",
-            value_name = "BATCHES",
-            value_parser = positive_count
-        )]
-        max_batches: Option<usize>,
     },
     /// Reset ONE exchange: purge its pools, liquidity maps, and continuous
     /// evidence, then re-seed the cold-boot substrate a fresh activation writes.
@@ -1054,15 +1022,6 @@ fn pool(command: &PoolSub) -> PoolCommand {
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,
         },
-        PoolSub::Bootstrap {
-            batch_size,
-            block,
-            max_batches,
-        } => PoolCommand::Bootstrap {
-            batch_size: *batch_size,
-            block: block.clone(),
-            max_batches: *max_batches,
-        },
         PoolSub::Reset {
             chain,
             name,
@@ -1302,22 +1261,6 @@ fn facet_of(arg: FacetArg) -> StrategyFacet {
         FacetArg::MevblockerBackrun => StrategyFacet::MevblockerBackrun,
         FacetArg::TxpoolBackrun => StrategyFacet::TxpoolBackrun,
     }
-}
-
-/// A positive whole-number argument (`--batch-size`, `--max-batches`).
-///
-/// Zero is refused at the parser because it names no work: a batch of zero pools
-/// commits nothing and never terminates the run's loop, and a cap of zero
-/// commits nothing at all. `clap`'s `range` covers the integer parsers only, so
-/// the bound is stated here with a message the operator can act on.
-fn positive_count(text: &str) -> Result<usize, String> {
-    let value: usize = text
-        .parse()
-        .map_err(|_| format!("{text:?} is not a whole number"))?;
-    if value == 0 {
-        return Err("must be at least 1".to_string());
-    }
-    Ok(value)
 }
 
 /// The session chain id for the aave arms, which carry Python's Ethereum

@@ -206,7 +206,7 @@ fn write_response(stream: &mut TcpStream, response: &serde_json::Value) -> std::
     stream.flush()
 }
 
-/// A migrated temp DB with one ACTIVE `uniswap_v2` exchange (a known spec
+/// A migrated temp DB with one ACTIVE `uniswap_v3` exchange (a known spec
 /// name; its fetches stay entirely within `eth_getLogs`) claiming the cold-boot
 /// cursor, so the run starts at block 1.
 fn seeded_db(dir: &Path, file_name: &str) -> PathBuf {
@@ -214,7 +214,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> PathBuf {
     let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let factory = Address::repeat_byte(0xf1);
     let exchange = db
-        .upsert_exchange(CHAIN, "uniswap_v2", factory, None)
+        .upsert_exchange(CHAIN, "uniswap_v3", factory, None)
         .unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(

@@ -1065,6 +1065,9 @@ pub enum RunError {
         /// The disaster door that owns the decision.
         reset: ResetDoor,
     },
+    /// A V2 cold-start snapshot could not initialize at the run's target.
+    #[error("snapshot initialization: {0}")]
+    Bootstrap(#[from] crate::bootstrap::BootstrapError),
     /// The run's target was refused (ADR-111 D2): a target above the observed
     /// ceiling, an endpoint that cannot answer `finalized`, a failed
     /// `finalized` observation, or a malformed tag. No fallback target exists.
@@ -1088,6 +1091,7 @@ impl From<crate::backfill::PoolSyncError> for RunError {
     fn from(error: crate::backfill::PoolSyncError) -> Self {
         use crate::backfill::PoolSyncError;
         match error {
+            PoolSyncError::Bootstrap(error) => Self::Bootstrap(error),
             PoolSyncError::Target(error) => Self::Target(error),
             PoolSyncError::Sync(error) => Self::Sync(error),
             PoolSyncError::Chain(error) => Self::Chain(error),
@@ -1377,6 +1381,7 @@ mod tests {
             v2_fee_token: None,
             rpc_fee_call: None,
             last_update_block: None,
+            cursor_origin: Some("cold_boot".to_string()),
         };
         let row = V3PoolRowInput {
             address: Address::from([0x11; 20]),

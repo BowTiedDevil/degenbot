@@ -119,7 +119,7 @@ pub enum ChunkRefusal {
     /// Two doors, and the refusal names both: finish the bootstrap (it claims the rows it
     /// staged), or reset the exchange (the purge discards them).
     #[error(
-        "the exchange holds {staged} at {pool} while it states {claim} - this run cannot be ordered after it; remedy: complete the bootstrap (`degenbot pool bootstrap`) or reset the exchange (`degenbot pool reset`)"
+        "the exchange holds {staged} at {pool} while it states {claim} - this run cannot be ordered after it; remedy: resume initialization (`degenbot pool update`) or reset the exchange (`degenbot pool reset`)"
     )]
     BootstrapStaged {
         /// The pool the staged state belongs to.
@@ -255,7 +255,7 @@ impl ChunkRefusal {
             Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
             // Staged rows are an operator's decision, not a retry and not a reset-first
             // dead end: the same request is refused until the state is completed
-            // (`pool bootstrap`) or cleared (`pool reset`), and both are a DIFFERENT
+            // (`pool update`) or cleared (`pool reset`), and both are a DIFFERENT
             // request, so the record must not be the intervention that locks the door the
             // remedy comes through.
             Self::BootstrapStaged { .. } => StopReason::ModeMismatch,

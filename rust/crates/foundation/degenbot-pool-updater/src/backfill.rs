@@ -63,10 +63,14 @@ use degenbot_db::sync::{
 use degenbot_db::{
     DbError, PoolUpdaterDb, VerificationPass, VerificationPassKind, VerificationPassOutcome,
 };
-use degenbot_rpc::block_target::{observe_target_ceiling, BlockTargetError};
+use degenbot_rpc::block_target::{observe_target_ceiling, BlockTargetError, TargetObservations};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
+use crate::bootstrap::{
+    run_v2_cold_bootstrap, stop_reason as bootstrap_stop_reason, BootstrapError, BootstrapStop,
+    NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
+};
 use crate::fetch::{
     fetch_pool_created_logs_for_spec, fetch_v3_liquidity_logs_grouped,
     fetch_v4_liquidity_logs_grouped, PoolFamily,
@@ -124,6 +128,9 @@ pub struct PoolSyncReport {
 /// shared-pipeline failure.
 #[derive(Debug, thiserror::Error)]
 pub enum PoolSyncError {
+    /// A V2 cold-start snapshot could not be initialized at the run's target.
+    #[error("snapshot initialization: {0}")]
+    Bootstrap(#[from] BootstrapError),
     /// The target was refused, and there is no fallback target.
     #[error("block target: {0}")]
     Target(#[from] BlockTargetError),
@@ -192,7 +199,7 @@ pub fn run_pool_sync(
         return Err(no_database().into());
     };
     let registry = RunRegistry::new(database)?;
-    let specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
+    let mut specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
     if specs.is_empty() {
         return Ok(PoolSyncReport {
             chain_id,
@@ -206,6 +213,52 @@ pub fn run_pool_sync(
             outcome: StopReason::AlreadyAdvanced,
         });
     }
+    let initialization = if !cancel.load(Ordering::Acquire)
+        && specs.iter().any(|exchange| {
+            matches!(exchange.family, PoolFamily::V2 | PoolFamily::AerodromeV2)
+                && exchange.last_update_block.is_none()
+                && exchange.cursor_origin.as_deref() == Some("cold_boot")
+        }) {
+        let chain = u64::try_from(chain_id)
+            .map_err(|_| PoolSyncError::Bootstrap(BootstrapError::InvalidChainId { chain_id }))?;
+        get_runtime()
+            .block_on(provider.bind_to_chain(chain))
+            .map_err(|error| PoolSyncError::Chain(ChainEvidenceError::from(error)))?;
+        let observations =
+            get_runtime().block_on(observe_target_ceiling(&provider.provider_arc()))?;
+        let initialized = run_v2_cold_bootstrap(
+            db,
+            PoolBootstrapSpec {
+                chain_id,
+                block: stopping.named_block(),
+                batch_size: BOOTSTRAP_BATCH_SIZE,
+                max_batches: None,
+                cancel: cancel.clone(),
+                progress: Arc::new(NoBootstrapProgress),
+                provider: provider.clone(),
+                now_ms,
+            },
+            observations,
+        )?;
+        if initialized.outcome == BootstrapStop::Cancelled {
+            return Ok(PoolSyncReport {
+                chain_id,
+                from_block: 1,
+                to_block: initialized.block.unwrap_or(0),
+                deferred_above: None,
+                committed_through: initialized.committed_through,
+                chunks_committed: 0,
+                total_pools_written: initialized.pools_committed,
+                total_liquidity_applies: initialized.liquidity_maps_committed,
+                outcome: StopReason::Cancelled,
+            });
+        }
+        specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
+        Some((observations, initialized))
+    } else {
+        None
+    };
+
     // A policy that names its block filters the scope set before the fence is
     // taken, so a scope at or past that block is already advanced for this run: it
     // takes no fence, no registry record, and no chunk (ADR-111 D2/D4). A policy
@@ -220,17 +273,20 @@ pub fn run_pool_sync(
         })
         .collect();
     if specs.is_empty() {
-        return Ok(PoolSyncReport {
-            chain_id,
-            from_block: 1,
-            to_block: 1,
-            deferred_above: None,
-            committed_through: None,
-            chunks_committed: 0,
-            total_pools_written: 0,
-            total_liquidity_applies: 0,
-            outcome: StopReason::AlreadyAdvanced,
-        });
+        return Ok(with_initialization(
+            PoolSyncReport {
+                chain_id,
+                from_block: 1,
+                to_block: 1,
+                deferred_above: None,
+                committed_through: None,
+                chunks_committed: 0,
+                total_pools_written: 0,
+                total_liquidity_applies: 0,
+                outcome: StopReason::AlreadyAdvanced,
+            },
+            initialization.as_ref(),
+        ));
     }
     let projections = specs
         .iter()
@@ -260,8 +316,24 @@ pub fn run_pool_sync(
         started: Instant::now(),
         poll_ms,
         checkpoint_cadence,
+        initial_observations: initialization
+            .as_ref()
+            .map(|(observations, _)| *observations),
+        chain_bound: initialization.is_some(),
     };
-    drive_selected(db, &registry, &specs, &projections, false, &request, &flow)
+    let report = drive_selected(db, &registry, &specs, &projections, false, &request, &flow)?;
+    Ok(with_initialization(report, initialization.as_ref()))
+}
+
+fn with_initialization(
+    mut report: PoolSyncReport,
+    initialization: Option<&(TargetObservations, PoolBootstrapReport)>,
+) -> PoolSyncReport {
+    if let Some((_, initialized)) = initialization {
+        report.total_pools_written += initialized.pools_committed;
+        report.total_liquidity_applies += initialized.liquidity_maps_committed;
+    }
+    report
 }
 
 /// The acquisition and ONE terminal epilogue every pool run shares: one sorted
@@ -457,6 +529,8 @@ struct SyncFlow<'a> {
     started: Instant,
     poll_ms: u64,
     checkpoint_cadence: u64,
+    initial_observations: Option<TargetObservations>,
+    chain_bound: bool,
 }
 
 impl SyncFlow<'_> {
@@ -516,7 +590,10 @@ impl SyncFlow<'_> {
     ) -> Result<PoolSyncReport, PoolSyncError> {
         let mut report = self.report(from_block, from_block, StopReason::TargetComplete);
         self.bind_chain(writer)?;
-        let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
+        let observations = match self.initial_observations {
+            Some(observations) => observations,
+            None => get_runtime().block_on(observe_target_ceiling(self.provider))?,
+        };
         let watermark = FinalizedWatermark::observed(observations.finalized);
         let requested = policy
             .stop_at(observations.latest)
@@ -807,6 +884,9 @@ impl SyncFlow<'_> {
     /// evidence is fetched. A covered run states no chain-local claim, so it owes
     /// no binding.
     fn bind_chain(&self, writer: &PoolChunkWriter) -> Result<(), PoolSyncError> {
+        if self.chain_bound {
+            return Ok(());
+        }
         get_runtime()
             .block_on(self.alloy_provider.bind_to_chain(writer.chain_id()))
             .map_err(|error| PoolSyncError::Chain(ChainEvidenceError::from(error)))
@@ -1630,6 +1710,7 @@ fn commit_error(error: ChunkCommitError<DbError>) -> PoolSyncError {
 /// The terminal stop reason a refused run records (ADR-111 D8).
 fn stop_reason(error: &PoolSyncError) -> StopReason {
     match error {
+        PoolSyncError::Bootstrap(error) => bootstrap_stop_reason(error),
         PoolSyncError::Target(error) => match error {
             BlockTargetError::FinalizedUnsupported(_) => StopReason::FinalizedUnsupported,
             BlockTargetError::FinalizedObservationFailed(_) => {
@@ -1656,6 +1737,7 @@ fn stop_reason(error: &PoolSyncError) -> StopReason {
             | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
         },
         PoolSyncError::Run(error) => match error {
+            RunError::Bootstrap(error) => bootstrap_stop_reason(error),
             RunError::Provider(_) => StopReason::ObservationExhausted,
             // A difference over rows this run did not write is suspect state: its
             // typed terminal is the reset route a person decides on (ADR-111

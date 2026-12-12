@@ -573,6 +573,7 @@ impl Fixture {
     fn add_exchange(&self, name: &str, factory: Address) -> i64 {
         let row = self.db.upsert_exchange(CHAIN, name, factory, None).unwrap();
         self.db.set_exchange_active(row.id, true).unwrap();
+        self.set_cursor(row.id, Some(0), "forward");
         row.id
     }
 
@@ -694,7 +695,7 @@ fn head() -> Head {
 fn fetch_retries_spend_the_injected_attempt_budget() {
     let fixture = Fixture::create("attempt-budget.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
+    fixture.set_cursor(exchange, Some(0), "forward");
     let stub = StubNode::spawn_with_unavailable_logs(head());
 
     let built = get_runtime()
@@ -756,22 +757,10 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
         "a null finalized answer has no fallback target, got {error:?}"
     );
     for exchange in [first, second] {
-        let record = fixture.record(exchange).unwrap();
-        assert_eq!(
-            record.origin,
-            RecordOrigin::RunOwned,
-            "a numeric target resolves without a read, so the refusal lands after admission"
+        assert!(
+            fixture.record(exchange).is_none(),
+            "cold initialization observes finality before acquiring a writer"
         );
-        assert_eq!(
-            record.stop_reason,
-            Some(StopReason::FinalizedObservationFailed)
-        );
-        assert_eq!(
-            record.disposition,
-            TerminalDisposition::Retryable,
-            "a failed finalized observation is a retry, never a fallback target"
-        );
-        assert!(record.last_error.is_some(), "the refusal text is recorded");
     }
     assert_eq!(
         stub.count("eth_getLogs"),
@@ -783,7 +772,7 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
 #[test]
 fn a_cold_boot_scope_begins_at_block_one() {
     let fixture = Fixture::create("cold-boot.db");
-    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
+    let exchange = fixture.add_exchange("uniswap_v3", V2_FACTORY);
     fixture.set_cursor(exchange, None, "cold_boot");
     let stub = StubNode::spawn(head(), Vec::new());
 
@@ -881,15 +870,10 @@ fn an_endpoint_on_another_chain_is_refused_before_any_chunk_evidence() {
         (None, Some("cold_boot".to_string())),
         "a refused binding writes no cursor"
     );
-    let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.origin, RecordOrigin::RunOwned);
-    assert_eq!(record.stop_reason, Some(StopReason::ObservationUnavailable));
-    assert_eq!(
-        record.disposition,
-        TerminalDisposition::InterventionRequired
+    assert!(
+        fixture.record(exchange).is_none(),
+        "cold initialization binds before acquiring a writer"
     );
-    assert_eq!(record.lifecycle, Lifecycle::Stopped);
-    assert!(record.last_error.is_some(), "the refusal text is recorded");
 }
 
 #[test]
@@ -1060,7 +1044,7 @@ fn a_max_chunks_cap_below_the_target_stops_administratively() {
 fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     let fixture = Fixture::create("rollback.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
+    fixture.set_cursor(exchange, Some(0), "forward");
     // The pool this chunk's creation log names is already held by ANOTHER exchange, which the
     // run's target leaves with no chunk to owe. The base upsert's `(address, chain)`
     // uniqueness is then the apply's own refusal - the failure shape this test rolls back. The
@@ -1096,11 +1080,11 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     );
     assert_eq!(
         fixture.cursor_row(exchange),
-        (None, Some("cold_boot".to_string())),
-        "the refused chunk rolled every write back and stated no position"
+        (Some(0), Some("forward".to_string())),
+        "the refused chunk rolled every write back and retained the initialized marker"
     );
     let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.cursor, None, "the mirror never advanced either");
+    assert_eq!(record.cursor, Some(0), "the mirror never advanced either");
     assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
     assert_eq!(record.lifecycle, Lifecycle::Failed);
     assert_eq!(
@@ -1272,7 +1256,7 @@ fn a_zero_chunk_size_is_refused() {
 fn progress_reports_every_committed_chunk() {
     let fixture = Fixture::create("progress.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
+    fixture.set_cursor(exchange, Some(0), "forward");
     let stub = StubNode::spawn(head(), Vec::new());
     let sink = Arc::new(CollectSink::default());
     let mut observed = spec(&stub, numeric(10), 5);

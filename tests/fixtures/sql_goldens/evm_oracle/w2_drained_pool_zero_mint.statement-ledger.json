@@ -7,6 +7,11 @@
       "sql": "SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND active = ? ORDER BY id"
     },
     {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, cursor_origin FROM exchanges WHERE chain_id = ? AND active = ?"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN IMMEDIATE"
@@ -272,6 +277,11 @@
       "sql": "SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND active = ? ORDER BY id"
     },
     {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, cursor_origin FROM exchanges WHERE chain_id = ? AND active = ?"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN IMMEDIATE"
@@ -530,6 +540,11 @@
       "arg_count": 1,
       "rows_changed": 0,
       "sql": "SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND active = ? ORDER BY id"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, cursor_origin FROM exchanges WHERE chain_id = ? AND active = ?"
     },
     {
       "arg_count": 0,

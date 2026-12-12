@@ -12,9 +12,9 @@ use degenbot_cli::progress::Surfaces;
 use degenbot_cli_core::{
     AaveCommand, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand, FleetCommand,
     PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry, PosturePatchValue,
-    StrategyCommand, StrategyFacet, DEFAULT_BOOTSTRAP_BATCH_SIZE, DEFAULT_CHECKPOINT_CADENCE,
-    DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE, DEFAULT_MAX_EVIDENCE_BYTES,
-    DEFAULT_MAX_UNFINALIZED_BLOCKS, DEFAULT_VERIFY_ALL_INTERVAL,
+    StrategyCommand, StrategyFacet, DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
+    DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{MapEnv, NodeTransport};
 
@@ -259,46 +259,6 @@ fn pool_sync_takes_no_target_and_states_its_own_widths() {
     assert!(
         Cli::try_parse_from(["degenbot", "pool", "sync", "--to-block", "1000"]).is_err(),
         "pool sync must refuse a target"
-    );
-}
-
-#[test]
-fn pool_bootstrap_states_its_batch_width_and_pin() {
-    assert_eq!(
-        resolve(&["degenbot", "pool", "bootstrap"]),
-        Command::Pool(PoolCommand::Bootstrap {
-            batch_size: DEFAULT_BOOTSTRAP_BATCH_SIZE,
-            block: None,
-            max_batches: None,
-        })
-    );
-    assert_eq!(
-        resolve(&[
-            "degenbot",
-            "pool",
-            "bootstrap",
-            "--batch-size",
-            "256",
-            "--block",
-            "latest:-64",
-            "--max-batches",
-            "3"
-        ]),
-        Command::Pool(PoolCommand::Bootstrap {
-            batch_size: 256,
-            block: Some("latest:-64".to_string()),
-            max_batches: Some(3),
-        })
-    );
-    // Zero names no work — a batch of zero pools never terminates the loop and a
-    // cap of zero commits nothing — so the parser refuses it before any run.
-    assert!(
-        Cli::try_parse_from(["degenbot", "pool", "bootstrap", "--batch-size", "0"]).is_err(),
-        "a zero batch width must be refused"
-    );
-    assert!(
-        Cli::try_parse_from(["degenbot", "pool", "bootstrap", "--max-batches", "0"]).is_err(),
-        "a zero batch cap must be refused"
     );
 }
 

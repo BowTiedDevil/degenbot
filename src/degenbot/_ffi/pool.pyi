@@ -13,102 +13,7 @@ from typing import SupportsIndex
 
 from .cancel import CancelHandle
 
-__all__ = ["run_pool_bootstrap", "run_pool_update", "verify_liquidity_map"]
-
-def run_pool_bootstrap(
-    database_path: str,
-    chain_id: SupportsIndex,
-    batch_size: SupportsIndex,
-    rpc_url: str,
-    cancel_handle: CancelHandle,
-    *,
-    block: SupportsIndex | None = None,
-    max_batches: SupportsIndex | None = None,
-) -> dict:
-    """
-    `degenbot._ffi.pool.run_pool_bootstrap(database_path, chain_id, batch_size,
-    `rpc_url, cancel_handle, *, block=None, max_batches=None) -> dict`
-
-    Populate `chain_id`'s enumerable exchanges from a factory SNAPSHOT: enumerate
-    each factory's pool array as a READ and fetch every enumerated pool's state at
-    ONE pinned block, committing them as synthesized chunks. The run issues ZERO
-    `eth_getLogs` requests, so a pruned node (or an endpoint that refuses logs) can
-    still populate a database — the arm a 3,090,576 pair enumeration exists for.
-
-    See [`degenbot_pool_updater::run_pool_bootstrap`] for the snapshot contract.
-    ONE read block H is resolved BEFORE any enumeration: every enumerated pool and
-    every state read answers at H, so a multi-batch run is still a single instant.
-    The intermediate batches commit rows and maps only — NO marker and NO cursor
-    advance — so an interrupted run's committed rows are its resume point and its
-    exchange row still states no position. Only the FINAL batch's transaction
-    writes the marker: `last_update_block` = H, `cursor_origin` = `continuous`, and
-    that block's hash. A zero-remaining run finishes that marker through an empty
-    anchored chunk, so a run that reports complete always has a real position; a
-    later `run_pool_sync` adopts it and resumes at its successor — never a
-    re-bootstrap.
-
-    The GIL is released across the WHOLE run (`py.detach`). A Python-side
-    `KeyboardInterrupt` won't pre-empt mid-batch: the SIGINT handler calls
-    `cancel_handle.cancel()`, and the loop polls that flag at each BATCH boundary
-    (a batch in flight commits whole, or not at all).
-
-    # Args
-
-    - `database_path` — the writeable `DegenbotDb` path (already migrated to the
-      Rust-owned schema; the run does NOT migrate).
-    - `chain_id` — the chain to populate.
-    - `batch_size` — the pools one transaction commits (must be at least 1).
-    - `rpc_url` — the HTTP RPC endpoint.
-    - `cancel_handle` — a [`CancelHandle`] constructed up front; a
-      `signal.SIGINT` handler calls `.cancel()` on it to stop the run at the next
-      batch boundary.
-    - `block` — `int` to pin the run's ONE read block; `None` for the observed
-      journal-free ceiling (the lower of the tip and the finalized watermark).
-      A pin above that ceiling is refused rather than committed above finality.
-    - `max_batches` — commit at most this many batches, then stop at the batch
-      boundary; `None` runs to completion.
-
-    # Returns
-
-    A `dict` with `status`, `chain_id`, `block`, `batches_committed`,
-    `pools_committed`, `liquidity_maps_committed`, `committed_through`,
-    `remaining`, and `exchanges`.
-
-    `status` is `"complete"` when every enumerated pool is processed,
-    `"batch_limit"` when the `max_batches` cap stopped the run,
-    `"cancelled"` when the cancel flag was set at a batch boundary, and
-    `"unprocessed"` when pools remain with no limit or cancel to explain it — the
-    snapshot is then INCOMPLETE and the run is never reported as complete. All
-    four RETURN the dict carrying the progress reached.
-
-    `block` is the single block every row was read at (the pinned snapshot);
-    `committed_through` is the marker the exchange rows state, written only by the
-    FINAL batch's transaction, so it is `None` for any run that did not finish; and
-    `remaining` is the number of enumerated pools this run did not process — the
-    resume point is the committed rows, not the marker. A run reporting complete
-    finalizes that marker through an empty anchored chunk when its last batch left
-    nothing else to write, so `committed_through` is always a real position.
-
-    `exchanges` is one dict per enumerable exchange: `name`, `enumerated` (the
-    factory's COUNT at the read block), `committed`, `already_committed`,
-    `liquidity_maps`, `marker`, `remaining`, and `interrupted_at` — a
-    `(read, total)` pair when the enumeration was cancelled mid-scan, `None`
-    otherwise. For an interrupted enumeration `remaining` is the whole set the
-    factory reported, never the prefix the scan reached.
-
-    # Raises
-
-    `ValueError` on a target/coordination refusal, a state or enumeration read
-    failure, a pool whose answers contradict the exchange it was enumerated from,
-    or (batch 2 and later) a chain that has not advanced past the marker the batch
-    would state. The in-flight batch is rolled back before returning; committed
-    batches stay durable.
-
-    # Runtime nesting
-
-    Must NOT be called from within an existing `tokio` runtime (the core owns its
-    runtime; nesting panics). See the module docs.
-    """
+__all__ = ["run_pool_update", "verify_liquidity_map"]
 
 def run_pool_update(
     database_path: str,
@@ -239,7 +144,6 @@ def verify_liquidity_map(
     """
 
 __all__ = [
-    "run_pool_bootstrap",
     "run_pool_update",
     "verify_liquidity_map",
 ]

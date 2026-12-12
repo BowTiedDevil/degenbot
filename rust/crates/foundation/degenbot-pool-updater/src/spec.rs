@@ -109,6 +109,8 @@ pub struct ExchangeSpec {
     /// `working_start_block` derivation read this; a restarted run resumes
     /// exactly where the last committed chunk left off (restart-invariant).
     pub last_update_block: Option<i64>,
+    /// The stored cursor origin; only cold_boot plus a NULL marker initializes.
+    pub cursor_origin: Option<String>,
 }
 
 /// The RPC fee-override call an Aerodrome exchange requires: the call it makes,
@@ -228,7 +230,10 @@ fn resolve_static_config(name: &str) -> Option<StaticExchangeConfig> {
 }
 
 /// Build an [`ExchangeSpec`] from a DB row + the static config map.
-fn build_spec(row: ExchangeRow) -> Result<ExchangeSpec, degenbot_db::DbError> {
+fn build_spec(
+    row: ExchangeRow,
+    cursor_origin: Option<String>,
+) -> Result<ExchangeSpec, degenbot_db::DbError> {
     let cfg =
         resolve_static_config(&row.name).ok_or_else(|| degenbot_db::DbError::UnknownExchange {
             name: row.name.clone(),
@@ -244,6 +249,7 @@ fn build_spec(row: ExchangeRow) -> Result<ExchangeSpec, degenbot_db::DbError> {
         v2_fee_token: cfg.v2_fee_token,
         rpc_fee_call: cfg.rpc_fee_call,
         last_update_block: row.last_update_block,
+        cursor_origin,
     })
 }
 
@@ -273,7 +279,13 @@ pub fn load_active_exchange_specs(
     chain_id: i64,
 ) -> Result<Vec<ExchangeSpec>, degenbot_db::DbError> {
     let rows = db.active_exchanges(chain_id)?;
-    rows.into_iter().map(build_spec).collect()
+    let mut origins = db.active_exchange_cursor_origins(chain_id)?;
+    rows.into_iter()
+        .map(|row| {
+            let origin = origins.remove(&row.id).flatten();
+            build_spec(row, origin)
+        })
+        .collect()
 }
 
 #[cfg(test)]

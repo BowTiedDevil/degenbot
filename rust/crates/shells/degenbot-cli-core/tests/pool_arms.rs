@@ -932,7 +932,7 @@ fn pool_update_with_no_finalized_work_reports_an_already_covered_noop() {
     let lines = outcome.report().unwrap().render_lines();
     assert_eq!(
         lines[0],
-        "Chain 8453: already covered through block 50; no chunks committed \
+        "Chain 8453: already covered through block 50; no update chunks committed \
          (0 pools written, 0 liquidity applies)."
     );
     assert!(lines[1].contains("through 5000"));

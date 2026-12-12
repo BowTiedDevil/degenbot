@@ -992,6 +992,7 @@ mod tests {
             v2_fee_token: None,
             rpc_fee_call: Some(RpcFeeCall::AerodromeV3),
             last_update_block: None,
+            cursor_origin: Some("cold_boot".to_string()),
         }
     }
 
@@ -1007,6 +1008,7 @@ mod tests {
             v2_fee_token: None,
             rpc_fee_call: Some(RpcFeeCall::AerodromeV2),
             last_update_block: None,
+            cursor_origin: Some("cold_boot".to_string()),
         }
     }
 

@@ -29,8 +29,8 @@ use degenbot_db::sync::{ChunkRefusal, StagedClaim, StagedState, StoppingPolicy, 
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
     run_pool_bootstrap, run_pool_sync, BootstrapBatch, BootstrapEnumeration, BootstrapError,
-    BootstrapSink, BootstrapStop, NoBootstrapProgress, NoProgress, PoolBootstrapSpec,
-    PoolSyncError, PoolSyncSpec, ProgressSink,
+    BootstrapSink, BootstrapStop, ChunkProgress, NoBootstrapProgress, NoProgress,
+    PoolBootstrapSpec, PoolSyncError, PoolSyncSpec, ProgressSink,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
@@ -164,6 +164,21 @@ impl BootstrapSink for CancellingSink {
             .push((progress.read, progress.total));
         self.cancel
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct CancelAfterChunks {
+    cancel: Arc<AtomicBool>,
+    seen: std::sync::atomic::AtomicUsize,
+    after: usize,
+}
+
+impl ProgressSink for CancelAfterChunks {
+    fn report_chunk(&self, _progress: &ChunkProgress) {
+        if self.seen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 >= self.after {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -446,6 +461,118 @@ fn an_idempotent_rerun_restates_the_marker_once_and_duplicates_no_row() {
 
 /// A2: a later `run_pool_sync` STARTS AT H+1 - it adopts the marker instead of
 /// re-booting, and fetches no history.
+#[test]
+fn update_initializes_a_v2_cold_boot_without_a_log_scan() {
+    let stub = StubNode::spawn(StubState::new(
+        CHAIN as u64,
+        100,
+        (1..=3).map(|index| stub_pool(index, V2_FACTORY)).collect(),
+    ));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "aerodrome_v2", "auto-update.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+
+    let report = run_pool_sync(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        PoolSyncSpec {
+            chain_id: CHAIN,
+            stopping: StoppingPolicy::update_at(100),
+            chunk_size: 500,
+            max_block_range: 1_000,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+            provider: provider(&stub),
+            now_ms: NOW_MS,
+            poll_ms: 1,
+            checkpoint_cadence: 0,
+        },
+    )
+    .expect("update initializes the cold V2 exchange");
+
+    assert_eq!(report.total_pools_written, 3);
+    assert_eq!(report.chunks_committed, 0);
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+    let state = stub.state();
+    assert_eq!(state.get_logs_count(), 0);
+    assert_eq!(
+        state
+            .block_tags
+            .iter()
+            .filter(|tag| tag.as_str() == "finalized")
+            .count(),
+        1,
+        "snapshot and update share one finalized observation"
+    );
+}
+
+#[test]
+fn sync_initializes_a_v2_cold_boot_then_follows_at_h_plus_one() {
+    let stub = StubNode::spawn(StubState::new(
+        CHAIN as u64,
+        100,
+        vec![stub_pool(1, V2_FACTORY)],
+    ));
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_db(dir.path(), "aerodrome_v2", "auto-sync.db");
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let report = run_pool_sync(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        PoolSyncSpec {
+            chain_id: CHAIN,
+            stopping: StoppingPolicy::sync(),
+            chunk_size: 500,
+            max_block_range: 1_000,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: cancel.clone(),
+            progress: Arc::new(CancelAfterChunks {
+                cancel,
+                seen: std::sync::atomic::AtomicUsize::new(0),
+                after: 2,
+            }) as Arc<dyn ProgressSink>,
+            provider: provider(&stub),
+            now_ms: NOW_MS,
+            poll_ms: 1,
+            checkpoint_cadence: 0,
+        },
+    )
+    .expect("sync initializes and follows two blocks");
+
+    assert_eq!(report.total_pools_written, 1);
+    assert_eq!(report.committed_through, Some(102));
+    assert_eq!(stub.state().lowest_log_from_block(), Some(101));
+    assert_eq!(
+        stub.state()
+            .block_tags
+            .iter()
+            .filter(|tag| tag.as_str() == "finalized")
+            .count(),
+        3,
+        "one startup observation, the finalized baseline header, and one follow observation"
+    );
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(102),
+            Some("continuous".to_string()),
+            Some(block_hash(102))
+        )
+    );
+}
+
 #[test]
 fn a2_a_later_sync_resumes_at_h_plus_one() {
     let stub = StubNode::spawn(StubState::new(
@@ -1147,7 +1274,7 @@ fn a_read_failure_terminates_the_registry_record() {
 /// upsert can hit `SQLITE_CONSTRAINT`, and the remedy it names works: completing the
 /// bootstrap claims the rows, and the same sync then advances without re-inserting one.
 #[test]
-fn boot_r1_06_ordinary_sync_refuses_bootstrap_staged_rows() {
+fn boot_r1_06_ordinary_sync_resumes_bootstrap_staged_rows() {
     let pools: Vec<StubPool> = (1..=4).map(|index| stub_pool(index, V2_FACTORY)).collect();
     let mut state = StubState::new(CHAIN as u64, 150, pools.clone());
     // The factory's own creation events, older than the bootstrap's read block: the
@@ -1189,7 +1316,7 @@ fn boot_r1_06_ordinary_sync_refuses_bootstrap_staged_rows() {
         "two pools are staged, unclaimed by any marker"
     );
 
-    let refused = run_pool_sync(
+    let initialized = run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&db),
         PoolSyncSpec {
             chain_id: CHAIN,
@@ -1207,66 +1334,15 @@ fn boot_r1_06_ordinary_sync_refuses_bootstrap_staged_rows() {
             checkpoint_cadence: 0,
         },
     )
-    .expect_err("ordinary sync refuses to write over staged rows");
-
-    let PoolSyncError::Sync(SyncError::Refused {
-        projection,
-        refusal,
-    }) = &refused
-    else {
-        panic!("the refusal is the chunk capability's typed refusal, got {refused:?}");
-    };
-    assert_eq!(projection, "pool-exchange:8453:1");
-    assert_eq!(
-        *refusal,
-        ChunkRefusal::BootstrapStaged {
-            pool: Address::repeat_byte(1),
-            staged: StagedState::Row,
-            claim: StagedClaim::ColdBoot,
-        },
-        "the refusal names the staged row and the cold-boot claim"
-    );
-    let rendered = refused.to_string();
-    assert!(
-        rendered.contains("complete the bootstrap"),
-        "the refusal names the first remedy, got: {rendered}"
-    );
-    assert!(
-        rendered.contains("reset the exchange"),
-        "the refusal names the second remedy, got: {rendered}"
-    );
-    assert!(
-        rendered.contains("no completeness marker (a cold-boot claim)"),
-        "the refusal names the claim the exchange still states, got: {rendered}"
-    );
-
-    // Nothing advanced: the staged rows stay, the claim stays, and no constraint error
-    // ever rolled a chunk back.
-    assert_eq!(marker(&path, exchange_id), base_claim());
-    assert_eq!(
-        scalar(
-            &path,
-            "SELECT COUNT(*) FROM pools WHERE exchange_id = ?1",
-            [exchange_id]
-        ),
-        staged_rows
-    );
-
-    // The named remedy works: completing the bootstrap claims every row it staged...
-    let completed = run_pool_bootstrap(
-        &PoolUpdaterDb::borrow_fixture(&db),
-        bootstrap_spec(Some(100), 1024, None, provider(&stub)),
-    )
-    .expect("the bootstrap completes over the staged rows");
-    assert_eq!(completed.outcome, BootstrapStop::Complete);
-    assert_eq!(completed.pools_committed, 2, "only the uncommitted pools");
-    assert_eq!(completed.committed_through, Some(100));
+    .expect("update completes the staged V2 initialization and advances to the target");
+    assert_eq!(initialized.total_pools_written, 2);
+    assert_eq!(initialized.committed_through, None);
     assert_eq!(
         marker(&path, exchange_id),
         (
-            Some(100),
+            Some(150),
             Some("continuous".to_string()),
-            Some(block_hash(100))
+            Some(block_hash(150))
         )
     );
 
@@ -1290,7 +1366,7 @@ fn boot_r1_06_ordinary_sync_refuses_bootstrap_staged_rows() {
         },
     )
     .expect("a completed bootstrap admits the ordinary sync");
-    assert_eq!(sync.committed_through, Some(150));
+    assert_eq!(sync.committed_through, None);
     assert_eq!(
         scalar(
             &path,
@@ -1403,7 +1479,7 @@ fn boot_r1_06_an_earlier_marker_does_not_hide_staged_rows() {
         "the refusal renders that marker for the operator, got: {rendered}"
     );
     assert!(
-        rendered.contains("complete the bootstrap") && rendered.contains("reset the exchange"),
+        rendered.contains("resume initialization") && rendered.contains("reset the exchange"),
         "the refusal names both remedies, got: {rendered}"
     );
     assert_eq!(
@@ -2225,7 +2301,7 @@ fn r3_q_01_ordinary_sync_refuses_a_map_stamped_ahead_of_its_marker() {
     );
     let rendered = refused.to_string();
     assert!(
-        rendered.contains("complete the bootstrap"),
+        rendered.contains("resume initialization"),
         "the refusal names the first remedy, got: {rendered}"
     );
     assert!(
@@ -2459,7 +2535,7 @@ fn r4_q_01_inherited_staged_map_returns_bootstrap_staged_not_suspicion() {
     );
     let rendered = refused.to_string();
     assert!(
-        rendered.contains("complete the bootstrap"),
+        rendered.contains("resume initialization"),
         "the refusal names the first remedy, got: {rendered}"
     );
     assert!(

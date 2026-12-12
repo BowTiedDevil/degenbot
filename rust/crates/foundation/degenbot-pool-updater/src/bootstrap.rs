@@ -552,6 +552,23 @@ pub fn run_pool_bootstrap(
     db: &PoolUpdaterDb<'_>,
     spec: PoolBootstrapSpec,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
+    run_pool_bootstrap_impl(db, spec, None, false)
+}
+
+pub(crate) fn run_v2_cold_bootstrap(
+    db: &PoolUpdaterDb<'_>,
+    spec: PoolBootstrapSpec,
+    observations: TargetObservations,
+) -> Result<PoolBootstrapReport, BootstrapError> {
+    run_pool_bootstrap_impl(db, spec, Some(observations), true)
+}
+
+fn run_pool_bootstrap_impl(
+    db: &PoolUpdaterDb<'_>,
+    spec: PoolBootstrapSpec,
+    observations: Option<TargetObservations>,
+    v2_cold_only: bool,
+) -> Result<PoolBootstrapReport, BootstrapError> {
     let PoolBootstrapSpec {
         chain_id,
         block: pin,
@@ -573,6 +590,13 @@ pub fn run_pool_bootstrap(
     let specs = load_active_exchange_specs(db, chain_id)?;
     let mut exchanges = Vec::new();
     for spec in specs {
+        if v2_cold_only
+            && (spec.last_update_block.is_some()
+                || spec.cursor_origin.as_deref() != Some("cold_boot")
+                || !matches!(spec.family, PoolFamily::V2 | PoolFamily::AerodromeV2))
+        {
+            continue;
+        }
         let Some(enumerator) = enumerator_for(&spec.name) else {
             continue;
         };
@@ -618,9 +642,13 @@ pub fn run_pool_bootstrap(
         started,
     };
     let chain = u64::try_from(chain_id).map_err(|_| BootstrapError::InvalidChainId { chain_id })?;
-    get_runtime().block_on(run.provider.bind_to_chain(chain))?;
-    let observations =
-        get_runtime().block_on(observe_target_ceiling(&run.provider.provider_arc()))?;
+    let observations = match observations {
+        Some(observations) => observations,
+        None => {
+            get_runtime().block_on(run.provider.bind_to_chain(chain))?;
+            get_runtime().block_on(observe_target_ceiling(&run.provider.provider_arc()))?
+        }
+    };
     let marker = exchanges.iter().filter_map(spec_marker).max();
     let block = match run.read_block(ceiling_of(&observations), marker) {
         Ok(block) => block,
@@ -1552,7 +1580,7 @@ fn elapsed_clock(acquisition_ms: i64, started: Instant) -> i64 {
 }
 
 /// The refusal a failed drive records in the registry.
-fn stop_reason(error: &BootstrapError) -> StopReason {
+pub(crate) fn stop_reason(error: &BootstrapError) -> StopReason {
     match error {
         BootstrapError::Sync(error) => error.stop_reason(),
         BootstrapError::Target(_)

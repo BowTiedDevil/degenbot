@@ -230,6 +230,25 @@ impl<'db> PoolUpdaterDb<'db> {
         self.db().fetch_active_exchanges_by_chain(chain_id)
     }
 
+    /// Read the origin of every active exchange on the chain, keyed by exchange id.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database query or column decode failure.
+    pub fn active_exchange_cursor_origins(
+        &self,
+        chain_id: i64,
+    ) -> Result<HashMap<i64, Option<String>>, DbError> {
+        let conn = self.db().lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, cursor_origin FROM exchanges WHERE chain_id = ?1 AND active = 1",
+        )?;
+        let rows = stmt.query_map([chain_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        Ok(rows.collect::<Result<HashMap<_, _>, rusqlite::Error>>()?)
+    }
+
     /// The `pools` row at `address` on `chain`, read through this handle.
     ///
     /// # Errors
