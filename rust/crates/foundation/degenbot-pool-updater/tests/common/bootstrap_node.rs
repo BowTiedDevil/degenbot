@@ -586,6 +586,50 @@ pub fn aerodrome_v3_burn_log(
     serde_json::to_value(log).expect("the served log serializes")
 }
 
+/// A V4 `ModifyLiquidity` log as a node serves it: `poolId`/`sender` indexed,
+/// `(tickLower, tickUpper, liquidityDelta, feeGrowth)` the data words
+/// (ticks sign-extended int24, delta sign-extended int128 via I256 words).
+pub fn v4_modify_liquidity_log(
+    manager: Address,
+    pool_id: B256,
+    tick_lower: i32,
+    tick_upper: i32,
+    liquidity_delta: i128,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    fn signed_word(value: i128) -> [u8; 32] {
+        I256::try_from(value)
+            .expect("test tick/delta fits I256")
+            .to_be_bytes::<32>()
+    }
+    let mut data = Vec::with_capacity(128);
+    data.extend_from_slice(&signed_word(i128::from(tick_lower)));
+    data.extend_from_slice(&signed_word(i128::from(tick_upper)));
+    data.extend_from_slice(&signed_word(liquidity_delta));
+    data.extend_from_slice(&[0_u8; 32]);
+    let topics = vec![
+        degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+        pool_id,
+        Address::repeat_byte(0x11).into_word(),
+    ];
+    let log = alloy::rpc::types::Log {
+        inner: alloy::primitives::Log::new_unchecked(
+            manager,
+            topics,
+            alloy::primitives::Bytes::from(data),
+        ),
+        block_hash: Some(B256::from(keccak256(U256::from(block).to_be_bytes::<32>()))),
+        block_number: Some(block),
+        block_timestamp: Some(1_700_000_000 + block),
+        transaction_hash: Some(B256::from(keccak256(format!("v4-log-{block}-{log_index}")))),
+        transaction_index: Some(0),
+        log_index: Some(log_index),
+        removed: false,
+    };
+    serde_json::to_value(log).expect("the served log serializes")
+}
+
 fn write_response(stream: &mut TcpStream, response: &Value) -> std::io::Result<()> {
     let body = response.to_string();
     let head = format!(

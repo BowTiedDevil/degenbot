@@ -37,6 +37,8 @@ pub mod fetch;
 pub mod registry;
 pub mod run;
 pub mod spec;
+pub mod v4_replay;
+pub mod v4_replay_verify;
 pub mod verify;
 
 pub use backfill::{

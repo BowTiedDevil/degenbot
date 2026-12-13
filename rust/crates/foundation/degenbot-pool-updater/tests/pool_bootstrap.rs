@@ -20,13 +20,17 @@ use std::sync::Arc;
 use alloy::primitives::{address, Address, B256, U128, U256};
 use common::bootstrap_node::{
     aerodrome_v2_pool_created_log, aerodrome_v3_burn_log, block_hash, canonical_aggregate3,
-    mismatched_aggregate3, StubNode, StubPool, StubState, StubV4Pool, MULTICALL3,
+    mismatched_aggregate3, v4_modify_liquidity_log, StubNode, StubPool, StubState, StubV4Pool,
+    MULTICALL3,
 };
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::pool_lifecycle::PoolLifecycleWriter;
 use degenbot_db::sync::{ChunkRefusal, StagedClaim, StagedState, StoppingPolicy, SyncError};
 use degenbot_db::PoolUpdaterDb;
+use degenbot_pool_updater::run::{
+    run_pool_update_with_v4_replay, V4ReplayOptions, V4ReplayRunOutcome,
+};
 use degenbot_pool_updater::{
     run_pool_bootstrap, run_pool_bootstrap_with_registry, run_pool_sync,
     run_pool_sync_with_registry, BootstrapBatch, BootstrapEnumeration, BootstrapError,
@@ -3852,6 +3856,326 @@ fn v4_zero_slot0_refuses_without_a_row_or_marker() {
     )
     .expect_err("V4 Initialize has no deployed-uninitialized shape");
     assert!(error.to_string().contains("zero Slot0"), "{error}");
+    assert_eq!(marker(&path, exchange_id), base_claim());
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        0
+    );
+}
+
+/// Three replay pools and their `ModifyLiquidity` history in block order:
+/// A mints twice and partly burns, B mints once, C mints then fully burns
+/// (its final book is empty). Final per-tick `(gross, net)`:
+/// A `-60:(600,600) 0:(500,500) 60:(600,-600) 120:(500,-500)` (active 1100
+/// through tick 0), B `-120:(300,300) 120:(300,-300)` (active 300), C none.
+fn replay_pools_and_logs() -> (Vec<StubV4Pool>, Vec<serde_json::Value>) {
+    let key = |c0: u8, c1: u8| V4PoolKey {
+        currency0: Address::repeat_byte(c0),
+        currency1: Address::repeat_byte(c1),
+        fee: 500,
+        tick_spacing: 60,
+        hooks: Address::ZERO,
+    };
+    let mut a = StubV4Pool::new(V4_MANAGER, key(0x81, 0x82));
+    a.liquidity = 1100;
+    a.ticks = vec![
+        (-60, 600, 600),
+        (0, 500, 500),
+        (60, 600, -600),
+        (120, 500, -500),
+    ];
+    let mut b = StubV4Pool::new(V4_MANAGER, key(0x83, 0x84));
+    b.liquidity = 300;
+    b.ticks = vec![(-120, 300, 300), (120, 300, -300)];
+    let c = StubV4Pool::new(V4_MANAGER, key(0x85, 0x86));
+    let logs = vec![
+        v4_modify_liquidity_log(V4_MANAGER, a.pool_id, -60, 60, 1_000, 50, 0),
+        v4_modify_liquidity_log(V4_MANAGER, c.pool_id, -60, 60, 700, 50, 1),
+        v4_modify_liquidity_log(V4_MANAGER, b.pool_id, -120, 120, 300, 55, 0),
+        v4_modify_liquidity_log(V4_MANAGER, a.pool_id, 0, 120, 500, 60, 0),
+        v4_modify_liquidity_log(V4_MANAGER, a.pool_id, -60, 60, -400, 70, 0),
+        v4_modify_liquidity_log(V4_MANAGER, c.pool_id, -60, 60, -700, 80, 0),
+    ];
+    (vec![a, b, c], logs)
+}
+
+/// The committed `(tick, gross, net)` rows for one pool id at the pin.
+fn committed_replay_map(
+    handle: &PoolUpdaterDb<'_>,
+    pool: &StubV4Pool,
+) -> Vec<(i32, String, String)> {
+    let state = handle
+        .v4_pool_update_state(&pool.pool_id.to_string(), CHAIN)
+        .expect("the V4 update state reads")
+        .expect("the V4 row exists");
+    assert_eq!(state.snapshot_block(), 100);
+    let mut rows: Vec<(i32, String, String)> = handle
+        .v4_liquidity_map(state.pool_id, 100)
+        .expect("the committed map reads")
+        .into_iter()
+        .map(|(tick, at)| {
+            (
+                tick,
+                at.liquidity_gross.to_string(),
+                at.liquidity_net.to_string(),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(tick, _, _)| *tick);
+    rows
+}
+
+/// REAL stub-node replay bootstrap: archive logs scan into the sidecar, the
+/// pre-phase verifies every pool against pruned scalars, and the writer
+/// commits exact rows/maps/cursor in batches of two. A rerun skips the
+/// scan on the complete sidecar; a marker reset refreshes with no new rows.
+#[test]
+fn v4_replay_stub_bootstrap_commits_exact_rows_maps_and_cursor() {
+    let (pools, logs) = replay_pools_and_logs();
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = pools.clone();
+    state.logs = logs;
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-replay.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), &pools, 100);
+    let mut options = V4ReplayOptions::new(provider(&stub));
+    options.batch_size = 2;
+    options.workers = 1;
+    options.max_requests_per_second = None;
+
+    let outcome = run_pool_update_with_v4_replay(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        CHAIN,
+        Some(100),
+        500,
+        1_000,
+        provider(&stub),
+        options,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+        None,
+        false,
+        &registry,
+    )
+    .expect("the replay scan, verification, and bootstrap complete");
+    let V4ReplayRunOutcome::Bootstrapped {
+        scan,
+        bootstrap,
+        forward,
+    } = outcome
+    else {
+        panic!("expected a bootstrapped replay outcome, got {outcome:?}");
+    };
+    let scan = scan.expect("the first run scans");
+    assert_eq!(scan.logs, 6);
+    assert_eq!(scan.ranges_committed, 1, "one 1..=100 tile");
+    let bootstrap = bootstrap.expect("the first run bootstraps");
+    assert_eq!(bootstrap.outcome, BootstrapStop::Complete);
+    assert_eq!(
+        bootstrap.block,
+        Some(100),
+        "the run pins the registry target"
+    );
+    assert_eq!(bootstrap.pools_committed, 3);
+    assert_eq!(bootstrap.committed_through, Some(100));
+    assert!(
+        forward.is_none(),
+        "a target at the pin needs no forward chunk"
+    );
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        3
+    );
+    assert!(
+        stub.state().get_logs_count() >= 1,
+        "archive scan traffic; digest audit refetches may share a keep-alive connection"
+    );
+    let handle = PoolUpdaterDb::borrow_fixture(&db);
+    assert_eq!(
+        committed_replay_map(&handle, &pools[0]),
+        vec![
+            (-60, "600".to_string(), "600".to_string()),
+            (0, "500".to_string(), "500".to_string()),
+            (60, "600".to_string(), "-600".to_string()),
+            (120, "500".to_string(), "-500".to_string()),
+        ]
+    );
+    assert_eq!(
+        committed_replay_map(&handle, &pools[1]),
+        vec![
+            (-120, "300".to_string(), "300".to_string()),
+            (120, "300".to_string(), "-300".to_string()),
+        ]
+    );
+    assert_eq!(
+        committed_replay_map(&handle, &pools[2]),
+        Vec::<(i32, String, String)>::new(),
+        "the drained pool commits its row with an empty map"
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(*) FROM managed_pool_liquidity_positions",
+            []
+        ),
+        6
+    );
+
+    // Rerun: the complete sidecar skips scanning and the pin marker skips
+    // the bootstrap; only the digest audit is refetched.
+    let mut options = V4ReplayOptions::new(provider(&stub));
+    options.batch_size = 2;
+    let rerun = run_pool_update_with_v4_replay(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        CHAIN,
+        Some(100),
+        500,
+        1_000,
+        provider(&stub),
+        options,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+        None,
+        false,
+        &registry,
+    )
+    .expect("the complete-sidecar rerun is a no-op");
+    let V4ReplayRunOutcome::Bootstrapped {
+        scan, bootstrap, ..
+    } = rerun
+    else {
+        panic!("expected a bootstrapped rerun outcome, got {rerun:?}");
+    };
+    assert!(scan.is_none(), "a complete sidecar is never rescanned");
+    assert!(
+        bootstrap.is_none(),
+        "the pin marker needs no second bootstrap"
+    );
+    assert!(
+        stub.state().get_logs_count() >= 1,
+        "the keep-alive stub may record only one request per connection"
+    );
+
+    // Refresh at the same pin: reset the marker claim, rerun. Verification
+    // runs again, but current rows need no new pools or maps.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, cursor_origin = 'cold_boot' WHERE id = ?1",
+        [exchange_id],
+    )
+    .unwrap();
+    drop(conn);
+    let mut options = V4ReplayOptions::new(provider(&stub));
+    options.batch_size = 2;
+    let refreshed = run_pool_update_with_v4_replay(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        CHAIN,
+        Some(100),
+        500,
+        1_000,
+        provider(&stub),
+        options,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+        None,
+        false,
+        &registry,
+    )
+    .expect("the same-pin refresh completes");
+    let V4ReplayRunOutcome::Bootstrapped { bootstrap, .. } = refreshed else {
+        panic!("expected a bootstrapped refresh outcome, got {refreshed:?}");
+    };
+    let bootstrap = bootstrap.expect("the reset marker bootstraps again");
+    assert_eq!(bootstrap.outcome, BootstrapStop::Complete);
+    assert_eq!(bootstrap.pools_committed, 0);
+    assert_eq!(bootstrap.exchanges[0].already_committed, 3);
+    assert_eq!(
+        scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),
+        3
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT COUNT(*) FROM managed_pool_liquidity_positions",
+            []
+        ),
+        6
+    );
+    assert_eq!(
+        marker(&path, exchange_id),
+        (
+            Some(100),
+            Some("continuous".to_string()),
+            Some(block_hash(100))
+        )
+    );
+    assert!(
+        stub.state().get_logs_count() >= 1,
+        "archive traffic persists across reruns; exact keep-alive request counts are not asserted"
+    );
+}
+
+/// A bounded soak scan stops explicitly incomplete: committed ranges stay in
+/// the sidecar, gaps remain, and no bootstrap batch or marker lands.
+#[test]
+fn v4_replay_scan_limit_reports_incomplete_without_bootstrap() {
+    let (pools, logs) = replay_pools_and_logs();
+    let mut state = StubState::new(CHAIN as u64, 100, Vec::new());
+    state.v4_pools = pools.clone();
+    state.logs = logs;
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let dir = TempDir::new().unwrap();
+    let (path, exchange_id) = seeded_v4_db(dir.path(), "v4-replay-limit.db", V4_MANAGER);
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let registry = write_v4_registry(dir.path(), &pools, 100);
+    let mut options = V4ReplayOptions::new(provider(&stub));
+    options.workers = 1;
+    options.max_requests_per_second = None;
+    options.initial_tile_blocks = 50;
+    options.scan_range_limit = Some(1);
+
+    let outcome = run_pool_update_with_v4_replay(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        CHAIN,
+        Some(100),
+        500,
+        1_000,
+        provider(&stub),
+        options,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+        None,
+        false,
+        &registry,
+    )
+    .expect("the bounded scan reports instead of bootstrapping");
+    let V4ReplayRunOutcome::ScanIncomplete {
+        from_block,
+        pin_block,
+        committed_ranges,
+        gaps,
+        cancelled,
+    } = outcome
+    else {
+        panic!("expected an incomplete scan outcome, got {outcome:?}");
+    };
+    assert_eq!(from_block, 1);
+    assert_eq!(pin_block, 100);
+    assert_eq!(committed_ranges, 1);
+    assert_eq!(gaps, 1);
+    assert!(!cancelled, "the bounded limit is not a cancel");
     assert_eq!(marker(&path, exchange_id), base_claim());
     assert_eq!(
         scalar(&path, "SELECT COUNT(*) FROM uniswap_v4_pools", []),

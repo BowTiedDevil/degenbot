@@ -73,6 +73,27 @@ pub struct V4PoolSnapshot {
     pub liquidity_map: LiquidityMap,
 }
 
+/// One V4 pool's mutable scalars at a pinned block: the grouped
+/// slot0+liquidity read without any bitmap or tick-state reads.
+///
+/// This is the scalar half of [`V4PoolSnapshot`]; both types are produced by
+/// the same `read_scalar_states` internals, so identity checks, manager
+/// grouping, block pinning, dynamic-fee handling, and reserved-bit and
+/// domain validation are identical between the two reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V4PoolScalars {
+    /// The PoolManager that supplied the storage words.
+    pub pool_manager: Address,
+    /// The manager-scoped pool identity.
+    pub pool_id: B256,
+    /// The validated immutable key. A dynamic pool retains the exact sentinel.
+    pub pool_key: V4PoolKey,
+    /// The decoded Slot0 word.
+    pub slot0: V4Slot0,
+    /// The pool's current active liquidity.
+    pub liquidity: u128,
+}
+
 /// Read one complete V4 snapshot through the bounded multi-pool reader.
 ///
 /// # Errors
@@ -216,6 +237,46 @@ pub async fn fetch_v4_snapshots(
                     pool.pool_key.tick_spacing,
                 ),
             }
+        })
+        .collect())
+}
+
+/// Read only the V4 scalars (Slot0 + active liquidity) for `pools`, in input
+/// order, with the same manager-grouped two-slot `extsload` per pool, the
+/// same pinned block, and the same validation as [`fetch_v4_snapshots`] —
+/// but no bitmap-word or tick-slot reads. This is the verification read a
+/// replayed tick history is checked against: its slot0/liquidity must match
+/// the snapshot scalars exactly.
+///
+/// Static fees must equal Slot0's `lpFee`. Exactly `0x800000` marks a dynamic
+/// key; its current `lpFee` may differ and the returned key retains the sentinel.
+///
+/// # Errors
+///
+/// Returns [`ProviderError::InvalidParams`] for invalid identity, spacing, or
+/// fee, [`ProviderError::DecodingError`] for malformed responses, zero Slot0,
+/// reserved bits, or inconsistent scalars, and the transport's own error
+/// when any required read fails.
+pub async fn fetch_v4_scalars(
+    transport: &impl ContractRead,
+    pools: &[V4PoolSnapshotSpec],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+) -> ProviderResult<Vec<V4PoolScalars>> {
+    validate_specs(pools)?;
+    if pools.is_empty() {
+        return Ok(Vec::new());
+    }
+    let states = read_scalar_states(transport, pools, block, max_in_flight).await?;
+    Ok(pools
+        .iter()
+        .zip(states)
+        .map(|(pool, state)| V4PoolScalars {
+            pool_manager: pool.pool_manager,
+            pool_id: pool.pool_id,
+            pool_key: pool.pool_key.clone(),
+            slot0: state.slot0,
+            liquidity: state.liquidity,
         })
         .collect())
 }
@@ -1080,6 +1141,106 @@ mod tests {
             "got {error:?}"
         );
         assert_eq!(transport.batch_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn scalar_only_read_matches_snapshot_scalars_without_bitmap_or_tick_reads() {
+        let static_pool = spec(3_000);
+        let dynamic_pool = spec(V4_DYNAMIC_FEE_FLAG);
+        let pools = [static_pool.clone(), dynamic_pool.clone()];
+        // Both pools share one manager, so the grouped scalar read loads
+        // them in ONE four-slot extsload call; the scripted answer keys on
+        // that combined call.
+        let scalar_slots: Vec<B256> = pools
+            .iter()
+            .flat_map(|pool| {
+                let state = v4_pool_state_base_slot(pool.pool_id);
+                [
+                    slot_word(v4_slot0_slot(state)),
+                    slot_word(v4_liquidity_slot(state)),
+                ]
+            })
+            .collect();
+        let script_scalars = || {
+            ScriptedBootTransport::new().answer(
+                static_pool.pool_manager,
+                extsload(&scalar_slots),
+                extsload_answer(&[
+                    slot0_word(&static_pool),
+                    U256::from(111u64),
+                    slot0_with_lp_fee(500),
+                    U256::from(222u64),
+                ]),
+            )
+        };
+        // The scalar-only transport scripts ONLY the scalar call: any bitmap
+        // or tick read would be an unscripted-call error, so succeeding here
+        // proves the scalar read never issues one.
+        let scalar_transport = script_scalars();
+        let scalars = fetch_v4_scalars(&scalar_transport, &pools, BLOCK, NonZeroUsize::MIN)
+            .await
+            .expect("scalar-only read serves the static and dynamic pools");
+        assert_eq!(scalars.len(), 2);
+        assert_eq!(
+            scalar_transport.batch_calls(),
+            1,
+            "both pools ride one manager-grouped scalar envelope"
+        );
+        assert_eq!(
+            aggregate3_envelope_slot_counts(&scalar_transport),
+            vec![4],
+            "two slots per pool, no bitmap or tick slots"
+        );
+        assert_eq!(scalars[0].liquidity, 111);
+        assert_eq!(scalars[1].pool_key.fee, V4_DYNAMIC_FEE_FLAG);
+        assert_eq!(scalars[1].slot0.lp_fee, U256::from(500u64));
+        assert_eq!(scalars[1].liquidity, 222);
+
+        let snapshot_transport = script_bitmaps(script_scalars(), &static_pool, &[]);
+        let snapshot_transport = script_bitmaps(snapshot_transport, &dynamic_pool, &[]);
+        let snapshots = fetch_v4_snapshots(&snapshot_transport, &pools, BLOCK, NonZeroUsize::MIN)
+            .await
+            .expect("snapshot read over the same scripted state");
+        assert!(
+            snapshot_transport.batch_calls() > scalar_transport.batch_calls(),
+            "the snapshot spent bitmap reads the scalar read did not"
+        );
+        for (scalar, snapshot) in scalars.iter().zip(&snapshots) {
+            assert_eq!(scalar.pool_manager, snapshot.pool_manager);
+            assert_eq!(scalar.pool_id, snapshot.pool_id);
+            assert_eq!(scalar.pool_key, snapshot.pool_key);
+            assert_eq!(scalar.slot0, snapshot.slot0);
+            assert_eq!(scalar.liquidity, snapshot.liquidity);
+        }
+    }
+
+    #[tokio::test]
+    async fn scalar_only_read_of_no_pools_is_empty_and_reads_nothing() {
+        let transport = ScriptedBootTransport::new();
+        let scalars = fetch_v4_scalars(&transport, &[], BLOCK, NonZeroUsize::MIN)
+            .await
+            .expect("an empty pool list reads as an empty result");
+        assert!(scalars.is_empty());
+        assert_eq!(transport.batch_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn scalar_only_read_refuses_a_pool_id_that_does_not_match_its_key_before_any_read() {
+        let mut bad = spec(3_000);
+        bad.pool_id = B256::from([0xEE; 32]);
+        let transport = ScriptedBootTransport::new();
+        let error = fetch_v4_scalars(&transport, &[bad], BLOCK, NonZeroUsize::MIN)
+            .await
+            .expect_err("a mismatched pool id is refused");
+        assert!(
+            matches!(error, ProviderError::InvalidParams { .. }),
+            "expected InvalidParams, got {error:?}"
+        );
+        assert_eq!(
+            transport.batch_calls(),
+            0,
+            "identity refusal precedes any read"
+        );
     }
 
     #[tokio::test]

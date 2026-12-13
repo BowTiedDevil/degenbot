@@ -75,6 +75,7 @@ use degenbot_db::sync::{
     PoolChunkEvidence, PoolChunkWriter, ProjectionId, ProjectionWriterGuard, RunOutcome, RunRecord,
     RunRegistry, RunStart, StopReason, SyncError,
 };
+use degenbot_db::v4_replay_sidecar::V4ReplaySidecar;
 use degenbot_db::{
     ApplyLiquidityAtTick, BlockLog, DbError, LiquidityWriteSet, PoolUpdaterDb, V2PoolRowInput,
     V3PoolRowInput, V4PoolRowInput,
@@ -89,8 +90,8 @@ use degenbot_rpc::factory_enumeration::{
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::{
-    fetch_tick_maps, fetch_v4_snapshots, read_v2_pool_states, V2PairFamily, V2PoolState,
-    V4PoolSnapshotSpec,
+    fetch_tick_maps, fetch_v4_scalars, fetch_v4_snapshots, read_v2_pool_states, V2PairFamily,
+    V2PoolState, V4PoolSnapshotSpec,
 };
 use hashbrown::HashMap as BrownMap;
 
@@ -99,6 +100,11 @@ use crate::registry::{
     DiscoveredIdentitySet, DiscoveredPoolIdentity, DiscoveredPoolSets, RegistryError,
 };
 use crate::spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
+use crate::v4_replay_verify::{
+    check_replayed_pool, replay_pool_ticks, replayed_tick_map,
+    verify_v4_replay_sidecar_with_controls, V4ReplayVerifyError, V4ReplayVerifyProgress,
+    V4ReplayVerifySink, V4_REPLAY_SCALAR_BATCH,
+};
 
 alloy::sol! {
     /// The V3-family pool reads a bootstrap needs to CREATE a row without a creation
@@ -236,6 +242,10 @@ pub enum BootstrapError {
         expected: Address,
         configured: Option<Address>,
     },
+    /// The V4 replay pre-phase refused the sidecar: it does not describe this
+    /// registry at the pinned block. Every such refusal precedes writer acquisition.
+    #[error("v4 replay verification: {0}")]
+    Replay(#[from] V4ReplayVerifyError),
     /// A stored row does not match the complete immutable registry identity.
     #[error(
         "V4 pool {pool_id} at PoolManager {manager} on {exchange} has an immutable identity \
@@ -327,6 +337,11 @@ pub trait BootstrapSink: Send + Sync {
 
     /// Report one enumeration leg boundary.
     fn report_enumeration(&self, _progress: &BootstrapEnumeration) {}
+    /// Report one V4 replay verification progress snapshot (pools verified,
+    /// deltas visited, bitmap samples completed). Defaulted to a no-op so a
+    /// sink that renders neither verification nor enumeration needs no arm;
+    /// the bootstrap passes its real cancel flag to verification regardless.
+    fn report_replay_verification(&self, _progress: &V4ReplayVerifyProgress) {}
 }
 
 /// A no-op [`BootstrapSink`] - the silent default.
@@ -335,6 +350,17 @@ pub struct NoBootstrapProgress;
 
 impl BootstrapSink for NoBootstrapProgress {
     fn report_batch(&self, _batch: &BootstrapBatch) {}
+}
+
+/// Forwards replay-verification progress to the run's [`BootstrapSink`]: the
+/// verification pre-phase speaks [`V4ReplayVerifySink`], the bootstrap sink is
+/// what every driver already renders.
+struct ReplayVerificationProgressSink<'a>(&'a Arc<dyn BootstrapSink>);
+
+impl V4ReplayVerifySink for ReplayVerificationProgressSink<'_> {
+    fn report(&self, progress: V4ReplayVerifyProgress) {
+        self.0.report_replay_verification(&progress);
+    }
 }
 
 /// Every knob one bootstrap run is parameterized by.
@@ -618,6 +644,26 @@ struct Body {
     outcome: BootstrapStop,
 }
 
+/// Where a bootstrap's V4 initialized-tick rows come from.
+///
+/// The bitmap reader is the per-run default and the rollback path: it reads every
+/// spacing-bounded bitmap word and tick slot at the pinned block. A replay source
+/// reconstructs the same rows from a completed archive-delta sidecar, whose
+/// whole-registry pre-phase verification runs before the writer is acquired.
+#[derive(Debug, Clone, Copy)]
+pub enum V4TickSource<'a> {
+    /// Read the complete map from the node's storage (the default).
+    Bitmap,
+    /// Reconstruct the map from a completed archive-delta replay sidecar.
+    Replay(&'a V4ReplaySidecar),
+}
+
+impl Default for V4TickSource<'_> {
+    fn default() -> Self {
+        Self::Bitmap
+    }
+}
+
 /// Run one bootstrap over the chain's enumerable exchanges.
 ///
 /// # Errors
@@ -639,6 +685,7 @@ pub fn run_pool_bootstrap(
         false,
         &DiscoveredPoolSets::default(),
         ColdBootSelection::All,
+        V4TickSource::Bitmap,
     )
 }
 
@@ -650,7 +697,46 @@ pub fn run_pool_bootstrap_with_registry(
     spec: PoolBootstrapSpec,
     registry: &DiscoveredPoolSets,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
-    run_pool_bootstrap_impl(db, spec, None, false, registry, ColdBootSelection::All)
+    run_pool_bootstrap_impl(
+        db,
+        spec,
+        None,
+        false,
+        registry,
+        ColdBootSelection::All,
+        V4TickSource::Bitmap,
+    )
+}
+
+/// Run one bootstrap over factory enumeration and a verified discovered registry,
+/// taking V4 initialized-tick rows from [V4TickSource].
+///
+/// A [V4TickSource::Replay] adds one pre-phase: before the run acquires a writer,
+/// the sidecar must be complete, pinned at this run's read block, bound to the
+/// chain/manager/ModifyLiquidity topic and to the registry's target block and hash,
+/// and it must account for EVERY registry V4 pool. Any refusal leaves the database
+/// untouched, so no batch commits a partial book.
+///
+/// # Errors
+///
+/// Everything [run_pool_bootstrap_with_registry] refuses, plus the replay
+/// pre-phase refusals ([BootstrapError::Replay]) and a sidecar whose stored rows
+/// change between verification and the batch that reads them.
+pub fn run_pool_bootstrap_with_registry_and_source(
+    db: &PoolUpdaterDb<'_>,
+    spec: PoolBootstrapSpec,
+    registry: &DiscoveredPoolSets,
+    source: V4TickSource<'_>,
+) -> Result<PoolBootstrapReport, BootstrapError> {
+    run_pool_bootstrap_impl(
+        db,
+        spec,
+        None,
+        false,
+        registry,
+        ColdBootSelection::All,
+        source,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,7 +752,15 @@ pub(crate) fn run_cold_bootstrap(
     registry: &DiscoveredPoolSets,
     selection: ColdBootSelection,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
-    run_pool_bootstrap_impl(db, spec, Some(observations), true, registry, selection)
+    run_pool_bootstrap_impl(
+        db,
+        spec,
+        Some(observations),
+        true,
+        registry,
+        selection,
+        V4TickSource::Bitmap,
+    )
 }
 
 fn run_pool_bootstrap_impl(
@@ -676,6 +770,7 @@ fn run_pool_bootstrap_impl(
     automatic_cold: bool,
     registry: &DiscoveredPoolSets,
     selection: ColdBootSelection,
+    source: V4TickSource<'_>,
 ) -> Result<PoolBootstrapReport, BootstrapError> {
     let PoolBootstrapSpec {
         chain_id,
@@ -757,6 +852,8 @@ fn run_pool_bootstrap_impl(
         now_ms,
         started,
         v4_states: std::cell::RefCell::new(None),
+        verified_replay_exchanges: std::cell::RefCell::new(std::collections::HashSet::new()),
+        source,
     };
     let chain = u64::try_from(chain_id).map_err(|_| BootstrapError::InvalidChainId { chain_id })?;
     let observations = match observations {
@@ -781,6 +878,15 @@ fn run_pool_bootstrap_impl(
     // A completed marker constrains only that exchange's rerun. It takes no
     // fence and no part in a chunk another exchange still owes at this block.
     exchanges.retain(|exchange| spec_marker(exchange).is_none_or(|marker| marker < block));
+
+    // The replay pre-phase runs BEFORE the run registry or the writer guard is
+    // acquired: a sidecar that does not account for this registry at this exact
+    // block must leave no run row, no fence, and no committed batch behind.
+    if let V4TickSource::Replay(sidecar) = source {
+        if let Some(report) = run.replay_pre_phase_report(sidecar, &exchanges, chain, block)? {
+            return Ok(report);
+        }
+    }
 
     let projections: Vec<ProjectionId> = exchanges
         .iter()
@@ -887,21 +993,27 @@ fn run_pool_bootstrap_impl(
 
 /// One bootstrap run's flow: the read block it pinned, the batch budget, and the
 /// cooperative controls it observes at each batch boundary.
-struct BootstrapRun<'a> {
-    db: &'a PoolUpdaterDb<'a>,
-    provider: &'a AlloyProvider,
+struct BootstrapRun<'db, 'source> {
+    db: &'db PoolUpdaterDb<'db>,
+    provider: &'db AlloyProvider,
     chain_id: i64,
     pin: Option<u64>,
     batch_size: usize,
     max_batches: Option<usize>,
-    cancel: &'a AtomicBool,
-    progress: &'a Arc<dyn BootstrapSink>,
+    cancel: &'db AtomicBool,
+    progress: &'db Arc<dyn BootstrapSink>,
     now_ms: i64,
     started: Instant,
     v4_states: std::cell::RefCell<Option<BrownMap<(Address, B256), V4PoolBootstrapState>>>,
+    /// Exchanges (by id, PoolManager, and block) whose replay the pre-phase
+    /// verified in this run. The replay read path refuses any exchange absent
+    /// here, so read order alone never has to carry the invariant.
+    verified_replay_exchanges: std::cell::RefCell<std::collections::HashSet<(i64, Address, u64)>>,
+    /// Where the V4 initialized-tick rows come from for every batch of this run.
+    source: V4TickSource<'source>,
 }
 
-impl BootstrapRun<'_> {
+impl BootstrapRun<'_, '_> {
     /// Every observable step after the snapshot block is pinned, through the last batch.
     ///
     /// # Errors
@@ -1796,6 +1908,7 @@ impl BootstrapRun<'_> {
         Ok(())
     }
 
+    /// Plan one batch's V4 writes from whichever tick source this run selected.
     fn read_v4_slice(
         &self,
         exchange: &mut Enumerable,
@@ -1803,28 +1916,43 @@ impl BootstrapRun<'_> {
         block: u64,
         plan: &mut BatchPlan,
     ) -> Result<(), BootstrapError> {
-        let reads: Vec<(Address, B256, V4PoolKey, PoolWork)> = slice
+        let reads: Vec<V4SliceRead> = slice
             .iter()
             .filter_map(|pending| match &pending.pool {
                 PoolTarget::V4 {
                     manager,
                     pool_id,
                     key,
-                } => Some((*manager, *pool_id, key.clone(), pending.work)),
+                } => Some(V4SliceRead {
+                    manager: *manager,
+                    pool_id: *pool_id,
+                    key: key.clone(),
+                    work: pending.work,
+                }),
                 PoolTarget::Address(_) => None,
             })
             .collect();
         if reads.is_empty() {
             return Ok(());
         }
-        let specs: Vec<V4PoolSnapshotSpec> = reads
-            .iter()
-            .map(|(manager, pool_id, key, _)| V4PoolSnapshotSpec {
-                pool_manager: *manager,
-                pool_id: *pool_id,
-                pool_key: key.clone(),
-            })
-            .collect();
+        match self.source {
+            V4TickSource::Bitmap => self.read_v4_slice_bitmap(exchange, &reads, block, plan),
+            V4TickSource::Replay(sidecar) => {
+                self.read_v4_slice_replay(exchange, sidecar, &reads, block, plan)
+            }
+        }
+    }
+
+    /// Read every requested pool's complete map from the node's storage: the
+    /// per-run default, and the rollback path.
+    fn read_v4_slice_bitmap(
+        &self,
+        exchange: &mut Enumerable,
+        reads: &[V4SliceRead],
+        block: u64,
+        plan: &mut BatchPlan,
+    ) -> Result<(), BootstrapError> {
+        let specs: Vec<V4PoolSnapshotSpec> = reads.iter().map(V4SliceRead::spec).collect();
         let snapshots = get_runtime().block_on(fetch_v4_snapshots(
             self.provider,
             &specs,
@@ -1840,50 +1968,15 @@ impl BootstrapRun<'_> {
                 ),
             }));
         }
-        let snapshot_count = snapshots.len();
         let mut rows = Vec::new();
-        for ((manager, pool_id, key, work), snapshot) in
-            reads.into_iter().zip(snapshots.into_iter())
-        {
-            if snapshot.pool_manager != manager
-                || snapshot.pool_id != pool_id
-                || snapshot.pool_key != key
+        for (read, snapshot) in reads.iter().zip(snapshots) {
+            if snapshot.pool_manager != read.manager
+                || snapshot.pool_id != read.pool_id
+                || snapshot.pool_key != read.key
             {
-                return Err(BootstrapError::V4IdentityMismatch {
-                    exchange: exchange.spec.name.clone(),
-                    manager,
-                    pool_id,
-                    answered: "the snapshot reader returned another identity".to_string(),
-                });
+                return Err(read
+                    .identity_mismatch(exchange, "the snapshot reader returned another identity"));
             }
-            let managed_pool_id = match work {
-                PoolWork::V4Create => {
-                    rows.push(v4_row(pool_id, &key));
-                    0
-                }
-                PoolWork::V4Refresh => {
-                    let states = self.v4_states.borrow();
-                    let Some(stored) = states
-                        .as_ref()
-                        .and_then(|states| states.get(&(manager, pool_id)))
-                    else {
-                        return Err(BootstrapError::V4IdentityMismatch {
-                            exchange: exchange.spec.name.clone(),
-                            manager,
-                            pool_id,
-                            answered: "the stored row disappeared before its map refresh"
-                                .to_string(),
-                        });
-                    };
-                    stored.state.pool_id
-                }
-                _ => unreachable!("only V4 work enters the V4 snapshot wave"),
-            };
-            let existing = if managed_pool_id == 0 {
-                BrownMap::new()
-            } else {
-                self.db.v4_liquidity_map(managed_pool_id, block)?
-            };
             let tick_data: BrownMap<i32, ApplyLiquidityAtTick> = snapshot
                 .liquidity_map
                 .ticks
@@ -1899,35 +1992,227 @@ impl BootstrapRun<'_> {
                     )
                 })
                 .collect();
-            let drained_ticks: Vec<i32> = existing
-                .keys()
-                .filter(|tick| !tick_data.contains_key(*tick))
-                .copied()
-                .collect();
-            plan.maps.push((
-                PoolMapKey::V4 { manager, pool_id },
-                LiquidityWriteSet {
-                    pool_id: managed_pool_id,
-                    tick_spacing: key.tick_spacing,
-                    drained_pool: tick_data.is_empty(),
-                    tick_data,
-                    drained_ticks,
-                    last_event: Some(BlockLog {
-                        block,
-                        log_index: 0,
-                    }),
+            if let Some(row) = self.push_v4_write(exchange, read, tick_data, block, plan)? {
+                rows.push(row);
+            }
+        }
+        push_v4_rows(exchange, rows, plan);
+        Ok(())
+    }
+
+    /// Reconstruct every requested pool's map from the replay sidecar: Slot0 and
+    /// active liquidity come from the grouped scalar read, the ticks from that
+    /// pool's stored deltas. The pre-phase's sum/prefix/gross/spacing arithmetic is
+    /// recomputed over exactly the rows this batch will write, so a sidecar mutated
+    /// since verification is refused here rather than persisted.
+    fn read_v4_slice_replay(
+        &self,
+        exchange: &mut Enumerable,
+        sidecar: &V4ReplaySidecar,
+        reads: &[V4SliceRead],
+        block: u64,
+        plan: &mut BatchPlan,
+    ) -> Result<(), BootstrapError> {
+        // Structural guard: this read may only reconstruct an exchange the
+        // pre-phase verified at this block in this run. The marker is stamped
+        // solely by a completed verification of this exchange, so no enumerator
+        // shape or registry kind can let an unverified exchange reach the rows.
+        if !self.verified_replay_exchanges.borrow().contains(&(
+            exchange.spec.id,
+            exchange.spec.factory,
+            block,
+        )) {
+            return Err(BootstrapError::Replay(
+                V4ReplayVerifyError::ReplayNotVerified {
+                    manager: exchange.spec.factory,
+                    block,
                 },
             ));
         }
-        exchange.liquidity_maps += snapshot_count;
-        if !rows.is_empty() {
-            plan.pools += rows.len();
-            plan.v4.push((
+        let mut rows = Vec::new();
+        for batch in reads.chunks(V4_REPLAY_SCALAR_BATCH) {
+            let specs: Vec<V4PoolSnapshotSpec> = batch.iter().map(V4SliceRead::spec).collect();
+            let scalars = get_runtime().block_on(fetch_v4_scalars(
+                self.provider,
+                &specs,
+                block,
+                V4_SNAPSHOT_READ_CONCURRENCY,
+            ))?;
+            if scalars.len() != batch.len() {
+                return Err(BootstrapError::Provider(ProviderError::DecodingError {
+                    message: format!(
+                        "the V4 scalar wave answered {} of {} pools",
+                        scalars.len(),
+                        batch.len()
+                    ),
+                }));
+            }
+            for (read, scalar) in batch.iter().zip(scalars) {
+                // Request-shape assertion, not independent identity proof: the
+                // slot0/liquidity words carry no pool id and the reader copies
+                // these fields from the request spec, so this catches a reader
+                // that did not carry the request — value misassignment is bound
+                // by the prefix check below and the pre-phase bitmap gate.
+                if scalar.pool_manager != read.manager
+                    || scalar.pool_id != read.pool_id
+                    || scalar.pool_key != read.key
+                {
+                    return Err(read.identity_mismatch(
+                        exchange,
+                        "the scalar reader returned another identity",
+                    ));
+                }
+                let current_tick = i32::try_from(scalar.slot0.tick).map_err(|_| {
+                    BootstrapError::Replay(V4ReplayVerifyError::Slot0Tick {
+                        pool_id: read.pool_id,
+                    })
+                })?;
+                let ticks = replay_pool_ticks(sidecar, read.manager, read.pool_id)?;
+                let replayed = check_replayed_pool(
+                    read.pool_id,
+                    read.key.tick_spacing,
+                    current_tick,
+                    scalar.liquidity,
+                    &ticks,
+                )?;
+                let tick_data = replayed_tick_map(&replayed, block);
+                if let Some(row) = self.push_v4_write(exchange, read, tick_data, block, plan)? {
+                    rows.push(row);
+                }
+            }
+        }
+        push_v4_rows(exchange, rows, plan);
+        Ok(())
+    }
+
+    /// Resolve one pool's managed id, read its committed map, and push the write set
+    /// this batch persists; returns the row a creation owes.
+    fn push_v4_write(
+        &self,
+        exchange: &mut Enumerable,
+        read: &V4SliceRead,
+        tick_data: BrownMap<i32, ApplyLiquidityAtTick>,
+        block: u64,
+        plan: &mut BatchPlan,
+    ) -> Result<Option<V4PoolRowInput>, BootstrapError> {
+        let managed_pool_id = match read.work {
+            PoolWork::V4Create => 0,
+            PoolWork::V4Refresh => {
+                let states = self.v4_states.borrow();
+                let Some(stored) = states
+                    .as_ref()
+                    .and_then(|states| states.get(&(read.manager, read.pool_id)))
+                else {
+                    return Err(read.identity_mismatch(
+                        exchange,
+                        "the stored row disappeared before its map refresh",
+                    ));
+                };
+                stored.state.pool_id
+            }
+            _ => unreachable!("only V4 work enters a V4 slice"),
+        };
+        let existing = if managed_pool_id == 0 {
+            BrownMap::new()
+        } else {
+            self.db.v4_liquidity_map(managed_pool_id, block)?
+        };
+        plan.maps.push((
+            PoolMapKey::V4 {
+                manager: read.manager,
+                pool_id: read.pool_id,
+            },
+            v4_liquidity_write_set(
+                managed_pool_id,
+                read.key.tick_spacing,
+                tick_data,
+                &existing,
+                block,
+            ),
+        ));
+        exchange.liquidity_maps += 1;
+        Ok(match read.work {
+            PoolWork::V4Create => Some(v4_row(read.pool_id, &read.key)),
+            _ => None,
+        })
+    }
+
+    /// The replay pre-phase: verify every V4 exchange this run holds against the
+    /// sidecar at the run's read block, before any writer exists. A V4 exchange
+    /// without a discovered registry cannot be verified, so the run refuses it
+    /// here rather than letting the replay read path reconstruct it unverified;
+    /// each completed verification stamps this run's verified-exchange marker,
+    /// which the read path asserts before it touches a sidecar row.
+    /// The replay pre-phase outcome as the run entry consumes it: a completed
+    /// verification is `None` (the run proceeds to writer acquisition), a typed
+    /// cancellation is the normal cancelled report built before any writer
+    /// exists — no run row, no fence, and no batch, the same shape a cancel
+    /// raised at the drive boundary reports, minus the terminal stop record
+    /// there is no writer to write it through — and every other refusal
+    /// propagates. Keeping the mapping here is what lets the entry return the
+    /// cancelled report before the run registry or the writer guard is touched.
+    fn replay_pre_phase_report(
+        &self,
+        sidecar: &V4ReplaySidecar,
+        exchanges: &[Enumerable],
+        chain: u64,
+        block: u64,
+    ) -> Result<Option<PoolBootstrapReport>, BootstrapError> {
+        match self.verify_replay_pre_phase(sidecar, exchanges, chain, block) {
+            Ok(()) => Ok(None),
+            Err(BootstrapError::Replay(V4ReplayVerifyError::Cancelled)) => Ok(Some(
+                cancelled_bootstrap_report(self.chain_id, Some(block), exchanges),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn verify_replay_pre_phase(
+        &self,
+        sidecar: &V4ReplaySidecar,
+        exchanges: &[Enumerable],
+        chain: u64,
+        block: u64,
+    ) -> Result<(), BootstrapError> {
+        let sink = ReplayVerificationProgressSink(self.progress);
+        for exchange in exchanges {
+            if exchange.spec.family != PoolFamily::V4 {
+                continue;
+            }
+            let PoolRegistry::Discovered { identities } = &exchange.registry else {
+                return Err(BootstrapError::Replay(
+                    V4ReplayVerifyError::ReplayNotVerified {
+                        manager: exchange.spec.factory,
+                        block,
+                    },
+                ));
+            };
+            let verification = get_runtime().block_on(verify_v4_replay_sidecar_with_controls(
+                self.provider,
+                sidecar,
+                chain,
+                block,
+                exchange.spec.factory,
+                identities,
+                V4_SNAPSHOT_READ_CONCURRENCY,
+                self.cancel,
+                &sink,
+            ))?;
+            self.verified_replay_exchanges.borrow_mut().insert((
                 exchange.spec.id,
-                exchange.spec.factory.to_checksum(None),
-                exchange.spec.fee_denominator,
-                rows,
+                exchange.spec.factory,
+                block,
             ));
+            degenbot_core::op_info!(
+                domain = ingest,
+                chain_id = self.chain_id,
+                block,
+                pools = verification.pools_verified,
+                ticks = verification.ticks_verified,
+                deltas = verification.deltas_visited,
+                bitmap_samples = verification.bitmap_samples_verified,
+                "v4 replay pre-phase verified"
+            );
         }
         Ok(())
     }
@@ -2070,6 +2355,77 @@ impl BootstrapRun<'_> {
     }
 }
 
+/// One V4 pool a batch owes work for: the registry identity plus this run's work.
+struct V4SliceRead {
+    manager: Address,
+    pool_id: B256,
+    key: V4PoolKey,
+    work: PoolWork,
+}
+
+impl V4SliceRead {
+    /// The scalar read names the same identity the registry does, key included, so
+    /// the reader re-derives the pool id from the key it was handed.
+    fn spec(&self) -> V4PoolSnapshotSpec {
+        V4PoolSnapshotSpec {
+            pool_manager: self.manager,
+            pool_id: self.pool_id,
+            pool_key: self.key.clone(),
+        }
+    }
+
+    /// The refusal a reader's answered identity records against this request.
+    fn identity_mismatch(&self, exchange: &Enumerable, answered: &str) -> BootstrapError {
+        BootstrapError::V4IdentityMismatch {
+            exchange: exchange.spec.name.clone(),
+            manager: self.manager,
+            pool_id: self.pool_id,
+            answered: answered.to_string(),
+        }
+    }
+}
+
+/// The write set one V4 pool's batch persists: the live rows (zero ticks already
+/// dropped by the source) plus the committed keys this read drained.
+fn v4_liquidity_write_set(
+    pool_id: i64,
+    tick_spacing: i32,
+    tick_data: BrownMap<i32, ApplyLiquidityAtTick>,
+    existing: &BrownMap<i32, ApplyLiquidityAtTick>,
+    block: u64,
+) -> LiquidityWriteSet {
+    let drained_ticks: Vec<i32> = existing
+        .keys()
+        .filter(|tick| !tick_data.contains_key(*tick))
+        .copied()
+        .collect();
+    LiquidityWriteSet {
+        pool_id,
+        tick_spacing,
+        drained_pool: tick_data.is_empty(),
+        tick_data,
+        drained_ticks,
+        last_event: Some(BlockLog {
+            block,
+            log_index: 0,
+        }),
+    }
+}
+
+/// Add this slice's V4 creation rows to the batch as ONE upsert wave.
+fn push_v4_rows(exchange: &Enumerable, rows: Vec<V4PoolRowInput>, plan: &mut BatchPlan) {
+    if rows.is_empty() {
+        return;
+    }
+    plan.pools += rows.len();
+    plan.v4.push((
+        exchange.spec.id,
+        exchange.spec.factory.to_checksum(None),
+        exchange.spec.fee_denominator,
+        rows,
+    ));
+}
+
 /// The highest marker any held scope states: the floor a run's read block must clear.
 /// Every held scope's own first height: the block after the cursor it states, so a chunk
 /// that advances the marker also names the span it claims.
@@ -2087,6 +2443,55 @@ fn startings(writer: &PoolChunkWriter<'_>) -> Vec<(ProjectionId, u64)> {
             )
         })
         .collect()
+}
+
+/// The report a cancel raised during the replay pre-phase returns: the pinned
+/// block, zero committed work, and every retained exchange still owing its full
+/// (not yet enumerated) set, exactly as a drive-boundary cancel reports before
+/// enumeration. Remaining counts pending work only, and nothing is pending yet.
+fn cancelled_bootstrap_report(
+    chain_id: i64,
+    block: Option<u64>,
+    exchanges: &[Enumerable],
+) -> PoolBootstrapReport {
+    PoolBootstrapReport {
+        chain_id,
+        block,
+        batches_committed: 0,
+        pools_committed: 0,
+        pools_remaining: 0,
+        liquidity_maps_committed: 0,
+        committed_through: None,
+        outcome: BootstrapStop::Cancelled,
+        exchanges: exchanges
+            .iter()
+            .map(|exchange| BootstrapExchangeReport {
+                exchange_id: exchange.spec.id,
+                name: exchange.spec.name.clone(),
+                enumerator: match &exchange.registry {
+                    PoolRegistry::Factory(enumerator) => Some(*enumerator),
+                    PoolRegistry::Discovered { .. } => None,
+                },
+                enumerated: exchange.enumerated,
+                committed: exchange.committed,
+                liquidity_maps: exchange.liquidity_maps,
+                already_committed: exchange.already_committed,
+                interrupted_at: exchange
+                    .interrupted
+                    .map(|(read, total)| EnumerationBoundary { read, total }),
+                remaining: exchange
+                    .pending
+                    .len()
+                    .saturating_sub(exchange.next)
+                    .saturating_add(
+                        exchange
+                            .interrupted
+                            .map_or(0, |(_, total)| usize::try_from(total).unwrap_or(usize::MAX)),
+                    ),
+                marker: spec_marker(exchange),
+            })
+            .collect(),
+    }
 }
 
 fn spec_marker(exchange: &Enumerable) -> Option<u64> {
@@ -2333,6 +2738,8 @@ fn decode_i24(outcome: &MulticallOutcome, pool: Address, read: &str) -> Provider
 mod tests {
     use super::*;
     use crate::registry::{DiscoveredPool, DiscoveredPoolSet};
+    use crate::v4_replay_verify::test_support as replay;
+    use crate::v4_replay_verify::verify_v4_replay_sidecar;
     use std::sync::Arc;
 
     #[test]
@@ -2458,6 +2865,392 @@ mod tests {
         assert_eq!(
             decode_address(&outcome, Address::ZERO, "read").expect("test setup"),
             pool
+        );
+    }
+
+    #[test]
+    fn the_v4_tick_source_defaults_to_the_bitmap_reader() {
+        assert!(
+            matches!(V4TickSource::default(), V4TickSource::Bitmap),
+            "an unspecified source keeps reading the node's bitmaps"
+        );
+    }
+
+    fn tick_row(net: i128, gross: u128, block: u64) -> ApplyLiquidityAtTick {
+        ApplyLiquidityAtTick {
+            liquidity_net: net,
+            liquidity_gross: U128::from(gross),
+            block,
+        }
+    }
+
+    /// A refresh writes exactly the replayed rows and drains every committed key the
+    /// replay omits, including the fully-drained pool's whole book.
+    #[test]
+    fn a_replayed_refresh_drains_the_committed_keys_the_replay_omits() {
+        let existing: BrownMap<i32, ApplyLiquidityAtTick> =
+            [(-60, tick_row(10, 10, 150)), (60, tick_row(-10, 10, 150))]
+                .into_iter()
+                .collect();
+        let replayed: BrownMap<i32, ApplyLiquidityAtTick> =
+            [(60, tick_row(-10, 10, 200))].into_iter().collect();
+
+        let map = v4_liquidity_write_set(7, 60, replayed, &existing, 200);
+        assert_eq!(map.pool_id, 7);
+        assert_eq!(map.tick_spacing, 60);
+        assert_eq!(map.drained_ticks, vec![-60]);
+        assert!(!map.drained_pool);
+        assert_eq!(map.tick_data.len(), 1);
+        assert_eq!(
+            map.tick_data.get(&60),
+            Some(&tick_row(-10, 10, 200)),
+            "the surviving row carries the read block as its stamp"
+        );
+        assert_eq!(
+            map.last_event,
+            Some(BlockLog {
+                block: 200,
+                log_index: 0
+            })
+        );
+
+        let drained = v4_liquidity_write_set(7, 60, BrownMap::new(), &existing, 200);
+        assert!(drained.drained_pool);
+        assert!(drained.tick_data.is_empty());
+        assert_eq!(drained.drained_ticks.len(), 2);
+        assert!(drained.drained_ticks.contains(&-60));
+        assert!(drained.drained_ticks.contains(&60));
+    }
+
+    /// A sidecar fixture, verified against the pinned scalars, reconstructed into the
+    /// exact rows and maps a bootstrap batch would persist.
+    #[tokio::test]
+    async fn a_verified_replay_sidecar_reconstructs_the_bootstrap_rows_and_maps() {
+        use crate::v4_replay_verify::test_support as replay;
+        use degenbot_pools::v4_pool_id;
+
+        let active = replay::pool_key(60, 3_000, 7);
+        let quiet = replay::pool_key(10, 500, 9);
+        let mut sidecar = replay::sidecar(replay::identity());
+        replay::commit(
+            &mut sidecar,
+            replay::FROM_BLOCK,
+            150,
+            vec![
+                replay::delta(&active, -120, 1_000, 1_000),
+                replay::delta(&active, 120, -1_500, 1_500),
+                // A position opened and closed inside the window leaves no row.
+                replay::delta(&active, 60, 400, 400),
+            ],
+        );
+        replay::commit(
+            &mut sidecar,
+            151,
+            replay::PIN_BLOCK,
+            vec![
+                replay::delta(&active, 0, 500, 500),
+                replay::delta(&active, 60, -400, -400),
+            ],
+        );
+        sidecar
+            .mark_complete()
+            .expect("the fixture window is gapless");
+        let identities = replay::registry(
+            vec![
+                (active.clone(), replay::FROM_BLOCK),
+                (quiet.clone(), replay::FROM_BLOCK),
+            ],
+            replay::PIN_BLOCK,
+            replay::pin_hash(),
+        );
+        let transport = replay::ScalarTransport::new()
+            .with_pool(&replay::spec(&active), 30, 1_500)
+            .with_pool(&replay::spec(&quiet), -30, 0)
+            .with_ticks(
+                &replay::spec(&active),
+                &[(-120, 1_000, 1_000), (0, 500, 500), (120, -1_500, 1_500)],
+            )
+            .with_ticks(&replay::spec(&quiet), &[]);
+        let verification = verify_v4_replay_sidecar(
+            &transport,
+            &sidecar,
+            replay::CHAIN_ID,
+            replay::PIN_BLOCK,
+            replay::manager(),
+            &identities,
+            V4_SNAPSHOT_READ_CONCURRENCY,
+        )
+        .await
+        .expect("the fixture books verify against the pinned scalars");
+        assert_eq!(verification.pools_verified, 2);
+        assert_eq!(verification.pools_without_deltas, 1);
+        assert_eq!(verification.ticks_verified, 3);
+        assert_eq!(
+            verification.bitmap_samples_verified, 2,
+            "both pools are sampled when the registry holds fewer than the sample size"
+        );
+
+        let active_id = v4_pool_id(&active);
+        let ticks =
+            replay_pool_ticks(&sidecar, replay::manager(), active_id).expect("fixture read");
+        let rows = check_replayed_pool(active_id, active.tick_spacing, 30, 1_500, &ticks)
+            .expect("the fixture book rechecks inside the slice too");
+        assert_eq!(
+            rows,
+            vec![
+                (-120, 1_000_i128, 1_000_u128),
+                (0, 500, 500),
+                (120, -1_500, 1_500)
+            ]
+        );
+        let map = v4_liquidity_write_set(
+            0,
+            active.tick_spacing,
+            replayed_tick_map(&rows, replay::PIN_BLOCK),
+            &BrownMap::new(),
+            replay::PIN_BLOCK,
+        );
+        assert_eq!(
+            map.pool_id, 0,
+            "a creation write carries the upsert sentinel"
+        );
+        assert_eq!(map.tick_spacing, 60);
+        assert_eq!(map.tick_data.len(), 3);
+        assert_eq!(
+            map.tick_data.get(&-120),
+            Some(&tick_row(1_000, 1_000, replay::PIN_BLOCK))
+        );
+        assert_eq!(
+            map.tick_data.get(&0),
+            Some(&tick_row(500, 500, replay::PIN_BLOCK))
+        );
+        assert_eq!(
+            map.tick_data.get(&120),
+            Some(&tick_row(-1_500, 1_500, replay::PIN_BLOCK))
+        );
+        assert!(map.drained_ticks.is_empty());
+        assert!(!map.drained_pool);
+
+        let row = v4_row(active_id, &active);
+        assert_eq!(row.pool_hash, active_id.to_string());
+        assert_eq!(row.hooks, active.hooks);
+        assert_eq!(row.currency0_address, active.currency0);
+        assert_eq!(row.currency1_address, active.currency1);
+        assert_eq!(row.fee, i64::from(active.fee));
+        assert_eq!(row.tick_spacing, i64::from(active.tick_spacing));
+
+        // The pool with no deltas reconstructs an empty, fully-drained map.
+        let quiet_id = v4_pool_id(&quiet);
+        let quiet_ticks =
+            replay_pool_ticks(&sidecar, replay::manager(), quiet_id).expect("fixture read");
+        let quiet_rows = check_replayed_pool(quiet_id, quiet.tick_spacing, -30, 0, &quiet_ticks)
+            .expect("an untouched pool is an empty book");
+        assert!(quiet_rows.is_empty());
+        let quiet_map = v4_liquidity_write_set(
+            0,
+            quiet.tick_spacing,
+            replayed_tick_map(&quiet_rows, replay::PIN_BLOCK),
+            &BrownMap::new(),
+            replay::PIN_BLOCK,
+        );
+        assert!(quiet_map.drained_pool);
+        assert!(quiet_map.tick_data.is_empty());
+        assert!(quiet_map.drained_ticks.is_empty());
+    }
+
+    /// A discovered-registry V4 exchange over the replay fixture manager, with
+    /// every counter at zero: the shape a run holds before enumeration. The
+    /// projection names an existing file because a projection identity is the
+    /// canonical database path.
+    fn replay_exchange(identities: Arc<DiscoveredIdentitySet>) -> Enumerable {
+        let chain_id = i64::try_from(replay::CHAIN_ID).expect("fixture chain fits i64");
+        Enumerable {
+            spec: ExchangeSpec {
+                id: 7,
+                chain_id,
+                name: "uniswap_v4".to_string(),
+                factory: replay::manager(),
+                family: PoolFamily::V4,
+                event_topic: PoolFamily::V4.topic0(),
+                fee_denominator: 1_000_000,
+                v2_fee_token: None,
+                rpc_fee_call: None,
+                last_update_block: None,
+                cursor_origin: Some("cold_boot".to_string()),
+            },
+            registry: PoolRegistry::discovered(identities),
+            projection: ProjectionId::pool_exchange(
+                &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+                chain_id,
+                7,
+            )
+            .expect("fixture projection"),
+            pending: Vec::new(),
+            dynamic: Vec::new(),
+            next: 0,
+            enumerated: 0,
+            already_committed: 0,
+            committed: 0,
+            liquidity_maps: 0,
+            interrupted: None,
+        }
+    }
+
+    /// A bootstrap run over an in-memory fixture database and an unroutable
+    /// dummy provider. The replay paths under test never reach the provider:
+    /// a preset cancel refuses before the first scalar fetch, and the
+    /// verified-marker guard refuses before any read is issued.
+    fn replay_run<'a>(
+        updater: &'a PoolUpdaterDb<'a>,
+        provider: &'a AlloyProvider,
+        cancel: &'a AtomicBool,
+        progress: &'a Arc<dyn BootstrapSink>,
+        sidecar: &'a V4ReplaySidecar,
+    ) -> BootstrapRun<'a, 'a> {
+        BootstrapRun {
+            db: updater,
+            provider,
+            chain_id: i64::try_from(replay::CHAIN_ID).expect("fixture chain fits i64"),
+            pin: None,
+            batch_size: 1,
+            max_batches: None,
+            cancel,
+            progress,
+            now_ms: 0,
+            started: Instant::now(),
+            v4_states: std::cell::RefCell::new(None),
+            verified_replay_exchanges: std::cell::RefCell::new(std::collections::HashSet::new()),
+            source: V4TickSource::Replay(sidecar),
+        }
+    }
+
+    fn replay_fixture_parts() -> (
+        degenbot_db::fixture::FixtureDb,
+        AlloyProvider,
+        Arc<dyn BootstrapSink>,
+    ) {
+        let (fixture, _state) = degenbot_db::fixture::FixtureDb::open_in_memory_for_writes()
+            .expect("in-memory fixture db");
+        let provider = get_runtime()
+            .block_on(AlloyProvider::new("http://127.0.0.1:1", 1))
+            .expect("an unroutable dummy provider constructs without dialing");
+        let progress: Arc<dyn BootstrapSink> = Arc::new(NoBootstrapProgress);
+        (fixture, provider, progress)
+    }
+
+    fn replay_sidecar_with(key: &V4PoolKey) -> V4ReplaySidecar {
+        let mut sidecar = replay::sidecar(replay::identity());
+        replay::commit(
+            &mut sidecar,
+            replay::FROM_BLOCK,
+            replay::PIN_BLOCK,
+            vec![
+                replay::delta(key, -60, 25, 25),
+                replay::delta(key, 60, -25, 25),
+            ],
+        );
+        sidecar
+            .mark_complete()
+            .expect("the fixture window is gapless");
+        sidecar
+    }
+
+    /// R6: a typed Cancelled from the pre-phase maps to a normal cancelled
+    /// report. The mapping the run entry consumes returns the report before
+    /// any writer acquisition, so the run leaves no run row, no fence, and no
+    /// committed batch, and stamps no verified marker.
+    #[test]
+    fn a_cancelled_replay_pre_phase_is_a_normal_cancelled_report_before_any_writer() {
+        let key = replay::pool_key(60, 3_000, 31);
+        let sidecar = replay_sidecar_with(&key);
+        let identities = Arc::new(replay::registry(
+            vec![(key.clone(), replay::FROM_BLOCK)],
+            replay::PIN_BLOCK,
+            replay::pin_hash(),
+        ));
+        let exchanges = vec![replay_exchange(identities)];
+
+        let (fixture, provider, progress) = replay_fixture_parts();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let cancel = AtomicBool::new(true);
+        let run = replay_run(&updater, &provider, &cancel, &progress, &sidecar);
+
+        let report = run
+            .replay_pre_phase_report(&sidecar, &exchanges, replay::CHAIN_ID, replay::PIN_BLOCK)
+            .expect("a typed cancellation maps to a report, not an error")
+            .expect("a typed cancellation yields the cancelled report");
+        assert!(
+            matches!(report.outcome, BootstrapStop::Cancelled),
+            "got {:?}",
+            report.outcome
+        );
+        assert_eq!(report.block, Some(replay::PIN_BLOCK));
+        assert_eq!(report.batches_committed, 0);
+        assert_eq!(report.pools_committed, 0);
+        assert_eq!(report.liquidity_maps_committed, 0);
+        assert_eq!(report.committed_through, None);
+        assert_eq!(report.exchanges.len(), 1);
+        assert_eq!(report.exchanges[0].exchange_id, 7);
+        assert!(
+            run.verified_replay_exchanges.borrow().is_empty(),
+            "a cancelled verification stamps no verified marker"
+        );
+    }
+
+    /// R6: the replay read path refuses an exchange the pre-phase never
+    /// verified at this block, even when the sidecar and the requested read
+    /// are otherwise valid: no marker, no rows planned, no read issued.
+    #[test]
+    fn an_unverified_replay_exchange_is_refused_before_any_row_is_read() {
+        use degenbot_pools::v4_pool_id;
+
+        let key = replay::pool_key(60, 3_000, 32);
+        let sidecar = replay_sidecar_with(&key);
+        let identities = Arc::new(replay::registry(
+            vec![(key.clone(), replay::FROM_BLOCK)],
+            replay::PIN_BLOCK,
+            replay::pin_hash(),
+        ));
+        let mut exchange = replay_exchange(identities);
+        let reads = vec![V4SliceRead {
+            manager: replay::manager(),
+            pool_id: v4_pool_id(&key),
+            key: key.clone(),
+            work: PoolWork::V4Create,
+        }];
+
+        let (fixture, provider, progress) = replay_fixture_parts();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let cancel = AtomicBool::new(false);
+        let run = replay_run(&updater, &provider, &cancel, &progress, &sidecar);
+        assert!(
+            run.verified_replay_exchanges.borrow().is_empty(),
+            "no pre-phase ran, so no marker stands"
+        );
+
+        let mut plan = BatchPlan::default();
+        let error = run
+            .read_v4_slice_replay(
+                &mut exchange,
+                &sidecar,
+                &reads,
+                replay::PIN_BLOCK,
+                &mut plan,
+            )
+            .expect_err("an unverified exchange is refused");
+        assert!(
+            matches!(
+                error,
+                BootstrapError::Replay(V4ReplayVerifyError::ReplayNotVerified {
+                    manager,
+                    block,
+                }) if manager == replay::manager() && block == replay::PIN_BLOCK
+            ),
+            "got {error:?}"
+        );
+        assert!(
+            plan.maps.is_empty() && plan.v4.is_empty(),
+            "no row or map is planned for an unverified exchange"
         );
     }
 }

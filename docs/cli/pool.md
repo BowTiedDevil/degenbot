@@ -60,7 +60,7 @@ The command vocabulary is **Rust-owned**: [`degenbot-cli`](../../rust/crates/she
 Update pool metadata and liquidity positions for all activated exchanges.
 
 ```bash
-degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--registry-manifest PATH] [--to-block BLOCK] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
+degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--registry-manifest PATH] [--to-block BLOCK] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS] [--v4-replay --v4-archive-node URL] [--v4-replay-scan-limit REQUESTS]
 ```
 
 #### Parameters
@@ -69,7 +69,10 @@ degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--registry-manif
 |-----------|---------|-------------|
 | `--chunk` | 10,000 | Maximum number of blocks to process per database commit |
 | `--max-block-range` | 10,000 | Maximum block range a single `eth_getLogs` request may span, independent of `--chunk`. Lower it for RPC providers that cap the `eth_getLogs` block range |
-| `--registry-manifest` | none | Verified discovered-pool registry manifest for non-enumerable V3 factories |
+| `--registry-manifest` | none | Verified discovered-pool registry manifest for non-enumerable V3 factories (required for `--v4-replay`) |
+| `--v4-replay` | off | Source the V4 cold bootstrap from an archive `ModifyLiquidity` replay instead of the bitmap reader (requires `--v4-archive-node` and `--registry-manifest`) |
+| `--v4-archive-node` | none | Archive-capable RPC endpoint used only for replay logs; `--node` stays the pruned scalar/read node. Requires `--v4-replay`; never logged |
+| `--v4-replay-scan-limit` | none | Bounded-soak stop: report the sidecar incomplete after this many archive requests, without bootstrapping. Requires `--v4-replay` |
 | `--to-block` | the observed finalized watermark (see below) | Last block in update range. Format: `TAG[:OFFSET]`. Omitted, the target is the chain's actual finalized block |
 
 #### Block Identifiers
@@ -323,6 +326,56 @@ Pool rows and maps commit in resumable batches with a NULL marker until the
 whole manager registry is complete. The final anchored commit publishes the
 continuous marker and target hash, after which ordinary updates follow only
 that manager's `Initialize` and `ModifyLiquidity` events.
+
+### V4 cold starts from archive replay (`--v4-replay`)
+
+The bitmap reader above stays the default. `--v4-replay` instead reconstructs
+the V4 tick books from the manager's full `ModifyLiquidity` history on an
+archive node, verifies them against pruned-node scalars at the registry pin,
+and only then bootstraps — no block is ever read twice.
+
+```bash
+degenbot exchange activate --chain base --name uniswap_v4
+degenbot pool update --registry-manifest /path/to/v4-registry-manifest.json \
+  --v4-replay --v4-archive-node <ARCHIVE_URL>
+# Later targets ride the ordinary forward update from the pin:
+degenbot pool update
+```
+
+The validated manifest is the only deployment input: `coverage.fromBlock`
+(when stated, otherwise `deploymentBlock`) is the replay window's deploy/from
+block, and its `targetBlock`/`targetBlockHash` is the pin the bootstrap reads
+at explicitly. The sidecar lives beside the main database at
+`<main-db>.v4replay.sidecar.db` (default cap 200 GiB; an existing sidecar
+keeps its stored cap), bound to chain, PoolManager, topic, window, and pin.
+It is created when absent and identity-checked when present — a mismatch is
+refused, never reset. Scanning (default 4 workers, at most 5 requests/second)
+runs only while the sidecar is not complete; a complete sidecar skips
+scanning and goes straight to verification/bootstrap. Before the sidecar is
+even opened, the registry is cheaply swept against the replay window — a pool
+created before the window, a duplicate identity, or out-of-domain tick spacing
+refuses immediately instead of after a full-history scan. Long runs emit
+periodic, endpoint-free progress lines: during the scan, requests issued and
+the range being fetched; during verification, a completion line with the
+verified pool, tick, and delta counts; during the bootstrap, committed batches
+with pool and liquidity-map counts and the committed high-water block. A
+genuine scan error is reported as itself even when the scan limit also tripped;
+only the limit's own refusal becomes the incomplete-scan report. Committed ranges are
+checkpoints: interrupt the run during the scan (one SIGINT is enough there —
+scheduling stops at the next range boundary, in-flight commits land, and the
+run reports cancelled, carrying the sidecar's committed range count, without
+acquiring the bootstrap writer; the verification pre-phase that follows a
+completed scan is not stopped by a single SIGINT — it runs to its logged
+completion before any bootstrap batch, and a second SIGINT ends the process
+with the complete sidecar intact for a rerun) or let
+`--v4-replay-scan-limit N` stop it as an explicit incomplete report, then
+rerun the same command to resume exactly the uncovered ranges. An incomplete
+sidecar never enters the bootstrap. `--v4-archive-node` without `--v4-replay`,
+`--v4-replay` without an archive node or a V4 manifest, and a `--to-block`
+below the registry pin are refused early; no refusal or log line carries the
+archive endpoint. Python's `degenbot._ffi.pool.run_pool_update` accepts the
+same pass-through as the `v4_replay`, `v4_archive_node`, and
+`v4_replay_scan_limit` keyword arguments. A replay bootstrap that stops at its batch limit or leaves pools unprocessed renders as stopped there (the CLI core administrative-stop verdict), never completed; cancelled is reserved for an actual operator cancel.
 
 ### `degenbot pool reset`
 

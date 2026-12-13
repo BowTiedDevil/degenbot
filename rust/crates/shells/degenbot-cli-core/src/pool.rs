@@ -4,8 +4,9 @@
 //!   [`run_pool_update`](degenbot_pool_updater::run_pool_update), with the
 //!   `--chunk` / `--to-block` / `--verify-all` / `--verify-all-interval` flags
 //!   1:1. The per-chunk on-chain-truth gate is not a flag: every chunk is
-//!   verified before its persist commits. Progress stays a no-op sink here
-//!   (ADR-051 D9: the bin paints it); a cooperative cancel returns a friendly
+//!   verified before its persist commits. Progress stays a no-op sink on the
+//!   ordinary arms here (ADR-051 D9: the bin paints it); the v4-replay arm
+//!   installs a periodic endpoint-free progress sink; a cooperative cancel returns a friendly
 //!   cancelled report (exit 0).
 //! - `pool sync` — the same unified engine under its unbounded stopping
 //!   policy: catch up to the finalized baseline, then follow the observed head
@@ -26,14 +27,18 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{PoolChainScope, ReadError};
-use degenbot_db::sync::{RunStop, StoppingPolicy};
+use degenbot_db::sync::{RunStop, StopReason, StoppingPolicy};
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
 };
+use degenbot_pool_updater::run::{
+    run_pool_update_with_v4_replay, ChunkProgress, ProgressSink, V4ReplayOptions,
+    V4ReplayRunOutcome,
+};
 use degenbot_pool_updater::{
-    run_pool_sync_with_registry, verify_liquidity_map_on_chain, DiscoveredPoolSets, NoProgress,
-    PoolSyncError, PoolSyncReport, PoolSyncSpec, RunError,
+    run_pool_sync_with_registry, verify_liquidity_map_on_chain, BootstrapStop, DiscoveredPoolSets,
+    NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -87,6 +92,29 @@ pub enum PoolCommand {
         verify_all: bool,
         /// The block interval for the `--verify-all` gate.
         verify_all_interval: u64,
+    },
+    /// `pool update` sourcing its V4 cold bootstrap from an archive
+    /// `ModifyLiquidity` replay (the same `pool update` verb; the bitmap
+    /// reader remains the default for every other run). The archive node is
+    /// used only for replay logs and is never logged.
+    UpdateWithV4Replay {
+        /// Max blocks per chunk before committing (forward continuation).
+        chunk_size: u64,
+        /// The widest block range a single `eth_getLogs` request may span.
+        max_block_range: u64,
+        /// The validated V4 registry manifest (required: it carries the
+        /// replay window and pin).
+        registry_manifest: Option<PathBuf>,
+        /// The raw `--to-block` identifier, as on `Update`.
+        to_block: Option<String>,
+        /// Run the pre-commit market-wide verification at the interval + completion.
+        verify_all: bool,
+        /// The block interval for the `--verify-all` gate.
+        verify_all_interval: u64,
+        /// Archive-capable endpoint for replay logs only.
+        archive_node: String,
+        /// Bounded-soak request limit for the scan; `None` scans to completion.
+        scan_limit: Option<usize>,
     },
     /// Follow the activated exchanges' liquidity state until interrupted.
     Sync {
@@ -164,7 +192,31 @@ pub(crate) fn execute(
             to_block.as_deref(),
             *verify_all,
             *verify_all_interval,
+            None,
         ),
+        PoolCommand::UpdateWithV4Replay {
+            chunk_size,
+            max_block_range,
+            registry_manifest,
+            to_block,
+            verify_all,
+            verify_all_interval,
+            archive_node,
+            scan_limit,
+        } => {
+            validate_v4_replay(archive_node, registry_manifest.as_deref(), *scan_limit)?;
+            update(
+                ctx,
+                cancel,
+                *chunk_size,
+                *max_block_range,
+                registry_manifest.as_deref(),
+                to_block.as_deref(),
+                *verify_all,
+                *verify_all_interval,
+                Some((archive_node, *scan_limit)),
+            )
+        }
         PoolCommand::Sync {
             chunk_size,
             max_block_range,
@@ -217,6 +269,7 @@ fn update(
     to_block: Option<&str>,
     verify_all: bool,
     verify_all_interval: u64,
+    replay: Option<(&str, Option<usize>)>,
 ) -> Result<PoolReport, CliError> {
     for (flag, width) in [
         ("--chunk", chunk_size),
@@ -269,6 +322,27 @@ fn update(
         }
         Err(cli_err) => return Err(cli_err),
     };
+    if let Some((archive_node, scan_limit)) = replay {
+        let registry = load_registry(registry_manifest, &cancel.flag())?;
+        let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
+        return run_v4_replay_update(
+            &database,
+            &database_path,
+            &rpc_url,
+            chain,
+            requested,
+            from_block,
+            chunk_size,
+            max_block_range,
+            verify_all,
+            verify_all_interval,
+            provider,
+            archive_node,
+            scan_limit,
+            cancel.flag(),
+            &registry,
+        );
+    }
     // The policy is DATA on the one engine: `update` stops at the block it names
     // and `sync` follows, and the run resolves that stop ONCE against the head it
     // observes at its start (ADR-111 D1/D4).
@@ -314,6 +388,274 @@ fn update(
             ),
         }),
     }
+}
+
+/// Early, URL-free validation of a `--v4-replay` update: the archive node
+/// and the validated V4 manifest are both required, and a bounded scan
+/// limit must name at least one request. No message carries the archive
+/// endpoint.
+fn validate_v4_replay(
+    archive_node: &str,
+    registry_manifest: Option<&Path>,
+    scan_limit: Option<usize>,
+) -> Result<(), CliError> {
+    if archive_node.trim().is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--v4-replay requires --v4-archive-node <URL>".to_string(),
+        ));
+    }
+    if registry_manifest.is_none() {
+        return Err(CliError::InvalidArgument(
+            "--v4-replay requires --registry-manifest <PATH> naming the validated V4 manifest"
+                .to_string(),
+        ));
+    }
+    if scan_limit == Some(0) {
+        return Err(CliError::InvalidArgument(
+            "--v4-replay-scan-limit must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Periodic, endpoint-free progress for a v4-replay run: committed scan /
+/// bootstrap / forward events accumulate chunk, pool, and liquidity-apply
+/// totals plus the committed high-water block, and a throttled operator line
+/// is emitted (first event, every twentieth event, and the final event).
+/// Nothing here ever carries an endpoint: only chain, blocks, and counts.
+#[derive(Default)]
+struct ReplayProgressSink {
+    events: std::sync::atomic::AtomicUsize,
+    committed_chunks: std::sync::atomic::AtomicUsize,
+    committed_through: AtomicU64,
+    pools_written: std::sync::atomic::AtomicUsize,
+    liquidity_applies: std::sync::atomic::AtomicUsize,
+}
+
+impl ReplayProgressSink {
+    fn committed_chunks(&self) -> usize {
+        self.committed_chunks.load(Ordering::Relaxed)
+    }
+
+    fn committed_through(&self) -> u64 {
+        self.committed_through.load(Ordering::Relaxed)
+    }
+
+    fn pools_written(&self) -> usize {
+        self.pools_written.load(Ordering::Relaxed)
+    }
+
+    fn liquidity_applies(&self) -> usize {
+        self.liquidity_applies.load(Ordering::Relaxed)
+    }
+}
+
+impl ProgressSink for ReplayProgressSink {
+    fn report_replay_verification(
+        &self,
+        progress: &degenbot_pool_updater::v4_replay_verify::V4ReplayVerifyProgress,
+    ) {
+        let events = self.events.fetch_add(1, Ordering::Relaxed) + 1;
+        if events == 1 || events % 20 == 0 {
+            tracing::info!(
+                pools_verified = progress.pools_verified,
+                deltas_visited = progress.deltas_visited,
+                bitmap_samples_completed = progress.bitmap_samples_completed,
+                bitmap_samples_total = progress.bitmap_samples_total,
+                "v4 replay verification progress"
+            );
+        }
+    }
+
+    fn report_chunk(&self, progress: &ChunkProgress) {
+        let events = self.events.fetch_add(1, Ordering::Relaxed) + 1;
+        if progress.committed {
+            self.committed_chunks.fetch_add(1, Ordering::Relaxed);
+            self.committed_through
+                .fetch_max(progress.chunk_end, Ordering::Relaxed);
+            self.pools_written
+                .fetch_add(progress.pools_written, Ordering::Relaxed);
+            self.liquidity_applies
+                .fetch_add(progress.liquidity_apply_count, Ordering::Relaxed);
+        }
+        if events == 1 || events % 20 == 0 || progress.is_final {
+            tracing::info!(
+                chain_id = progress.chain_id,
+                committed_chunks = self.committed_chunks(),
+                committed_through = self.committed_through(),
+                pools_written = self.pools_written(),
+                liquidity_applies = self.liquidity_applies(),
+                chunk_start = progress.chunk_start,
+                chunk_end = progress.chunk_end,
+                committed = progress.committed,
+                "v4 replay progress"
+            );
+        }
+    }
+}
+
+/// The cancelled-scan report: the sidecar's committed range count is the
+/// committed work this run durable, carried in chunks_committed (no pool or
+/// liquidity work ran, because no bootstrap writer was acquired).
+fn cancelled_scan_report(chain_id: i64, committed_ranges: usize) -> PoolReport {
+    PoolReport::UpdateCancelled {
+        chain_id,
+        committed_through: 0,
+        chunks_committed: committed_ranges,
+        total_pools_written: 0,
+        total_liquidity_applies: 0,
+    }
+}
+
+/// The replay arm of `pool update`: build the archive provider (used only
+/// for replay logs), scan/verify/bootstrap at the registry pin through
+/// [`run_pool_update_with_v4_replay`], then continue forward past the pin
+/// when the request names a later target. A bounded scan that stops short
+/// is an explicit incomplete refusal: no bootstrap writer ran, and the
+/// same command resumes the sidecar.
+#[expect(clippy::too_many_arguments)]
+fn run_v4_replay_update(
+    database: &PoolUpdaterDb<'_>,
+    database_path: &Path,
+    rpc_url: &str,
+    chain: i64,
+    requested: Option<u64>,
+    from_block: Option<u64>,
+    chunk_size: u64,
+    max_block_range: u64,
+    verify_all: bool,
+    verify_all_interval: u64,
+    provider: degenbot_rpc::provider::AlloyProvider,
+    archive_node: &str,
+    scan_limit: Option<usize>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    registry: &DiscoveredPoolSets,
+) -> Result<PoolReport, CliError> {
+    let archive_provider = match shared_runtime_block_on(async {
+        degenbot_rpc::provider::AlloyProvider::new(archive_node, RPC_MAX_RETRIES).await
+    }) {
+        Ok(Ok(provider)) => provider,
+        _ => {
+            return Err(CliError::InvalidArgument(
+                "could not build the --v4-archive-node provider; the endpoint is not recorded in this refusal".to_string(),
+            ));
+        }
+    };
+    let mut options = V4ReplayOptions::new(archive_provider);
+    options.scan_range_limit = scan_limit;
+    let outcome = run_pool_update_with_v4_replay(
+        database,
+        chain,
+        requested,
+        chunk_size,
+        max_block_range,
+        provider,
+        options,
+        cancel,
+        Arc::new(ReplayProgressSink::default()),
+        if verify_all {
+            Some(verify_all_interval)
+        } else {
+            None
+        },
+        verify_all,
+        registry,
+    );
+    match outcome {
+        Ok(V4ReplayRunOutcome::Bootstrapped {
+            bootstrap, forward, ..
+        }) => {
+            let verified = database.trust_mark(chain)?;
+            Ok(replay_pool_report(chain, requested, bootstrap, forward, verified))
+        }
+        Ok(V4ReplayRunOutcome::ScanIncomplete {
+            committed_ranges,
+            cancelled,
+            ..
+        }) if cancelled => Ok(cancelled_scan_report(chain, committed_ranges)),
+        Ok(V4ReplayRunOutcome::ScanIncomplete {
+            from_block,
+            pin_block,
+            committed_ranges,
+            gaps,
+            ..
+        }) => Err(CliError::InvalidArgument(format!(
+            "v4 replay scan incomplete: {gaps} gap(s) remain in [{from_block}, {pin_block}] after {committed_ranges} committed range(s); no bootstrap ran - rerun the same command to resume the sidecar"
+        ))),
+        Err(error) => Err(pool_failure(
+            PoolSyncError::from(error.into_run_error()),
+            rpc_url,
+            chain,
+            from_block,
+            requested,
+            database_path,
+        )),
+    }
+}
+
+/// Fold a replay bootstrap (+ optional forward continuation) into the one
+/// `pool update` report shape, summing both legs' committed work.
+fn replay_pool_report(
+    chain: i64,
+    requested: Option<u64>,
+    bootstrap: Option<degenbot_pool_updater::bootstrap::PoolBootstrapReport>,
+    forward: Option<degenbot_pool_updater::run::UpdateReport>,
+    verified: Option<degenbot_db::VerificationPass>,
+) -> PoolReport {
+    let boot_pools = bootstrap.as_ref().map_or(0, |b| b.pools_committed);
+    let boot_maps = bootstrap.as_ref().map_or(0, |b| b.liquidity_maps_committed);
+    let boot_batches = bootstrap.as_ref().map_or(0, |b| b.batches_committed);
+    let (outcome, from_block, to_block, committed_through, chunks, pools, applies) =
+        if let Some(fwd) = &forward {
+            (
+                match fwd.terminal {
+                    degenbot_pool_updater::run::RunTerminal::Completed => {
+                        StopReason::TargetComplete
+                    }
+                    degenbot_pool_updater::run::RunTerminal::Cancelled => StopReason::Cancelled,
+                    degenbot_pool_updater::run::RunTerminal::Stopped => {
+                        StopReason::AdministrativeStop
+                    }
+                },
+                fwd.from_block,
+                fwd.to_block,
+                (fwd.committed_through > 0).then_some(fwd.committed_through),
+                fwd.chunks_committed + boot_batches,
+                fwd.total_pools_written + boot_pools,
+                fwd.total_liquidity_applies + boot_maps,
+            )
+        } else if let Some(boot) = &bootstrap {
+            (
+                match boot.outcome {
+                    BootstrapStop::Complete => StopReason::TargetComplete,
+                    BootstrapStop::Cancelled => StopReason::Cancelled,
+                    BootstrapStop::BatchLimit | BootstrapStop::Unprocessed => {
+                        StopReason::AdministrativeStop
+                    }
+                },
+                boot.block.unwrap_or_default(),
+                boot.block.unwrap_or_default(),
+                boot.committed_through,
+                boot_batches,
+                boot_pools,
+                boot_maps,
+            )
+        } else {
+            let pin = requested.unwrap_or_default();
+            (StopReason::TargetComplete, pin, pin, Some(pin), 0, 0, 0)
+        };
+    let report = PoolSyncReport {
+        chain_id: chain,
+        from_block,
+        to_block,
+        deferred_above: None,
+        committed_through,
+        chunks_committed: chunks,
+        total_pools_written: pools,
+        total_liquidity_applies: applies,
+        outcome,
+    };
+    pool_update_report(report, RunStop::of(outcome), verified)
 }
 
 fn load_registry(
@@ -826,6 +1168,86 @@ mod tests {
     use degenbot_db::sync::StopReason;
 
     use super::*;
+
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn v4_replay_validation_refuses_early_without_naming_the_archive_endpoint() {
+        let secret = "https://archive.example.invalid/SECRET-TOKEN";
+        let missing_archive = validate_v4_replay("", Some(Path::new("/tmp/manifest.json")), None)
+            .expect_err("replay without an archive node refuses");
+        assert!(missing_archive.to_string().contains("--v4-archive-node"));
+        let missing_manifest = validate_v4_replay(secret, None, None)
+            .expect_err("replay without the validated manifest refuses");
+        let message = missing_manifest.to_string();
+        assert!(message.contains("--registry-manifest"), "{message}");
+        assert!(
+            !message.contains("SECRET-TOKEN"),
+            "the endpoint never renders: {message}"
+        );
+        let zero_limit = validate_v4_replay(secret, Some(Path::new("/tmp/manifest.json")), Some(0))
+            .expect_err("a zero scan limit refuses");
+        assert!(!zero_limit.to_string().contains("SECRET-TOKEN"));
+        assert!(
+            validate_v4_replay(secret, Some(Path::new("/tmp/manifest.json")), Some(3)).is_ok(),
+            "a complete replay request validates"
+        );
+    }
+
+    #[test]
+    fn replay_progress_sink_tracks_committed_totals_and_high_water() {
+        fn progress(
+            chunk_end: u64,
+            pools_written: usize,
+            liquidity_apply_count: usize,
+            committed: bool,
+        ) -> ChunkProgress {
+            ChunkProgress {
+                chain_id: 1,
+                chunk_start: 0,
+                chunk_end,
+                pools_written,
+                liquidity_apply_count,
+                committed,
+                is_final: false,
+                fetch_time: std::time::Duration::ZERO,
+                decode_compute_time: std::time::Duration::ZERO,
+                verify_time: std::time::Duration::ZERO,
+                apply_time: std::time::Duration::ZERO,
+                write_lock_hold_time: std::time::Duration::ZERO,
+            }
+        }
+        let sink = ReplayProgressSink::default();
+        sink.report_chunk(&progress(150, 2, 3, true));
+        sink.report_chunk(&progress(200, 1, 4, true));
+        sink.report_chunk(&progress(999, 50, 60, false));
+        assert_eq!(sink.committed_chunks(), 2, "only committed events tally");
+        assert_eq!(sink.committed_through(), 200, "the committed high-water");
+        assert_eq!(sink.pools_written(), 3);
+        assert_eq!(sink.liquidity_applies(), 7);
+    }
+
+    #[test]
+    #[expect(clippy::panic)]
+    fn cancelled_scan_report_carries_the_actual_committed_range_count() {
+        let report = cancelled_scan_report(1, 37);
+        let PoolReport::UpdateCancelled {
+            committed_through,
+            chunks_committed,
+            total_pools_written,
+            total_liquidity_applies,
+            ..
+        } = report
+        else {
+            panic!("expected a cancelled report, got {report:?}");
+        };
+        assert_eq!(
+            chunks_committed, 37,
+            "a cancelled scan reports its committed ranges, not zeros"
+        );
+        assert_eq!(committed_through, 0, "no block watermark is fabricated");
+        assert_eq!(total_pools_written, 0, "no bootstrap ran");
+        assert_eq!(total_liquidity_applies, 0, "no bootstrap ran");
+    }
 
     fn sync_report(outcome: StopReason) -> PoolSyncReport {
         PoolSyncReport {

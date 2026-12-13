@@ -94,9 +94,11 @@ pub use block_target::{
 pub use fees::{fetch_priority_fee_percentiles, BlockPriorityFees};
 pub use head_watch::{HeadWatch, HeadWatchConfig, HeadWatchError};
 pub use observation::AlloyObservationProvider;
+pub use provider::LogRangeOutcome;
 pub use tick_bootstrap::AlloyTickWordSource;
 pub use tick_map_bootstrap::{fetch_tick_map, fetch_tick_maps};
 pub use v2_state::{read_v2_pool_state, read_v2_pool_states, V2PairFamily, V2PoolState};
 pub use v4_tick_map_bootstrap::{
-    fetch_v4_snapshot, fetch_v4_snapshots, V4PoolSnapshot, V4PoolSnapshotSpec,
+    fetch_v4_scalars, fetch_v4_snapshot, fetch_v4_snapshots, V4PoolScalars, V4PoolSnapshot,
+    V4PoolSnapshotSpec,
 };

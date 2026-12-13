@@ -5,12 +5,14 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
+use alloy::rpc::json_rpc::ErrorPayload;
 use alloy::rpc::types::{Filter, Log};
+use alloy::transports::{RpcError, TransportErrorKind};
 
 use degenbot_core::errors::{ProviderError, ProviderResult};
 
 use super::AlloyProvider;
-use crate::error_class::IntoProviderError;
+use crate::error_class::{is_json_rpc_rate_limit_response, IntoProviderError};
 
 /// Maximum allowed concurrent requests in `LogFetcher`.
 ///
@@ -191,6 +193,123 @@ impl AlloyProvider {
         .await
     }
 }
+
+/// Outcome of one [`AlloyProvider::get_logs_once`] attempt.
+///
+/// The replay scanner owns the retry/tiling policy; this outcome only
+/// classifies the single attempt's result. `RpcFault` preserves the server's
+/// numeric JSON-RPC code and message verbatim — including PublicNode's
+/// `retry with the range a-b` hint text and range-cap (`-32701`) messages —
+/// so the scanner can parse the hint from the message and branch on the code.
+/// `RateLimited` covers HTTP 429 and JSON-RPC rate-limit responses.
+/// `Transient` covers HTTP 5xx/408, timeouts, and every other transport or
+/// decoding failure. No variant carries an endpoint URL or transport error
+/// text: classification reads structured fields only, never `Display`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogRangeOutcome {
+    /// The range answered; logs in node-returned order.
+    Logs(Vec<Log>),
+    /// The node returned a JSON-RPC error (or a non-retryable HTTP status
+    /// whose body carried one). `code` is the numeric JSON-RPC code (for a
+    /// bare HTTP status, the HTTP status code) and `message` the server's
+    /// message text.
+    RpcFault {
+        /// The JSON-RPC error code, or the HTTP status when no JSON-RPC
+        /// error body was present.
+        code: i64,
+        /// The server's error message (retry-hint text included).
+        message: String,
+    },
+    /// Rate limited: HTTP 429 or a JSON-RPC rate-limit response.
+    RateLimited,
+    /// A transient failure (5xx, timeout, transport, undecodable body):
+    /// the same range may succeed on a later attempt.
+    Transient,
+}
+
+impl LogRangeOutcome {
+    /// Estimated serialized response bytes for throughput accounting. The
+    /// estimate covers the returned log array, not the JSON-RPC envelope.
+    #[must_use]
+    pub fn response_bytes(&self) -> u64 {
+        match self {
+            Self::Logs(logs) => serde_json::to_vec(logs)
+                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+            Self::RpcFault { .. } | Self::RateLimited | Self::Transient => 0,
+        }
+    }
+}
+
+impl AlloyProvider {
+    /// Fetch logs for one range in a single attempt — no internal retry.
+    ///
+    /// The attempt is bounded by this provider's per-call timeout, exactly as
+    /// one attempt of [`Self::get_logs`] is; an elapsed timeout classifies as
+    /// [`LogRangeOutcome::Transient`]. The outcome carries no endpoint URL:
+    /// transport failures classify from structured fields, never from the
+    /// error's `Display` text.
+    pub async fn get_logs_once(&self, filter: &LogFilter) -> LogRangeOutcome {
+        let alloy_filter = filter.to_alloy_filter();
+        match tokio::time::timeout(self.call_timeout, self.inner.get_logs(&alloy_filter)).await {
+            Ok(Ok(logs)) => LogRangeOutcome::Logs(logs),
+            Ok(Err(error)) => classify_log_range_error(error),
+            Err(_elapsed) => LogRangeOutcome::Transient,
+        }
+    }
+}
+
+/// Classify one failed `eth_getLogs` attempt into a [`LogRangeOutcome`]
+/// from structured fields only — the error's `Display` is never read, so an
+/// endpoint URL embedded in a transport error cannot leak into the outcome.
+fn classify_log_range_error(error: RpcError<TransportErrorKind>) -> LogRangeOutcome {
+    if let Some(fault) = error.as_error_resp() {
+        return rpc_fault_outcome(fault.code, fault.message.clone().into_owned());
+    }
+    if let Some(http) = error
+        .as_transport_err()
+        .and_then(|kind| kind.as_http_error())
+    {
+        let status = http.status;
+        if status == 429 {
+            return LogRangeOutcome::RateLimited;
+        }
+        if status == 408 || (500..600).contains(&status) {
+            return LogRangeOutcome::Transient;
+        }
+        if let Some((code, message)) = rpc_fault_from_http_body(&http.body) {
+            return rpc_fault_outcome(code, message);
+        }
+        return LogRangeOutcome::RpcFault {
+            code: i64::from(status),
+            message: format!("HTTP {status}"),
+        };
+    }
+    LogRangeOutcome::Transient
+}
+
+/// The shared JSON-RPC fault mapping: a rate-limit response is
+/// [`LogRangeOutcome::RateLimited`], every other fault keeps its code and
+/// message for the caller's hint/code policy.
+fn rpc_fault_outcome(code: i64, message: String) -> LogRangeOutcome {
+    if is_json_rpc_rate_limit_response(code, &message) {
+        LogRangeOutcome::RateLimited
+    } else {
+        LogRangeOutcome::RpcFault { code, message }
+    }
+}
+
+/// Extract a JSON-RPC fault from an HTTP error body: either a bare error
+/// object or a full JSON-RPC envelope carrying one. The body is the server's
+/// own error text — the same source as an HTTP-200 `ErrorResp` message — so
+/// a retry hint delivered with a 4xx status survives. A non-JSON body (a
+/// proxy's plain-text refusal) yields `None` and classifies by status alone.
+fn rpc_fault_from_http_body(body: &str) -> Option<(i64, String)> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let fault_value = value.get("error").unwrap_or(&value);
+    let fault: ErrorPayload = serde_json::from_value(fault_value.clone()).ok()?;
+    Some((fault.code, fault.message.into_owned()))
+}
+
 /// Log fetcher with fixed chunk sizing.
 pub struct LogFetcher {
     provider: Arc<AlloyProvider>,
@@ -662,5 +781,300 @@ mod tests {
         assert_eq!(sorted[2].log_index, Some(0));
         assert_eq!(sorted[3].block_number, Some(100));
         assert_eq!(sorted[3].log_index, Some(2));
+    }
+
+    // ── get_logs_once: single-attempt outcome classification ─────────
+    //
+    // A scripted tower transport (the accounts.rs stub shape) behind a real
+    // AlloyProvider. Every test also asserts the request count: one outcome
+    // must cost exactly one dispatched request, whatever the answer.
+    use alloy::providers::RootProvider;
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::rpc::json_rpc::{
+        ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload, SerializedRequest,
+    };
+    use alloy::transports::{TransportError, TransportErrorKind, TransportFut};
+    use serde_json::value::to_raw_value;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    #[derive(Debug, Clone)]
+    enum LogStubAnswer {
+        Logs(Vec<Log>),
+        RpcError { code: i64, message: String },
+        Http { status: u16, body: String },
+        TransportDown,
+        NonLogResult,
+        Hang,
+    }
+
+    #[derive(Debug, Clone)]
+    struct LogStub {
+        answer: LogStubAnswer,
+        requests: Arc<Mutex<usize>>,
+    }
+
+    impl LogStub {
+        fn new(answer: LogStubAnswer) -> Self {
+            Self {
+                answer,
+                requests: Arc::new(Mutex::new(0)),
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            *self.requests.lock().expect("stub request count lock")
+        }
+
+        fn provider(&self) -> AlloyProvider {
+            let client = ClientBuilder::default().transport(self.clone(), true);
+            let root: RootProvider = RootProvider::new(client);
+            AlloyProvider::from_provider(Arc::new(root))
+        }
+
+        fn respond(&self, req: &SerializedRequest) -> Result<Response, TransportError> {
+            match &self.answer {
+                LogStubAnswer::Logs(logs) => Ok(Response {
+                    id: req.id().clone(),
+                    payload: ResponsePayload::Success(to_raw_value(logs).expect("logs encode")),
+                }),
+                LogStubAnswer::RpcError { code, message } => Ok(Response {
+                    id: req.id().clone(),
+                    payload: ResponsePayload::Failure(ErrorPayload {
+                        code: *code,
+                        message: message.clone().into(),
+                        data: None,
+                    }),
+                }),
+                LogStubAnswer::Http { status, body } => {
+                    Err(TransportErrorKind::http_error(*status, body.clone()))
+                }
+                LogStubAnswer::TransportDown => Err(TransportErrorKind::custom_str(
+                    "dial failed: https://node.example.invalid/rpc?token=secret-token",
+                )),
+                LogStubAnswer::NonLogResult => Ok(Response {
+                    id: req.id().clone(),
+                    payload: ResponsePayload::Success(
+                        to_raw_value("not-a-log-list").expect("string encodes"),
+                    ),
+                }),
+                LogStubAnswer::Hang => Err(TransportErrorKind::custom_str("hang stub")),
+            }
+        }
+    }
+
+    impl tower::Service<RequestPacket> for LogStub {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: RequestPacket) -> Self::Future {
+            let stub = self.clone();
+            Box::pin(async move {
+                *stub.requests.lock().expect("stub request count lock") += 1;
+                if matches!(stub.answer, LogStubAnswer::Hang) {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                match &req {
+                    RequestPacket::Single(one) => Ok(ResponsePacket::Single(stub.respond(one)?)),
+                    RequestPacket::Batch(many) => Ok(ResponsePacket::Batch(
+                        many.iter()
+                            .map(|one| stub.respond(one))
+                            .collect::<Result<_, _>>()?,
+                    )),
+                }
+            })
+        }
+    }
+
+    fn sample_log(block: u64, log_index: u64) -> Log {
+        Log {
+            block_number: Some(block),
+            log_index: Some(log_index),
+            ..Default::default()
+        }
+    }
+
+    fn sample_filter() -> LogFilter {
+        LogFilter::new(100, 200, None, None).expect("valid filter")
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_success_is_one_attempt_with_the_logs() {
+        let stub = LogStub::new(LogStubAnswer::Logs(vec![
+            sample_log(100, 0),
+            sample_log(101, 3),
+        ]));
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        match &outcome {
+            LogRangeOutcome::Logs(logs) => {
+                assert_eq!(logs.len(), 2);
+                assert_eq!(logs[0].block_number, Some(100));
+                assert_eq!(logs[1].block_number, Some(101));
+                assert_eq!(logs[1].log_index, Some(3));
+            }
+            other => panic!("expected Logs, got {other:?}"),
+        }
+        assert!(outcome.response_bytes() > 0);
+        assert_eq!(stub.request_count(), 1, "one outcome, one attempt");
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_preserves_retry_hint_code_and_message() {
+        let message =
+            "query returned more than 20000 results; retry with the range 100-129".to_string();
+        let stub = LogStub::new(LogStubAnswer::RpcError {
+            code: -32602,
+            message: message.clone(),
+        });
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(
+            outcome,
+            LogRangeOutcome::RpcFault {
+                code: -32602,
+                message,
+            },
+            "the scanner parses the hint range from the preserved message"
+        );
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_preserves_range_cap_fault() {
+        let stub = LogStub::new(LogStubAnswer::RpcError {
+            code: -32701,
+            message: "exceed maximum block range".to_string(),
+        });
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(
+            outcome,
+            LogRangeOutcome::RpcFault {
+                code: -32701,
+                message: "exceed maximum block range".to_string(),
+            }
+        );
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_http_429_is_rate_limited() {
+        let stub = LogStub::new(LogStubAnswer::Http {
+            status: 429,
+            body: "too many requests".to_string(),
+        });
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(outcome, LogRangeOutcome::RateLimited);
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_http_5xx_is_transient() {
+        let stub = LogStub::new(LogStubAnswer::Http {
+            status: 503,
+            body: "service unavailable".to_string(),
+        });
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(outcome, LogRangeOutcome::Transient);
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_http_error_body_hint_survives_a_4xx_status() {
+        let stub = LogStub::new(LogStubAnswer::Http {
+            status: 400,
+            body: r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"retry with the range 100-129"}}"#
+                .to_string(),
+        });
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(
+            outcome,
+            LogRangeOutcome::RpcFault {
+                code: -32602,
+                message: "retry with the range 100-129".to_string(),
+            }
+        );
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_json_rpc_rate_limit_is_rate_limited() {
+        let stub = LogStub::new(LogStubAnswer::RpcError {
+            code: -32005,
+            message: "your app has exceeded its compute unit capacity".to_string(),
+        });
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(outcome, LogRangeOutcome::RateLimited);
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_transport_failure_is_transient_and_leaks_no_url() {
+        let stub = LogStub::new(LogStubAnswer::TransportDown);
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(outcome, LogRangeOutcome::Transient);
+        let rendered = format!("{outcome:?}");
+        assert!(
+            !rendered.contains("secret-token") && !rendered.contains("node.example.invalid"),
+            "transport text must never reach the outcome: {rendered}"
+        );
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_non_json_result_is_transient() {
+        let stub = LogStub::new(LogStubAnswer::NonLogResult);
+        let outcome = stub.provider().get_logs_once(&sample_filter()).await;
+        assert_eq!(outcome, LogRangeOutcome::Transient);
+        assert_eq!(stub.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_logs_once_timeout_is_transient_after_one_attempt() {
+        let stub = LogStub::new(LogStubAnswer::Hang);
+        let mut provider = stub.provider();
+        provider.call_timeout = Duration::from_millis(25);
+        let outcome = provider.get_logs_once(&sample_filter()).await;
+        assert_eq!(outcome, LogRangeOutcome::Transient);
+        assert_eq!(
+            stub.request_count(),
+            1,
+            "a timeout spends no second attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_logs_behavior_is_unchanged_by_get_logs_once() {
+        let stub = LogStub::new(LogStubAnswer::Logs(vec![sample_log(100, 0)]));
+        let logs = stub
+            .provider()
+            .get_logs(&sample_filter())
+            .await
+            .expect("get_logs still returns logs on success");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(stub.request_count(), 1);
+
+        let stub = LogStub::new(LogStubAnswer::RpcError {
+            code: -32602,
+            message: "retry with the range 100-129".to_string(),
+        });
+        let err = stub
+            .provider()
+            .get_logs(&sample_filter())
+            .await
+            .expect_err("get_logs still surfaces the typed fault");
+        assert!(
+            matches!(err, ProviderError::RpcError { code: -32602, .. }),
+            "expected typed RpcError -32602, got {err:?}"
+        );
+        assert_eq!(
+            stub.request_count(),
+            1,
+            "non-retryable fault: no extra attempts"
+        );
     }
 }

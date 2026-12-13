@@ -47,10 +47,24 @@ pub struct DiscoveredIdentitySet {
     pub pools: Vec<DiscoveredPoolIdentity>,
 }
 
+/// The replay window a validated manifest states for one manager/factory:
+/// `coverage.fromBlock` when the manifest carries it, otherwise the
+/// manifest's deployment block. A V4 archive replay derives both its deploy
+/// and from blocks from `from_block`, so a replay run never asks the operator
+/// for a second deployment input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveredReplayWindow {
+    /// The manager deployment block the manifest states.
+    pub deployment_block: u64,
+    /// The first covered block (`coverage.fromBlock`, or the deployment block).
+    pub from_block: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct DiscoveredPoolSets {
     sets: HashMap<Address, DiscoveredPoolSet>,
     identity_sets: HashMap<Address, Arc<DiscoveredIdentitySet>>,
+    replay_windows: HashMap<Address, DiscoveredReplayWindow>,
 }
 
 impl DiscoveredPoolSets {
@@ -75,6 +89,7 @@ impl DiscoveredPoolSets {
         Self {
             sets,
             identity_sets,
+            replay_windows: HashMap::new(),
         }
     }
 
@@ -131,8 +146,29 @@ impl DiscoveredPoolSets {
                 manifest.event_count, manifest.unique_pool_count, rows.events, rows.unique
             )));
         }
+        let coverage_from = match &manifest.coverage {
+            Some(coverage) => {
+                if coverage.from_block > manifest.target_block {
+                    return Err(RegistryError::Shape(format!(
+                        "manifest coverage.fromBlock {} is after targetBlock {}",
+                        coverage.from_block, manifest.target_block
+                    )));
+                }
+                if let Some(to_block) = coverage.to_block {
+                    if to_block != manifest.target_block {
+                        return Err(RegistryError::Shape(format!(
+                            "manifest coverage.toBlock {to_block} does not match targetBlock {}",
+                            manifest.target_block
+                        )));
+                    }
+                }
+                coverage.from_block
+            }
+            None => manifest.deployment_block,
+        };
         let mut sets = HashMap::new();
         let mut identity_sets = HashMap::new();
+        let mut replay_windows = HashMap::new();
         match family {
             RegistryFamily::V3 { factory } => {
                 let pools = rows
@@ -177,11 +213,19 @@ impl DiscoveredPoolSets {
                         pools: rows.pools,
                     }),
                 );
+                replay_windows.insert(
+                    manager,
+                    DiscoveredReplayWindow {
+                        deployment_block: manifest.deployment_block,
+                        from_block: coverage_from,
+                    },
+                );
             }
         }
         Ok(Self {
             sets,
             identity_sets,
+            replay_windows,
         })
     }
 
@@ -203,6 +247,95 @@ impl DiscoveredPoolSets {
         factory: Address,
     ) -> Option<Arc<DiscoveredIdentitySet>> {
         self.identity_sets.get(&factory).cloned()
+    }
+
+    /// The validated replay window for one factory/PoolManager, when the
+    /// manifest that loaded this set stated one (schema-v2 V4 manifests).
+    #[must_use]
+    pub fn replay_window_for_factory(&self, factory: Address) -> Option<DiscoveredReplayWindow> {
+        self.replay_windows.get(&factory).copied()
+    }
+
+    /// Every manifest-stated replay window, keyed by PoolManager and sorted
+    /// by address so a multi-manager refusal names a stable set.
+    #[must_use]
+    pub fn v4_replay_windows(&self) -> Vec<(Address, DiscoveredReplayWindow)> {
+        let mut windows: Vec<(Address, DiscoveredReplayWindow)> = self
+            .replay_windows
+            .iter()
+            .map(|(manager, window)| (*manager, *window))
+            .collect();
+        windows.sort_by_key(|(manager, _)| *manager);
+        windows
+    }
+
+    /// Cheap replay-window compatibility sweep, run BEFORE any sidecar is
+    /// opened or scanned: every V4 identity in the manager's set must have
+    /// been created at or after the window's first block, identities must be
+    /// unique, and tick spacing must be in the V4 domain. A registry that
+    /// postdates a pool's creation would otherwise pay a full-history scan
+    /// before the verifier's PoolBeforeWindow refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns RegistryError::Shape naming the first offending pool.
+    pub fn validate_v4_replay_window(
+        &self,
+        manager: Address,
+        window: DiscoveredReplayWindow,
+    ) -> Result<(), RegistryError> {
+        let identities = self.identity_sets.get(&manager).ok_or_else(|| {
+            RegistryError::Shape(format!(
+                "v4 replay window for PoolManager {manager} carries no identity set"
+            ))
+        })?;
+        let mut seen_v4: HashSet<B256> = HashSet::new();
+        let mut seen_v3: HashSet<Address> = HashSet::new();
+        for identity in &identities.pools {
+            match identity {
+                DiscoveredPoolIdentity::V4 {
+                    pool_id,
+                    key,
+                    created_block,
+                    ..
+                } => {
+                    if *created_block < window.from_block {
+                        return Err(RegistryError::Shape(format!(
+                            "pool {pool_id} created at block {created_block} is before the v4 replay window from_block {}",
+                            window.from_block
+                        )));
+                    }
+                    if !(1..=32_767).contains(&key.tick_spacing) {
+                        return Err(RegistryError::Shape(format!(
+                            "pool {pool_id} has invalid V4 tick spacing {} for the replay window",
+                            key.tick_spacing
+                        )));
+                    }
+                    if !seen_v4.insert(*pool_id) {
+                        return Err(RegistryError::Shape(format!(
+                            "duplicate v4 pool identity {pool_id} in the replay registry set"
+                        )));
+                    }
+                }
+                DiscoveredPoolIdentity::V3 {
+                    address,
+                    created_block,
+                } => {
+                    if *created_block < window.from_block {
+                        return Err(RegistryError::Shape(format!(
+                            "pool {address} created at block {created_block} is before the v4 replay window from_block {}",
+                            window.from_block
+                        )));
+                    }
+                    if !seen_v3.insert(*address) {
+                        return Err(RegistryError::Shape(format!(
+                            "duplicate pool identity {address} in the replay registry set"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -429,6 +562,13 @@ pub enum RegistryError {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawCoverage {
+    from_block: u64,
+    to_block: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawManifest {
     schema_version: u64,
     factory: Option<String>,
@@ -441,6 +581,7 @@ struct RawManifest {
     unique_pool_count: usize,
     registry_path: PathBuf,
     registry_sha256: String,
+    coverage: Option<RawCoverage>,
 }
 
 #[derive(Deserialize)]
@@ -632,6 +773,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v4_manifest_coverage_from_block_is_preserved_and_validated() {
+        let dir = tempfile::tempdir().expect("temporary V4 coverage directory");
+        let rows = vec![v4_row(&valid_v4_key(), 100, 0)];
+        let manifest = write_v4_fixture(dir.path(), &rows, |manifest| {
+            manifest["coverage"] = json!({"fromBlock": 42, "toBlock": 102});
+        });
+        let sets = DiscoveredPoolSets::load_manifest(&manifest).expect("load V4 registry");
+        assert_eq!(
+            sets.replay_window_for_factory(MANAGER),
+            Some(DiscoveredReplayWindow {
+                deployment_block: 1,
+                from_block: 42,
+            })
+        );
+        assert_eq!(
+            sets.v4_replay_windows(),
+            vec![(
+                MANAGER,
+                DiscoveredReplayWindow {
+                    deployment_block: 1,
+                    from_block: 42,
+                }
+            )]
+        );
+        // Without a coverage object the deployment block is the window start.
+        let manifest = write_v4_fixture(dir.path(), &rows, |_| {});
+        let sets = DiscoveredPoolSets::load_manifest(&manifest).expect("load V4 registry");
+        assert_eq!(
+            sets.replay_window_for_factory(MANAGER)
+                .map(|window| window.from_block),
+            Some(1)
+        );
+        assert_v4_rejected(
+            rows.clone(),
+            |manifest| manifest["coverage"] = json!({"fromBlock": 103}),
+            "coverage.fromBlock",
+        );
+        assert_v4_rejected(
+            rows,
+            |manifest| manifest["coverage"] = json!({"fromBlock": 1, "toBlock": 101}),
+            "coverage.toBlock",
+        );
+    }
+
     fn valid_v4_key() -> V4PoolKey {
         V4PoolKey {
             currency0: Address::repeat_byte(0xaa),
@@ -765,6 +951,71 @@ mod tests {
             |manifest| manifest["registrySha256"] = json!(B256::ZERO.to_string()),
             "registry SHA-256 mismatch",
         );
+    }
+
+    #[test]
+    fn replay_window_sweep_refuses_pre_window_duplicate_and_bad_spacing_pools() {
+        fn sets_with(pools: Vec<DiscoveredPoolIdentity>) -> DiscoveredPoolSets {
+            let mut identity_sets = HashMap::new();
+            identity_sets.insert(
+                MANAGER,
+                Arc::new(DiscoveredIdentitySet {
+                    target_block: 200,
+                    target_hash: B256::repeat_byte(0x05),
+                    pools,
+                }),
+            );
+            DiscoveredPoolSets {
+                sets: HashMap::new(),
+                identity_sets,
+                replay_windows: HashMap::new(),
+            }
+        }
+        let window = DiscoveredReplayWindow {
+            deployment_block: 1,
+            from_block: 100,
+        };
+        let key = valid_v4_key();
+        let valid = DiscoveredPoolIdentity::V4 {
+            manager: MANAGER,
+            pool_id: v4_pool_id(&key),
+            key: key.clone(),
+            created_block: 100,
+        };
+        assert!(sets_with(vec![valid.clone()])
+            .validate_v4_replay_window(MANAGER, window)
+            .is_ok());
+        let pre_window = DiscoveredPoolIdentity::V4 {
+            manager: MANAGER,
+            pool_id: v4_pool_id(&key),
+            key: key.clone(),
+            created_block: 99,
+        };
+        let err = sets_with(vec![pre_window])
+            .validate_v4_replay_window(MANAGER, window)
+            .expect_err("a pool created before the window refuses before any scan");
+        assert!(
+            err.to_string().contains("before the v4 replay window"),
+            "{err}"
+        );
+        let err = sets_with(vec![valid.clone(), valid.clone()])
+            .validate_v4_replay_window(MANAGER, window)
+            .expect_err("a duplicate identity refuses before any scan");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+        let bad_key = V4PoolKey {
+            tick_spacing: 0,
+            ..valid_v4_key()
+        };
+        let bad_spacing = DiscoveredPoolIdentity::V4 {
+            manager: MANAGER,
+            pool_id: v4_pool_id(&bad_key),
+            key: bad_key,
+            created_block: 100,
+        };
+        let err = sets_with(vec![bad_spacing])
+            .validate_v4_replay_window(MANAGER, window)
+            .expect_err("out-of-domain spacing refuses before any scan");
+        assert!(err.to_string().contains("tick spacing"), "{err}");
     }
 
     #[test]
