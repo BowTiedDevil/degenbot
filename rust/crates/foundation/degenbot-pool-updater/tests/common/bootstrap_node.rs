@@ -142,6 +142,13 @@ pub struct StubState {
     /// after a height: `(pool, from_block, ticks)`. A burn at block B changes what
     /// `ticks()` answers from B on; reads below B keep the configured set.
     pub ticks_after: Vec<(Address, u64, Vec<(i32, u128, i128)>)>,
+    /// The pruning ceiling: an `eth_call` pinned at or below this height names
+    /// state the node no longer holds, so it answers the pruning error a real
+    /// pruned node states instead of serving the read. `None` holds all state.
+    pub pruned_state_below: Option<u64>,
+    /// Header hash overrides by height, so a suite can move one block's identity
+    /// between two reads of the same height (the reorg-before-commit shape).
+    pub hash_overrides: Vec<(u64, B256)>,
     /// Every `eth_getLogs` request the driver issued.
     pub get_logs: Vec<Value>,
     /// Every method name the driver issued, in order.
@@ -175,6 +182,8 @@ impl StubState {
             logs: Vec::new(),
             honor_log_address_filter: false,
             ticks_after: Vec::new(),
+            pruned_state_below: None,
+            hash_overrides: Vec::new(),
             get_logs: Vec::new(),
             methods: Vec::new(),
             block_tags: Vec::new(),
@@ -407,7 +416,13 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
                     None => 0,
                 },
             };
-            Ok(block_body(height))
+            let mut body = block_body(height);
+            if let Some((_, override_hash)) =
+                held.hash_overrides.iter().find(|(at, _)| *at == height)
+            {
+                body["hash"] = json!(format!("{override_hash}"));
+            }
+            Ok(body)
         }
         "eth_getLogs" => {
             held.get_logs.push(params.clone());
@@ -451,6 +466,24 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
         }
         "eth_call" => {
             held.eth_calls += 1;
+            let pinned = params.get(1).and_then(block_number_of);
+            if let (Some(ceiling), Some(number)) = (held.pruned_state_below, pinned) {
+                if number <= ceiling {
+                    return write_response(
+                        stream,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!(
+                                    "missing trie node: state at block {number} is not available"
+                                ),
+                            },
+                        }),
+                    );
+                }
+            }
             let to = params[0]["to"].as_str().unwrap_or_default().to_string();
             let data = params[0]["data"]
                 .as_str()

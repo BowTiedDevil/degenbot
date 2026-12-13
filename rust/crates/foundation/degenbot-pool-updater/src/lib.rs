@@ -39,6 +39,7 @@ pub mod registry;
 pub mod run;
 pub mod spec;
 pub mod v4_batch;
+pub mod v4_read;
 pub mod v4_replay;
 pub mod v4_replay_verify;
 pub mod verify;
@@ -84,6 +85,10 @@ pub use run::{
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};
+pub use v4_read::{
+    PinnedLane, ReadPlanRefusal, V4ChainAdapter, V4EventHalf, V4PinnedSnapshot, V4ReadIdentity,
+    V4ReadIdentityRefusal, V4SnapshotReadPlan, DEFAULT_PIN_AGE_BUDGET_BLOCKS,
+};
 pub use verify::{
     inherited_map_present, inherited_pass_due, verify_inherited_map, verify_liquidity_map_on_chain,
     LiquidityDivergence, PoolMapDivergence,
