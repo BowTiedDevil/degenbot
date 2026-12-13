@@ -55,6 +55,12 @@ pub mod identity;
 pub mod lifecycle;
 pub mod pool_chunk;
 pub mod pool_continuous;
+pub mod pool_sync;
+/// The family-write seam composed inside one [`pool_sync_tx::PoolSyncTransaction`]
+/// (ADR-119 D2/D9); writer-feature only, like every write body it delegates to.
+#[cfg(any(test, feature = "writer"))]
+pub mod pool_sync_family;
+pub mod pool_sync_tx;
 pub mod registry;
 pub mod stopping;
 pub(crate) mod tx;
@@ -106,6 +112,11 @@ pub use pool_continuous::{
     PoolStateSet, PoolStateSnapshot, PoolSubject, PoolTickRow, SurvivingAnchor, TouchedPool,
     POOL_CHECKPOINT_ENCODING_VERSION, POOL_DELTA_ENCODING_VERSION,
 };
+pub use pool_sync::{
+    receipt_retention_floor, BlockCoordinate, EventPosition, PoolSyncCursor, PoolSyncError,
+    PoolSyncReport, PoolSyncState, ReceiptVerdict, RECEIPT_RETENTION_BLOCKS,
+};
+pub use pool_sync_tx::PoolSyncTransaction;
 pub use registry::{
     Acknowledge, ClearAck, ContinuousObservation, DiagnosticWrite, EvidenceUsage, RefusedRequest,
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate, HEARTBEAT_STALE_MS,

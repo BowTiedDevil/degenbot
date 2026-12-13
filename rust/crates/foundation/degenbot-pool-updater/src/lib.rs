@@ -33,10 +33,12 @@
 pub mod backfill;
 pub mod boot_gap;
 pub mod bootstrap;
+pub mod coordinator;
 pub mod fetch;
 pub mod registry;
 pub mod run;
 pub mod spec;
+pub mod v4_batch;
 pub mod v4_replay;
 pub mod v4_replay_verify;
 pub mod verify;
@@ -55,6 +57,12 @@ pub use bootstrap::{
     BootstrapError, BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
     NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
     POOL_BOOTSTRAP_FAMILY,
+};
+pub use coordinator::{
+    AbortReason, AdapterError, CoordinatorError, CoordinatorTrace, CoverageAdvance,
+    DbPoolSyncStore, FamilyWrite, PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent,
+    PoolSyncStore, ResnapshotReason, SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
+    RECEIPT_RETENTION_WINDOW_BLOCKS,
 };
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,
@@ -75,6 +83,7 @@ pub use run::{
     UpdateReport, V4PoolIdentity,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
+pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};
 pub use verify::{
     inherited_map_present, inherited_pass_due, verify_inherited_map, verify_liquidity_map_on_chain,
     LiquidityDivergence, PoolMapDivergence,

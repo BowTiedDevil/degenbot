@@ -1,0 +1,1913 @@
+//! The canonical-head pool sync coordinator (ADR-119, epic `ITMPEG`): the
+//! only owner of pool sync-state transitions for one exchange.
+//!
+//! The coordinator runs the serialized loop of ADR-119 D5 — catch every
+//! snapshotted pool up to a fresh canonical head through one shared event
+//! scan, then snapshot the next bounded batch of pending pools at a fresh
+//! explicit pin — and repeats. Serialization is the correctness mechanism:
+//! a pin is selected only after the preceding catch-up completed, so an
+//! event discarded for a pending pool (D6) always predates that pool's
+//! snapshot pin and is already included in the snapshot state (D5/D6).
+//!
+//! Family adapters supply chain reads and event applies
+//! ([`PoolSyncAdapter`]); the durable cursor store supplies transitions
+//! ([`PoolSyncStore`], over the db lane's `pool_sync_cursors` doors in
+//! [`DbPoolSyncStore`]). Neither may move a pool between states on its own
+//! authority (D1). There is deliberately no block-tag parameter anywhere
+//! in this interface: every snapshot read is handed one explicit
+//! [`BlockCoordinate`] pin, so an adapter cannot independently read
+//! `latest` (D2/D10) — the pin type is the enforcement.
+//!
+//! Pruning and reorg failures are scoped to the in-flight batch or the
+//! affected pool (D7/D9): an aborted snapshot batch returns to pending
+//! with nothing committed and retries at a fresh head; a pool whose
+//! stored hashes are no longer canonical goes to `ResnapshotRequired`
+//! while canonical siblings are untouched. The store has no
+//! `Snapshotting -> Discovered` edge, so an aborted or crash-stale
+//! snapshotting batch returns to pending through `ResnapshotRequired`
+//! (its coordinates stay unset or stale-as-evidence, never invented);
+//! [`PoolSyncCoordinator::recover_stale_snapshotting`] performs that
+//! recovery for a crashed predecessor's in-flight batch.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use alloy::primitives::B256;
+use degenbot_db::sync::{
+    BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncReport, PoolSyncState,
+    ReceiptVerdict, RECEIPT_RETENTION_BLOCKS,
+};
+use degenbot_db::{DbError, PoolUpdaterDb};
+use rusqlite::Connection;
+use thiserror::Error;
+
+/// A family's write surface inside the coordinator's transaction: an
+/// adapter issues its family SQL through the connection the store hands
+/// it, so family rows and the cursor rows that certify them are one
+/// commit (ADR-119 D2). A store with no `SQLite` connection (an in-memory
+/// fake) passes `None`, and only real family adapters refuse that.
+pub type FamilyWrite<'a> = dyn FnMut(Option<&Connection>) -> Result<(), AdapterError> + 'a;
+
+/// The receipt retention horizon duplicate evidence is bounded by, in
+/// blocks behind a pool's synced-through coordinate.
+///
+/// ADR-119 D4's late-arrival signal is deliberately NARROWED here: an
+/// event at or before coverage inside this window with no receipt is a
+/// late arrival (`ResnapshotRequired`), while one older than the window is
+/// unverifiable and is skipped as a duplicate with its own trace entry.
+/// The window exists so receipts stay bounded evidence rather than a
+/// second event journal.
+pub const RECEIPT_RETENTION_WINDOW_BLOCKS: u64 = RECEIPT_RETENTION_BLOCKS;
+
+/// The coverage a catch-up chunk commits beside its family effects and
+/// receipts (B2-S1): every listed subject's synced-through coordinate
+/// becomes `through`, and subjects that reach `target` become `Ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageAdvance {
+    subjects: Vec<PoolSubject>,
+    through: BlockCoordinate,
+    target: BlockCoordinate,
+}
+
+impl CoverageAdvance {
+    /// Advance `subjects` to `through`, judging readiness against
+    /// `target`.
+    #[must_use]
+    pub const fn new(
+        subjects: Vec<PoolSubject>,
+        through: BlockCoordinate,
+        target: BlockCoordinate,
+    ) -> Self {
+        Self {
+            subjects,
+            through,
+            target,
+        }
+    }
+
+    /// An advance that moves nothing.
+    #[must_use]
+    pub const fn none(through: BlockCoordinate) -> Self {
+        Self {
+            subjects: Vec::new(),
+            through,
+            target: through,
+        }
+    }
+
+    /// The subjects whose coverage this chunk advances.
+    #[must_use]
+    pub fn subjects(&self) -> &[PoolSubject] {
+        &self.subjects
+    }
+
+    /// The coordinate coverage reaches.
+    #[must_use]
+    pub const fn through(&self) -> BlockCoordinate {
+        self.through
+    }
+
+    /// The coordinate readiness is judged against.
+    #[must_use]
+    pub const fn target(&self) -> BlockCoordinate {
+        self.target
+    }
+
+    /// Whether this chunk advances any subject.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.subjects.is_empty()
+    }
+}
+
+/// One event from the shared catch-up scan, at its canonical
+/// `(block_number, log_index)` position. `payload` is the family
+/// adapter's decoded form; the coordinator only sequences it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolSyncEvent<E> {
+    subject: PoolSubject,
+    block_number: u64,
+    log_index: u64,
+    payload: E,
+    discovers: Option<PoolSubject>,
+}
+
+impl<E> PoolSyncEvent<E> {
+    /// An event for `subject` at one canonical position.
+    #[must_use]
+    pub const fn new(subject: PoolSubject, block_number: u64, log_index: u64, payload: E) -> Self {
+        Self {
+            subject,
+            block_number,
+            log_index,
+            payload,
+            discovers: None,
+        }
+    }
+
+    /// This event also discovers `subject` (an `Initialize`-style
+    /// creation): the coordinator registers it as `Discovered` when the
+    /// event is reached in canonical order.
+    #[must_use]
+    pub const fn with_discovery(mut self, subject: PoolSubject) -> Self {
+        self.discovers = Some(subject);
+        self
+    }
+
+    /// The pool the event names.
+    #[must_use]
+    pub const fn subject(&self) -> PoolSubject {
+        self.subject
+    }
+
+    /// The block the event sits in.
+    #[must_use]
+    pub const fn block_number(&self) -> u64 {
+        self.block_number
+    }
+
+    /// The log index inside its block.
+    #[must_use]
+    pub const fn log_index(&self) -> u64 {
+        self.log_index
+    }
+
+    /// The decoded payload.
+    #[must_use]
+    pub const fn payload(&self) -> &E {
+        &self.payload
+    }
+
+    /// The pool this event discovers, when it is a discovery event.
+    #[must_use]
+    pub const fn discovers(&self) -> Option<PoolSubject> {
+        self.discovers
+    }
+}
+
+/// One pool's snapshot as read by an adapter at the pin it actually
+/// used. The coordinator refuses any read whose `pin_used` differs from
+/// the batch pin it selected (ADR-119 D2): a snapshot must be atomic at
+/// one `(block_number, block_hash)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRead<S> {
+    subject: PoolSubject,
+    pin_used: BlockCoordinate,
+    payload: S,
+}
+
+impl<S> SnapshotRead<S> {
+    /// A snapshot read of `subject` taken at `pin_used`.
+    #[must_use]
+    pub const fn new(subject: PoolSubject, pin_used: BlockCoordinate, payload: S) -> Self {
+        Self {
+            subject,
+            pin_used,
+            payload,
+        }
+    }
+
+    /// The pool that was read.
+    #[must_use]
+    pub const fn subject(&self) -> PoolSubject {
+        self.subject
+    }
+
+    /// The explicit pin the read actually used.
+    #[must_use]
+    pub const fn pin_used(&self) -> BlockCoordinate {
+        self.pin_used
+    }
+
+    /// The family snapshot payload.
+    #[must_use]
+    pub const fn payload(&self) -> &S {
+        &self.payload
+    }
+}
+
+/// Why an adapter call failed. `PrunedState` and
+/// `EventRangeUnavailable` are the typed, scoped failures of ADR-119
+/// D9; anything else is the adapter's own refusal text.
+#[derive(Debug, Error)]
+pub enum AdapterError {
+    /// Historical state at the pin is unavailable (past the pruning
+    /// window): the in-flight batch aborts uncommitted and retries at a
+    /// fresh head.
+    #[error("historical state unavailable at the pin (pruned)")]
+    PrunedState,
+    /// The event range a catch-up scan needs is no longer available:
+    /// the snapshotted pools it served go to `ResnapshotRequired`.
+    #[error("event range unavailable for catch-up")]
+    EventRangeUnavailable,
+    /// Any other adapter failure, carrying its message.
+    #[error("adapter failure: {0}")]
+    Other(String),
+}
+
+/// The coordinator's refusals. A snapshot batch that aborts for
+/// pruning or a persist failure is not an error — it is a
+/// [`StepOutcome::SnapshotAborted`] the loop retries — while a pin
+/// mismatch, a reorged pin, a stale pin, or a wrong subject set refuses
+/// loudly after the batch has been returned to pending uncommitted.
+#[derive(Debug, Error)]
+pub enum CoordinatorError {
+    /// The cursor store refused.
+    #[error(transparent)]
+    Store(#[from] PoolSyncError),
+    /// The database refused outside a pool-sync door (the transaction
+    /// door's own open or commit).
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// An adapter call failed outside the scoped retry cases.
+    #[error(transparent)]
+    Adapter(#[from] AdapterError),
+    /// The coordinator was handed a zero snapshot batch limit.
+    #[error("pool sync coordinator batch limit is zero")]
+    ZeroBatchLimit,
+    /// The fresh pin predates a pending pool's discarded event (or the
+    /// catch-up head just reached): snapshotting there would lose the
+    /// event's transition (ADR-119 D5).
+    #[error(
+        "snapshot pin {pin} is behind required block {required_block} (discarded pending events / catch-up head); refusing to snapshot behind a discard"
+    )]
+    StalePin {
+        /// The pin the adapter selected.
+        pin: BlockCoordinate,
+        /// The smallest block the pin may name.
+        required_block: u64,
+    },
+    /// An adapter read a pool at a different pin than the batch pin the
+    /// coordinator selected: the batch is not atomic at one coordinate.
+    #[error("adapter read at {actual} instead of the coordinator pin {expected}")]
+    PinMismatch {
+        /// The pin the coordinator selected.
+        expected: BlockCoordinate,
+        /// The pin a read actually used.
+        actual: BlockCoordinate,
+    },
+    /// The canonical hash at the pin's block changed before commit: the
+    /// whole batch aborted uncommitted (ADR-119 D7).
+    #[error("pin reorged before commit: pin {pin}, canonical hash at its block is {actual}")]
+    PinReorg {
+        /// The pin selected at batch start.
+        pin: BlockCoordinate,
+        /// The canonical hash now observed at the pin's block.
+        actual: B256,
+    },
+    /// Snapshot reads named a subject set other than the batch.
+    #[error("snapshot reads do not name exactly the batch subjects")]
+    SnapshotSubjectsMismatch,
+    /// `run_until_complete` spent its step budget without derived
+    /// completeness.
+    #[error("pool sync did not complete within {max_steps} steps; report {report:?}")]
+    Incomplete {
+        /// The step budget that was spent.
+        max_steps: usize,
+        /// The derived report at exhaustion.
+        report: SyncReportView,
+    },
+}
+
+/// Why a pool was marked `ResnapshotRequired` by the coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResnapshotReason {
+    /// A stored snapshot or synced-through hash is no longer the
+    /// canonical hash at its block (ADR-119 D7).
+    OrphanedHash,
+    /// An event arrived after coverage had advanced past its position
+    /// without having been applied (ADR-119 D4): applying it late would
+    /// double-count, so the pool resnapshots instead.
+    LateEventArrival,
+    /// The shared event range the pool needs is unavailable (D9).
+    EventRangeUnavailable,
+    /// The pool's stored snapshot or synced-through coordinate names a
+    /// block ABOVE the canonical head the pass selected: the branch that
+    /// wrote it is no longer the canonical one, so the coordinate cannot
+    /// be verified — or even read — at all (D7, B4-C1).
+    OrphanedAboveHead,
+    /// A crashed predecessor left the pool in `Snapshotting`.
+    StaleSnapshotting,
+    /// The pool's snapshot batch aborted (see [`AbortReason`]).
+    BatchAborted(AbortReason),
+}
+
+/// Why a snapshot batch aborted uncommitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbortReason {
+    /// A read hit pruned historical state at the pin (D9).
+    PrunedState,
+    /// A read used a pin other than the batch pin (D2).
+    PinMismatch {
+        /// The pin a read actually used.
+        actual: BlockCoordinate,
+    },
+    /// The reads named the wrong subjects.
+    SnapshotSubjectsMismatch,
+    /// The pin's hash was no longer canonical before commit (D7).
+    PinReorg {
+        /// The canonical hash now observed at the pin's block.
+        actual: B256,
+    },
+    /// Persisting the reads failed.
+    PersistFailed(String),
+}
+
+/// One entry in the coordinator's sequencing trace: the durable,
+/// testable record of why every event was applied, discarded, or
+/// skipped, and when each batch committed or aborted (ADR-119
+/// acceptance examples 5/8 read this trace).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoordinatorTrace {
+    /// A catch-up pass selected this fresh head.
+    CatchUpHeadSelected {
+        /// The head coverage was advanced toward.
+        head: BlockCoordinate,
+    },
+    /// An event was applied: strictly after the pool's cursor (D4).
+    EventApplied {
+        /// The pool the event named.
+        subject: PoolSubject,
+        /// The event block.
+        block_number: u64,
+        /// The event log index.
+        log_index: u64,
+    },
+    /// A delivery older than the receipt retention window could not be
+    /// verified either way, so it was treated as a duplicate and skipped
+    /// (ADR-119 D4, deliberately narrowed to a bounded window: receipts
+    /// older than `RECEIPT_RETENTION_BLOCKS` behind coverage are pruned,
+    /// and an unverifiable position is never promoted to a late arrival).
+    EventUnverifiableSkipped {
+        /// The pool the event named.
+        subject: PoolSubject,
+        /// The event block.
+        block_number: u64,
+        /// The event log index.
+        log_index: u64,
+    },
+    /// A duplicate delivery changed nothing (D4).
+    EventDuplicateSkipped {
+        /// The pool the event named.
+        subject: PoolSubject,
+        /// The event block.
+        block_number: u64,
+        /// The event log index.
+        log_index: u64,
+    },
+    /// An event at or before the snapshot coordinate: already reflected
+    /// in the committed snapshot state (D3/D4).
+    EventAlreadyReflected {
+        /// The pool the event named.
+        subject: PoolSubject,
+        /// The event block.
+        block_number: u64,
+        /// The event log index.
+        log_index: u64,
+    },
+    /// An event for a pending pool was discarded; the pool's next
+    /// snapshot pin is at or after this block, so the snapshot includes
+    /// the event's effect (D5/D6).
+    EventDiscardedForPending {
+        /// The pending pool the event named.
+        subject: PoolSubject,
+        /// The event block.
+        block_number: u64,
+        /// The event log index.
+        log_index: u64,
+    },
+    /// A pending-discard guard died with the branch that recorded it
+    /// (B5-C1): its height is above the head this pass selected, or the
+    /// pool's own stored hashes are noncanonical. The pool's next pin is
+    /// bounded only by the discards the canonical sequence still requires.
+    DiscardedThroughInvalidated {
+        /// The pool the guard named.
+        subject: PoolSubject,
+        /// The discarded block the guard used to require the pin to reach.
+        block_number: u64,
+    },
+    /// A discovery event registered a new `Discovered` pool (D6).
+    PoolDiscovered {
+        /// The newly registered pool.
+        subject: PoolSubject,
+    },
+    /// An event arrived after coverage advanced past its position
+    /// without being applied; its pool goes to `ResnapshotRequired`
+    /// instead of applying it late (ADR-119 D4).
+    EventLateArrivalResnapshotRequired {
+        /// The pool the event named.
+        subject: PoolSubject,
+        /// The event block.
+        block_number: u64,
+        /// The event log index.
+        log_index: u64,
+    },
+    /// Pools moved to `ResnapshotRequired`, with the reason.
+    PoolsMarkedResnapshotRequired {
+        /// The pools marked.
+        subjects: Vec<PoolSubject>,
+        /// Why they were marked.
+        reason: ResnapshotReason,
+    },
+    /// Coverage advanced for pools the scan may not have touched (D3).
+    CoverageAdvanced {
+        /// The coordinate coverage reached.
+        through: BlockCoordinate,
+        /// The pools advanced.
+        subjects: Vec<PoolSubject>,
+    },
+    /// A snapshot batch committed atomically at its pin (D2/D3).
+    SnapshotCommitted {
+        /// The batch pin.
+        pin: BlockCoordinate,
+        /// The pools committed.
+        subjects: Vec<PoolSubject>,
+    },
+    /// A catch-up pass drew a head whose block hash it could not verify
+    /// before any of its events committed. The chunk aborts with nothing
+    /// written and NO existing evidence invalidated (acceptance example
+    /// 15, B4-S1): the head's own freshness says nothing about any pool's
+    /// stored coordinates, so the next pass's stored-coordinate scan
+    /// decides which pools are actually orphaned.
+    CatchUpHeadUnverified {
+        /// The head that could not be verified.
+        head: BlockCoordinate,
+    },
+    /// A snapshot batch aborted uncommitted and returned to pending.
+    SnapshotBatchAborted {
+        /// The batch pin.
+        pin: BlockCoordinate,
+        /// The pools returned to pending.
+        subjects: Vec<PoolSubject>,
+        /// Why the batch aborted.
+        reason: AbortReason,
+    },
+}
+
+/// What one serialized coordinator step did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Catch-up ran to a fresh head and no pool was pending.
+    CaughtUpOnly {
+        /// The head coverage reached.
+        head: BlockCoordinate,
+    },
+    /// One bounded batch snapshotted and committed at a fresh pin.
+    Snapshotted {
+        /// The batch pin.
+        pin: BlockCoordinate,
+        /// The pools committed.
+        subjects: Vec<PoolSubject>,
+    },
+    /// One batch aborted uncommitted (pruning or a persist failure) and
+    /// will retry at a fresh head; previously committed batches are
+    /// untouched (D9).
+    SnapshotAborted {
+        /// The batch pin.
+        pin: BlockCoordinate,
+        /// Why the batch aborted.
+        reason: AbortReason,
+    },
+}
+
+/// The coordinator's view of one stored cursor: the fields sequencing
+/// decisions read, detached from the store representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCursor {
+    subject: PoolSubject,
+    state: PoolSyncState,
+    snapshot: Option<BlockCoordinate>,
+    synced_through: Option<BlockCoordinate>,
+}
+
+impl StoredCursor {
+    /// A cursor view for `subject`.
+    #[must_use]
+    pub const fn new(
+        subject: PoolSubject,
+        state: PoolSyncState,
+        snapshot: Option<BlockCoordinate>,
+        synced_through: Option<BlockCoordinate>,
+    ) -> Self {
+        Self {
+            subject,
+            state,
+            snapshot,
+            synced_through,
+        }
+    }
+
+    /// The pool this cursor belongs to.
+    #[must_use]
+    pub const fn subject(&self) -> PoolSubject {
+        self.subject
+    }
+
+    /// The pool's sync state.
+    #[must_use]
+    pub const fn state(&self) -> PoolSyncState {
+        self.state
+    }
+
+    /// Where the pool's committed state was read, when it has one.
+    #[must_use]
+    pub const fn snapshot(&self) -> Option<BlockCoordinate> {
+        self.snapshot
+    }
+
+    /// The pool's coverage coordinate, when catch-up has stated one.
+    #[must_use]
+    pub const fn synced_through(&self) -> Option<BlockCoordinate> {
+        self.synced_through
+    }
+}
+
+/// The derived sync report for the coordinator's exchange (ADR-119
+/// D8), read from the per-pool rows on every call: pending counts and
+/// minimum coverage, never an exchange-wide stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReportView {
+    exchange_id: i64,
+    total: u64,
+    discovered: u64,
+    snapshotting: u64,
+    catching_up: u64,
+    ready: u64,
+    resnapshot_required: u64,
+    min_synced_through: Option<BlockCoordinate>,
+}
+
+impl SyncReportView {
+    /// A report view assembled from one derived read.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the derived report states every count its readers name; a builder would hide the field set"
+    )]
+    pub const fn new(
+        exchange_id: i64,
+        total: u64,
+        discovered: u64,
+        snapshotting: u64,
+        catching_up: u64,
+        ready: u64,
+        resnapshot_required: u64,
+        min_synced_through: Option<BlockCoordinate>,
+    ) -> Self {
+        Self {
+            exchange_id,
+            total,
+            discovered,
+            snapshotting,
+            catching_up,
+            ready,
+            resnapshot_required,
+            min_synced_through,
+        }
+    }
+
+    /// Assemble the view from the db lane's derived report.
+    #[must_use]
+    pub fn from_db_report(report: &PoolSyncReport) -> Self {
+        Self::new(
+            report.exchange_id(),
+            report.total(),
+            report.discovered(),
+            report.snapshotting(),
+            report.catching_up(),
+            report.ready(),
+            report.resnapshot_required(),
+            report.min_synced_through(),
+        )
+    }
+
+    /// The `exchanges.id` this report summarizes.
+    #[must_use]
+    pub const fn exchange_id(&self) -> i64 {
+        self.exchange_id
+    }
+
+    /// Every managed pool registered for the exchange.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Pools with no snapshot committed (`Discovered`).
+    #[must_use]
+    pub const fn discovered(&self) -> u64 {
+        self.discovered
+    }
+
+    /// Pools inside an in-flight snapshot batch (`Snapshotting`).
+    #[must_use]
+    pub const fn snapshotting(&self) -> u64 {
+        self.snapshotting
+    }
+
+    /// Pools committed but not yet caught up to the current target.
+    #[must_use]
+    pub const fn catching_up(&self) -> u64 {
+        self.catching_up
+    }
+
+    /// Pools snapshot-committed at the current target (`Ready`).
+    #[must_use]
+    pub const fn ready(&self) -> u64 {
+        self.ready
+    }
+
+    /// Pools whose committed evidence is no longer usable.
+    #[must_use]
+    pub const fn resnapshot_required(&self) -> u64 {
+        self.resnapshot_required
+    }
+
+    /// Pools that still block completeness: every registered pool that
+    /// is not `Ready`.
+    #[must_use]
+    pub const fn pending_count(&self) -> u64 {
+        self.total - self.ready
+    }
+
+    /// The smallest synced-through coordinate, or `None` when any pool
+    /// states no coverage yet (or none is registered).
+    #[must_use]
+    pub const fn min_synced_through(&self) -> Option<BlockCoordinate> {
+        self.min_synced_through
+    }
+
+    /// Whether the exchange is complete for `target` (ADR-119 D8): no
+    /// pending pool remains and minimum coverage reaches the target.
+    #[must_use]
+    pub fn is_complete_for(&self, target: BlockCoordinate) -> bool {
+        self.pending_count() == 0
+            && self
+                .min_synced_through
+                .is_some_and(|minimum| minimum.reaches(target))
+    }
+}
+
+/// The durable cursor transitions the coordinator drives. Implementations
+/// refuse a transition the state machine does not admit (ADR-119 D1):
+/// the coordinator is the only caller that sequences legal orders, and
+/// the store is the backstop, never a second sequencing authority.
+pub trait PoolSyncStore {
+    /// Register pools as `Discovered` (idempotent). Returns how many
+    /// rows were newly inserted.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a subject the store does not know.
+    fn register(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError>;
+
+    /// Read the cursors of the named subjects that are registered.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode.
+    fn cursors_among(&self, subjects: &[PoolSubject]) -> Result<Vec<StoredCursor>, PoolSyncError>;
+
+    /// The next bounded snapshot batch: `Discovered` /
+    /// `ResnapshotRequired` subjects in stable order.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a zero limit or a decode failure.
+    fn pending_batch(&self, limit: usize) -> Result<Vec<PoolSubject>, PoolSyncError>;
+
+    /// Move a batch into `Snapshotting` in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for the refused subject; nothing moves.
+    fn begin_snapshot(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError>;
+
+    /// Commit one snapshot batch at `pin`: snapshot and synced-through
+    /// coordinates become the pin, state becomes `CatchingUp`.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for the refused subject; nothing commits.
+    fn commit_snapshot(
+        &mut self,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, PoolSyncError>;
+
+    /// Advance synced-through coverage to `through`, including pools
+    /// no event touched; pools reaching `target` become `Ready`.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a regression, conflict, or uncommitted
+    /// subject; nothing advances.
+    fn advance_coverage(
+        &mut self,
+        subjects: &[PoolSubject],
+        through: BlockCoordinate,
+        target: BlockCoordinate,
+    ) -> Result<u64, PoolSyncError>;
+
+    /// Mark pools `ResnapshotRequired` (their coordinates stay as
+    /// evidence until a fresh snapshot overwrites them).
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a `Discovered` subject (nothing committed
+    /// to invalidate).
+    fn mark_resnapshot_required(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError>;
+
+    /// The derived report for the exchange, read fresh.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn report(&self) -> Result<SyncReportView, PoolSyncError>;
+
+    /// Every subject the store persists, so a restart resumes from
+    /// durable rows instead of a caller-remembered list (ADR-119 D9).
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn subjects(&self) -> Result<Vec<PoolSubject>, PoolSyncError>;
+
+    /// Classify `position` against `subject`'s durable receipts at its
+    /// `synced_through` coordinate: the restart-surviving duplicate
+    /// evidence (ADR-119 D4), narrowed to the bounded retention window.
+    /// The store owns the classification; the coordinator only consumes
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for an unknown subject or a decode failure.
+    fn receipt_verdict(
+        &self,
+        subject: PoolSubject,
+        position: EventPosition,
+        synced_through: BlockCoordinate,
+    ) -> Result<ReceiptVerdict, PoolSyncError>;
+
+    /// Persist one batch's family rows AND commit the batch's cursor
+    /// coordinates as one atomic unit: `persist` issues the family SQL
+    /// through the connection the store hands it, then the cursor
+    /// commit lands in the same transaction. A failure in either rolls
+    /// both back, so a committed pool and its cursor cannot disagree
+    /// (ADR-119 D2).
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::Adapter`] when `persist` refuses, or
+    /// [`CoordinatorError::Store`] when the cursor commit refuses;
+    /// neither leaves a row behind.
+    fn commit_snapshot_atomically(
+        &mut self,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+        persist: &mut FamilyWrite<'_>,
+    ) -> Result<u64, CoordinatorError>;
+
+    /// Apply a batch of events' family effects, record their durable
+    /// receipts, and advance the covered subjects' synced-through
+    /// coordinate as ONE atomic unit (ADR-119 D4): a crash cannot leave an
+    /// applied event without its receipt, and it cannot leave applied
+    /// effects whose coverage never advanced (B2-S1). `coverage` is the
+    /// coordinate the caller verified as canonical BEFORE this call.
+    ///
+    /// `discoveries` are subjects the applied events CREATE (an
+    /// `Initialize`-style discovery): `apply` has just written their
+    /// family rows, and the store registers them in this SAME
+    /// transaction, after those writes and before any receipt (B4-C3).
+    /// The registration door refuses a subject whose `pools` /
+    /// `managed_pools` row does not exist, so a store that registered a
+    /// discovery outside the transaction that created its row could never
+    /// admit a newly discovered pool.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::Adapter`] when an apply refuses, or
+    /// [`CoordinatorError::Store`] when a registration, receipt or
+    /// coverage write refuses; none of them leaves anything behind.
+    fn apply_events_atomically(
+        &mut self,
+        apply: &mut FamilyWrite<'_>,
+        receipts: &[(PoolSubject, Vec<EventPosition>)],
+        coverage: &CoverageAdvance,
+        discoveries: &[PoolSubject],
+    ) -> Result<u64, CoordinatorError>;
+}
+
+/// [`PoolSyncStore`] over [`PoolUpdaterDb`]'s cursor doors (the db
+/// lane's v17 `pool_sync_cursors` store). The coordinator's known-
+/// subject registry supplies enumeration — family adapters own listing
+/// a family's pools — and every transition goes through the db doors,
+/// which refuse edges the state machine does not admit.
+#[derive(Debug)]
+pub struct DbPoolSyncStore<'db> {
+    db: &'db PoolUpdaterDb<'db>,
+    exchange_id: i64,
+}
+
+impl<'db> DbPoolSyncStore<'db> {
+    /// A store over `db` for one exchange.
+    #[must_use]
+    pub const fn new(db: &'db PoolUpdaterDb<'db>, exchange_id: i64) -> Self {
+        Self { db, exchange_id }
+    }
+
+    /// The exchange this store serves.
+    #[must_use]
+    pub const fn exchange_id(&self) -> i64 {
+        self.exchange_id
+    }
+}
+
+impl PoolSyncStore for DbPoolSyncStore<'_> {
+    fn register(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
+        self.db
+            .register_pool_sync_subjects(self.exchange_id, subjects)
+    }
+
+    fn cursors_among(&self, subjects: &[PoolSubject]) -> Result<Vec<StoredCursor>, PoolSyncError> {
+        let mut cursors = Vec::with_capacity(subjects.len());
+        for subject in subjects {
+            if let Some(cursor) = self.db.pool_sync_cursor(*subject)? {
+                cursors.push(StoredCursor::new(
+                    cursor.subject(),
+                    cursor.state(),
+                    cursor.snapshot(),
+                    cursor.synced_through(),
+                ));
+            }
+        }
+        Ok(cursors)
+    }
+
+    fn pending_batch(&self, limit: usize) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        self.db.pending_pool_sync_batch(self.exchange_id, limit)
+    }
+
+    fn begin_snapshot(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
+        self.db
+            .begin_pool_snapshot_batch(self.exchange_id, subjects)
+    }
+
+    fn commit_snapshot(
+        &mut self,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, PoolSyncError> {
+        self.db
+            .commit_pool_snapshot_batch(self.exchange_id, pin, subjects)
+    }
+
+    fn advance_coverage(
+        &mut self,
+        subjects: &[PoolSubject],
+        through: BlockCoordinate,
+        target: BlockCoordinate,
+    ) -> Result<u64, PoolSyncError> {
+        self.db
+            .advance_pool_coverage(self.exchange_id, subjects, through, target)
+    }
+
+    fn mark_resnapshot_required(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
+        self.db
+            .mark_pool_sync_resnapshot_required(self.exchange_id, subjects)
+    }
+
+    fn report(&self) -> Result<SyncReportView, PoolSyncError> {
+        Ok(SyncReportView::from_db_report(
+            &self.db.pool_sync_report(self.exchange_id)?,
+        ))
+    }
+
+    fn subjects(&self) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        self.db.pool_sync_subjects(self.exchange_id)
+    }
+
+    fn receipt_verdict(
+        &self,
+        subject: PoolSubject,
+        position: EventPosition,
+        synced_through: BlockCoordinate,
+    ) -> Result<ReceiptVerdict, PoolSyncError> {
+        self.db
+            .pool_sync_receipt_verdict(self.exchange_id, subject, position, synced_through)
+    }
+
+    fn commit_snapshot_atomically(
+        &mut self,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+        persist: &mut FamilyWrite<'_>,
+    ) -> Result<u64, CoordinatorError> {
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            persist(Some(tx.connection()))?;
+            Ok(tx.commit_snapshot(pin, subjects)?)
+        })
+    }
+
+    fn apply_events_atomically(
+        &mut self,
+        apply: &mut FamilyWrite<'_>,
+        receipts: &[(PoolSubject, Vec<EventPosition>)],
+        coverage: &CoverageAdvance,
+        discoveries: &[PoolSubject],
+    ) -> Result<u64, CoordinatorError> {
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            apply(Some(tx.connection()))?;
+            // B4-C3: the row the apply just wrote is what makes the
+            // subject registrable, so the registration belongs to THIS
+            // transaction — before any receipt names the new cursor.
+            if !discoveries.is_empty() {
+                tx.register(discoveries)?;
+            }
+            let mut recorded = 0;
+            for (subject, positions) in receipts {
+                recorded += tx.record_receipts(*subject, positions)?;
+            }
+            // The coverage advance lands in the SAME commit as the
+            // effects and receipts it certifies (B2-S1).
+            if !coverage.is_empty() {
+                tx.advance_coverage(coverage.subjects(), coverage.through(), coverage.target())?;
+            }
+            Ok(recorded)
+        })
+    }
+}
+
+/// A family's chain surface under the coordinator: fresh canonical
+/// heads, one shared event scan, pinned snapshot reads, event applies,
+/// and atomic snapshot persists. An adapter never transitions a pool,
+/// advances a cursor, or discards an event (ADR-119 D1) — it returns
+/// reads and applies effects the coordinator sequences, and every
+/// snapshot read is handed the batch's explicit pin (D2), never a
+/// block tag.
+pub trait PoolSyncAdapter {
+    /// The decoded event payload this family applies.
+    type EventPayload;
+    /// The snapshot payload this family reads and persists.
+    type SnapshotPayload;
+
+    /// Select a fresh canonical head `(block_number, block_hash)`.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the node cannot state a head.
+    fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError>;
+
+    /// The canonical hash at `block_number`, for D7 verification of
+    /// stored coordinates and batch pins.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the node cannot state the block.
+    fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError>;
+
+    /// One shared scan of events up to `through`, in canonical order
+    /// (the coordinator re-sorts defensively). Over-delivery is safe:
+    /// the coordinator filters per pool by cursor.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::EventRangeUnavailable`] when the node no longer
+    /// serves the range the snapshotted pools need (D9).
+    fn scan_events(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+    ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError>;
+
+    /// Read every subject's snapshot at `pin` — each subcall pinned to
+    /// that one block, the returned reads stating the pin actually
+    /// used. Nothing read is visible until the coordinator commits.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::PrunedState`] when historical state at the pin
+    /// is gone (D9): the batch aborts and retries at a fresh head.
+    fn read_snapshot(
+        &mut self,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+    ) -> Result<Vec<SnapshotRead<Self::SnapshotPayload>>, AdapterError>;
+
+    /// Persist one batch's snapshot reads atomically (all rows or
+    /// none): the family rows the cursor commit then names. Called by
+    /// the coordinator only after pin and hash verification pass.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the persist fails; the batch aborts
+    /// uncommitted and previously committed batches are untouched.
+    fn persist_snapshot(
+        &mut self,
+        pin: BlockCoordinate,
+        reads: &[SnapshotRead<Self::SnapshotPayload>],
+        family: Option<&Connection>,
+    ) -> Result<(), AdapterError>;
+
+    /// Apply one event the coordinator has sequenced as strictly
+    /// post-cursor for its pool (D4). The coordinator calls this for
+    /// each applied event exactly once per delivery.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the family apply refuses the event.
+    fn apply_event(
+        &mut self,
+        event: &PoolSyncEvent<Self::EventPayload>,
+        family: Option<&Connection>,
+    ) -> Result<(), AdapterError>;
+}
+
+/// The serialized pool sync coordinator for one exchange (ADR-119
+/// D1/D5). Generic over the family adapter and the cursor store; the
+/// production store is [`DbPoolSyncStore`].
+pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
+    adapter: A,
+    store: S,
+    exchange_id: i64,
+    batch_limit: usize,
+    known: BTreeSet<PoolSubject>,
+    discarded_through: BTreeMap<PoolSubject, u64>,
+    trace: Vec<CoordinatorTrace>,
+    last_head: Option<BlockCoordinate>,
+}
+
+impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
+    /// A coordinator for one exchange over `known_subjects` (registered
+    /// `Discovered` idempotently) with a bounded snapshot batch size.
+    /// Crash recovery reads the same subjects' stored cursors — resume
+    /// is per-pool from evidence, never from an exchange restart (D9).
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::ZeroBatchLimit`] for a zero batch limit, or
+    /// the store's refusal to register a known subject.
+    pub fn new(
+        adapter: A,
+        store: S,
+        exchange_id: i64,
+        batch_limit: usize,
+        known_subjects: &[PoolSubject],
+    ) -> Result<Self, CoordinatorError> {
+        if batch_limit == 0 {
+            return Err(CoordinatorError::ZeroBatchLimit);
+        }
+        let mut store = store;
+        store.register(known_subjects)?;
+        // Durable enumeration: the store's persisted rows are the
+        // authority on which pools this exchange manages, so a restart
+        // catches up pools this process never saw registered.
+        let mut known: BTreeSet<PoolSubject> = store.subjects()?.into_iter().collect();
+        known.extend(known_subjects.iter().copied());
+        Ok(Self {
+            adapter,
+            store,
+            exchange_id,
+            batch_limit,
+            known,
+            discarded_through: BTreeMap::new(),
+            trace: Vec::new(),
+            last_head: None,
+        })
+    }
+
+    /// The exchange this coordinator serves.
+    #[must_use]
+    pub const fn exchange_id(&self) -> i64 {
+        self.exchange_id
+    }
+
+    /// The bounded snapshot batch size.
+    #[must_use]
+    pub const fn batch_limit(&self) -> usize {
+        self.batch_limit
+    }
+
+    /// The adapter.
+    #[must_use]
+    pub const fn adapter(&self) -> &A {
+        &self.adapter
+    }
+
+    /// The adapter, mutably (test scripting and family state).
+    pub fn adapter_mut(&mut self) -> &mut A {
+        &mut self.adapter
+    }
+
+    /// The store.
+    #[must_use]
+    pub const fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The store, mutably.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Consume the coordinator, returning the adapter and store
+    /// (a simulated crash drops the coordinator, never the cursors).
+    #[must_use]
+    pub fn into_parts(self) -> (A, S) {
+        (self.adapter, self.store)
+    }
+
+    /// The sequencing trace, in order.
+    #[must_use]
+    pub fn trace(&self) -> &[CoordinatorTrace] {
+        &self.trace
+    }
+
+    /// The last canonical head a catch-up pass selected.
+    #[must_use]
+    pub const fn last_head(&self) -> Option<BlockCoordinate> {
+        self.last_head
+    }
+
+    /// Register newly discovered pools as `Discovered` and remember
+    /// them for catch-up enumeration. Idempotent.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::Store`] when the store refuses a subject.
+    pub fn register_discovered(
+        &mut self,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, CoordinatorError> {
+        let inserted = self.store.register(subjects)?;
+        self.known.extend(subjects.iter().copied());
+        Ok(inserted)
+    }
+
+    /// Return a crashed predecessor's stale `Snapshotting` pools to
+    /// pending (via `ResnapshotRequired`, the store's only edge back;
+    /// their coordinates stay as evidence). Call once at startup,
+    /// before the first step, when this coordinator resumes an
+    /// exchange another coordinator may have left mid-batch.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::Store`] when the store refuses.
+    pub fn recover_stale_snapshotting(&mut self) -> Result<u64, CoordinatorError> {
+        let known: Vec<PoolSubject> = self.known.iter().copied().collect();
+        let stale: Vec<PoolSubject> = self
+            .store
+            .cursors_among(&known)?
+            .into_iter()
+            .filter(|cursor| cursor.state() == PoolSyncState::Snapshotting)
+            .map(|cursor| cursor.subject())
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let marked = self.store.mark_resnapshot_required(&stale)?;
+        self.trace
+            .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: stale,
+                reason: ResnapshotReason::StaleSnapshotting,
+            });
+        Ok(marked)
+    }
+
+    /// The derived report for this exchange, read fresh (D8).
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::Store`] when the read fails.
+    pub fn report(&self) -> Result<SyncReportView, CoordinatorError> {
+        Ok(self.store.report()?)
+    }
+
+    /// One serialized step: catch every snapshotted pool up to a fresh
+    /// canonical head through one shared scan, then snapshot one
+    /// bounded pending batch at a fresh pin (ADR-119 D5). Catch-up
+    /// completing before the pin is selected is what makes pending
+    /// discards safe.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError`] for a store refusal, a non-scoped adapter
+    /// failure, a stale pin, a pin mismatch, or a reorged pin. A
+    /// pruning or persist failure aborts only the in-flight batch
+    /// (see [`StepOutcome::SnapshotAborted`]).
+    pub fn step(&mut self) -> Result<StepOutcome, CoordinatorError> {
+        let head = self.catch_up_to_fresh_head()?;
+        let pending = self.store.pending_batch(self.batch_limit)?;
+        if pending.is_empty() {
+            return Ok(StepOutcome::CaughtUpOnly { head });
+        }
+        self.snapshot_batch(head, pending)
+    }
+
+    /// Run serialized steps until the derived report is complete for
+    /// the last catch-up head (D8), recovering stale `Snapshotting`
+    /// pools first. An exchange registering no pool returns its empty
+    /// report at once.
+    ///
+    /// # Errors
+    ///
+    /// [`CoordinatorError::Incomplete`] when `max_steps` steps pass
+    /// without completeness (a permanently pruned pin or an idle
+    /// chain head that never advances past a snapshot pin needs a
+    /// larger budget or a new head, and says so), or any step error.
+    pub fn run_until_complete(
+        &mut self,
+        max_steps: usize,
+    ) -> Result<SyncReportView, CoordinatorError> {
+        self.recover_stale_snapshotting()?;
+        for _ in 0..max_steps {
+            self.step()?;
+            let report = self.store.report()?;
+            if report.total() == 0 {
+                return Ok(report);
+            }
+            if self
+                .last_head
+                .is_some_and(|head| report.is_complete_for(head))
+            {
+                return Ok(report);
+            }
+        }
+        Err(CoordinatorError::Incomplete {
+            max_steps,
+            report: self.store.report()?,
+        })
+    }
+
+    fn known_subjects(&self) -> Vec<PoolSubject> {
+        self.known.iter().copied().collect()
+    }
+
+    /// Partition snapshotted cursors into the live set catch-up may
+    /// advance: pools a reorg orphaned (D7) or whose stored evidence is
+    /// partial (D9) are marked `ResnapshotRequired` and excluded.
+    ///
+    /// `head` is the canonical head this pass selected. A coordinate
+    /// ABOVE it names a block the canonical branch no longer reaches,
+    /// which is a rewind of the branch that wrote it — so it is
+    /// classified as orphaned BEFORE any hash is requested. The adapter
+    /// cannot answer for a block that is gone, and a coordinate left
+    /// live would later conflict with the lower head (B4-C1).
+    fn live_cursors_after_reorg_scan(
+        &mut self,
+        mut cursors: Vec<StoredCursor>,
+        head: BlockCoordinate,
+    ) -> Result<Vec<StoredCursor>, CoordinatorError> {
+        // B5-C1: a discard guard says a pin must not fall behind an event
+        // delivered by the branch that recorded it. A height ABOVE the head
+        // this pass selected cannot be on that branch any more, so the
+        // selected head alone kills the guard — no live cursor has to sit
+        // above the height to prove the rewind. Deciding it from stored
+        // cursors left a guard alive after a chunk rolled back its coverage,
+        // and the next step refused a valid canonical pin as `StalePin`
+        // for a branch nothing was on. Guards at or below the head bound a
+        // pin the same canonical sequence still requires.
+        let abandoned: Vec<(PoolSubject, u64)> = self
+            .discarded_through
+            .iter()
+            .filter(|(_, discarded)| **discarded > head.block_number())
+            .map(|(subject, discarded)| (*subject, *discarded))
+            .collect();
+        for (subject, block_number) in abandoned {
+            self.discarded_through.remove(&subject);
+            self.trace
+                .push(CoordinatorTrace::DiscardedThroughInvalidated {
+                    subject,
+                    block_number,
+                });
+        }
+        let above_head: BTreeSet<PoolSubject> = cursors
+            .iter()
+            .filter(|cursor| {
+                [cursor.snapshot(), cursor.synced_through()]
+                    .into_iter()
+                    .flatten()
+                    .any(|coordinate| coordinate.block_number() > head.block_number())
+            })
+            .map(StoredCursor::subject)
+            .collect();
+        if !above_head.is_empty() {
+            // B4-C2: a pending-discard guard records that a pin must not
+            // fall behind an event of THIS branch. The branch is gone, so
+            // the guards it justified go with it — only a discard the same
+            // canonical sequence still requires survives (see
+            // `snapshot_batch`).
+            self.discarded_through.clear();
+            let subjects: Vec<PoolSubject> = above_head.iter().copied().collect();
+            self.store.mark_resnapshot_required(&subjects)?;
+            self.trace
+                .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                    subjects,
+                    reason: ResnapshotReason::OrphanedAboveHead,
+                });
+            cursors.retain(|cursor| !above_head.contains(&cursor.subject()));
+        }
+        // D7: a stored coordinate whose hash is no longer canonical at
+        // its block was orphaned by a reorg; its pool resnapshots, its
+        // canonical siblings are untouched.
+        let mut orphaned: Vec<PoolSubject> = Vec::new();
+        for cursor in &cursors {
+            for coordinate in [cursor.snapshot(), cursor.synced_through()]
+                .into_iter()
+                .flatten()
+            {
+                if self.adapter.canonical_hash_at(coordinate.block_number())?
+                    != coordinate.block_hash()
+                {
+                    orphaned.push(cursor.subject());
+                    break;
+                }
+            }
+        }
+        if !orphaned.is_empty() {
+            // B5-C1: a pool whose stored hashes are noncanonical sits on an
+            // abandoned branch too, so a discard guard recorded for it
+            // bounded that branch and dies with it.
+            for subject in &orphaned {
+                if let Some(block_number) = self.discarded_through.remove(subject) {
+                    self.trace
+                        .push(CoordinatorTrace::DiscardedThroughInvalidated {
+                            subject: *subject,
+                            block_number,
+                        });
+                }
+            }
+            self.store.mark_resnapshot_required(&orphaned)?;
+            self.trace
+                .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                    subjects: orphaned.clone(),
+                    reason: ResnapshotReason::OrphanedHash,
+                });
+            cursors.retain(|cursor| !orphaned.contains(&cursor.subject()));
+        }
+        // A snapshotted pool stating no synced-through coordinate has
+        // inconsistent evidence: resnapshot rather than guess (D9).
+        let mut inconsistent: Vec<PoolSubject> = Vec::new();
+        let mut live: Vec<StoredCursor> = Vec::new();
+        for cursor in cursors {
+            if cursor.synced_through().is_none() || cursor.snapshot().is_none() {
+                inconsistent.push(cursor.subject());
+            } else {
+                live.push(cursor);
+            }
+        }
+        if !inconsistent.is_empty() {
+            self.store.mark_resnapshot_required(&inconsistent)?;
+            self.trace
+                .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                    subjects: inconsistent,
+                    reason: ResnapshotReason::EventRangeUnavailable,
+                });
+        }
+        Ok(live)
+    }
+
+    /// ADR-119 D5 step 2: one shared scan to a fresh head. Returns the
+    /// head coverage was advanced to (or attempted).
+    fn catch_up_to_fresh_head(&mut self) -> Result<BlockCoordinate, CoordinatorError> {
+        let head = self.adapter.canonical_head()?;
+        self.last_head = Some(head);
+        self.trace
+            .push(CoordinatorTrace::CatchUpHeadSelected { head });
+        let known = self.known_subjects();
+        let cursors: Vec<StoredCursor> = self
+            .store
+            .cursors_among(&known)?
+            .into_iter()
+            .filter(|cursor| {
+                matches!(
+                    cursor.state(),
+                    PoolSyncState::CatchingUp | PoolSyncState::Ready
+                )
+            })
+            .collect();
+        let live = self.live_cursors_after_reorg_scan(cursors, head)?;
+        if live.is_empty() {
+            return Ok(head);
+        }
+        let after_block = live
+            .iter()
+            .filter_map(StoredCursor::synced_through)
+            .map(BlockCoordinate::block_number)
+            .min()
+            .unwrap_or(head.block_number());
+        let events = match self.adapter.scan_events(after_block, head) {
+            Ok(events) => events,
+            Err(AdapterError::EventRangeUnavailable) => {
+                let subjects: Vec<PoolSubject> = live.iter().map(StoredCursor::subject).collect();
+                self.store.mark_resnapshot_required(&subjects)?;
+                self.trace
+                    .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                        subjects,
+                        reason: ResnapshotReason::EventRangeUnavailable,
+                    });
+                return Ok(head);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let by_subject: BTreeMap<PoolSubject, StoredCursor> = live
+            .iter()
+            .cloned()
+            .map(|cursor| (cursor.subject(), cursor))
+            .collect();
+        // D7: the head must still be canonical BEFORE anything commits on
+        // its evidence. Failing to verify the NEW head is an uncommitted
+        // chunk abort: no family row, receipt, coverage or cursor state is
+        // invalidated (acceptance example 15, B4-S1). The head's own
+        // freshness says nothing about any pool's stored coordinates — a
+        // transient read failure or a head-only mismatch must not fleet
+        // every pool into a fresh snapshot and destroy its duplicate
+        // window. The NEXT pass's stored-coordinate scan marks exactly the
+        // pools whose own snapshot or synced-through hash is actually
+        // noncanonical.
+        let canonical = match self.adapter.canonical_hash_at(head.block_number()) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                self.trace
+                    .push(CoordinatorTrace::CatchUpHeadUnverified { head });
+                return Err(error.into());
+            }
+        };
+        if canonical != head.block_hash() {
+            self.trace
+                .push(CoordinatorTrace::CatchUpHeadUnverified { head });
+            return Ok(head);
+        }
+        self.apply_scan(&by_subject, events, head)?;
+        Ok(head)
+    }
+
+    /// Mark pools `ResnapshotRequired` and trace why, in one place so
+    /// every refusal path states the same evidence.
+    fn mark_resnapshot_quietly(
+        &mut self,
+        subjects: &[PoolSubject],
+        reason: ResnapshotReason,
+    ) -> Result<(), CoordinatorError> {
+        if subjects.is_empty() {
+            return Ok(());
+        }
+        self.store.mark_resnapshot_required(subjects)?;
+        self.trace
+            .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: subjects.to_vec(),
+                reason,
+            });
+        Ok(())
+    }
+
+    /// Sequence one shared scan in canonical order (D4/D5), returning
+    /// the snapshotted subjects whose coverage may advance to the head.
+    fn apply_scan(
+        &mut self,
+        snapshotted: &BTreeMap<PoolSubject, StoredCursor>,
+        mut events: Vec<PoolSyncEvent<A::EventPayload>>,
+        head: BlockCoordinate,
+    ) -> Result<(), CoordinatorError> {
+        events.sort_by(|left, right| {
+            (left.block_number(), left.log_index()).cmp(&(right.block_number(), right.log_index()))
+        });
+        let mut late: BTreeSet<PoolSubject> = BTreeSet::new();
+        let mut to_apply: Vec<&PoolSyncEvent<A::EventPayload>> = Vec::new();
+        let mut receipts: BTreeMap<PoolSubject, Vec<EventPosition>> = BTreeMap::new();
+        // Positions this scan already sequenced for application. One scan
+        // can deliver the same position twice; inserting the receipt later
+        // would dedupe the row but not the family mutation, so the scan is
+        // deduped HERE, before anything is applied (B2-C1).
+        let mut sequenced: BTreeSet<(PoolSubject, u64, u64)> = BTreeSet::new();
+        for event in &events {
+            let subject = event.subject();
+            let position = EventPosition::new(event.block_number(), event.log_index());
+            // B4-C3: an `Initialize`-style discovery is the only event
+            // allowed to reach a pool with no cursor row. Its apply writes
+            // the family row the registration door demands, and the row,
+            // the `Discovered` cursor and the receipt are ONE commit (D2).
+            let creates = self.creates_unregistered(event);
+            let Some(cursor) = snapshotted.get(&subject) else {
+                if creates {
+                    self.sequence_discovery(
+                        event,
+                        position,
+                        &mut sequenced,
+                        &mut to_apply,
+                        &mut receipts,
+                    );
+                    continue;
+                }
+                // Pending pool (D6): discard. The snapshot phase of
+                // this same step selects its pin after this discard,
+                // at or after the catch-up head, so the event's
+                // effect is in the snapshot by construction (D5).
+                let entry = self.discarded_through.entry(subject).or_insert(0);
+                *entry = (*entry).max(event.block_number());
+                self.trace.push(CoordinatorTrace::EventDiscardedForPending {
+                    subject,
+                    block_number: event.block_number(),
+                    log_index: event.log_index(),
+                });
+                continue;
+            };
+            if late.contains(&subject) {
+                continue;
+            }
+            let snapshot_block = cursor.snapshot().map_or(0, BlockCoordinate::block_number);
+            let synced_block = cursor
+                .synced_through()
+                .map_or(0, BlockCoordinate::block_number);
+            // At or before the snapshot pin the committed snapshot
+            // already includes the event (D4): classification there
+            // never consults a receipt, so a receipt-store failure
+            // cannot abort a chunk whose events are simply skipped.
+            if event.block_number() <= snapshot_block {
+                self.trace.push(CoordinatorTrace::EventAlreadyReflected {
+                    subject,
+                    block_number: event.block_number(),
+                    log_index: event.log_index(),
+                });
+                continue;
+            }
+            // D4 duplicate evidence is durable and BOUNDED: the store
+            // classifies the position against the receipts still inside
+            // the retention window, and the coordinator branches on that
+            // classification alone.
+            let verdict = self.store.receipt_verdict(
+                subject,
+                position,
+                cursor
+                    .synced_through()
+                    .unwrap_or_else(|| BlockCoordinate::new(0, B256::ZERO)),
+            )?;
+            let received = verdict == ReceiptVerdict::Present;
+            if event.block_number() <= synced_block {
+                if received {
+                    self.trace.push(CoordinatorTrace::EventDuplicateSkipped {
+                        subject,
+                        block_number: event.block_number(),
+                        log_index: event.log_index(),
+                    });
+                } else if verdict == ReceiptVerdict::Pruned {
+                    // Evidence aged out of the bounded window: skip it and
+                    // say so, rather than inventing a late arrival.
+                    self.trace.push(CoordinatorTrace::EventUnverifiableSkipped {
+                        subject,
+                        block_number: event.block_number(),
+                        log_index: event.log_index(),
+                    });
+                } else {
+                    // Coverage passed this position without applying
+                    // the event (D4): never apply it late.
+                    late.insert(subject);
+                    self.trace
+                        .push(CoordinatorTrace::EventLateArrivalResnapshotRequired {
+                            subject,
+                            block_number: event.block_number(),
+                            log_index: event.log_index(),
+                        });
+                }
+            } else if received {
+                self.trace.push(CoordinatorTrace::EventDuplicateSkipped {
+                    subject,
+                    block_number: event.block_number(),
+                    log_index: event.log_index(),
+                });
+            } else if !sequenced.insert((subject, event.block_number(), event.log_index())) {
+                // A second copy of a position this scan already
+                // sequenced: it is a duplicate, and applying it again
+                // would mutate the family rows twice.
+                self.trace.push(CoordinatorTrace::EventDuplicateSkipped {
+                    subject,
+                    block_number: event.block_number(),
+                    log_index: event.log_index(),
+                });
+            } else {
+                to_apply.push(event);
+                receipts.entry(subject).or_default().push(position);
+                self.trace.push(CoordinatorTrace::EventApplied {
+                    subject,
+                    block_number: event.block_number(),
+                    log_index: event.log_index(),
+                });
+            }
+        }
+        let discoveries = self.unregistered_discoveries(&to_apply);
+        let advancing: Vec<PoolSubject> = snapshotted.keys().copied().collect();
+        self.commit_scan(&to_apply, receipts, &late, advancing, head, &discoveries)
+    }
+
+    /// Sequence a discovery event's creation effect once per position: it is
+    /// applied with its receipt beside it, and the pool it creates registers
+    /// in the commit that writes its family row (B4-C3). A second copy of the
+    /// position mutates nothing.
+    fn sequence_discovery<'event>(
+        &mut self,
+        event: &'event PoolSyncEvent<A::EventPayload>,
+        position: EventPosition,
+        sequenced: &mut BTreeSet<(PoolSubject, u64, u64)>,
+        to_apply: &mut Vec<&'event PoolSyncEvent<A::EventPayload>>,
+        receipts: &mut BTreeMap<PoolSubject, Vec<EventPosition>>,
+    ) {
+        let subject = event.subject();
+        let key = (subject, event.block_number(), event.log_index());
+        if sequenced.insert(key) {
+            to_apply.push(event);
+            receipts.entry(subject).or_default().push(position);
+            self.trace.push(CoordinatorTrace::EventApplied {
+                subject,
+                block_number: event.block_number(),
+                log_index: event.log_index(),
+            });
+        } else {
+            self.trace.push(CoordinatorTrace::EventDuplicateSkipped {
+                subject,
+                block_number: event.block_number(),
+                log_index: event.log_index(),
+            });
+        }
+    }
+
+    /// Whether `event` creates a pool this coordinator has not registered:
+    /// the one case where an event may reach a subject with no cursor row,
+    /// because its own apply writes the family row (B4-C3).
+    fn creates_unregistered(&self, event: &PoolSyncEvent<A::EventPayload>) -> bool {
+        event
+            .discovers()
+            .is_some_and(|discovered| !self.known.contains(&discovered))
+    }
+
+    /// The unregistered pools the just-sequenced events CREATE, in canonical
+    /// order. Only an APPLIED event wrote its pool's family row, so only its
+    /// discovery registers — inside the transaction that wrote that row
+    /// (B4-C3). A discarded or skipped discovery event creates nothing, and
+    /// waits for a delivery this coordinator actually applies.
+    fn unregistered_discoveries(
+        &self,
+        applied: &[&PoolSyncEvent<A::EventPayload>],
+    ) -> Vec<PoolSubject> {
+        let mut discoveries: Vec<PoolSubject> = Vec::new();
+        for event in applied {
+            if let Some(discovered) = event.discovers() {
+                if !self.known.contains(&discovered) && !discoveries.contains(&discovered) {
+                    discoveries.push(discovered);
+                }
+            }
+        }
+        discoveries
+    }
+
+    /// Commit one scan's sequenced work: mark late arrivals for a
+    /// resnapshot, then land the family effects, their receipts and the
+    /// coverage advance as one unit (B2-S1). A chunk with no family
+    /// effects moves coverage alone.
+    fn commit_scan(
+        &mut self,
+        to_apply: &[&PoolSyncEvent<A::EventPayload>],
+        receipts: BTreeMap<PoolSubject, Vec<EventPosition>>,
+        late: &BTreeSet<PoolSubject>,
+        mut advancing: Vec<PoolSubject>,
+        head: BlockCoordinate,
+        discoveries: &[PoolSubject],
+    ) -> Result<(), CoordinatorError> {
+        if !late.is_empty() {
+            let late_subjects: Vec<PoolSubject> = late.iter().copied().collect();
+            self.mark_resnapshot_quietly(&late_subjects, ResnapshotReason::LateEventArrival)?;
+            advancing.retain(|subject| !late.contains(subject));
+        }
+        if !to_apply.is_empty() || !discoveries.is_empty() {
+            let applied_events = to_apply;
+            let receipt_list: Vec<(PoolSubject, Vec<EventPosition>)> =
+                receipts.into_iter().collect();
+            let coverage = CoverageAdvance::new(advancing.clone(), head, head);
+            let mut apply = |family: Option<&Connection>| -> Result<(), AdapterError> {
+                for event in applied_events {
+                    self.adapter.apply_event(event, family)?;
+                }
+                Ok(())
+            };
+            self.store.apply_events_atomically(
+                &mut apply,
+                &receipt_list,
+                &coverage,
+                discoveries,
+            )?;
+            for subject in discoveries {
+                self.known.insert(*subject);
+                self.trace
+                    .push(CoordinatorTrace::PoolDiscovered { subject: *subject });
+            }
+            self.trace.push(CoordinatorTrace::CoverageAdvanced {
+                through: head,
+                subjects: advancing,
+            });
+        } else if !advancing.is_empty() {
+            // No family effects in this chunk (D3: a pool no event touched
+            // still advances), so only coverage moves.
+            self.store.advance_coverage(&advancing, head, head)?;
+            self.trace.push(CoordinatorTrace::CoverageAdvanced {
+                through: head,
+                subjects: advancing,
+            });
+        }
+        Ok(())
+    }
+
+    /// ADR-119 D5 step 3: snapshot one bounded pending batch at a fresh
+    /// pin selected after catch-up. `catch_up_head` bounds the pin from
+    /// below together with every pending discard recorded so far.
+    fn snapshot_batch(
+        &mut self,
+        catch_up_head: BlockCoordinate,
+        pending: Vec<PoolSubject>,
+    ) -> Result<StepOutcome, CoordinatorError> {
+        let pin = self.adapter.canonical_head()?;
+        let mut required_block = catch_up_head.block_number();
+        for subject in &pending {
+            if let Some(discarded) = self.discarded_through.get(subject) {
+                required_block = required_block.max(*discarded);
+            }
+        }
+        if pin.block_number() < required_block {
+            return Err(CoordinatorError::StalePin {
+                pin,
+                required_block,
+            });
+        }
+        self.store.begin_snapshot(&pending)?;
+        let reads = match self.adapter.read_snapshot(pin, &pending) {
+            Ok(reads) => reads,
+            Err(AdapterError::PrunedState) => {
+                return self.abort_batch(pin, &pending, AbortReason::PrunedState);
+            }
+            Err(error) => {
+                self.abort_batch_quietly(
+                    pin,
+                    &pending,
+                    AbortReason::PersistFailed(error.to_string()),
+                )?;
+                return Err(error.into());
+            }
+        };
+        for read in &reads {
+            if read.pin_used() != pin {
+                let actual = read.pin_used();
+                self.abort_batch_quietly(pin, &pending, AbortReason::PinMismatch { actual })?;
+                return Err(CoordinatorError::PinMismatch {
+                    expected: pin,
+                    actual,
+                });
+            }
+        }
+        let read_subjects: BTreeSet<PoolSubject> =
+            reads.iter().map(SnapshotRead::subject).collect();
+        let pending_set: BTreeSet<PoolSubject> = pending.iter().copied().collect();
+        if read_subjects != pending_set || reads.len() != pending.len() {
+            self.abort_batch_quietly(pin, &pending, AbortReason::SnapshotSubjectsMismatch)?;
+            return Err(CoordinatorError::SnapshotSubjectsMismatch);
+        }
+        let canonical = match self.adapter.canonical_hash_at(pin.block_number()) {
+            Ok(canonical) => canonical,
+            Err(error) => {
+                // A failed read is no verdict on the pin, but a batch left
+                // `Snapshotting` is invisible to `pending_batch`, so an
+                // ordinary `step` would never retry these subjects: abort
+                // the batch exactly like every other post-begin failure
+                // (B5-C3).
+                self.abort_batch_quietly(
+                    pin,
+                    &pending,
+                    AbortReason::PersistFailed(error.to_string()),
+                )?;
+                return Err(error.into());
+            }
+        };
+        if canonical != pin.block_hash() {
+            self.abort_batch_quietly(pin, &pending, AbortReason::PinReorg { actual: canonical })?;
+            return Err(CoordinatorError::PinReorg {
+                pin,
+                actual: canonical,
+            });
+        }
+        // The family rows and the cursor coordinates the batch is
+        // certified by are ONE commit (D2): a failure in either leaves
+        // neither behind, so a committed pool never disagrees with its
+        // cursor.
+        let mut persist = |family: Option<&Connection>| -> Result<(), AdapterError> {
+            self.adapter.persist_snapshot(pin, &reads, family)
+        };
+        if let Err(error) = self
+            .store
+            .commit_snapshot_atomically(pin, &pending, &mut persist)
+        {
+            let adapter_error = match error {
+                CoordinatorError::Adapter(error) => error,
+                other => {
+                    self.abort_batch_quietly(
+                        pin,
+                        &pending,
+                        AbortReason::PersistFailed(other.to_string()),
+                    )?;
+                    return Err(other);
+                }
+            };
+            if matches!(adapter_error, AdapterError::PrunedState) {
+                return self.abort_batch(pin, &pending, AbortReason::PrunedState);
+            }
+            let reason = AbortReason::PersistFailed(adapter_error.to_string());
+            self.abort_batch_quietly(pin, &pending, reason)?;
+            return Err(adapter_error.into());
+        }
+        self.trace.push(CoordinatorTrace::SnapshotCommitted {
+            pin,
+            subjects: pending.clone(),
+        });
+        // B4-C2: the committed snapshot is state at the pin, so it already
+        // includes every event each discarded position named. The guards
+        // those discards raised have done their work and must not outlive
+        // the state they bounded — otherwise a valid lower canonical pin
+        // stays refused as `StalePin` for the rest of the process. A
+        // discard recorded by a LATER pass still bounds the next pin.
+        for subject in &pending {
+            self.discarded_through.remove(subject);
+        }
+        Ok(StepOutcome::Snapshotted {
+            pin,
+            subjects: pending,
+        })
+    }
+
+    /// Return an aborted batch to pending (via `ResnapshotRequired`,
+    /// the store's edge back from `Snapshotting`) and report the abort
+    /// as a retryable outcome.
+    fn abort_batch(
+        &mut self,
+        pin: BlockCoordinate,
+        pending: &[PoolSubject],
+        reason: AbortReason,
+    ) -> Result<StepOutcome, CoordinatorError> {
+        self.abort_batch_quietly(pin, pending, reason.clone())?;
+        Ok(StepOutcome::SnapshotAborted { pin, reason })
+    }
+
+    fn abort_batch_quietly(
+        &mut self,
+        pin: BlockCoordinate,
+        pending: &[PoolSubject],
+        reason: AbortReason,
+    ) -> Result<(), CoordinatorError> {
+        self.store.mark_resnapshot_required(pending)?;
+        self.trace.push(CoordinatorTrace::SnapshotBatchAborted {
+            pin,
+            subjects: pending.to_vec(),
+            reason: reason.clone(),
+        });
+        self.trace
+            .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: pending.to_vec(),
+                reason: ResnapshotReason::BatchAborted(reason),
+            });
+        Ok(())
+    }
+}

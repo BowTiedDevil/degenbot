@@ -276,19 +276,20 @@ pub use schema::ScaledTokenPosition;
 pub use snapshot::{LiquidityAtTick, LiquidityMap, PoolKey};
 pub use species::{ChainIdentifiers, Family, Manifest, ManifestError, SlotLayout, Species};
 pub use sync::{
-    AbandonedError, AbandonedReport, Acknowledge, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
-    CanonicalRound, CanonicalSegment, CheckpointError, CheckpointMetadata, CheckpointRecord,
-    CheckpointTable, ClearAck, ContinuousDriver, ContinuousEligibility, ContinuousObservation,
-    ContinuousRecoveryApply, CursorOrigin, DeclaredClear, DeltaSequence, DiagnosticWrite,
-    DriverError, EvidenceError, EvidenceUsage, FenceIdentity, FenceProbe, Health, Lifecycle,
-    Machine, Mode, ObservationRound, PendingAction, PlanFailure, PreviewGuard, ProjectionFamily,
-    ProjectionId, ProjectionScope, ProjectionWriterGuard, RecordOrigin, RecordedMode,
-    RecoveryError, RecoveryInput, RecoveryInputError, RecoveryOutcome, RecoveryPlan,
-    RecoveryPlanError, RefusedRequest, ResetRequired, RetainedFrame, RoundOutcome, RoundRefusal,
-    RunId, RunOutcome, RunRecord, RunRegistry, RunStart, SegmentError, StartedRun, StatusUpdate,
-    StopOutcome, StopReason, SyncError, TerminalDisposition, WriterEpoch,
+    AbandonedError, AbandonedReport, Acknowledge, BlockCoordinate, BlockFrame, BranchCursor,
+    CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment, CheckpointError, CheckpointMetadata,
+    CheckpointRecord, CheckpointTable, ClearAck, ContinuousDriver, ContinuousEligibility,
+    ContinuousObservation, ContinuousRecoveryApply, CursorOrigin, DeclaredClear, DeltaSequence,
+    DiagnosticWrite, DriverError, EventPosition, EvidenceError, EvidenceUsage, FenceIdentity,
+    FenceProbe, Health, Lifecycle, Machine, Mode, ObservationRound, PendingAction, PlanFailure,
+    PoolSyncCursor, PoolSyncError, PoolSyncReport, PoolSyncState, PoolSyncTransaction,
+    PreviewGuard, ProjectionFamily, ProjectionId, ProjectionScope, ProjectionWriterGuard,
+    ReceiptVerdict, RecordOrigin, RecordedMode, RecoveryError, RecoveryInput, RecoveryInputError,
+    RecoveryOutcome, RecoveryPlan, RecoveryPlanError, RefusedRequest, ResetRequired, RetainedFrame,
+    RoundOutcome, RoundRefusal, RunId, RunOutcome, RunRecord, RunRegistry, RunStart, SegmentError,
+    StartedRun, StatusUpdate, StopOutcome, StopReason, SyncError, TerminalDisposition, WriterEpoch,
     AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES,
-    RETRY_DELAY_MS,
+    RECEIPT_RETENTION_BLOCKS, RETRY_DELAY_MS,
 };
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};

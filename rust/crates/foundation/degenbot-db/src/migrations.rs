@@ -100,6 +100,10 @@ pub enum MigrationBody {
     /// hash-bearing anchor, the widened cursor-origin and stop-reason CHECKs, and
     /// the pool family's frames, deltas, and checkpoints.
     PoolContinuous,
+    /// The family-neutral managed-pool sync store (ADR-119): per-pool
+    /// snapshot/synced-through coordinates and sync states, backfilled
+    /// `Discovered` for every pool the registry already holds.
+    PoolSync,
 }
 
 impl MigrationBody {
@@ -121,6 +125,7 @@ impl MigrationBody {
                 .map_err(rusqlite::Error::from),
             Self::IdentityEvidence => crate::identity::apply_identity_evidence_step(conn),
             Self::PoolContinuous => crate::sync::pool_continuous::apply_pool_continuous_step(conn),
+            Self::PoolSync => crate::sync::pool_sync::apply_pool_sync_step(conn),
         }
     }
 }
@@ -231,6 +236,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 16,
         name: "cancelled_stop_reason",
         body: MigrationBody::Sql(CANCELLED_STOP_REASON_DDL),
+    },
+    MigrationStep {
+        version: 17,
+        name: "pool_sync_cursors",
+        body: MigrationBody::PoolSync,
     },
 ];
 

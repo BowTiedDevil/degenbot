@@ -149,6 +149,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [116](ADR-116-devcontainer-runs-the-distro-rust.md) | The devcontainer runs the distro's Rust at the MSRV floor instead of a rustup-managed stream | accepted (implemented) |
 | [117](ADR-117-profit-asset-set-and-the-per-shape-currency-bridge-contract.md) | The profit-asset set and the per-shape currency-bridge contract | accepted (design; implementation tracked by epic `QISN7B`) |
 | [118](ADR-118-certified-compiler-builds.md) | Certified compiler builds — the tag names semantics; a compiler bump appends a build | accepted (implemented) |
+| [119](ADR-119-moving-pin-pool-synchronization.md) | Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator | proposed (design; implementation tracked by epic `ITMPEG`) |
 
 ## Historical — provenance only
 

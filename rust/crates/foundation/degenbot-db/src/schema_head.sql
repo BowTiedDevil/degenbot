@@ -423,3 +423,35 @@ CREATE TABLE IF NOT EXISTS liquidity_verification_passes (
 	CHECK (divergence_count >= 0)
 );
 CREATE INDEX IF NOT EXISTS ix_liquidity_verification_passes_scope ON liquidity_verification_passes (chain_id, kind, id);
+CREATE TABLE IF NOT EXISTS pool_sync_cursors (
+	subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),
+	subject_id INTEGER NOT NULL,
+	exchange_id INTEGER NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('discovered', 'snapshotting', 'catching_up', 'ready', 'resnapshot_required')),
+	snapshot_block INTEGER,
+	snapshot_hash VARCHAR(66),
+	synced_through_block INTEGER,
+	synced_through_hash VARCHAR(66),
+	PRIMARY KEY (subject_kind, subject_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK ((snapshot_block IS NULL) = (snapshot_hash IS NULL)),
+	CHECK ((synced_through_block IS NULL) = (synced_through_hash IS NULL)),
+	CHECK (snapshot_block IS NULL OR snapshot_block >= 0),
+	CHECK (synced_through_block IS NULL OR synced_through_block >= 0),
+	CHECK (snapshot_hash IS NULL OR (substr(snapshot_hash, 1, 2) = '0x' AND length(snapshot_hash) = 66)),
+	CHECK (synced_through_hash IS NULL OR (substr(synced_through_hash, 1, 2) = '0x' AND length(synced_through_hash) = 66))
+);
+CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_state ON pool_sync_cursors (exchange_id, state, subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_coverage ON pool_sync_cursors (exchange_id, synced_through_block, subject_kind, subject_id);
+CREATE TABLE IF NOT EXISTS pool_sync_event_receipts (
+	exchange_id INTEGER NOT NULL,
+	subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),
+	subject_id INTEGER NOT NULL,
+	block_number INTEGER NOT NULL,
+	log_index INTEGER NOT NULL,
+	PRIMARY KEY (subject_kind, subject_id, block_number, log_index),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK (block_number >= 0 AND log_index >= 0)
+);
+CREATE INDEX IF NOT EXISTS ix_pool_sync_event_receipts_exchange ON pool_sync_event_receipts (exchange_id, subject_kind, subject_id, block_number, log_index);
+

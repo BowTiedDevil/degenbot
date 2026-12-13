@@ -89,6 +89,11 @@ use crate::rows::{ExchangeRow, LiquidityPoolRow};
 use crate::sync::error::SyncError;
 use crate::sync::fence::PreviewGuard;
 use crate::sync::identity::ProjectionId;
+use crate::sync::pool_continuous::PoolSubject;
+use crate::sync::pool_sync::{
+    BlockCoordinate, EventPosition, PoolSyncCursor, PoolSyncError, PoolSyncReport, ReceiptVerdict,
+};
+use crate::sync::pool_sync_tx::PoolSyncTransaction;
 use crate::sync::registry::{DiagnosticWrite, RunRecord, RunRegistry};
 use crate::verification::{self, VerificationPass, VerificationPassKind};
 use crate::{BlockLog, ComputedLiquidityUpdate, LiquidityDelta, PoolUpdateState};
@@ -796,6 +801,289 @@ impl<'db> PoolUpdaterDb<'db> {
     /// fails, or the rollback fails.
     pub fn trust_mark(&self, chain_id: i64) -> Result<Option<VerificationPass>, DbError> {
         self.verification(|tx| tx.trust_mark(chain_id))
+    }
+
+    /// Register pools as `Discovered` for one exchange in the managed-pool
+    /// sync store (ADR-119): idempotent, one transaction, every subject
+    /// validated against its family's table before any row is written.
+    /// Returns how many rows were newly inserted.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for an unknown or wrong-exchange subject, or the
+    /// underlying SQLite failure.
+    pub fn register_pool_sync_subjects(
+        &self,
+        exchange_id: i64,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let inserted = crate::sync::pool_sync::register_on(&transaction, exchange_id, subjects)?;
+        transaction.commit()?;
+        Ok(inserted)
+    }
+
+    /// Read one pool's sync cursor through this handle, or `None` when no
+    /// row registers it.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when the stored row does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_cursor(
+        &self,
+        subject: PoolSubject,
+    ) -> Result<Option<PoolSyncCursor>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::cursor_on(&connection, subject)
+    }
+
+    /// The derived sync report for one exchange (ADR-119 D8), read from
+    /// the per-pool rows on every call.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_report(&self, exchange_id: i64) -> Result<PoolSyncReport, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::report_on(&connection, exchange_id)
+    }
+
+    /// Every stored sync cursor for one exchange, ordered by
+    /// `(subject_kind, subject_id)`.
+    ///
+    /// This is the durable enumeration a restart needs: a dynamically
+    /// discovered pool is recovered from its own row rather than from a
+    /// caller's remembered subject list.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_cursors(
+        &self,
+        exchange_id: i64,
+    ) -> Result<Vec<PoolSyncCursor>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::all_cursors_on(&connection, exchange_id)
+    }
+
+    /// Every registered subject for one exchange, in the same stable order.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_subjects(&self, exchange_id: i64) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        self.pool_sync_cursors(exchange_id)
+            .map(|cursors| cursors.into_iter().map(|cursor| cursor.subject()).collect())
+    }
+
+    /// Record durable receipts for events already applied to one pool
+    /// (ADR-119 D4 idempotency evidence): idempotent, one transaction, and
+    /// bounded because a snapshot commit drops every receipt at or below its
+    /// pin. Returns how many positions were newly recorded.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for an unknown or unregistered subject, or the
+    /// underlying SQLite failure.
+    pub fn record_pool_sync_receipts(
+        &self,
+        exchange_id: i64,
+        subject: PoolSubject,
+        positions: &[EventPosition],
+    ) -> Result<u64, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let recorded = crate::sync::pool_sync::record_receipts_on(
+            &transaction,
+            exchange_id,
+            subject,
+            positions,
+        )?;
+        transaction.commit()?;
+        Ok(recorded)
+    }
+
+    /// The receipted positions at or before `through` for one pool.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored position does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_receipts(
+        &self,
+        exchange_id: i64,
+        subject: PoolSubject,
+        through: BlockCoordinate,
+    ) -> Result<Vec<EventPosition>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::receipts_on(&connection, exchange_id, subject, through)
+    }
+
+    /// Classify `position` against one pool's durable receipts, given the
+    /// `synced_through` coordinate its cursor reports (ADR-119 D4, bounded to
+    /// [`crate::sync::pool_sync::RECEIPT_RETENTION_BLOCKS`]).
+    ///
+    /// [`ReceiptVerdict::Present`] is a duplicate, [`ReceiptVerdict::Absent`] a
+    /// genuine late arrival, and [`ReceiptVerdict::Pruned`] evidence that aged
+    /// out — never silently folded into either of the other two.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for an unknown subject or the underlying failure.
+    pub fn pool_sync_receipt_verdict(
+        &self,
+        exchange_id: i64,
+        subject: PoolSubject,
+        position: EventPosition,
+        synced_through: BlockCoordinate,
+    ) -> Result<ReceiptVerdict, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::receipt_verdict_on(
+            &connection,
+            exchange_id,
+            subject,
+            position,
+            synced_through,
+        )
+    }
+
+    /// Run `work` inside ONE transaction scoped to one exchange's pool sync
+    /// state, committing only when it returns `Ok` (ADR-119 D2/D9).
+    ///
+    /// The closure receives a [`PoolSyncTransaction`], whose
+    /// [`PoolSyncTransaction::connection`] is this same transaction: a
+    /// family's own snapshot or event writes issued through it and the cursor
+    /// writes issued beside them share one commit point, so a failed batch
+    /// leaves neither visible.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `work` returns; a `PoolSyncError` or [`DbError`] converts into
+    /// the caller's error type.
+    pub fn pool_sync_transaction<T, E>(
+        &self,
+        exchange_id: i64,
+        work: impl FnOnce(&PoolSyncTransaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<PoolSyncError> + From<DbError>,
+    {
+        let mut connection = self.lock();
+        let transaction = connection.transaction().map_err(DbError::from)?;
+        let scoped = PoolSyncTransaction::new(&transaction, exchange_id);
+        let outcome = work(&scoped)?;
+        transaction.commit().map_err(DbError::from)?;
+        Ok(outcome)
+    }
+
+    /// The next snapshot batch to read for one exchange: at most `limit`
+    /// `Discovered` / `ResnapshotRequired` subjects in stable order.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError::ZeroLimit`] for a zero limit, or the underlying
+    /// SQLite failure.
+    pub fn pending_pool_sync_batch(
+        &self,
+        exchange_id: i64,
+        limit: usize,
+    ) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::pending_batch_on(&connection, exchange_id, limit)
+    }
+
+    /// Move a batch into `Snapshotting` (ADR-119 D1) in one transaction.
+    /// Returns how many pools moved.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for the refused subject; the batch moves nothing.
+    pub fn begin_pool_snapshot_batch(
+        &self,
+        exchange_id: i64,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let moved = crate::sync::pool_sync::begin_snapshot_on(&transaction, exchange_id, subjects)?;
+        transaction.commit()?;
+        Ok(moved)
+    }
+
+    /// Commit one snapshot batch at `pin` atomically (ADR-119 D2/D3):
+    /// every subject's snapshot and synced-through coordinates become
+    /// the pin. Returns how many pools newly committed; re-committing
+    /// the identical batch at the identical pin returns `0`.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for the refused subject; nothing is committed.
+    pub fn commit_pool_snapshot_batch(
+        &self,
+        exchange_id: i64,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let committed =
+            crate::sync::pool_sync::commit_snapshot_on(&transaction, exchange_id, pin, subjects)?;
+        transaction.commit()?;
+        Ok(committed)
+    }
+
+    /// Advance synced-through coverage for a batch to `through` in one
+    /// transaction — including pools no event touched (ADR-119 D3).
+    /// Pools whose coverage reaches `target` become `Ready`; a batch whose
+    /// stored coordinate already equals `through` still re-evaluates that
+    /// judgment, so an idle head turns `CatchingUp` into `Ready`. Returns how
+    /// many pools actually moved.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for the refused subject; nothing advances.
+    pub fn advance_pool_coverage(
+        &self,
+        exchange_id: i64,
+        subjects: &[PoolSubject],
+        through: BlockCoordinate,
+        target: BlockCoordinate,
+    ) -> Result<u64, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let advanced = crate::sync::pool_sync::advance_coverage_on(
+            &transaction,
+            exchange_id,
+            subjects,
+            through,
+            target,
+        )?;
+        transaction.commit()?;
+        Ok(advanced)
+    }
+
+    /// Mark pools `ResnapshotRequired` (ADR-119 D7/D9) in one
+    /// transaction. Returns how many pools newly marked.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for the refused subject; nothing is marked.
+    pub fn mark_pool_sync_resnapshot_required(
+        &self,
+        exchange_id: i64,
+        subjects: &[PoolSubject],
+    ) -> Result<u64, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let marked =
+            crate::sync::pool_sync::mark_resnapshot_on(&transaction, exchange_id, subjects)?;
+        transaction.commit()?;
+        Ok(marked)
     }
 
     /// Run one diagnostic read over `read`: one `SQLite` read transaction on
