@@ -565,6 +565,21 @@ impl DegenbotDb {
     /// after the on-chain-truth gate is GREEN. Delegates to the private
     /// `persist_v3` (byte-identical behavior).
     ///
+    /// # The optional marker, and why it is not the delta door's hole
+    ///
+    /// `last_event` is `Option` here because a compute over ZERO events returns
+    /// the unchanged full map with no stamp, and that write cannot move a pool's
+    /// state: it re-upserts the rows it just read. The mutation races the V4
+    /// event fold fences against are per-event, and those go through
+    /// `persist_v*_liquidity_delta_on_conn`, which REFUSES a marker-free write
+    /// (`DbError::UnfencedLiquidityWrite`) for every caller.
+    ///
+    /// This door is compiled only for this crate's tests and the `sql-ledger`
+    /// lane (its `_on_conn` form is gated below), so it is not a production
+    /// writer. Residual limit, stated plainly: a caller of THIS wrapper that
+    /// handed it a genuinely changed map with `None` would write unfenced rows;
+    /// nothing in the tree does, and the delta door is the supported seam.
+    ///
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
@@ -764,6 +779,7 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         delta: &LiquidityWriteSet,
     ) -> Result<(), DbError> {
+        require_delta_marker(delta)?;
         persist_delta_tables(conn, &V3_TABLES, delta)?;
         if let Some(last) = delta.last_event {
             DegenbotDb::set_v3_liquidity_update_marker_on_conn(
@@ -786,6 +802,7 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         delta: &LiquidityWriteSet,
     ) -> Result<(), DbError> {
+        require_delta_marker(delta)?;
         persist_delta_tables(conn, &V4_TABLES, delta)?;
         if let Some(last) = delta.last_event {
             DegenbotDb::set_v4_liquidity_update_marker_on_conn(
@@ -1260,6 +1277,32 @@ fn apply_event_loop(
         block: position.block(),
         log_index: position.log_index().unwrap_or(0),
     }))
+}
+
+/// Refuse a delta write that states no marker.
+///
+/// The invariant lives HERE, on the lowest door every delta writer reaches:
+/// `PoolChunkTx::persist_v3_liquidity_delta` / `persist_v4_liquidity_delta` and
+/// the coordinator seam both delegate to these bodies, so no caller can mutate
+/// a pool's tick rows without moving the marker the V4 event fold fences on. A
+/// caller that wants a marker-free write is asking for an unfenced one, which
+/// is exactly the stale-base race this fence exists to prevent.
+///
+/// Unconditional on purpose: its callers (`persist_v3/v4_liquidity_delta_on_conn`)
+/// are the production delta seam and compile in every configuration, so gating
+/// this pure function would leave them unresolved in a build without
+/// `sql-ledger` — the exact cfg mismatch a `-p degenbot-db` slice hides.
+///
+/// # Errors
+///
+/// `DbError::UnfencedLiquidityWrite` when `delta.last_event` is `None`.
+fn require_delta_marker(delta: &LiquidityWriteSet) -> Result<(), DbError> {
+    if delta.last_event.is_none() {
+        return Err(DbError::UnfencedLiquidityWrite {
+            pool_id: delta.pool_id,
+        });
+    }
+    Ok(())
 }
 
 /// The V3 persist step: delete stale positions, upsert the live ones, + stamp

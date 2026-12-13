@@ -1,0 +1,1804 @@
+//! The V4 event half's acceptance suite (ADR-119 D4/D5/D6/D7/D9): the shared
+//! catch-up scan, the fold through the tick-map kernel, the creation carve-out,
+//! and the derived readiness report — driven end to end over a stub node, the
+//! production cursor store, and the production read half.
+//!
+//! Every arm builds its coordinator from the durable rows on each pass, so a
+//! restart is the normal shape rather than a special case: state that only
+//! existed in a dropped coordinator cannot make a test pass.
+#![expect(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use alloy::primitives::{Address, B256, U256};
+use common::bootstrap_node::{
+    block_hash, mark_removed, v4_initialize_log, v4_log, v4_modify_liquidity_log, v4_swap_log,
+    StubNode, StubState, StubV4Pool,
+};
+use degenbot_core::runtime::get_runtime;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::sync::{pool_sync_family, BlockCoordinate, PoolSubject};
+use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
+use degenbot_pool_updater::{
+    AdapterError, CoordinatorError, CoordinatorTrace, DbPoolSyncStore, PoolSyncCoordinator,
+    ResnapshotReason, StepOutcome, SyncReportView, V4ChainAdapter, V4EventHalf, V4EventPayload,
+    V4PoolEvents, V4ReadIdentity, V4SnapshotReadPlan,
+};
+use degenbot_pools::{v4_pool_id, V4PoolKey};
+use degenbot_rpc::provider::AlloyProvider;
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+const CHAIN: i64 = 1;
+const MANAGER: Address = Address::repeat_byte(0xcc);
+const FEE_DENOMINATOR: i64 = 1_000_000;
+const MAX_BLOCKS_PER_REQUEST: u64 = 10_000;
+
+fn key(currency1: u8) -> V4PoolKey {
+    V4PoolKey {
+        currency0: Address::repeat_byte(0x01),
+        currency1: Address::repeat_byte(currency1),
+        fee: 3_000,
+        tick_spacing: 60,
+        hooks: Address::ZERO,
+    }
+}
+
+fn subject(id: i64) -> PoolSubject {
+    PoolSubject::ManagedPool { id }
+}
+
+fn pin(block: u64) -> BlockCoordinate {
+    BlockCoordinate::new(block, block_hash(block).parse().unwrap())
+}
+
+fn stub_pool(key_value: V4PoolKey, ticks: Vec<(i32, u128, i128)>) -> StubV4Pool {
+    let mut pool = StubV4Pool::new(MANAGER, key_value);
+    pool.ticks = ticks;
+    pool.sqrt_price_x96 = U256::from(1_u8) << 96;
+    pool.liquidity = 1_000_000;
+    pool
+}
+
+/// A temp DB holding one `uniswap_v4` exchange, one `PoolManager`, and one
+/// managed pool row (plus its faithful token + detail rows) per supplied key.
+fn seeded(keys: &[(i64, V4PoolKey)]) -> (TempDir, PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v4-event-catch-up.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v4", MANAGER, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+             VALUES (1, ?1, ?2, 'uniswap_v4', ?3)",
+            params![MANAGER.to_checksum(None), CHAIN, exchange.id],
+        )
+        .unwrap();
+        for (id, key_value) in keys {
+            let currency0 = token_id(&conn, key_value.currency0);
+            let currency1 = token_id(&conn, key_value.currency1);
+            conn.execute(
+                "INSERT INTO managed_pools (id, kind, manager_id) VALUES (?1, 'uniswap_v4', 1)",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, \
+                 currency0_id, currency1_id, fee_currency0, fee_currency1, \
+                 fee_denominator, tick_spacing) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)",
+                params![
+                    id,
+                    v4_pool_id(key_value).to_string(),
+                    key_value.hooks.to_checksum(None),
+                    currency0,
+                    currency1,
+                    key_value.fee,
+                    FEE_DENOMINATOR,
+                    key_value.tick_spacing
+                ],
+            )
+            .unwrap();
+        }
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+fn token_id(conn: &Connection, address: Address) -> i64 {
+    let checksum = address.to_checksum(None);
+    if let Ok(id) = conn.query_row(
+        "SELECT id FROM erc20_tokens WHERE chain = ?1 AND address = ?2",
+        params![CHAIN, checksum],
+        |row| row.get::<_, i64>(0),
+    ) {
+        return id;
+    }
+    conn.execute(
+        "INSERT INTO erc20_tokens (chain, address, name, symbol, decimals) \
+         VALUES (?1, ?2, 'T', 'T', 18)",
+        params![CHAIN, checksum],
+    )
+    .unwrap();
+    conn.last_insert_rowid()
+}
+
+fn provider(stub: &StubNode) -> AlloyProvider {
+    get_runtime()
+        .block_on(AlloyProvider::new(&stub.url, 3))
+        .unwrap()
+}
+
+/// One lane: the durable DB, the node, and the batch width every step runs at.
+struct Lane {
+    path: PathBuf,
+    stub: StubNode,
+    exchange_id: i64,
+    keys: Vec<(i64, V4PoolKey)>,
+    batch_limit: usize,
+    known: Vec<PoolSubject>,
+}
+
+impl Lane {
+    fn new(path: PathBuf, stub: StubNode, exchange_id: i64, keys: Vec<(i64, V4PoolKey)>) -> Self {
+        let known = keys.iter().map(|(id, _)| subject(*id)).collect();
+        Self {
+            path,
+            stub,
+            exchange_id,
+            keys,
+            batch_limit: 1,
+            known,
+        }
+    }
+
+    fn batch(mut self, batch_limit: usize) -> Self {
+        self.batch_limit = batch_limit;
+        self
+    }
+
+    fn register_only(mut self, known: Vec<PoolSubject>) -> Self {
+        self.known = known;
+        self
+    }
+
+    fn step(&self) -> (StepOutcome, Vec<CoordinatorTrace>) {
+        self.try_step().expect("the step runs")
+    }
+
+    fn try_step(&self) -> Result<(StepOutcome, Vec<CoordinatorTrace>), CoordinatorError> {
+        let (fixture, _state) = FixtureDb::open_for_writes(&self.path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let provider = provider(&self.stub);
+        let events = V4PoolEvents::new(
+            &updater,
+            Arc::new(provider.clone()),
+            self.exchange_id,
+            CHAIN,
+            MANAGER,
+            FEE_DENOMINATOR,
+            MAX_BLOCKS_PER_REQUEST,
+        )
+        .unwrap();
+        let identities: Vec<V4ReadIdentity> = self
+            .keys
+            .iter()
+            .map(|(id, key_value)| {
+                V4ReadIdentity::new(*id, MANAGER, key_value.clone(), v4_pool_id(key_value))
+            })
+            .collect();
+        let adapter = V4ChainAdapter::new(
+            provider,
+            CHAIN as u64,
+            V4SnapshotReadPlan::new(4, 1, 64, 8).unwrap(),
+            identities,
+            events,
+        )
+        .unwrap();
+        let store = DbPoolSyncStore::new(&updater, self.exchange_id);
+        let mut coordinator = PoolSyncCoordinator::new(
+            adapter,
+            store,
+            self.exchange_id,
+            self.batch_limit,
+            &self.known,
+        )
+        .unwrap();
+        let outcome = coordinator.step()?;
+        Ok((outcome, coordinator.trace().to_vec()))
+    }
+
+    fn report(&self) -> SyncReportView {
+        let (fixture, _state) = FixtureDb::open_for_writes(&self.path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        SyncReportView::from_db_report(&updater.pool_sync_report(self.exchange_id).unwrap())
+    }
+}
+
+fn stub_state(head: u64, pools: Vec<StubV4Pool>) -> StubState {
+    let mut state = StubState::new(CHAIN as u64, head - 2, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = pools;
+    state
+}
+
+fn tick_rows(path: &Path, managed_pool_id: i64) -> Vec<i32> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT tick FROM managed_pool_liquidity_positions \
+             WHERE managed_pool_id = ?1 ORDER BY tick",
+        )
+        .unwrap();
+    statement
+        .query_map(params![managed_pool_id], |row| row.get::<_, i32>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+fn cursor_opt(path: &Path, managed_pool_id: i64) -> Option<(String, Option<i64>, Option<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT state, snapshot_block, synced_through_block FROM pool_sync_cursors \
+         WHERE subject_kind = 'managed_pool' AND subject_id = ?1",
+        params![managed_pool_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .ok()
+}
+
+fn cursor(path: &Path, managed_pool_id: i64) -> (String, Option<i64>, Option<i64>) {
+    cursor_opt(path, managed_pool_id).expect("the pool has a sync cursor")
+}
+
+fn marker(path: &Path, managed_pool_id: i64) -> Option<(i64, i64)> {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v4_pools \
+         WHERE managed_pool_id = ?1",
+        params![managed_pool_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+fn receipts(path: &Path, managed_pool_id: i64) -> Vec<(i64, i64)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT block_number, log_index FROM pool_sync_event_receipts \
+             WHERE subject_kind = 'managed_pool' AND subject_id = ?1 \
+             ORDER BY block_number, log_index",
+        )
+        .unwrap();
+    statement
+        .query_map(params![managed_pool_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+fn managed_pool_rows(path: &Path) -> Vec<i64> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT id FROM managed_pools ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+fn has(trace: &[CoordinatorTrace], wanted: &CoordinatorTrace) -> bool {
+    trace.iter().any(|entry| entry == wanted)
+}
+
+/// The one-position position names of an applied trace entry.
+fn applied(trace: &[CoordinatorTrace]) -> Vec<(i64, i64, i64)> {
+    trace
+        .iter()
+        .filter_map(|entry| match entry {
+            CoordinatorTrace::EventApplied {
+                subject,
+                block_number,
+                log_index,
+            } => Some((
+                subject.id(),
+                block_number.cast_signed(),
+                log_index.cast_signed(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+// ── events around the pin ──────────────────────────────────────────────────
+
+/// ADR-119 D4's first two rows: an event at or before the pool's snapshot pin is
+/// already reflected in the committed map (never applied, never receipted), and
+/// an event immediately after the pin applies exactly once. Depth of coverage
+/// comes from a sibling pool pinned earlier: the shared scan starts at the
+/// slowest pool's coverage, so a later-pinned pool IS offered its own covered
+/// positions back.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario: two pins, four events, one report"
+)]
+fn events_immediately_before_and_after_a_pin_are_classified_by_the_cursor() {
+    let keys = vec![(1_i64, key(0x02)), (2_i64, key(0x03))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(key(0x03), vec![(-240, 100, -100), (240, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+
+    // Pin 1 at 90, then pin 2 at 100 (one pool per batch).
+    assert!(matches!(
+        lane.step().0,
+        StepOutcome::Snapshotted { pin: committed, .. } if committed == pin(90)
+    ));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+    }
+    let (outcome, _trace) = lane.step();
+    assert!(
+        matches!(
+            outcome,
+            StepOutcome::CaughtUpOnly { .. } | StepOutcome::Snapshotted { .. }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100)),
+        "the earlier-pinned pool caught up to the new head"
+    );
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("catching_up"), Some(100), Some(100)),
+        "a fresh snapshot states its pin; readiness needs the next catch-up"
+    );
+
+    // The node answers the next range with the previous range's logs as well
+    // (the over-delivery the cursor's classifications exist to absorb): a
+    // movement and a swap at or below pool 2's pin, a movement just after it,
+    // and one for the earlier-pinned pool.
+    {
+        let mut state = lane.stub.state();
+        state.latest = 110;
+        state.finalized = 108;
+        state.over_deliver_logs = true;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x03)),
+            -300,
+            300,
+            1_000,
+            98,
+            1,
+        ));
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x03)),
+            -120,
+            120,
+            50,
+            101,
+            1,
+        ));
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -180,
+            180,
+            7,
+            105,
+            2,
+        ));
+        state.logs.push(v4_swap_log(
+            MANAGER,
+            v4_pool_id(&key(0x03)),
+            0,
+            1_000_000,
+            100,
+            4,
+        ));
+    }
+    let (outcome, trace) = lane.step();
+    assert_eq!(outcome, StepOutcome::CaughtUpOnly { head: pin(110) });
+
+    // Pool 2: the pre-pin movement is already reflected and never applied; the
+    // post-pin movement is applied exactly once; the swap at the pin block is
+    // reflected too.
+    assert!(has(
+        &trace,
+        &CoordinatorTrace::EventAlreadyReflected {
+            subject: subject(2),
+            block_number: 98,
+            log_index: 1,
+        }
+    ));
+    assert!(has(
+        &trace,
+        &CoordinatorTrace::EventAlreadyReflected {
+            subject: subject(2),
+            block_number: 100,
+            log_index: 4,
+        }
+    ));
+    assert_eq!(
+        applied(&trace),
+        vec![(2, 101, 1), (1, 105, 2)],
+        "canonical order"
+    );
+    assert_eq!(
+        tick_rows(&path, 2),
+        vec![-240, -120, 120, 240],
+        "the pin's map plus the movement after it, and nothing the pre-pin movement named"
+    );
+    assert_eq!(tick_rows(&path, 1), vec![-180, -60, 60, 180]);
+    assert_eq!(receipts(&path, 2), vec![(101, 1)]);
+    assert_eq!(receipts(&path, 1), vec![(105, 2)]);
+    assert_eq!(marker(&path, 2), Some((101, 1)));
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("ready"), Some(100), Some(110))
+    );
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(110))
+    );
+}
+
+// ── duplicate and out-of-order delivery ────────────────────────────────────
+
+/// One scan delivering the same position twice applies the transition once, and
+/// a scan that delivers positions out of order folds them in canonical
+/// `(block, log_index)` order: the committed map is the canonical fold, not the
+/// delivery order.
+#[test]
+fn a_duplicate_and_a_reordered_delivery_apply_each_transition_once() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        // Out of order: 100 first, then the duplicate pair, then 92.
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -6_000,
+            6_000,
+            30,
+            100,
+            2,
+        ));
+        for log_index in [1, 1] {
+            state.logs.push(v4_modify_liquidity_log(
+                MANAGER,
+                v4_pool_id(&key(0x02)),
+                -120,
+                120,
+                50,
+                95,
+                log_index,
+            ));
+        }
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -180,
+            180,
+            25,
+            92,
+            3,
+        ));
+    }
+    let (_outcome, trace) = lane.step();
+
+    assert_eq!(
+        applied(&trace),
+        vec![(1, 92, 3), (1, 95, 1), (1, 100, 2)],
+        "canonical order, one application per position"
+    );
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::EventDuplicateSkipped {
+                subject: subject(1),
+                block_number: 95,
+                log_index: 1,
+            }
+        ),
+        "the repeated copy in one scan is a duplicate"
+    );
+    assert_eq!(
+        tick_rows(&path, 1),
+        vec![-6_000, -180, -120, -60, 60, 120, 180, 6_000]
+    );
+    assert_eq!(receipts(&path, 1), vec![(92, 3), (95, 1), (100, 2)]);
+    assert_eq!(marker(&path, 1), Some((100, 2)));
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100))
+    );
+}
+
+/// A node that over-delivers a range is D4's durability test (acceptance example
+/// 11): the redelivered position already applied carries a receipt, so it is
+/// skipped as a duplicate — the pool does not resnapshot and its map and coverage
+/// are unchanged.
+#[test]
+fn a_redelivered_applied_position_is_a_duplicate_from_its_receipt() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            1,
+        ));
+    }
+    assert!(matches!(lane.step().0, StepOutcome::CaughtUpOnly { .. }));
+    let after_first = tick_rows(&path, 1);
+
+    // The node answers the next range with the previous range's log as well.
+    {
+        let mut state = lane.stub.state();
+        state.latest = 104;
+        state.finalized = 102;
+        state.over_deliver_logs = true;
+    }
+    let (_outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::EventDuplicateSkipped {
+                subject: subject(1),
+                block_number: 95,
+                log_index: 1,
+            }
+        ),
+        "the receipt classifies the redelivery: {trace:?}"
+    );
+    assert!(!trace.iter().any(|entry| matches!(
+        entry,
+        CoordinatorTrace::PoolsMarkedResnapshotRequired { .. }
+    )));
+    assert_eq!(tick_rows(&path, 1), after_first, "no state change");
+    assert_eq!(receipts(&path, 1), vec![(95, 1)], "still one receipt");
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(104))
+    );
+}
+
+/// A position coverage has already passed with NO receipt is a late arrival
+/// (D4/acceptance example 12): the pool resnapshots instead of applying it late,
+/// and a fresh snapshot restores it to `Ready`.
+#[test]
+fn an_unreceipted_position_below_coverage_resnapshots_the_pool() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+    }
+    // No events in (90, 100]: coverage advances on the proof of absence.
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(100) });
+    assert_eq!(
+        receipts(&path, 1),
+        Vec::<(i64, i64)>::new(),
+        "coverage advances on the proof of absence"
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 104;
+        state.finalized = 102;
+        state.over_deliver_logs = true;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            7,
+        ));
+    }
+    let (outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: vec![subject(1)],
+                reason: ResnapshotReason::LateEventArrival,
+            }
+        ),
+        "an unreceipted position below coverage is a late arrival: {trace:?}"
+    );
+    assert!(
+        matches!(outcome, StepOutcome::Snapshotted { .. }),
+        "the same step restores it through a fresh snapshot: {outcome:?}"
+    );
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("catching_up"), Some(104), Some(104)),
+        "the resnapshot restates the pin; the next catch-up readies it"
+    );
+    assert!(matches!(lane.step().0, StepOutcome::CaughtUpOnly { .. }));
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(104), Some(104))
+    );
+}
+
+// ── pools no event touched ─────────────────────────────────────────────────
+
+/// D3: a pool the scan did not touch still advances its coverage to the head,
+/// and its map and receipt set are untouched by the pass.
+#[test]
+fn a_pool_no_event_touched_still_advances_coverage() {
+    let keys = vec![(1_i64, key(0x02)), (2_i64, key(0x03))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(key(0x03), vec![(-240, 100, -100), (240, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone()).batch(2);
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("catching_up"), Some(90), Some(90))
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 120;
+        state.finalized = 118;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            1,
+        ));
+    }
+    let (outcome, _trace) = lane.step();
+    assert_eq!(outcome, StepOutcome::CaughtUpOnly { head: pin(120) });
+
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("ready"), Some(90), Some(120))
+    );
+    assert_eq!(tick_rows(&path, 2), vec![-240, 240], "untouched map");
+    assert!(receipts(&path, 2).is_empty(), "no receipt for no events");
+    assert_eq!(tick_rows(&path, 1), vec![-120, -60, 60, 120]);
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+    let report = lane.report();
+    assert_eq!((report.total(), report.ready()), (2, 2));
+    assert_eq!(report.min_synced_through(), Some(pin(120)));
+    assert!(report.is_complete_for(pin(120)));
+}
+
+// ── crash recovery ─────────────────────────────────────────────────────────
+
+/// ADR-119 acceptance example 5: a crash after the snapshot commits but before
+/// catch-up resumes from the per-pool cursor — the range's events apply exactly
+/// once, and a second restart applies nothing again.
+#[test]
+fn a_crash_after_the_snapshot_applies_each_event_once_on_restart() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            1,
+        ));
+    }
+
+    // Restart 1 catches up; each call rebuilds the coordinator from the rows.
+    let (_outcome, trace) = lane.step();
+    assert_eq!(applied(&trace), vec![(1, 95, 1)]);
+    assert_eq!(tick_rows(&path, 1), vec![-120, -60, 60, 120]);
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100))
+    );
+
+    // Restart 2 re-runs the pass with an over-delivering node: nothing applies.
+    {
+        let mut state = lane.stub.state();
+        state.over_deliver_logs = true;
+    }
+    let (_outcome, trace) = lane.step();
+    assert!(
+        applied(&trace).is_empty(),
+        "nothing applies twice: {trace:?}"
+    );
+    assert_eq!(tick_rows(&path, 1), vec![-120, -60, 60, 120]);
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+}
+
+// ── reorg ──────────────────────────────────────────────────────────────────
+
+/// ADR-119 acceptance example 6: a coverage coordinate whose hash is no longer
+/// canonical marks the pool `ResnapshotRequired`, applies no orphaned-branch
+/// event, and a fresh snapshot restores it to `Ready`.
+#[test]
+fn a_reorg_of_the_coverage_coordinate_resnapshots_and_drops_orphaned_events() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+    }
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(100) });
+
+    // The canonical hash at the coverage block changes, and the orphaned branch
+    // had a movement the canonical branch does not.
+    {
+        let mut state = lane.stub.state();
+        state.latest = 104;
+        state.finalized = 102;
+        state.hash_overrides.push((100, B256::repeat_byte(0xEE)));
+        state.over_deliver_logs = true;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            999,
+            95,
+            1,
+        ));
+    }
+    let (outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: vec![subject(1)],
+                reason: ResnapshotReason::OrphanedHash,
+            }
+        ),
+        "the noncanonical coverage hash marks the pool: {trace:?}"
+    );
+    assert!(applied(&trace).is_empty(), "no orphaned event is applied");
+    assert!(
+        matches!(outcome, StepOutcome::Snapshotted { .. }),
+        "the same step resnapshots at the fresh head: {outcome:?}"
+    );
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("catching_up"), Some(104), Some(104))
+    );
+    assert!(matches!(lane.step().0, StepOutcome::CaughtUpOnly { .. }));
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(104), Some(104))
+    );
+    assert_eq!(
+        tick_rows(&path, 1),
+        vec![-60, 60],
+        "the map is the fresh read, not the orphaned delta"
+    );
+    assert!(
+        receipts(&path, 1).is_empty(),
+        "the marking cleared receipts"
+    );
+}
+
+// ── pending-pool events ────────────────────────────────────────────────────
+
+/// D6: an event naming a pool the coordinator has not snapshotted is discarded,
+/// retained nowhere, and raises the pin guard — so the snapshot taken after the
+/// discard already includes the transition.
+#[test]
+fn an_event_for_a_pending_pool_is_discarded_and_the_snapshot_includes_it() {
+    let keys = vec![(1_i64, key(0x02)), (2_i64, key(0x03))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    // Pool 2's chain state at the coming pin already includes the movement.
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(
+                key(0x03),
+                vec![-120, -60, 60, 120]
+                    .into_iter()
+                    .map(|tick| (tick, 100, 0))
+                    .collect(),
+            ),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(
+        lane.step().0,
+        StepOutcome::Snapshotted { pin: committed, .. } if committed == pin(90)
+    ));
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("discovered"), None, None),
+        "pool 2 is still pending"
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x03)),
+            -120,
+            120,
+            100,
+            95,
+            1,
+        ));
+    }
+    let (outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::EventDiscardedForPending {
+                subject: subject(2),
+                block_number: 95,
+                log_index: 1,
+            }
+        ),
+        "a pending pool's event is discarded, not retained: {trace:?}"
+    );
+    assert!(
+        receipts(&path, 2).is_empty(),
+        "a discard records no receipt"
+    );
+    assert!(
+        matches!(outcome, StepOutcome::Snapshotted { pin: committed, .. } if committed == pin(100)),
+        "the snapshot follows the discard in the same step: {outcome:?}"
+    );
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("catching_up"), Some(100), Some(100))
+    );
+    assert_eq!(
+        tick_rows(&path, 2),
+        vec![-120, -60, 60, 120],
+        "the snapshot at 100 already includes the discarded event's effect"
+    );
+}
+
+// ── new pool discovery ─────────────────────────────────────────────────────
+
+/// D6's creation carve-out: an `Initialize` for a pool this exchange does not
+/// know creates its family row, its `Discovered` cursor and its receipt in ONE
+/// commit; the pool then enters `Discovered`, keeps readiness false until a later
+/// batch snapshots it, and that later batch readies it.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario: two discoveries, a bounded batch, and the readiness ladder"
+)]
+fn an_initialize_during_bootstrap_registers_the_pool_and_a_later_batch_snapshots_it() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let first_new = key(0x07);
+    let second_new = key(0x08);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(first_new.clone(), vec![(-300, 100, -100), (300, 100, 100)]),
+            stub_pool(second_new.clone(), vec![(-420, 100, -100), (420, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    assert_eq!(managed_pool_rows(&path), vec![1]);
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &first_new,
+            U256::from(1_u8) << 96,
+            0,
+            95,
+            1,
+        ));
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &second_new,
+            U256::from(1_u8) << 96,
+            0,
+            96,
+            1,
+        ));
+    }
+    let (_outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolDiscovered {
+                subject: subject(2)
+            }
+        ),
+        "the creation registers the discovered pool: {trace:?}"
+    );
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolDiscovered {
+                subject: subject(3)
+            }
+        ),
+        "each creation registers its own pool: {trace:?}"
+    );
+    assert_eq!(applied(&trace), vec![(2, 95, 1), (3, 96, 1)]);
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1, 2, 3],
+        "each creation writes the row its cursor names"
+    );
+    assert!(
+        receipts(&path, 2).is_empty(),
+        "the snapshot that follows the creation clears the receipts its pin already covers"
+    );
+    assert_eq!(
+        receipts(&path, 3),
+        vec![(96, 1)],
+        "the still-pending discovery keeps its receipt as coverage evidence"
+    );
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("catching_up"), Some(100), Some(100)),
+        "the bounded batch after the discovery snapshots the first new pool"
+    );
+    assert_eq!(
+        cursor(&path, 3),
+        (String::from("discovered"), None, None),
+        "the second new pool enters Discovered and waits for a later batch"
+    );
+    let report = lane.report();
+    assert_eq!((report.total(), report.discovered()), (3, 1));
+    assert!(
+        !report.is_complete_for(pin(100)),
+        "a discovered pool makes completeness false"
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 110;
+        state.finalized = 108;
+    }
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    assert_eq!(
+        cursor(&path, 3),
+        (String::from("catching_up"), Some(110), Some(110)),
+        "the later batch snapshots the discovered pool at a fresh pin"
+    );
+    assert_eq!(tick_rows(&path, 3), vec![-420, 420]);
+    let report = lane.report();
+    assert_eq!((report.total(), report.ready()), (3, 2));
+    assert!(!report.is_complete_for(pin(110)));
+
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(110) });
+    let report = lane.report();
+    assert_eq!(report.pending_count(), 0);
+    assert!(report.is_complete_for(pin(110)));
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("ready"), Some(100), Some(110)),
+        "mixed snapshot heights, one converged coverage"
+    );
+}
+
+/// D6's other discovery shape: the family row is already committed (an earlier
+/// enumeration wrote it) but the coordinator has never registered the pool. The
+/// creation apply writes nothing — the row is behind the registration already —
+/// and the cursor and receipt still commit in that one transaction.
+#[test]
+fn an_initialize_for_a_committed_row_registers_its_cursor_without_rewriting_it() {
+    let keys = vec![(1_i64, key(0x02)), (2_i64, key(0x03))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(key(0x03), vec![(-240, 100, -100), (240, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane =
+        Lane::new(path.clone(), stub, exchange_id, keys.clone()).register_only(vec![subject(1)]);
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    assert_eq!(managed_pool_rows(&path), vec![1, 2]);
+    assert_eq!(
+        cursor_opt(&path, 2),
+        None,
+        "a committed row with no cursor is unregistered"
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &key(0x03),
+            U256::from(1_u8) << 96,
+            0,
+            95,
+            1,
+        ));
+    }
+    let (_outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolDiscovered {
+                subject: subject(2)
+            }
+        ),
+        "the Initialize registers the pool the coordinator had not seen: {trace:?}"
+    );
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1, 2],
+        "the committed row is not written a second time"
+    );
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("catching_up"), Some(100), Some(100)),
+        "the cursor commits with the discovery"
+    );
+    assert_eq!(tick_rows(&path, 2), vec![-240, 240]);
+}
+
+// ── readiness ─────────────────────────────────────────────────────────────
+
+/// D8: readiness is derived from per-pool rows only. Mixed snapshot heights are
+/// complete once both pools' coverage reaches the target, and a pending pool
+/// keeps the same registry incomplete.
+#[test]
+fn readiness_is_derived_only_after_pending_is_zero_and_coverage_reaches_target() {
+    let keys = vec![(1_i64, key(0x02)), (2_i64, key(0x03))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(key(0x03), vec![(-240, 100, -100), (240, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    // One pool snapshotted, one pending: no coverage reaches the target yet.
+    let report = lane.report();
+    assert_eq!(
+        (report.total(), report.ready(), report.discovered()),
+        (2, 0, 1)
+    );
+    assert_eq!(report.catching_up(), 1, "a fresh snapshot is not yet ready");
+    assert_eq!(report.min_synced_through(), None);
+    assert!(!report.is_complete_for(pin(90)));
+
+    // The next batch snapshots the second pool at the newer head; the first
+    // pool is caught up to it in the same step, so coverage converges while the
+    // snapshot heights stay mixed.
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+    }
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    let report = lane.report();
+    assert_eq!(
+        report.pending_count(),
+        1,
+        "the fresh snapshot awaits its pass"
+    );
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(100) });
+    let report = lane.report();
+    assert_eq!(report.pending_count(), 0);
+    assert_eq!(report.min_synced_through(), Some(pin(100)));
+    assert!(report.is_complete_for(pin(100)));
+    assert_eq!(cursor(&path, 1).1, Some(90), "mixed snapshot heights");
+    assert_eq!(cursor(&path, 2).1, Some(100));
+}
+
+// ── fix wave 1 ────────────────────────────────────────────────────────────
+
+/// B3-C3 (blocker): a log the node marks `removed` came from an abandoned
+/// branch, so the scanned range is refused as `EventRangeUnavailable` — the
+/// pools it served resnapshot, no coverage advances, and the orphaned movement
+/// never reaches the tick map. Dropping it instead would certify cover for a
+/// movement that was refused.
+#[test]
+fn a_removed_log_refuses_the_range_and_resnapshots_instead_of_folding_it() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(mark_removed(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            1,
+        )));
+    }
+    let (outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: vec![subject(1)],
+                reason: ResnapshotReason::EventRangeUnavailable,
+            }
+        ),
+        "the removed log refuses the range: {trace:?}"
+    );
+    assert!(
+        applied(&trace).is_empty(),
+        "an orphaned movement is never applied: {trace:?}"
+    );
+    assert!(
+        matches!(outcome, StepOutcome::Snapshotted { pin: committed, .. } if committed == pin(100)),
+        "the refused pool is restored by a fresh snapshot: {outcome:?}"
+    );
+    assert_eq!(
+        tick_rows(&path, 1),
+        vec![-60, 60],
+        "the orphaned movement's ticks never land"
+    );
+    assert_eq!(
+        receipts(&path, 1),
+        Vec::<(i64, i64)>::new(),
+        "a refused range records no receipt"
+    );
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("catching_up"), Some(100), Some(100)),
+        "coverage restarts at the fresh pin, never at the refused range's head"
+    );
+}
+
+/// B3-C4: a log whose signature matches but whose body does not decode is
+/// malformed evidence, not a non-event. All three matched kinds refuse the chunk
+/// with the position and the kind named, and nothing is written or advanced.
+#[test]
+fn a_malformed_log_after_a_signature_match_refuses_the_chunk() {
+    let pool_id = v4_pool_id(&key(0x02));
+    let cases: Vec<(&str, B256, Vec<B256>, Vec<u8>)> = vec![
+        (
+            "Initialize",
+            degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
+            vec![
+                degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
+                pool_id,
+                Address::repeat_byte(0x01).into_word(),
+                Address::repeat_byte(0x02).into_word(),
+            ],
+            vec![0_u8; 32],
+        ),
+        (
+            "ModifyLiquidity",
+            degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+            vec![
+                degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+                pool_id,
+                Address::repeat_byte(0x11).into_word(),
+            ],
+            vec![0_u8; 32],
+        ),
+        (
+            "Swap",
+            degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+            vec![
+                degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+                pool_id,
+                Address::repeat_byte(0x11).into_word(),
+            ],
+            vec![0_u8; 32],
+        ),
+    ];
+    for (kind, _topic, topics, data) in cases {
+        let keys = vec![(1_i64, key(0x02))];
+        let (_dir, path, exchange_id) = seeded(&keys);
+        let state = stub_state(
+            90,
+            vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+        );
+        let stub = StubNode::spawn(state);
+        let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+        assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+        {
+            let mut state = lane.stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            state.logs.push(v4_log(MANAGER, topics, data, 95, 1));
+        }
+
+        let error = lane
+            .try_step()
+            .expect_err("a malformed matched log refuses the chunk");
+        let CoordinatorError::Adapter(AdapterError::Other(message)) = error else {
+            unreachable!("expected an adapter refusal for {kind}, got {error:?}");
+        };
+        assert!(
+            message.contains(kind) && message.contains("(95, 1)"),
+            "the refusal names the kind and the position: {message}"
+        );
+        assert!(
+            message.contains("does not decode"),
+            "the refusal states the decode failure: {message}"
+        );
+        assert_eq!(
+            tick_rows(&path, 1),
+            vec![-60, 60],
+            "{kind}: no movement was folded"
+        );
+        assert_eq!(
+            receipts(&path, 1),
+            Vec::<(i64, i64)>::new(),
+            "{kind}: no receipt was recorded"
+        );
+        assert_eq!(
+            cursor(&path, 1),
+            (String::from("catching_up"), Some(90), Some(90)),
+            "{kind}: coverage never advanced over the dropped log"
+        );
+    }
+}
+
+/// B3-C2: a creation write that rolls back must leave the instance exactly as
+/// the database is — no speculative identity — so the SAME instance's retry
+/// writes the row instead of skipping it and failing the registration.
+#[test]
+fn a_rolled_back_creation_is_retried_by_the_same_instance() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let new_key = key(0x07);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(new_key.clone(), vec![(-300, 100, -100), (300, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &new_key,
+            U256::from(1_u8) << 96,
+            0,
+            95,
+            1,
+        ));
+    }
+
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let mut events = V4PoolEvents::new(
+        &updater,
+        Arc::new(provider(&lane.stub)),
+        exchange_id,
+        CHAIN,
+        MANAGER,
+        FEE_DENOMINATOR,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .unwrap();
+    let creation = |scanned: &[degenbot_pool_updater::PoolSyncEvent<V4EventPayload>]| {
+        scanned
+            .iter()
+            .find(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
+            .cloned()
+            .expect("the scan names the creation")
+    };
+
+    let first = creation(&events.scan_events(90, pin(100)).unwrap());
+    {
+        let mut guard = fixture.lock();
+        let transaction = guard.transaction().unwrap();
+        events
+            .apply_event(&first, Some(&*transaction))
+            .expect("the creation write succeeds inside the transaction");
+        // The transaction is dropped without a commit: the row is rolled back.
+    }
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1],
+        "the rolled-back creation wrote no row"
+    );
+
+    // The same instance retries: the scan rebuilds from committed rows, so the
+    // pool is still a creation and the row write is not skipped.
+    let retry = creation(&events.scan_events(90, pin(100)).unwrap());
+    {
+        let mut guard = fixture.lock();
+        let transaction = guard.transaction().unwrap();
+        events
+            .apply_event(&retry, Some(&*transaction))
+            .expect("the retry writes the row");
+        transaction.commit().unwrap();
+    }
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1, 2],
+        "the retry created the row its cursor will name"
+    );
+    assert!(
+        events.identity_for(2).is_some(),
+        "the committed row answers the read half's identity lookup"
+    );
+}
+
+/// B3-C1: two deliveries of one new pool's `Initialize` must name ONE subject, so
+/// the coordinator's position dedupe collapses them into a single creation — one
+/// row, one cursor, one snapshot, and no split identity.
+#[test]
+fn a_repeated_new_initialize_creates_one_pool() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let new_key = key(0x07);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(new_key.clone(), vec![(-300, 100, -100), (300, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        for _ in 0..2 {
+            state.logs.push(v4_initialize_log(
+                MANAGER,
+                &new_key,
+                U256::from(1_u8) << 96,
+                0,
+                95,
+                1,
+            ));
+        }
+    }
+    let (_outcome, trace) = lane.step();
+
+    assert_eq!(
+        applied(&trace),
+        vec![(2, 95, 1)],
+        "one creation, not two discoveries: {trace:?}"
+    );
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::EventDuplicateSkipped {
+                subject: subject(2),
+                block_number: 95,
+                log_index: 1,
+            }
+        ),
+        "the second copy is a duplicate of the same subject: {trace:?}"
+    );
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1, 2],
+        "exactly one row for the one new pool"
+    );
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("catching_up"), Some(100), Some(100))
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 110;
+        state.finalized = 108;
+    }
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(110) });
+    assert_eq!(
+        cursor(&path, 2),
+        (String::from("ready"), Some(100), Some(110))
+    );
+    assert_eq!(tick_rows(&path, 2), vec![-300, 300]);
+    assert!(lane.report().is_complete_for(pin(110)));
+}
+
+/// B3-C5: the fold's base map is read outside the coordinator's transaction, so
+/// the write is fenced against the marker that base was read with. A family
+/// writer that moved the rows between the scan and the apply makes the chunk
+/// refuse instead of overwriting its work and certifying cover for a movement the
+/// map no longer holds.
+#[test]
+fn a_concurrent_family_write_between_the_scan_and_the_apply_is_refused() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            1,
+        ));
+    }
+
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let mut events = V4PoolEvents::new(
+        &updater,
+        Arc::new(provider(&lane.stub)),
+        exchange_id,
+        CHAIN,
+        MANAGER,
+        FEE_DENOMINATOR,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .unwrap();
+    let scanned = events.scan_events(90, pin(100)).unwrap();
+    assert_eq!(scanned.len(), 1, "the scan names the movement");
+
+    // A concurrent family writer stamps a different position and a different tick.
+    {
+        let mut ticks: hashbrown::HashMap<i32, ApplyLiquidityAtTick> = hashbrown::HashMap::new();
+        ticks.insert(
+            180,
+            ApplyLiquidityAtTick {
+                liquidity_net: 77,
+                liquidity_gross: alloy::primitives::U128::from(77_u64),
+                block: 97,
+            },
+        );
+        let concurrent = LiquidityWriteSet {
+            pool_id: 1,
+            tick_spacing: 60,
+            tick_data: ticks,
+            drained_ticks: Vec::new(),
+            drained_pool: false,
+            last_event: Some(BlockLog {
+                block: 97,
+                log_index: 4,
+            }),
+        };
+        let guard = fixture.lock();
+        pool_sync_family::apply_v4_liquidity_delta(&guard, &concurrent)
+            .expect("the concurrent writer commits");
+    }
+    assert!(tick_rows(&path, 1).contains(&180));
+
+    let error = {
+        let mut guard = fixture.lock();
+        let transaction = guard.transaction().unwrap();
+        let outcome = events.apply_event(&scanned[0], Some(&*transaction));
+        // Dropped without a commit: nothing the refused apply wrote survives.
+        outcome.expect_err("the fence refuses the stale base")
+    };
+    let AdapterError::Other(message) = error else {
+        unreachable!("expected the fence's refusal, got {error:?}");
+    };
+    assert!(
+        message.contains("moved under the scan"),
+        "the refusal names the divergence: {message}"
+    );
+    assert!(
+        message.contains("block: 97") && message.contains("log_index: 4"),
+        "the refusal states what the transaction holds: {message}"
+    );
+    assert!(
+        tick_rows(&path, 1).contains(&180),
+        "the concurrent writer's row survives"
+    );
+    assert!(
+        !tick_rows(&path, 1).contains(&-120) && !tick_rows(&path, 1).contains(&120),
+        "the refused movement wrote nothing"
+    );
+}
+
+/// B3-C7: a log of a SCANNED kind that states no complete position is refused
+/// rather than dropped, because the coordinator sequences by
+/// `(block_number, log_index)` and dropping it would certify coverage over a
+/// movement that was never sequenced. A log of an UNRELATED kind without a
+/// position is still skipped: it makes no claim this family certifies.
+#[test]
+fn a_matching_log_without_its_position_refuses_the_chunk() {
+    let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+        (
+            "ModifyLiquidity",
+            v4_modify_liquidity_log(MANAGER, v4_pool_id(&key(0x02)), -120, 120, 50, 95, 1),
+            "blockNumber",
+        ),
+        (
+            "ModifyLiquidity",
+            v4_modify_liquidity_log(MANAGER, v4_pool_id(&key(0x02)), -120, 120, 50, 95, 1),
+            "logIndex",
+        ),
+        (
+            "Initialize",
+            v4_initialize_log(MANAGER, &key(0x07), U256::from(1_u8) << 96, 0, 95, 1),
+            "logIndex",
+        ),
+        (
+            "Swap",
+            v4_swap_log(MANAGER, v4_pool_id(&key(0x02)), 0, 1_000_000, 95, 1),
+            "blockNumber",
+        ),
+    ];
+    for (kind, log, field) in cases {
+        let keys = vec![(1_i64, key(0x02))];
+        let (_dir, path, exchange_id) = seeded(&keys);
+        let state = stub_state(
+            90,
+            vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+        );
+        let stub = StubNode::spawn(state);
+        let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+        assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+        {
+            let mut state = lane.stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            let mut log = log;
+            log[field] = serde_json::Value::Null;
+            state.logs.push(log);
+        }
+
+        let error = lane
+            .try_step()
+            .expect_err("a positionless matching log refuses the chunk");
+        let CoordinatorError::Adapter(AdapterError::Other(message)) = error else {
+            unreachable!("expected an adapter refusal for {kind}, got {error:?}");
+        };
+        assert!(
+            message.contains(kind) && message.contains("no complete position"),
+            "the refusal names the kind and the missing position: {message}"
+        );
+        assert!(
+            message.contains(field),
+            "the refusal states which half of the position is missing: {message}"
+        );
+        assert_eq!(
+            tick_rows(&path, 1),
+            vec![-60, 60],
+            "{kind}: nothing was folded"
+        );
+        assert_eq!(
+            receipts(&path, 1),
+            Vec::<(i64, i64)>::new(),
+            "{kind}: no receipt was recorded"
+        );
+        assert_eq!(
+            cursor(&path, 1),
+            (String::from("catching_up"), Some(90), Some(90)),
+            "{kind}: coverage never advanced over the dropped log"
+        );
+    }
+}
+
+/// B3-C6 (consumer half): the snapshot write now states its marker by
+/// construction, and the fence it feeds also covers a concurrent
+/// snapshot-style replacement — a family write that replaces the map under a
+/// moved marker is refused exactly like the delta path.
+#[test]
+fn a_concurrent_snapshot_replacement_between_the_scan_and_the_apply_is_refused() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -120,
+            120,
+            50,
+            95,
+            1,
+        ));
+    }
+
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let mut events = V4PoolEvents::new(
+        &updater,
+        Arc::new(provider(&lane.stub)),
+        exchange_id,
+        CHAIN,
+        MANAGER,
+        FEE_DENOMINATOR,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .unwrap();
+    let scanned = events.scan_events(90, pin(100)).unwrap();
+    assert_eq!(scanned.len(), 1, "the scan names the movement");
+
+    // A concurrent SNAPSHOT-style replacement: a different map, a moved marker.
+    {
+        let mut ticks: hashbrown::HashMap<i32, ApplyLiquidityAtTick> = hashbrown::HashMap::new();
+        ticks.insert(
+            240,
+            ApplyLiquidityAtTick {
+                liquidity_net: 11,
+                liquidity_gross: alloy::primitives::U128::from(11_u64),
+                block: 97,
+            },
+        );
+        let guard = fixture.lock();
+        pool_sync_family::replace_v4_liquidity_map(
+            &guard,
+            1,
+            &ticks,
+            BlockLog {
+                block: 97,
+                log_index: 2,
+            },
+        )
+        .expect("the concurrent replacement commits");
+    }
+    assert_eq!(
+        tick_rows(&path, 1),
+        vec![240],
+        "the replacement replaced the map"
+    );
+
+    let error = {
+        let mut guard = fixture.lock();
+        let transaction = guard.transaction().unwrap();
+        let outcome = events.apply_event(&scanned[0], Some(&*transaction));
+        outcome.expect_err("the fence refuses the stale base")
+    };
+    let AdapterError::Other(message) = error else {
+        unreachable!("expected the fence's refusal, got {error:?}");
+    };
+    assert!(
+        message.contains("moved under the scan"),
+        "the refusal names the divergence: {message}"
+    );
+    assert!(
+        message.contains("block: 97") && message.contains("log_index: 2"),
+        "the refusal states what the transaction holds: {message}"
+    );
+    assert_eq!(
+        tick_rows(&path, 1),
+        vec![240],
+        "the concurrent replacement survives and the refused movement wrote nothing"
+    );
+}

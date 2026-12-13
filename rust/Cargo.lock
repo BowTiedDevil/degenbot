@@ -2666,6 +2666,7 @@ dependencies = [
  "degenbot-core",
  "degenbot-db",
  "degenbot-decoders",
+ "degenbot-math",
  "degenbot-pools",
  "degenbot-rpc",
  "hashbrown 0.17.2",

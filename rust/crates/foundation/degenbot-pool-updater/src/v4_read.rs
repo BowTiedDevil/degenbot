@@ -370,10 +370,10 @@ impl V4PinnedSnapshot {
         V4SnapshotWrite::new(
             self.managed_pool_id,
             self.tick_data(),
-            Some(BlockLog {
+            BlockLog {
                 block: self.pin.block_number(),
                 log_index: 0,
-            }),
+            },
         )
     }
 }
@@ -475,6 +475,19 @@ pub trait V4EventHalf {
         event: &PoolSyncEvent<Self::Event>,
         family: Option<&Connection>,
     ) -> Result<(), AdapterError>;
+
+    /// The read identity of one managed pool this half can name, when it knows
+    /// one.
+    ///
+    /// A pool an applied creation registered is named by the event half before
+    /// the adapter's own identity set has heard of it, so the snapshot read asks
+    /// here rather than refusing the batch that is meant to snapshot it. The
+    /// default knows no pool: a family that supplies no discoveries needs
+    /// nothing more.
+    fn identity_for(&self, managed_pool_id: i64) -> Option<V4ReadIdentity> {
+        let _ = managed_pool_id;
+        None
+    }
 }
 
 /// The V4 [`PoolSyncAdapter`]: pinned snapshot reads over
@@ -582,12 +595,15 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
                     "managed pool {id} is named twice in one snapshot batch"
                 )));
             }
-            let identity = self.identities.get(id).ok_or_else(|| {
-                AdapterError::Other(format!(
-                    "managed pool {id} has no V4 read identity in this adapter"
-                ))
-            })?;
-            identities.push(identity.clone());
+            let identity = match self.identities.get(id) {
+                Some(identity) => identity.clone(),
+                None => self.events.identity_for(*id).ok_or_else(|| {
+                    AdapterError::Other(format!(
+                        "managed pool {id} has no V4 read identity in this adapter"
+                    ))
+                })?,
+            };
+            identities.push(identity);
         }
         Ok(identities)
     }

@@ -239,10 +239,10 @@ impl PoolSyncAdapter for V4Adapter {
         let write = V4SnapshotWrite::new(
             subject_id,
             tick_map(&self.ticks),
-            Some(BlockLog {
+            BlockLog {
                 block: pin.block_number(),
                 log_index: 0,
-            }),
+            },
         );
         Ok(subjects
             .iter()

@@ -39,6 +39,7 @@ pub mod registry;
 pub mod run;
 pub mod spec;
 pub mod v4_batch;
+pub mod v4_events;
 pub mod v4_read;
 pub mod v4_replay;
 pub mod v4_replay_verify;
@@ -70,8 +71,8 @@ pub use fetch::{
     decode_v4_liquidity_log, decode_v4_liquidity_log_with_identity,
     decode_v4_liquidity_log_with_pool, fetch_pool_created_logs, fetch_pool_created_logs_for_spec,
     fetch_v3_liquidity_logs, fetch_v3_liquidity_logs_grouped, fetch_v4_liquidity_logs,
-    fetch_v4_liquidity_logs_grouped, group_v4_liquidity_logs, AlloyLiquidityLogSource,
-    DecodedPoolCreated, LiquidityLogSource, PoolFamily,
+    fetch_v4_liquidity_logs_grouped, fetch_v4_state_change_logs, group_v4_liquidity_logs,
+    AlloyLiquidityLogSource, DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
 pub use registry::{
     DiscoveredIdentitySet, DiscoveredPool, DiscoveredPoolIdentity, DiscoveredPoolSet,
@@ -85,6 +86,9 @@ pub use run::{
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};
+pub use v4_events::{
+    V4Creation, V4EventPayload, V4LiquidityMovement, V4Observed, V4ObservedKind, V4PoolEvents,
+};
 pub use v4_read::{
     PinnedLane, ReadPlanRefusal, V4ChainAdapter, V4EventHalf, V4PinnedSnapshot, V4ReadIdentity,
     V4ReadIdentityRefusal, V4SnapshotReadPlan, DEFAULT_PIN_AGE_BUDGET_BLOCKS,

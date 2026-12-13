@@ -17,7 +17,7 @@ use degenbot_db::sync::{
     pool_sync_family, BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncState,
     PoolSyncTransaction, ReceiptVerdict, RECEIPT_RETENTION_BLOCKS,
 };
-use degenbot_db::V3PoolRowInput;
+use degenbot_db::{BlockLog, V3PoolRowInput};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
@@ -891,7 +891,10 @@ fn family_writes_receipts_and_coverage_commit_together_in_one_transaction() {
             tx.connection(),
             1,
             &hashbrown::HashMap::new(),
-            None,
+            BlockLog {
+                block: 110,
+                log_index: 0,
+            },
         )?;
         tx.record_receipts(POOL_ONE, &[position])?;
         tx.advance_coverage(&[POOL_ONE], at(110, 0xBB), at(120, 0xCC))?;
@@ -919,7 +922,10 @@ fn family_writes_receipts_and_coverage_commit_together_in_one_transaction() {
             tx.connection(),
             1,
             &hashbrown::HashMap::new(),
-            None,
+            BlockLog {
+                block: 115,
+                log_index: 0,
+            },
         )?;
         tx.record_receipts(POOL_ONE, &[aborted_position])?;
         // Refused: POOL_TWO has no cursor row.
@@ -1252,6 +1258,172 @@ fn receipt_verdicts_are_tri_state_and_stable_inside_the_horizon() {
             .unwrap(),
         ReceiptVerdict::Absent
     );
+}
+
+/// B3-C6: the marker-free replacement is unrepresentable at the type level.
+/// `replace_v3/V4_liquidity_map` take a `BlockLog` marker, so the shape that
+/// moved the map without moving the marker no longer compiles: the fold's
+/// `stored == fenced` comparison cannot be satisfied by a seam write.
+#[test]
+fn a_stamped_map_replacement_moves_the_marker_with_the_rows() {
+    let (_dir, path, exchange_id) = seeded();
+    {
+        // The marker lives on the family subclass row, so the test seeds it.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v3_pools \
+             (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator) \
+             VALUES (1, 60, 3000, 3000, 1000000)",
+            [],
+        )
+        .unwrap();
+    }
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let marker = BlockLog {
+        block: 123,
+        log_index: 4,
+    };
+    let ticks = tick_map();
+    let committed: Result<(), PoolSyncError> = db.pool_sync_transaction(exchange_id, |tx| {
+        pool_sync_family::replace_v3_liquidity_map(tx.connection(), 1, &ticks, marker)?;
+        tx.register(&[POOL_ONE])?;
+        Ok(())
+    });
+    assert!(committed.is_ok(), "{committed:?}");
+    // The map and the marker moved together, which is what the fold re-reads.
+    assert_eq!(v3_marker(&path, 1), Some((123, Some(4))));
+    assert_eq!(v3_tick_count(&path, 1), 1);
+}
+
+/// B3-C6 (the reachable half): `apply_*_liquidity_delta` can still be handed a
+/// hand-built write set with no marker, so the seam refuses it and writes
+/// NOTHING — the map and the marker both stay exactly as they were.
+#[test]
+fn a_marker_free_delta_is_refused_and_writes_nothing() {
+    let (_dir, path, exchange_id) = seeded();
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let stamped = BlockLog {
+        block: 100,
+        log_index: 0,
+    };
+    let ticks = tick_map();
+    let stored: Result<(), PoolSyncError> = db.pool_sync_transaction(exchange_id, |tx| {
+        pool_sync_family::replace_v4_liquidity_map(tx.connection(), 1, &ticks, stamped)?;
+        tx.register(&[MANAGED_ONE])?;
+        Ok(())
+    });
+    assert!(stored.is_ok(), "{stored:?}");
+    assert_eq!(v4_marker(&path, 1), Some((100, Some(0))));
+
+    // A concurrent, marker-free delta tries to drain the map.
+    let unfenced = degenbot_db::LiquidityWriteSet {
+        pool_id: 1,
+        tick_spacing: 60,
+        tick_data: hashbrown::HashMap::new(),
+        drained_ticks: vec![-120],
+        drained_pool: true,
+        last_event: None,
+    };
+    let refused: Result<(), PoolSyncError> = db.pool_sync_transaction(exchange_id, |tx| {
+        pool_sync_family::apply_v4_liquidity_delta(tx.connection(), &unfenced)?;
+        Ok(())
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(PoolSyncError::Db(
+                degenbot_db::DbError::UnfencedLiquidityWrite { pool_id: 1 }
+            ))
+        ),
+        "a marker-free family write is refused at the seam: {refused:?}"
+    );
+    assert_eq!(
+        v4_tick_count(&path, 1),
+        1,
+        "the refused write left the committed map intact"
+    );
+    assert_eq!(
+        v4_marker(&path, 1),
+        Some((100, Some(0))),
+        "and left the marker the fold compares untouched"
+    );
+
+    // The stamped twin applies, so the refusal is about the marker and not the
+    // door itself.
+    let fenced = degenbot_db::LiquidityWriteSet {
+        pool_id: 1,
+        tick_spacing: 60,
+        tick_data: hashbrown::HashMap::new(),
+        drained_ticks: vec![-120],
+        drained_pool: true,
+        last_event: Some(BlockLog {
+            block: 110,
+            log_index: 2,
+        }),
+    };
+    let applied: Result<(), PoolSyncError> = db.pool_sync_transaction(exchange_id, |tx| {
+        pool_sync_family::apply_v4_liquidity_delta(tx.connection(), &fenced)?;
+        Ok(())
+    });
+    assert!(applied.is_ok(), "{applied:?}");
+    assert_eq!(v4_tick_count(&path, 1), 0);
+    assert_eq!(v4_marker(&path, 1), Some((110, Some(2))));
+}
+
+fn tick_map() -> hashbrown::HashMap<i32, degenbot_db::ApplyLiquidityAtTick> {
+    let mut ticks: hashbrown::HashMap<i32, degenbot_db::ApplyLiquidityAtTick> =
+        hashbrown::HashMap::new();
+    ticks.insert(
+        -120,
+        degenbot_db::ApplyLiquidityAtTick {
+            liquidity_net: 5,
+            liquidity_gross: alloy::primitives::U128::from(5u64),
+            block: 100,
+        },
+    );
+    ticks
+}
+
+fn v3_marker(path: &std::path::Path, pool_id: i64) -> Option<(i64, Option<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v3_pools \
+         WHERE pool_id = ?1",
+        params![pool_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+fn v4_marker(path: &std::path::Path, managed_pool_id: i64) -> Option<(i64, Option<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v4_pools \
+         WHERE managed_pool_id = ?1",
+        params![managed_pool_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+fn v3_tick_count(path: &std::path::Path, pool_id: i64) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM liquidity_positions WHERE pool_id = ?1",
+        params![pool_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn v4_tick_count(path: &std::path::Path, managed_pool_id: i64) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM managed_pool_liquidity_positions WHERE managed_pool_id = ?1",
+        params![managed_pool_id],
+        |row| row.get(0),
+    )
+    .unwrap()
 }
 
 fn pool_address_exists(path: &std::path::Path, checksummed: &str) -> bool {

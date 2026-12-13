@@ -23,26 +23,45 @@ use rusqlite::Connection;
 use crate::coordinator::AdapterError;
 
 /// One managed pool's pinned V4 snapshot: the complete initialized-tick
-/// map read at one block, plus the marker the map is stamped with.
+/// map read at one block, plus the family marker the map is stamped with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V4SnapshotWrite {
     managed_pool_id: i64,
     tick_data: HashMap<i32, ApplyLiquidityAtTick>,
-    last_event: Option<BlockLog>,
+    marker: BlockLog,
 }
 
 impl V4SnapshotWrite {
-    /// The snapshot of `managed_pool_id` at `last_event`'s block.
+    /// The snapshot of `managed_pool_id` at `marker`'s position.
+    ///
+    /// The marker is required, not optional: a replacement that stamps no marker
+    /// leaves the family rows changed while the pool's liquidity marker still
+    /// names the older position, which is invisible to the event fold's fence
+    /// (the apply compares that marker through the transaction connection). A
+    /// marker-free replacement is therefore unrepresentable from this seam —
+    /// the database door it feeds takes the marker by value for the same
+    /// reason.
+    ///
+    /// # Examples
+    ///
+    /// A marker is not optional:
+    ///
+    /// ```compile_fail
+    /// use degenbot_pool_updater::V4SnapshotWrite;
+    /// use hashbrown::HashMap;
+    ///
+    /// let _ = V4SnapshotWrite::new(1, HashMap::new(), None);
+    /// ```
     #[must_use]
     pub const fn new(
         managed_pool_id: i64,
         tick_data: HashMap<i32, ApplyLiquidityAtTick>,
-        last_event: Option<BlockLog>,
+        marker: BlockLog,
     ) -> Self {
         Self {
             managed_pool_id,
             tick_data,
-            last_event,
+            marker,
         }
     }
 
@@ -58,10 +77,10 @@ impl V4SnapshotWrite {
         &self.tick_data
     }
 
-    /// The marker the map is stamped with (the snapshot pin).
+    /// The family marker the map is stamped with (the snapshot pin).
     #[must_use]
-    pub const fn last_event(&self) -> Option<BlockLog> {
-        self.last_event
+    pub const fn marker(&self) -> BlockLog {
+        self.marker
     }
 }
 
@@ -100,13 +119,17 @@ pub fn persist_v4_snapshot(
         connection,
         write.managed_pool_id(),
         write.tick_data(),
-        write.last_event(),
+        write.marker(),
     )
     .map_err(|error| family_error(&error))
 }
 
 /// Apply one decoded V4 event's liquidity delta on the coordinator's
 /// transaction connection, beside the receipt that records it.
+///
+/// The write set's own marker is what the fold's fence compares, so the family
+/// door refuses a write set that states none (the same marker-free hole the
+/// snapshot door closes at the type level).
 ///
 /// # Errors
 ///

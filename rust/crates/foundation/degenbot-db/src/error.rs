@@ -66,6 +66,21 @@ pub enum DbError {
     #[error("required row not found: {0}")]
     MissingRow(String),
 
+    /// A family liquidity write reached the composable seam without a marker.
+    ///
+    /// The event fold fences its outside-transaction base read by re-reading
+    /// the pool's liquidity marker through the transaction connection and
+    /// aborting when that marker moved. A write that replaces the map but
+    /// stamps no marker leaves that comparison looking satisfied, so the fence
+    /// cannot see it: the seam refuses instead of writing an unfenced map.
+    #[error(
+        "a family liquidity write for pool {pool_id} states no marker, so the fold marker fence cannot see it"
+    )]
+    UnfencedLiquidityWrite {
+        /// The `pools.id` / `managed_pools.id` the refused write named.
+        pool_id: i64,
+    },
+
     /// An exchange's stored cursor is ambiguous or inconsistent, so activation
     /// would have to guess a position or erase recorded progress. The pair is
     /// named in `state` (`last_update_block=… cursor_origin=…`) and nothing was
@@ -278,6 +293,7 @@ impl DbError {
             | Self::Decode(_)
             | Self::LiquidityMap(_)
             | Self::MissingRow(_)
+            | Self::UnfencedLiquidityWrite { .. }
             | Self::ExchangeChainMismatch { .. }
             | Self::UnknownPoolKind { .. }
             | Self::UnknownExchange { .. }

@@ -138,6 +138,10 @@ pub struct StubState {
     /// Whether `eth_getLogs` honors the request's address filter. Tests that do
     /// not exercise manager routing retain the historical unfiltered leftovers.
     pub honor_log_address_filter: bool,
+    /// Whether `eth_getLogs` ignores the requested block range and serves every
+    /// configured log: a node that over-delivers a range, which is what the
+    /// cursor's duplicate/late-arrival classification exists to absorb.
+    pub over_deliver_logs: bool,
     /// Tick answers that replace a pool's `ticks` for block-tagged reads at or
     /// after a height: `(pool, from_block, ticks)`. A burn at block B changes what
     /// `ticks()` answers from B on; reads below B keep the configured set.
@@ -181,6 +185,7 @@ impl StubState {
             v4_pools: Vec::new(),
             logs: Vec::new(),
             honor_log_address_filter: false,
+            over_deliver_logs: false,
             ticks_after: Vec::new(),
             pruned_state_below: None,
             hash_overrides: Vec::new(),
@@ -452,7 +457,9 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
                 .logs
                 .iter()
                 .filter(|log| {
-                    block_number_of(&log["blockNumber"]).is_none_or(|at| (from..=to).contains(&at))
+                    (held.over_deliver_logs
+                        || block_number_of(&log["blockNumber"])
+                            .is_none_or(|at| (from..=to).contains(&at)))
                         && (addresses.is_empty()
                             || log["address"].as_str().is_some_and(|address| {
                                 addresses
@@ -574,6 +581,14 @@ pub fn aerodrome_v2_pool_created_log(
     serde_json::to_value(log).expect("the served log serializes")
 }
 
+/// The same log marked `removed`: what a node answers for a log whose branch it
+/// has abandoned.
+#[must_use]
+pub fn mark_removed(mut log: Value) -> Value {
+    log["removed"] = json!(true);
+    log
+}
+
 /// An Aerodrome V3 `Burn` log as a node serves it: `owner`/`tickLower`/`tickUpper`
 /// indexed (ticks sign-extended int24 words), `(amount, 0, 0)` the data words.
 pub fn aerodrome_v3_burn_log(
@@ -646,6 +661,83 @@ pub fn v4_modify_liquidity_log(
         pool_id,
         Address::repeat_byte(0x11).into_word(),
     ];
+    let log = alloy::rpc::types::Log {
+        inner: alloy::primitives::Log::new_unchecked(
+            manager,
+            topics,
+            alloy::primitives::Bytes::from(data),
+        ),
+        block_hash: Some(B256::from(keccak256(U256::from(block).to_be_bytes::<32>()))),
+        block_number: Some(block),
+        block_timestamp: Some(1_700_000_000 + block),
+        transaction_hash: Some(B256::from(keccak256(format!("v4-log-{block}-{log_index}")))),
+        transaction_index: Some(0),
+        log_index: Some(log_index),
+        removed: false,
+    };
+    serde_json::to_value(log).expect("the served log serializes")
+}
+
+/// A V4 `Initialize` log as a node serves it: `id`/`currency0`/`currency1`
+/// indexed, then the five-word body (`fee`, `tickSpacing`, `hooks`,
+/// `sqrtPriceX96`, `tick`) the decoder reads the leading three of.
+pub fn v4_initialize_log(
+    manager: Address,
+    key: &V4PoolKey,
+    sqrt_price_x96: U256,
+    tick: i32,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    let mut data = vec![0_u8; 160];
+    data[29..32].copy_from_slice(&key.fee.to_be_bytes()[1..4]);
+    data[32..64].copy_from_slice(&word_i32(key.tick_spacing));
+    data[64 + 12..64 + 32].copy_from_slice(key.hooks.as_slice());
+    data[96..128].copy_from_slice(&word(sqrt_price_x96));
+    data[128..160].copy_from_slice(&word_i32(tick));
+    let topics = vec![
+        degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
+        v4_pool_id(key),
+        B256::from_slice(&word_address(key.currency0)),
+        B256::from_slice(&word_address(key.currency1)),
+    ];
+    v4_log(manager, topics, data, block, log_index)
+}
+
+/// A V4 `Swap` log as a node serves it: `id`/`sender` indexed, then the
+/// six-word body (`amount0`, `amount1`, `sqrtPriceX96`, `liquidity`, `tick`,
+/// `fee`).
+pub fn v4_swap_log(
+    manager: Address,
+    pool_id: B256,
+    tick: i32,
+    liquidity: u128,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    let mut data = Vec::with_capacity(192);
+    data.extend_from_slice(&[0_u8; 32]);
+    data.extend_from_slice(&[0_u8; 32]);
+    data.extend_from_slice(&word(U256::from(1_u8) << 96));
+    data.extend_from_slice(&word(U256::from(liquidity)));
+    data.extend_from_slice(&word_i32(tick));
+    data.extend_from_slice(&[0_u8; 32]);
+    let topics = vec![
+        degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+        pool_id,
+        Address::repeat_byte(0x11).into_word(),
+    ];
+    v4_log(manager, topics, data, block, log_index)
+}
+
+/// One `PoolManager` log at its claimed position.
+pub fn v4_log(
+    manager: Address,
+    topics: Vec<B256>,
+    data: Vec<u8>,
+    block: u64,
+    log_index: u64,
+) -> Value {
     let log = alloy::rpc::types::Log {
         inner: alloy::primitives::Log::new_unchecked(
             manager,

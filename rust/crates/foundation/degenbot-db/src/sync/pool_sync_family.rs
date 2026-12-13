@@ -96,19 +96,17 @@ pub fn replace_v3_liquidity_map(
     conn: &Connection,
     pool_id: i64,
     tick_data: &HashMap<i32, LiquidityAtTick>,
-    last_event: Option<BlockLog>,
+    marker: BlockLog,
 ) -> Result<(), DbError> {
     let live: Vec<i32> = tick_data.keys().copied().collect();
     DegenbotDb::delete_stale_v3_positions_on_conn(conn, pool_id, &live)?;
     DegenbotDb::upsert_v3_liquidity_positions_on_conn(conn, pool_id, tick_data)?;
-    if let Some(last) = last_event {
-        DegenbotDb::set_v3_liquidity_update_marker_on_conn(
-            conn,
-            pool_id,
-            last.block,
-            last.log_index,
-        )?;
-    }
+    DegenbotDb::set_v3_liquidity_update_marker_on_conn(
+        conn,
+        pool_id,
+        marker.block,
+        marker.log_index,
+    )?;
     Ok(())
 }
 
@@ -122,43 +120,56 @@ pub fn replace_v4_liquidity_map(
     conn: &Connection,
     managed_pool_id: i64,
     tick_data: &HashMap<i32, LiquidityAtTick>,
-    last_event: Option<BlockLog>,
+    marker: BlockLog,
 ) -> Result<(), DbError> {
     let live: Vec<i32> = tick_data.keys().copied().collect();
     DegenbotDb::delete_stale_v4_positions_on_conn(conn, managed_pool_id, &live)?;
     DegenbotDb::upsert_v4_liquidity_positions_on_conn(conn, managed_pool_id, tick_data)?;
-    if let Some(last) = last_event {
-        DegenbotDb::set_v4_liquidity_update_marker_on_conn(
-            conn,
-            managed_pool_id,
-            last.block,
-            last.log_index,
-        )?;
-    }
+    DegenbotDb::set_v4_liquidity_update_marker_on_conn(
+        conn,
+        managed_pool_id,
+        marker.block,
+        marker.log_index,
+    )?;
     Ok(())
 }
 
 /// Apply one decoded V3 event's liquidity delta on `conn` (the family effect a
 /// catch-up chunk commits beside its receipt and coverage advance).
 ///
+/// A write set with no `last_event` is refused before anything is written: the
+/// same marker-free hole the `replace_*_liquidity_map` doors close at the type
+/// level is reachable here through a hand-built [`LiquidityWriteSet`], so the
+/// seam refuses it rather than writing a map the fold's fence cannot see.
+///
 /// # Errors
 ///
+/// [`DbError::UnfencedLiquidityWrite`] when the write set states no marker, and
 /// [`DbError`] on any delete, upsert, or stamp failure.
 pub fn apply_v3_liquidity_delta(
     conn: &Connection,
     delta: &LiquidityWriteSet,
 ) -> Result<(), DbError> {
+    // The refusal lives in the shared delta body this seam and the chunk
+    // writer both reach, so exactly one place enforces it.
     DegenbotDb::persist_v3_liquidity_delta_on_conn(conn, delta)
 }
 
 /// Apply one decoded V4 event's liquidity delta on `conn`.
 ///
+/// Refuses a marker-free write set for the same reason as
+/// [`apply_v3_liquidity_delta`]: the V4 event fold's fence compares the marker,
+/// so a delta that moves the map without stamping it is exactly the stale-base
+/// loss the fence exists to prevent.
+///
 /// # Errors
 ///
+/// [`DbError::UnfencedLiquidityWrite`] when the write set states no marker, and
 /// [`DbError`] on any delete, upsert, or stamp failure.
 pub fn apply_v4_liquidity_delta(
     conn: &Connection,
     delta: &LiquidityWriteSet,
 ) -> Result<(), DbError> {
+    // See [`apply_v3_liquidity_delta`]: one enforcement point, in the shared body.
     DegenbotDb::persist_v4_liquidity_delta_on_conn(conn, delta)
 }

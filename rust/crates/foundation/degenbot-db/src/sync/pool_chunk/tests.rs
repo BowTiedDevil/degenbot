@@ -14,12 +14,14 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use super::{run_pool_chunk, PoolChunkApply, PoolChunkError, PoolChunkEvidence, PoolChunkWriter};
+use crate::liquidity_updater::LiquidityWriteSet;
 use crate::pool_updater::PoolUpdaterDb;
 use crate::sync::continuous::catch_up::ChunkCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRecord, RunRegistry, RunStart, StatusUpdate};
 use crate::sync::{probe, FenceProbe, ProjectionId, ProjectionWriterGuard, TerminalDisposition};
+use crate::BlockLog;
 use crate::DbError;
 
 const CHAIN: i64 = 1;
@@ -2143,5 +2145,133 @@ fn a_follow_chunk_whose_scopes_name_two_terminals_refuses() {
     assert!(
         matches!(error, SyncError::ScopeShape { .. }),
         "two terminals in one chunk is a shape refusal, got {error:?}"
+    );
+}
+
+/// Seed one V4 managed pool with a committed map and marker, so a delta refusal
+/// can be judged by what the rows and the marker still say.
+fn seed_v4_pool(conn: &Connection) {
+    for id in [1, 2] {
+        apply_token(conn, id);
+    }
+    conn.execute(
+        "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+         VALUES (1, ?1, ?2, 'uniswap_v4', 1)",
+        params![format!("0x{:040x}", 9), chain_column()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, currency0_id, \
+         currency1_id, fee_currency0, fee_currency1, fee_denominator, tick_spacing, \
+         liquidity_update_block, liquidity_update_log_index) \
+         VALUES (1, ?1, ?2, 1, 2, 0, 0, 1000000, 60, 900, 0)",
+        params![format!("0x{}", "11".repeat(32)), format!("0x{:040x}", 3)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO managed_pool_liquidity_positions \
+         (managed_pool_id, tick, liquidity_net, liquidity_gross) VALUES (1, -120, '5', '5')",
+        [],
+    )
+    .unwrap();
+}
+
+fn v4_map_state(conn: &Connection) -> (i64, (Option<i64>, Option<i64>)) {
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM managed_pool_liquidity_positions WHERE managed_pool_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let marker = conn
+        .query_row(
+            "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v4_pools \
+             WHERE managed_pool_id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    (rows, marker)
+}
+
+fn drain_delta(last_event: Option<BlockLog>) -> LiquidityWriteSet {
+    LiquidityWriteSet {
+        pool_id: 1,
+        tick_spacing: 60,
+        tick_data: hashbrown::HashMap::new(),
+        drained_ticks: vec![-120],
+        drained_pool: true,
+        last_event,
+    }
+}
+
+/// B3-C8: the chunk writer's delta door is the door the marker fence did not
+/// cover. A marker-free write set through it must be refused with
+/// `UnfencedLiquidityWrite` and leave BOTH the map and the marker untouched;
+/// the stamped twin through the same door must still apply.
+#[test]
+fn a_marker_free_delta_through_the_chunk_door_is_refused_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, 1, 900);
+    seed_v4_pool(&conn);
+    let before = v4_map_state(&conn);
+    assert_eq!(before, (1, (Some(900), Some(0))));
+    let registry = registry(&db);
+
+    {
+        let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
+        let tx = writer
+            .chunk(PoolChunkEvidence::new(950).starting(exchange(&db, 1), 901))
+            .unwrap();
+        // The door the finding names: the chunk apply's own delta persist.
+        let refused = tx
+            .commit(
+                |apply| apply.persist_v4_liquidity_delta(&drain_delta(None)),
+                1_100,
+            )
+            .expect_err("a marker-free delta is refused at the chunk door");
+        assert!(
+            matches!(
+                refused,
+                SyncError::Db(DbError::UnfencedLiquidityWrite { pool_id: 1 })
+            ),
+            "the refusal names the pool and the unfenced class, got {refused:?}"
+        );
+    }
+    assert_eq!(
+        v4_map_state(&conn),
+        before,
+        "the refused write moved neither the map nor the marker"
+    );
+
+    // The stamped twin through the same door applies, so the refusal is about
+    // the marker and not about the door being unusable.
+    {
+        let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_200);
+        let tx = writer
+            .chunk(PoolChunkEvidence::new(960).starting(exchange(&db, 1), 901))
+            .unwrap();
+        tx.commit(
+            |apply| {
+                apply.persist_v4_liquidity_delta(&drain_delta(Some(BlockLog {
+                    block: 955,
+                    log_index: 3,
+                })))
+            },
+            1_300,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        v4_map_state(&conn),
+        (0, (Some(955), Some(3))),
+        "the stamped delta drained the tick and moved the marker with it"
     );
 }

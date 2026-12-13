@@ -22,6 +22,11 @@ degenbot-decoders.workspace = true
 # Taxonomy projection (ADR-059 D1): `PoolFamily::from_identity` projects the
 # pool family kernel's `Identity` onto the decode family. Pyo3-free core.
 degenbot-pools.workspace = true
+# The one tick-map kernel + its catch-up state machine
+# (`LiquidityMap::apply_canonical` ordering/phase refusals): the event half folds
+# decoded `ModifyLiquidity` deltas through it rather than re-deriving tick
+# arithmetic.
+degenbot-math.workspace = true
 degenbot-core.workspace = true
 degenbot-rpc.workspace = true
 tokio = { version = "^1.54", features = ["rt-multi-thread", "macros", "sync"] }

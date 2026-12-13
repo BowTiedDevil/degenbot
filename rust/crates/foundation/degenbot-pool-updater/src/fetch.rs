@@ -361,6 +361,40 @@ pub async fn fetch_v3_liquidity_logs(
     Ok(logs.iter().filter_map(decode_v3_liquidity_log).collect())
 }
 
+/// Fetch every V4 `PoolManager` state-change log in a block range, in the node's
+/// canonical order, filtered to one manager: `Initialize` (the creation
+/// carve-out), `ModifyLiquidity` (the liquidity transition) and `Swap`
+/// (sequenced coverage evidence with no family effect).
+///
+/// One shared scan serves every pool of the exchange: the caller post-filters by
+/// `PoolId`, which is what makes catch-up cost scale with the chain range rather
+/// than with the pool count (ADR-119 D5/D10). The topic filter is an OR-group so
+/// the node answers with one `eth_getLogs` family.
+///
+/// # Errors
+///
+/// [`ProviderError`] on RPC failure; a node that no longer serves the range is
+/// the caller's [`crate::AdapterError::EventRangeUnavailable`] classification.
+pub async fn fetch_v4_state_change_logs(
+    fetcher: &LogFetcher,
+    from_block: u64,
+    to_block: u64,
+    pool_manager_address: Address,
+) -> ProviderResult<Vec<Log>> {
+    fetch_logs_with_topics(
+        fetcher,
+        from_block,
+        to_block,
+        Some(vec![pool_manager_address]),
+        Some(vec![
+            degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
+            degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+            degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+        ]),
+    )
+    .await
+}
+
 /// Fetch V4 `ModifyLiquidity` events across a block range + decode each into a
 /// DB-ready [`LiquidityDelta`].
 ///

@@ -207,6 +207,23 @@ nothing written and **nothing invalidated** — no marking, no receipt deletion,
 no cursor movement — because the head's own freshness says nothing about any
 pool's stored coordinates (D7).
 
+**The fold's base map is read outside the commit — fenced, not
+transactional.** A snapshot batch's reads are RPC and cannot run inside a
+write transaction; the catch-up fold has the same shape. Each pool's tick map
+is read at its own committed cursor before the coordinator's transaction
+opens, and the fold applies onto that base inside the transaction, so the
+read is outside the commit and the write alone is atomic. What makes that
+safe is a **family-marker fence**: the scan records the family marker — the
+last liquidity-update block and log index — that each base was read with, and
+the apply re-reads that marker through the transaction connection immediately
+before writing. Divergence aborts the whole chunk — nothing written, coverage
+unadvanced, the position redelivered to a later scan — so a concurrent family
+write is refused rather than overwritten, and coverage is never advanced over
+a fold whose base is stale. The fence's limit is exactly its marker: a family
+write that does not stamp the marker runs outside the fence and can still race
+the fold. Every coordinator-owned family write stamps it; a writer that does
+not is outside this contract.
+
 ### D6 — Pending pools need no historical events
 
 A registered `Discovered` pool is excluded from liquidity-event application.
@@ -229,6 +246,22 @@ discarded or skipped discovery event creates nothing and waits for a delivery
 that is applied. The created pool is `Discovered`, not ready: it is still
 snapshotted by a later batch, and discovery immediately makes the exchange
 incomplete again (D8).
+
+**The carve-out's assumption: a creating event names its own row.** The
+coordinator keys the `Discovered` cursor and the event's receipt by the
+event's subject, so a creating event must be able to NAME the family row its
+own application writes — before that row exists. This is an assumption the
+carve-out rests on, not an implementation detail settled at apply time: the
+sequenced subject *is* the identity the write must produce, and a creating
+event that cannot state it has no cursor to key. The current implementation
+satisfies the assumption by probing the database's next managed-pool id
+(`MAX(id) + 1`, advanced per creation within one scan) and then **verifying**
+the allocation at apply: an apply that creates a different id aborts the whole
+chunk uncommitted, so a cursor can never certify a row its own creation did
+not write. That probe is the present accommodation, not the contract — a
+find-or-create door that allocates inside the transaction is tracked as
+follow-up work, and it would satisfy the same assumption without the
+verification step.
 
 ### D7 — Canonical-hash verification and reorg handling
 
