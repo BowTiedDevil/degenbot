@@ -58,6 +58,14 @@ pub type FamilyWrite<'a> = dyn FnMut(Option<&Connection>) -> Result<(), AdapterE
 /// second event journal.
 pub const RECEIPT_RETENTION_WINDOW_BLOCKS: u64 = RECEIPT_RETENTION_BLOCKS;
 
+/// How far back a catch-up with NO live cursor scans for creation events.
+///
+/// A fresh exchange has nothing to catch up and everything to discover: the
+/// events that register its first pools are delivered by the shared scan, so an
+/// empty live set still scans this bounded window instead of declaring the
+/// registry empty and complete.
+pub const DISCOVERY_LOOKBACK_BLOCKS: u64 = 5_000;
+
 /// The coverage a catch-up chunk commits beside its family effects and
 /// receipts (B2-S1): every listed subject's synced-through coordinate
 /// becomes `through`, and subjects that reach `target` become `Ready`.
@@ -473,6 +481,12 @@ pub enum CoordinatorTrace {
         head: BlockCoordinate,
     },
     /// A snapshot batch aborted uncommitted and returned to pending.
+    /// The empty-live discovery scan was REFUSED because the node no longer
+    /// serves the creation range, so nothing could be discovered.
+    DiscoveryRangeUnavailable {
+        /// The head the refused scan was pinned at.
+        head: BlockCoordinate,
+    },
     SnapshotBatchAborted {
         /// The batch pin.
         pin: BlockCoordinate,
@@ -1427,6 +1441,33 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             .collect();
         let live = self.live_cursors_after_reorg_scan(cursors, head)?;
         if live.is_empty() {
+            // An empty live set is NOT "nothing to do". A fresh
+            // exchange has no snapshotted pool, and the creation events that
+            // REGISTER its first pools are only delivered by this shared scan,
+            // so a bounded window is scanned and applied against an empty
+            // snapshotted map — which is the path that registers discoveries
+            // through the one atomic door.
+            //
+            // Deliberately NO head-hash read here: head verification protects a
+            // COMMIT (family rows, cursor and receipts), while these writes are
+            // identity-level discoveries, and an orphaned head is already swept
+            // by the rewind machinery (`OrphanedAboveHead`). Reading it here
+            // would also steal a batch pin fault that belongs to the batch.
+            let after_block = head
+                .block_number()
+                .saturating_sub(DISCOVERY_LOOKBACK_BLOCKS);
+            let events = match self.adapter.scan_events(after_block, head) {
+                Ok(events) => events,
+                // A range the node no longer serves cannot discover anything.
+                Err(AdapterError::EventRangeUnavailable) => {
+                    self.trace
+                        .push(CoordinatorTrace::DiscoveryRangeUnavailable { head });
+                    return Ok(head);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let empty: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
+            self.apply_scan(&empty, events, head)?;
             return Ok(head);
         }
         let after_block = live

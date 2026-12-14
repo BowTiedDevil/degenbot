@@ -168,6 +168,13 @@ pub struct StubState {
     /// How many `eth_call` requests the driver issued (one per Multicall3 batch when
     /// the batch decoded, one per sub-call when it degraded).
     pub eth_calls: usize,
+    /// The block identifier every `eth_call` stated, in issue order: `Some(n)`
+    /// for a numeric pin, `None` for the blockless lane. A read that bypasses
+    /// the pinned lane shows up here as `None`.
+    pub call_pins: Vec<Option<u64>>,
+    /// Whether `eth_getLogs` refuses every range as unavailable (a node past its
+    /// log-retention window).
+    pub log_range_unavailable: bool,
     /// Every JSON-RPC request the stub answered, whatever its method.
     pub requests: usize,
 }
@@ -196,6 +203,8 @@ impl StubState {
             v4_extsload_calls: 0,
             v4_extsload_reads: Vec::new(),
             eth_calls: 0,
+            call_pins: Vec::new(),
+            log_range_unavailable: false,
             requests: 0,
         }
     }
@@ -430,6 +439,19 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
             Ok(body)
         }
         "eth_getLogs" => {
+            if held.log_range_unavailable {
+                return write_response(
+                    stream,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "block range is not available; logs pruned",
+                        },
+                    }),
+                );
+            }
             held.get_logs.push(params.clone());
             // A node answers the RANGE it was asked for; the address/topic filters are
             // the client's to apply to what comes back, exactly as a real endpoint's
@@ -502,6 +524,7 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
                 .and_then(|body| alloy::hex::decode(body).ok())
                 .unwrap_or_default();
             let block = params.get(1).and_then(block_number_of);
+            held.call_pins.push(block);
             let (ok, bytes) = call(&mut held, &to, &calldata, block);
             if !ok {
                 return write_response(

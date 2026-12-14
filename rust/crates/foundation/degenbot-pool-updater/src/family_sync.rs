@@ -784,7 +784,15 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
     ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
         self.maps.clear();
         self.learn_rows()?;
-        let from_block = after_block.saturating_add(1);
+        // Genesis is INSIDE the interval when the scan starts at the chain start:
+        // `after_block == 0` means the window reaches block 0, and skipping it would
+        // silently omit a creation at genesis:
+        // `a_genesis_creation_is_discovered_for_every_family` pins it.
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
         let through_block = through.block_number();
         if from_block > through_block {
             return Ok(Vec::new());
@@ -1081,7 +1089,7 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
             V3EventPayload::Creation(creation) => {
                 // Detail is written on EVERY creation delivery: the door names
                 // the row once (row_exists) but a retry after a rolled-back
-                // chunk still owes its detail (IN5VQV).
+                // chunk still owes its detail.
                 {
                     let connection = family.ok_or_else(|| {
                         AdapterError::Other(String::from(
@@ -1089,7 +1097,7 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                         ))
                     })?;
                     // Detail ONLY: the base row and its identity were named by
-                    // the creation door at scan time (IN5VQV), so this write can
+                    // the creation door at scan time, so this write can
                     // never mint a second base row and the id the cursor names is
                     // the door's own answer.
                     degenbot_db::sync::pool_sync_family::write_v3_pool_detail(
@@ -1397,7 +1405,7 @@ impl<'db> V2PoolAdapter<'db> {
             // has not committed (a rolled-back chunk, or a creation that was
             // withdrawn). It is PENDING: skipped here, never snapshotted, and
             // never deleted, so a redelivered creation resolves the SAME id on
-            // `pools(address, chain)` and writes the detail onto it (B5-C1).
+            // `pools(address, chain)` and writes the detail onto it.
             let complete = db
                 .pool_sync_transaction::<bool, PoolSyncError>(spec.exchange_id, |tx| {
                     let present = degenbot_db::DegenbotDb::fetch_family_detail_exists_on_conn(
@@ -1495,7 +1503,15 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
         through: BlockCoordinate,
     ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
         self.learn_rows()?;
-        let from_block = after_block.saturating_add(1);
+        // Genesis is INSIDE the interval when the scan starts at the chain start:
+        // `after_block == 0` means the window reaches block 0, and skipping it would
+        // silently omit a creation at genesis:
+        // `a_genesis_creation_is_discovered_for_every_family` pins it.
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
         let through_block = through.block_number();
         if from_block > through_block {
             return Ok(Vec::new());
@@ -1737,7 +1753,7 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
                         ))
                     })?;
                     // Detail ONLY: the base row and its identity were named by
-                    // the creation door at scan time (IN5VQV).
+                    // the creation door at scan time.
                     degenbot_db::sync::pool_sync_family::write_v2_pool_detail(
                         connection,
                         subject.id(),

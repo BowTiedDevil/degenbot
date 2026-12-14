@@ -406,13 +406,18 @@ fn new_pool_discovery_registers_and_snapshots_for_both_families() {
             };
             state.logs.push(log);
         }
+        // B5R3-SC1: the discovered pool must be SNAPSHOTTED at the fresh pin, not
+        // merely registered — a run that writes the row and cursor but never
+        // snapshots must fail here.
         let outcome = step(&path, &stub, exchange_id, family, 1).unwrap();
-        assert!(
-            matches!(
-                outcome,
-                StepOutcome::Snapshotted { .. } | StepOutcome::CaughtUpOnly { .. }
-            ),
-            "{family:?}: {outcome:?}"
+        let StepOutcome::Snapshotted { pin, subjects } = outcome else {
+            unreachable!("{family:?}: the discovered pool must snapshot: {outcome:?}");
+        };
+        assert_eq!(pin, coordinate(100), "{family:?}: the fresh pin");
+        assert_eq!(
+            subjects,
+            vec![PoolSubject::Pool { id: 2 }],
+            "{family:?}: the discovered subject is the batch"
         );
         let conn = Connection::open(&path).unwrap();
         let rows: Vec<i64> = conn
@@ -431,11 +436,10 @@ fn new_pool_discovery_registers_and_snapshots_for_both_families() {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert!(
-            discovered.0 == "discovered"
-                || discovered.0 == "catching_up"
-                || discovered.0 == "ready",
-            "{family:?}: the discovered pool is registered: {discovered:?}"
+        assert_eq!(
+            discovered,
+            (String::from("catching_up"), Some(100)),
+            "{family:?}: the discovered pool snapshotted at the fresh pin"
         );
     }
 }

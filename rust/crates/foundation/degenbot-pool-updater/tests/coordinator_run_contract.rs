@@ -1,0 +1,1511 @@
+//! The coordinator run entry's acceptance suite: the behaviours the
+//! cutover must keep truthful, driven through `run_exchange_sync` itself.
+#![expect(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::atomic::AtomicBool;
+
+use alloy::primitives::{Address, B256};
+use common::bootstrap_node::{StubNode, StubPool, StubState};
+use degenbot_core::runtime::get_runtime;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::PoolUpdaterDb;
+use degenbot_pool_updater::{
+    run_exchange_sync, ExchangeSpec, PoolFamily, RunStop, V4SnapshotReadPlan,
+};
+use degenbot_rpc::provider::AlloyProvider;
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+const CHAIN: i64 = 1;
+const FACTORY: Address = Address::repeat_byte(0xf3);
+
+fn pair() -> Address {
+    Address::repeat_byte(0xb1)
+}
+
+/// A temp DB with one `uniswap_v2` exchange and one pair row (`pools.id` 1).
+fn seeded_v2() -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-v2.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v2", FACTORY, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![
+                CHAIN,
+                Address::repeat_byte(0x01).to_checksum(None),
+                Address::repeat_byte(0x02).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (1, ?1, ?2, 'uniswap_v2', 1, 2, ?3)",
+            params![pair().to_checksum(None), CHAIN, exchange.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+             VALUES (1, 3, 3, 1000)",
+            [],
+        )
+        .unwrap();
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+fn spec(exchange_id: i64) -> ExchangeSpec {
+    ExchangeSpec {
+        id: exchange_id,
+        chain_id: CHAIN,
+        name: String::from("uniswap_v2"),
+        factory: FACTORY,
+        family: PoolFamily::V2,
+        event_topic: B256::ZERO,
+        fee_denominator: 1_000,
+        v2_fee_token: Some(3),
+        rpc_fee_call: None,
+        last_update_block: None,
+        cursor_origin: None,
+    }
+}
+
+fn stub_pool() -> StubPool {
+    StubPool {
+        pool: pair(),
+        token0: Address::repeat_byte(0x01),
+        token1: Address::repeat_byte(0x02),
+        factory: FACTORY,
+        reserves: (1_000, 2_000, 1_700_000_100),
+        solidly: None,
+        ticks: vec![(-120, 20, -20), (120, 20, 20)],
+        tick_spacing: 60,
+        sqrt_price: 1_u128 << 96,
+        v3_fee: Some(3_000),
+    }
+}
+
+fn provider(stub: &StubNode) -> AlloyProvider {
+    get_runtime()
+        .block_on(AlloyProvider::new(&stub.url, 3))
+        .unwrap()
+}
+
+fn plan() -> V4SnapshotReadPlan {
+    V4SnapshotReadPlan::new(4, 1, 64, 8).unwrap()
+}
+
+fn coverages(path: &std::path::Path) -> Vec<(i64, Option<i64>, Option<i64>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT subject_id, snapshot_block, synced_through_block FROM pool_sync_cursors \
+             WHERE subject_kind = 'pool' ORDER BY subject_id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+fn exchange_marker(path: &std::path::Path) -> Option<i64> {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT last_update_block FROM exchanges WHERE id = 1",
+        [],
+        |row| row.get::<_, Option<i64>>(0),
+    )
+    .unwrap()
+}
+
+/// 1 — a cancelled run is CANCELLED, never complete.
+#[test]
+fn a_cancelled_run_reports_cancelled_and_never_complete() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(true);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.stop,
+            RunStop::Cancelled,
+            "an interrupted run says so"
+        );
+        assert!(
+            !report.is_complete(),
+            "an interrupted run is never complete"
+        );
+    }
+}
+
+/// 2 — V2 is COVERED, not skipped: the run drives the coordinator through the V2
+/// adapter, commits a batch, and the reserve read was pinned at that batch's pin.
+#[test]
+fn a_v2_run_covers_the_family_and_pins_its_reserve_read() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            !report.batches.is_empty(),
+            "a V2 run commits a batch: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.total(), 1, "the V2 pool is in the report");
+        assert!(
+            report.is_complete(),
+            "the run reaches its target: {:?}",
+            report.stop
+        );
+    }
+    let pins = stub.state().call_pins.clone();
+    assert!(
+        pins.iter().any(|pin| *pin == Some(90)),
+        "the V2 reserve read was pinned at the batch pin: {pins:?}"
+    );
+    assert!(
+        pins.iter().all(|pin| pin.is_some()),
+        "no V2 read bypassed the pinned lane: {pins:?}"
+    );
+    assert_eq!(
+        coverages(&path),
+        vec![(1, Some(90), Some(90))],
+        "the pool snapshotted at the pin and covered it"
+    );
+}
+
+/// 3 — a ceiling is a TARGET: the pool reaches it through its own coverage and no
+/// exchange-wide pin is written.
+#[test]
+fn a_ceiling_is_reached_per_pool_without_an_exchange_wide_pin() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let mut state = StubState::new(CHAIN as u64, 108, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(100),
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            report.is_complete(),
+            "the ceiling is reached: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.ready(), 1);
+        assert!(
+            report
+                .view
+                .min_synced_through()
+                .is_some_and(|coverage| coverage.block_number() >= 100),
+            "coverage reaches the ceiling: {:?}",
+            report.view.min_synced_through()
+        );
+    }
+    assert_eq!(
+        exchange_marker(&path),
+        None,
+        "no exchange-wide pin/stamp is written"
+    );
+}
+
+fn coordinate(block: u64) -> degenbot_db::sync::BlockCoordinate {
+    degenbot_db::sync::BlockCoordinate::new(
+        block,
+        common::bootstrap_node::block_hash(block).parse().unwrap(),
+    )
+}
+
+/// 6 — target reachability is a question about the TARGET, not about per-pool
+/// coverage: one registry, complete for one target and not for a higher one.
+#[test]
+fn target_reachability_is_distinguished_from_coverage() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        Some(90),
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(report.view.is_complete_for(coordinate(90)), "reaches 90");
+    assert!(
+        !report.view.is_complete_for(coordinate(91)),
+        "coverage at 90 is NOT complete for a target at 91"
+    );
+    assert_eq!(report.view.pending_count(), 0, "coverage is per pool");
+}
+
+/// An exchange with a committed exchange row but NO pool rows: the factory
+/// reports one pair and serves its creation log.
+fn empty_exchange_v2() -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-empty.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v2", FACTORY, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![
+                CHAIN,
+                Address::repeat_byte(0x01).to_checksum(None),
+                Address::repeat_byte(0x02).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+/// A first run against an EMPTY exchange must DISCOVER, snapshot and
+/// report the pool its factory's creation event names — not report an empty
+/// registry complete.
+#[test]
+fn an_empty_exchange_discovers_its_first_pool_instead_of_reporting_complete() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        FACTORY,
+        pair(),
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        85,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.view.total(),
+            1,
+            "the creation is discovered, not skipped: {:?}",
+            report.stop
+        );
+        assert!(
+            report.is_complete(),
+            "the discovered pool is snapshotted: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.ready(), 1);
+    }
+    // The family row and the cursor both exist for the discovered pool.
+    let conn = Connection::open(&path).unwrap();
+    let rows: Vec<i64> = conn
+        .prepare("SELECT id FROM pools ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(rows, vec![1], "the creation wrote the family row");
+    assert_eq!(
+        coverages(&path),
+        vec![(1, Some(90), Some(90))],
+        "and the cursor snapshotted it at the pin"
+    );
+}
+
+const MANAGER: Address = Address::repeat_byte(0xcc);
+
+fn v3_spec(exchange_id: i64) -> ExchangeSpec {
+    ExchangeSpec {
+        id: exchange_id,
+        chain_id: CHAIN,
+        name: String::from("uniswap_v3"),
+        factory: FACTORY,
+        family: PoolFamily::V3,
+        event_topic: B256::ZERO,
+        fee_denominator: 1_000_000,
+        v2_fee_token: None,
+        rpc_fee_call: None,
+        last_update_block: None,
+        cursor_origin: None,
+    }
+}
+
+fn seeded_v3() -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-v3.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v3", FACTORY, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![
+                CHAIN,
+                Address::repeat_byte(0x01).to_checksum(None),
+                Address::repeat_byte(0x02).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (1, ?1, ?2, 'uniswap_v3', 1, 2, ?3)",
+            params![pair().to_checksum(None), CHAIN, exchange.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v3_pools (pool_id, tick_spacing, fee_token0, fee_token1, \
+             fee_denominator) VALUES (1, 60, 3000, 3000, 1000000)",
+            [],
+        )
+        .unwrap();
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+fn v4_spec(exchange_id: i64) -> ExchangeSpec {
+    ExchangeSpec {
+        id: exchange_id,
+        chain_id: CHAIN,
+        name: String::from("uniswap_v4"),
+        factory: MANAGER,
+        family: PoolFamily::V4,
+        event_topic: B256::ZERO,
+        fee_denominator: 1_000_000,
+        v2_fee_token: None,
+        rpc_fee_call: None,
+        last_update_block: None,
+        cursor_origin: None,
+    }
+}
+
+fn seeded_v4() -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-v4.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v4", MANAGER, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![
+                CHAIN,
+                Address::repeat_byte(0x01).to_checksum(None),
+                Address::repeat_byte(0x02).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+             VALUES (1, ?1, ?2, 'uniswap_v4', ?3)",
+            params![MANAGER.to_checksum(None), CHAIN, exchange.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, currency0_id, \
+             currency1_id, fee_currency0, fee_currency1, fee_denominator, tick_spacing) \
+             VALUES (1, ?1, ?2, 1, 2, 3000, 3000, 1000000, 60)",
+            params![
+                degenbot_pools::v4_pool_id(&v4_key()).to_string(),
+                Address::repeat_byte(0xdd).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+fn v4_key() -> degenbot_pools::V4PoolKey {
+    degenbot_pools::V4PoolKey {
+        currency0: Address::repeat_byte(0x01),
+        currency1: Address::repeat_byte(0x02),
+        fee: 3_000,
+        tick_spacing: 60,
+        hooks: Address::repeat_byte(0xdd),
+    }
+}
+
+fn v3_stub_pool() -> StubPool {
+    StubPool {
+        pool: pair(),
+        token0: Address::repeat_byte(0x01),
+        token1: Address::repeat_byte(0x02),
+        factory: FACTORY,
+        reserves: (1_000, 2_000, 1_700_000_100),
+        solidly: None,
+        ticks: vec![(-120, 20, -20), (120, 20, 20)],
+        tick_spacing: 60,
+        sqrt_price: 1_u128 << 96,
+        v3_fee: Some(3_000),
+    }
+}
+
+fn v4_stub_pool() -> common::bootstrap_node::StubV4Pool {
+    let mut pool = common::bootstrap_node::StubV4Pool::new(MANAGER, v4_key());
+    pool.ticks = vec![(-120, 20, -20), (120, 20, 20)];
+    pool.sqrt_price_x96 = alloy::primitives::U256::from(1_u8) << 96;
+    pool.liquidity = 1_000_000;
+    pool
+}
+
+/// B6-SC1 (1) — the V3 arm runs through `run_exchange_sync`: snapshot, report,
+/// pinned reads, and its own cursor.
+#[test]
+fn a_v3_run_covers_the_family_and_pins_its_tick_map_read() {
+    let (_dir, path, exchange_id) = seeded_v3();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![v3_stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v3_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            !report.batches.is_empty(),
+            "the V3 arm commits: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.total(), 1);
+        assert!(
+            report.is_complete(),
+            "the V3 run completes: {:?}",
+            report.stop
+        );
+    }
+    assert_eq!(
+        coverages(&path),
+        vec![(1, Some(90), Some(90))],
+        "the V3 pool snapshotted and covered its pin"
+    );
+    let pins = stub.state().call_pins.clone();
+    assert!(
+        pins.iter().all(|pin| pin.is_some()),
+        "no V3 read bypassed the pinned lane: {pins:?}"
+    );
+    assert!(
+        pins.iter().any(|pin| *pin == Some(90)),
+        "the tick-map read was pinned: {pins:?}"
+    );
+}
+
+/// B6-SC1 (2) — the V4 arm runs through `run_exchange_sync`: the managed-pool
+/// census, the pinned ext-load read, and the cursor on the managed subject.
+#[test]
+fn a_v4_run_covers_the_family_and_commits_its_managed_pool() {
+    let (_dir, path, exchange_id) = seeded_v4();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = vec![v4_stub_pool()];
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v4_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            !report.batches.is_empty(),
+            "the V4 arm commits: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.total(), 1, "the managed pool is in the report");
+        assert!(
+            report.is_complete(),
+            "the V4 run completes: {:?}",
+            report.stop
+        );
+    }
+    let conn = Connection::open(&path).unwrap();
+    let ticks: Vec<i64> = conn
+        .prepare(
+            "SELECT tick FROM managed_pool_liquidity_positions \
+             WHERE managed_pool_id = 1 ORDER BY tick",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(ticks, vec![-120, 120], "the V4 map committed");
+    let cursor: (String, Option<i64>) = conn
+        .query_row(
+            "SELECT state, snapshot_block FROM pool_sync_cursors \
+             WHERE subject_kind = 'managed_pool' AND subject_id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        cursor,
+        (String::from("ready"), Some(90)),
+        "the run caught the managed pool up to its target"
+    );
+}
+
+fn seeded_v3_empty() -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-v3-empty.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v3", FACTORY, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![
+                CHAIN,
+                Address::repeat_byte(0x01).to_checksum(None),
+                Address::repeat_byte(0x02).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+fn seeded_v4_empty() -> (TempDir, std::path::PathBuf, i64) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-v4-empty.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v4", MANAGER, None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![
+                CHAIN,
+                Address::repeat_byte(0x01).to_checksum(None),
+                Address::repeat_byte(0x02).to_checksum(None)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+             VALUES (1, ?1, ?2, 'uniswap_v4', ?3)",
+            params![MANAGER.to_checksum(None), CHAIN, exchange.id],
+        )
+        .unwrap();
+        exchange.id
+    };
+    (dir, path, exchange_id)
+}
+
+/// The empty-registry case for V3: an empty registry must DISCOVER its first pool
+/// from the factory's `PoolCreated`, snapshot it, and report complete BECAUSE it
+/// discovered.
+#[test]
+fn an_empty_v3_exchange_discovers_its_first_pool() {
+    let (_dir, path, exchange_id) = seeded_v3_empty();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![v3_stub_pool()]);
+    state.honor_log_address_filter = true;
+    state.logs.push(common::bootstrap_node::v3_pool_created_log(
+        FACTORY,
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        3_000,
+        60,
+        pair(),
+        85,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v3_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.view.total(),
+            1,
+            "the V3 creation is discovered: {:?}",
+            report.stop
+        );
+        assert!(
+            report.is_complete(),
+            "and the discovered pool is snapshotted: {:?}",
+            report.stop
+        );
+    }
+    let conn = Connection::open(&path).unwrap();
+    let rows: Vec<i64> = conn
+        .prepare("SELECT id FROM pools ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(rows, vec![1], "the V3 creation wrote the family row");
+    assert_eq!(
+        coverages(&path),
+        vec![(1, Some(90), Some(90))],
+        "and the cursor snapshotted it"
+    );
+}
+
+/// B6-SC1 — the same for V4: an empty registry must discover from the manager's
+/// `Initialize`, write the managed-pool rows, snapshot, and report complete.
+#[test]
+fn an_empty_v4_exchange_discovers_its_first_managed_pool() {
+    let (_dir, path, exchange_id) = seeded_v4_empty();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = vec![v4_stub_pool()];
+    state.logs.push(common::bootstrap_node::v4_initialize_log(
+        MANAGER,
+        &v4_key(),
+        alloy::primitives::U256::from(1_u8) << 96,
+        0,
+        85,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v4_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.view.total(),
+            1,
+            "the V4 Initialize is discovered: {:?}",
+            report.stop
+        );
+        assert!(
+            report.is_complete(),
+            "and the managed pool is snapshotted: {:?}",
+            report.stop
+        );
+    }
+    let conn = Connection::open(&path).unwrap();
+    let managed: Vec<i64> = conn
+        .prepare("SELECT id FROM managed_pools ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert_eq!(
+        managed,
+        vec![1],
+        "the Initialize wrote the managed pool row"
+    );
+    let detail: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM uniswap_v4_pools WHERE managed_pool_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(detail, 1, "and its V4 detail row");
+    let cursor: (String, Option<i64>) = conn
+        .query_row(
+            "SELECT state, snapshot_block FROM pool_sync_cursors \
+             WHERE subject_kind = 'managed_pool' AND subject_id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        cursor,
+        (String::from("ready"), Some(90)),
+        "and the cursor snapshotted it at the pin"
+    );
+}
+
+/// A creation OLDER than the discovery lookback window is never
+/// scanned, so the factory's candidates stay unregistered. The run must say the
+/// exchange is UNRECONCILED, never Complete with an empty registry.
+#[test]
+fn an_out_of_window_creation_is_not_reported_complete() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    // Head 6_086 with the creation at 85: outside DISCOVERY_LOOKBACK_BLOCKS (5_000).
+    let mut state = StubState::new(CHAIN as u64, 6_084, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        FACTORY,
+        pair(),
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        85,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(
+        !report.is_complete(),
+        "an unreconciled exchange is never complete: {:?}",
+        report.stop
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 1,
+            covered_history: false,
+            range_unavailable: false,
+        },
+        "the run names the factory candidate it could not register"
+    );
+    assert_eq!(report.view.total(), 0);
+}
+
+/// A node that no longer serves the creation range leaves the same
+/// unreconciled state, and the run says so rather than reporting Complete.
+#[test]
+fn an_unavailable_creation_range_is_not_reported_complete() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    state.log_range_unavailable = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(
+        !report.is_complete(),
+        "a pruned log range leaves the exchange unreconciled: {:?}",
+        report.stop
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 1,
+            covered_history: true,
+            range_unavailable: true,
+        },
+        "and the missing evidence is named"
+    );
+}
+
+/// The positive control: a factory that reports NO candidate and a store with no
+/// pool is legitimately complete — emptiness must still be allowed to be success.
+#[test]
+fn an_empty_factory_is_still_legitimately_complete() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(report.view.total(), 0);
+    assert!(
+        report.is_complete(),
+        "an empty factory is complete: {:?}",
+        report.stop
+    );
+    assert_eq!(report.stop, RunStop::Complete);
+}
+
+/// Family-uniform: a V4 run whose creation history was never fully
+/// scanned cannot claim an empty registry is complete either. The `PoolManager`
+/// publishes no pool list, so the uniform rule leans on `covered_history`: with a
+/// head far beyond the lookback window the scan was truncated.
+#[test]
+fn an_out_of_window_v4_creation_is_not_reported_complete() {
+    let (_dir, path, exchange_id) = seeded_v4_empty();
+    // Head 6_086: the lookback window starts at 1_086, above the creation at 85.
+    let mut state = StubState::new(CHAIN as u64, 6_084, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = vec![v4_stub_pool()];
+    state.logs.push(common::bootstrap_node::v4_initialize_log(
+        MANAGER,
+        &v4_key(),
+        alloy::primitives::U256::from(1_u8) << 96,
+        0,
+        85,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &v4_spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(
+        !report.is_complete(),
+        "a V4 run with a truncated discovery window is never complete: {:?}",
+        report.stop
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: false,
+            range_unavailable: false,
+        },
+        "the refusal names the truncation, not a candidate count V4 cannot have"
+    );
+}
+
+/// The last sub-case: a V4 run whose discovery scan was REFUSED
+/// cannot claim an empty registry is complete either — V4 has no candidate
+/// count, so the refusal itself is the evidence.
+#[test]
+fn an_unavailable_creation_range_is_not_reported_complete_for_v4() {
+    let (_dir, path, exchange_id) = seeded_v4_empty();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = vec![v4_stub_pool()];
+    state.log_range_unavailable = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &v4_spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(
+        !report.is_complete(),
+        "a refused discovery range leaves the V4 exchange unreconciled: {:?}",
+        report.stop
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: true,
+            range_unavailable: true,
+        },
+        "the refusal names the unavailable range"
+    );
+    assert_eq!(report.view.total(), 0);
+}
+
+/// A creation AT GENESIS must be discovered, not skipped by an interval
+/// that starts at block 1. Run for all three families.
+#[test]
+fn a_genesis_creation_is_discovered_for_every_family() {
+    // V2
+    {
+        let (_dir, path, exchange_id) = empty_exchange_v2();
+        let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+        state.honor_log_address_filter = true;
+        state.logs.push(common::bootstrap_node::v2_pair_created_log(
+            FACTORY,
+            pair(),
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            0,
+            1,
+        ));
+        let stub = StubNode::spawn(state);
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.view.total(),
+            1,
+            "V2: the genesis creation is discovered: {:?}",
+            report.stop
+        );
+        assert!(report.is_complete(), "V2: and snapshotted");
+    }
+    // V3
+    {
+        let (_dir, path, exchange_id) = seeded_v3_empty();
+        let mut state = StubState::new(CHAIN as u64, 88, vec![v3_stub_pool()]);
+        state.honor_log_address_filter = true;
+        state.logs.push(common::bootstrap_node::v3_pool_created_log(
+            FACTORY,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            3_000,
+            60,
+            pair(),
+            0,
+            1,
+        ));
+        let stub = StubNode::spawn(state);
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v3_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.view.total(),
+            1,
+            "V3: the genesis creation is discovered: {:?}",
+            report.stop
+        );
+    }
+    // V4 — the family the reviewer's falsifier named.
+    {
+        let (_dir, path, exchange_id) = seeded_v4_empty();
+        let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+        state.honor_log_address_filter = true;
+        state.v4_pools = vec![v4_stub_pool()];
+        state.logs.push(common::bootstrap_node::v4_initialize_log(
+            MANAGER,
+            &v4_key(),
+            alloy::primitives::U256::from(1_u8) << 96,
+            0,
+            0,
+            1,
+        ));
+        let stub = StubNode::spawn(state);
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v4_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.view.total(),
+            1,
+            "V4: an `Initialize` at block 0 is discovered, not reported empty-complete: {:?}",
+            report.stop
+        );
+        assert!(report.is_complete());
+    }
+}
+
+/// A PARTIAL discovery must not complete: two candidates, one inside the
+/// lookback (discovered) and one before it (never delivered). Run for all three
+/// families, both directions: partial -> DiscoveryIncomplete, both-in-window -> Complete.
+#[test]
+fn a_partially_discovered_candidate_set_is_never_complete() {
+    // ---- V2 ----
+    {
+        let (_dir, path, exchange_id) = empty_exchange_v2();
+        let mut state = StubState::new(CHAIN as u64, 6_084, vec![stub_pool()]);
+        state.honor_log_address_filter = true;
+        let mut listed_b = stub_pool();
+        listed_b.pool = Address::repeat_byte(0xb5);
+        state.pools.push(listed_b);
+        // A: inside the window (block 6_085); B: far outside (block 85).
+        state.logs.push(common::bootstrap_node::v2_pair_created_log(
+            FACTORY,
+            pair(),
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            6_085,
+            1,
+        ));
+        state.logs.push(common::bootstrap_node::v2_pair_created_log(
+            FACTORY,
+            Address::repeat_byte(0xb5),
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            85,
+            1,
+        ));
+        let stub = StubNode::spawn(state);
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            !report.is_complete(),
+            "V2 partial discovery is not complete: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.total(), 1, "V2: only A was discovered");
+        assert_eq!(
+            report.stop,
+            RunStop::DiscoveryIncomplete {
+                candidates: 1,
+                covered_history: false,
+                range_unavailable: false
+            }
+        );
+        assert_eq!(report.reconciliation_overshoot, 0);
+    }
+    // ---- V3 ----
+    {
+        let (_dir, path, exchange_id) = seeded_v3_empty();
+        let mut state = StubState::new(CHAIN as u64, 6_084, vec![v3_stub_pool()]);
+        state.honor_log_address_filter = true;
+        let mut listed_b = v3_stub_pool();
+        listed_b.pool = Address::repeat_byte(0xb5);
+        state.pools.push(listed_b);
+        state.logs.push(common::bootstrap_node::v3_pool_created_log(
+            FACTORY,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            3_000,
+            60,
+            pair(),
+            6_085,
+            1,
+        ));
+        state.logs.push(common::bootstrap_node::v3_pool_created_log(
+            FACTORY,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            3_000,
+            60,
+            Address::repeat_byte(0xb5),
+            85,
+            1,
+        ));
+        let stub = StubNode::spawn(state);
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v3_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            !report.is_complete(),
+            "V3 partial discovery is not complete: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.total(), 1);
+        assert_eq!(
+            report.stop,
+            RunStop::DiscoveryIncomplete {
+                candidates: 1,
+                covered_history: false,
+                range_unavailable: false
+            }
+        );
+    }
+    // ---- V4 (no enumeration: covered_history carries it) ----
+    {
+        let (_dir, path, exchange_id) = seeded_v4_empty();
+        let mut state = StubState::new(CHAIN as u64, 6_084, Vec::new());
+        state.honor_log_address_filter = true;
+        state.v4_pools = vec![v4_stub_pool()];
+        state.logs.push(common::bootstrap_node::v4_initialize_log(
+            MANAGER,
+            &v4_key(),
+            alloy::primitives::U256::from(1_u8) << 96,
+            0,
+            6_085,
+            1,
+        ));
+        state.logs.push(common::bootstrap_node::v4_initialize_log(
+            MANAGER,
+            &v4_key(),
+            alloy::primitives::U256::from(1_u8) << 96,
+            0,
+            85,
+            2,
+        ));
+        let stub = StubNode::spawn(state);
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v4_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert!(
+            !report.is_complete(),
+            "V4 partial discovery is not complete: {:?}",
+            report.stop
+        );
+        assert_eq!(report.view.total(), 1);
+        assert_eq!(
+            report.stop,
+            RunStop::DiscoveryIncomplete {
+                candidates: 0,
+                covered_history: false,
+                range_unavailable: false
+            }
+        );
+    }
+}
+
+/// The other direction: BOTH candidates inside the window reconcile and complete —
+/// a rule that never completes would be as wrong as one that always does.
+#[test]
+fn a_fully_reconciled_candidate_set_completes() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let mut second = stub_pool();
+    second.pool = Address::repeat_byte(0xb5);
+    state.pools.push(second);
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        FACTORY,
+        pair(),
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        85,
+        1,
+    ));
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        FACTORY,
+        Address::repeat_byte(0xb5),
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        86,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.view.total(),
+        2,
+        "both candidates discovered: {:?}",
+        report.stop
+    );
+    assert!(report.is_complete(), "and reconciled: {:?}", report.stop);
+    assert_eq!(report.reconciliation_overshoot, 0);
+}
+
+/// Emitter scope: a creation log from an address that is NOT the exchange factory
+/// is ignored, so it can never inflate the store and mask an outstanding candidate.
+#[test]
+fn a_foreign_emitter_creation_cannot_inflate_the_store() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    let foreign = Address::repeat_byte(0x99);
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        foreign,
+        pair(),
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        85,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.view.total(),
+        0,
+        "a foreign emitter registers nothing"
+    );
+    assert_eq!(report.reconciliation_overshoot, 0);
+    assert!(
+        report.is_complete(),
+        "an empty factory stays complete: {:?}",
+        report.stop
+    );
+}
+
+/// Two exchanges SHARING one factory: exchange 1 must complete once its
+/// own pair is caught up. A row-less-scope-blind count left it perpetually
+/// `DiscoveryIncomplete`.
+#[test]
+fn a_shared_factory_does_not_leave_an_exchange_incomplete() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("run-shared-factory.db");
+    let (exchange_one, exchange_two) = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let one = db
+            .upsert_exchange(CHAIN, "uniswap_v2", FACTORY, None)
+            .unwrap();
+        // A SECOND exchange row sharing the factory: upsert is factory-identity
+        // keyed, so the shared-factory case must be inserted directly.
+        let two = {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO exchanges (chain_id, name, factory, active) VALUES (?1, ?2, ?3, 1)",
+                params![CHAIN, "uniswap_v2", FACTORY.to_checksum(None)],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            drop(conn);
+            id
+        };
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals)              VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+            params![CHAIN, Address::repeat_byte(0x01).to_checksum(None), Address::repeat_byte(0x02).to_checksum(None)],
+        )
+        .unwrap();
+        for (id, address, exchange_id) in [
+            (1_i64, pair(), one.id),
+            (2, Address::repeat_byte(0xb5), two),
+        ] {
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id)                  VALUES (?1, ?2, ?3, 'uniswap_v2', 1, 2, ?4)",
+                params![id, address.to_checksum(None), CHAIN, exchange_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator)                  VALUES (?1, 3, 3, 1000)",
+                params![id],
+            )
+            .unwrap();
+        }
+        (one.id, two)
+    };
+    let _ = exchange_two;
+    let mut first = stub_pool();
+    first.pool = pair();
+    let mut second = stub_pool();
+    second.pool = Address::repeat_byte(0xb5);
+    let mut state = StubState::new(CHAIN as u64, 88, vec![first, second]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_one),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(report.view.total(), 1, "exchange 1 owns one pool");
+    assert_eq!(report.reconciliation_overshoot, 0);
+    assert!(
+        report.is_complete(),
+        "exchange 1 has no outstanding candidate and must complete: {:?}",
+        report.stop
+    );
+}
+
+/// The other direction, unchanged: a genuine unregistered candidate for THIS
+/// exchange still reports incomplete.
+#[test]
+fn an_unregistered_candidate_still_reports_incomplete() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(
+        !report.is_complete(),
+        "a row-less candidate is outstanding: {:?}",
+        report.stop
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 1,
+            covered_history: true,
+            range_unavailable: false
+        }
+    );
+}

@@ -34,6 +34,7 @@ pub mod backfill;
 pub mod boot_gap;
 pub mod bootstrap;
 pub mod coordinator;
+pub mod coordinator_run;
 pub mod family_sync;
 pub mod fetch;
 pub mod registry;
@@ -66,6 +67,9 @@ pub use coordinator::{
     DbPoolSyncStore, FamilyWrite, PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent,
     PoolSyncStore, ResnapshotReason, SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
     RECEIPT_RETENTION_WINDOW_BLOCKS,
+};
+pub use coordinator_run::{
+    run_exchange_sync, BatchTiming, CoordinatorRunError, CoordinatorRunReport, RunStop,
 };
 pub use family_sync::{
     V2AdapterSpec, V2Creation, V2EventPayload, V2Observed, V2ObservedKind, V2PoolAdapter,

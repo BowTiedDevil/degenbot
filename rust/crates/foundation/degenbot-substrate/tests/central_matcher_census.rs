@@ -31,7 +31,16 @@ use std::sync::OnceLock;
 /// `BotState::pool_family` reads the typed family and renders
 /// `RegisteredPoolFamily::tag`, so the only family-name spelling lives on the
 /// enum.
-const PINNED_MATCH_ENTRY_CENSUS: usize = 21;
+// The updater's run entry contributes a row that is NOT a central-matcher
+// dispatch row: it is `match entry` over the updater's own `CoordinatorTrace`
+// enum in a per-step counting loop over an append-only trace, shared by all
+// three families. ADR-073 D2's rule is one dispatch row PER FAMILY at each
+// central site; this row dispatches no family.
+// The literal-count scan is broader than the rule it enforces, so a
+// non-dispatch row is admitted and named rather than restructured to dodge the
+// token. If this census is to keep trending down, the scan should count family
+// dispatch rows specifically.
+const PINNED_MATCH_ENTRY_CENSUS: usize = 22;
 
 /// The reintroduction marker the census counts (shared by the workspace scan
 /// and the synthetic-fixture negative probe, so the probe witnesses the same

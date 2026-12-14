@@ -88,7 +88,7 @@ fn pool_hash_text(pool_id: B256) -> String {
 }
 
 /// The immutable key a committed `uniswap_v4_pools` row states.
-fn key_from_row(row: &V4PoolRowInput) -> Option<V4PoolKey> {
+pub(crate) fn key_from_row(row: &V4PoolRowInput) -> Option<V4PoolKey> {
     Some(V4PoolKey {
         currency0: row.currency0_address,
         currency1: row.currency1_address,
@@ -464,7 +464,7 @@ impl<'db> V4PoolEvents<'db> {
     ///
     /// The door resolves on the pool identity record, so the id is stated
     /// truthfully BEFORE the detail row exists and a duplicate `Initialize`
-    /// answers the same id with `created == false` (ADR-119 D6, IN5VQV).
+    /// answers the same id with `created == false` (ADR-119 D6).
     fn name_creation_row(&self, pool_hash: &str) -> Result<(i64, bool), AdapterError> {
         let manager = self.manager.to_checksum(None);
         self.db
@@ -618,7 +618,14 @@ impl<'db> V4PoolEvents<'db> {
     ) -> Result<Vec<PoolSyncEvent<V4EventPayload>>, AdapterError> {
         self.maps.clear();
         self.learn_rows()?;
-        let from_block = after_block.saturating_add(1);
+        // Genesis is INSIDE the interval when the scan starts at the chain start:
+        // `after_block == 0` means the window reaches block 0, and skipping it would
+        // silently omit a creation at genesis.
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
         let through_block = through.block_number();
         if from_block > through_block {
             return Ok(Vec::new());
@@ -854,7 +861,7 @@ impl<'db> V4PoolEvents<'db> {
                 // Detail ONLY: the base row and its identity record were named
                 // by the creation door at scan time, so this write can never
                 // mint a second base row, and the id the cursor names is the
-                // door's own answer (IN5VQV). The write is idempotent
+                // door's own answer. The write is idempotent
                 // (ON CONFLICT DO UPDATE), which is also what a retry after a
                 // rolled-back chunk needs.
                 degenbot_db::sync::pool_sync_family::upsert_v4_pool_detail(
