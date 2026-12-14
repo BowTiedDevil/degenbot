@@ -150,7 +150,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [117](ADR-117-profit-asset-set-and-the-per-shape-currency-bridge-contract.md) | The profit-asset set and the per-shape currency-bridge contract | accepted (design; implementation tracked by epic `QISN7B`) |
 | [118](ADR-118-certified-compiler-builds.md) | Certified compiler builds — the tag names semantics; a compiler bump appends a build | accepted (implemented) |
 | [119](ADR-119-moving-pin-pool-synchronization.md) | Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator | proposed (design; implementation tracked by epic `ITMPEG`) |
-| [120](ADR-120-discovery-completeness-predicate.md) | Discovery completeness is a two-sided predicate — never complete with an unreconciled candidate, always complete when none remains | proposed (design; the property matrix binds P1–P4 per family and scope case) |
+| [120](ADR-120-discovery-completeness-predicate.md) | Discovery completeness is a two-sided predicate — never complete with an unreconciled candidate, always complete when none remains; a withheld V4 `Initialize` is an accepted, named limit | proposed (design; the property matrix binds P1–P4 per family and scope case; limit 5 records the V4 truncation gap with its red tripwire) |
 
 ## Historical — provenance only
 
