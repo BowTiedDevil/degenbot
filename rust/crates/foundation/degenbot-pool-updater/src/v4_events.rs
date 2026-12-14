@@ -105,7 +105,7 @@ fn key_from_row(row: &V4PoolRowInput) -> Option<V4PoolKey> {
 /// log index inside it. A map restored with this stamp therefore refuses any
 /// event the coordinator classifies as already covered and admits the first
 /// event of the next block.
-fn end_of_block(block: u64) -> ChainPosition {
+pub(crate) fn end_of_block(block: u64) -> ChainPosition {
     ChainPosition::at_log(block, u64::MAX)
 }
 

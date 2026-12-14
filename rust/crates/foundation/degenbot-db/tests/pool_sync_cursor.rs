@@ -875,6 +875,18 @@ fn enumeration_includes_snapshotting_and_resnapshot_rows() {
 #[test]
 fn family_writes_receipts_and_coverage_commit_together_in_one_transaction() {
     let (_dir, path, exchange_id) = seeded();
+    {
+        // The V3 marker lives on the family subclass row: without it the map
+        // write below would stamp nowhere, which the marker door now refuses.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v3_pools \
+             (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator) \
+             VALUES (1, 60, 3000, 3000, 1000000)",
+            [],
+        )
+        .unwrap();
+    }
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     db.register_pool_sync_subjects(exchange_id, &[POOL_ONE])
         .unwrap();

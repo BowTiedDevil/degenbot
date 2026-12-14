@@ -34,6 +34,7 @@ pub mod backfill;
 pub mod boot_gap;
 pub mod bootstrap;
 pub mod coordinator;
+pub mod family_sync;
 pub mod fetch;
 pub mod registry;
 pub mod run;
@@ -65,6 +66,10 @@ pub use coordinator::{
     DbPoolSyncStore, FamilyWrite, PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent,
     PoolSyncStore, ResnapshotReason, SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
     RECEIPT_RETENTION_WINDOW_BLOCKS,
+};
+pub use family_sync::{
+    V3AdapterSpec, V3Creation, V3EventPayload, V3LiquidityMovement, V3Observed, V3PoolAdapter,
+    V3SnapshotWrite,
 };
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,

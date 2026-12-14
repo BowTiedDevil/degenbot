@@ -755,6 +755,102 @@ pub fn v4_log(
     serde_json::to_value(log).expect("the served log serializes")
 }
 
+/// A canonical V3 `Mint` log: `owner`/`tickLower`/`tickUpper` indexed, then
+/// `(sender, amount, amount0, amount1)`.
+pub fn v3_mint_log(
+    pool: Address,
+    owner: Address,
+    tick_lower: i32,
+    tick_upper: i32,
+    amount: u128,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    fn tick_word(tick: i32) -> B256 {
+        let mut word = [0_u8; 32];
+        word[28..32].copy_from_slice(&tick.to_be_bytes());
+        if tick < 0 {
+            word[..28].fill(0xff);
+        }
+        B256::new(word)
+    }
+    let mut data = Vec::with_capacity(128);
+    data.extend_from_slice(&word_address(owner));
+    for value in [U256::from(amount), U256::from(amount), U256::from(amount)] {
+        data.extend_from_slice(&value.to_be_bytes::<32>());
+    }
+    let topics = vec![
+        degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
+        B256::from_slice(&word_address(owner)),
+        tick_word(tick_lower),
+        tick_word(tick_upper),
+    ];
+    v4_log(pool, topics, data, block, log_index)
+}
+
+/// A canonical V3 `Burn` log: `owner`/`tickLower`/`tickUpper` indexed, then
+/// `(amount, amount0, amount1)`.
+pub fn v3_burn_log(
+    pool: Address,
+    owner: Address,
+    tick_lower: i32,
+    tick_upper: i32,
+    amount: u128,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    fn tick_word(tick: i32) -> B256 {
+        let mut word = [0_u8; 32];
+        word[28..32].copy_from_slice(&tick.to_be_bytes());
+        if tick < 0 {
+            word[..28].fill(0xff);
+        }
+        B256::new(word)
+    }
+    let mut data = Vec::with_capacity(96);
+    for value in [U256::from(amount), U256::ZERO, U256::ZERO] {
+        data.extend_from_slice(&value.to_be_bytes::<32>());
+    }
+    let topics = vec![
+        degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
+        B256::from_slice(&word_address(owner)),
+        tick_word(tick_lower),
+        tick_word(tick_upper),
+    ];
+    v4_log(pool, topics, data, block, log_index)
+}
+
+/// A canonical V3 `PoolCreated` log: `token0`/`token1`/`fee` indexed, then
+/// `(tickSpacing, pool)`.
+pub fn v3_pool_created_log(
+    factory: Address,
+    token0: Address,
+    token1: Address,
+    fee: u32,
+    tick_spacing: i32,
+    pool: Address,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    let mut fee_word = [0_u8; 32];
+    fee_word[29..32].copy_from_slice(&fee.to_be_bytes()[1..4]);
+    let mut data = Vec::with_capacity(64);
+    let mut spacing_word = [0_u8; 32];
+    spacing_word[28..32].copy_from_slice(&tick_spacing.to_be_bytes());
+    if tick_spacing < 0 {
+        spacing_word[..28].fill(0xff);
+    }
+    data.extend_from_slice(&spacing_word);
+    data.extend_from_slice(&word_address(pool));
+    let topics = vec![
+        degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC,
+        B256::from_slice(&word_address(token0)),
+        B256::from_slice(&word_address(token1)),
+        B256::new(fee_word),
+    ];
+    v4_log(factory, topics, data, block, log_index)
+}
+
 fn write_response(stream: &mut TcpStream, response: &Value) -> std::io::Result<()> {
     let body = response.to_string();
     let head = format!(

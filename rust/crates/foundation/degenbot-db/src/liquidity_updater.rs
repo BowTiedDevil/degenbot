@@ -919,7 +919,7 @@ impl DegenbotDb {
                 "pool {pool_id} has kind {kind:?}, not a V3 family discriminator"
             ))
         })?;
-        conn.execute(
+        let updated = conn.execute(
             &format!(
                 "UPDATE {subclass_table} SET liquidity_update_block = ?1, \
                  liquidity_update_log_index = ?2 WHERE pool_id = ?3"
@@ -930,6 +930,16 @@ impl DegenbotDb {
                 pool_id
             ],
         )?;
+        // A marker UPDATE that matches no row is not success: it is a marker
+        // that was never written, which is exactly the state a commit-time
+        // fence reports as "no stamped marker" while the caller believes the
+        // chunk stamped one. The subclass row is the marker's home, so its
+        // absence is a missing row, not a tolerance.
+        if updated == 0 {
+            return Err(DbError::MissingRow(format!(
+                "{subclass_table} row for pool {pool_id} (the V3 marker's home)"
+            )));
+        }
         Ok(())
     }
 
