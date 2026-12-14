@@ -1287,6 +1287,19 @@ impl EngineDriver {
             return report;
         }
         let report = self.teardown().await;
+        // The clean-stop chain: a process-global whose drain is a thread join
+        // (the simulation JIT's compile workers) is joined here rather than
+        // left to process exit. `spawn_blocking` keeps the join off the
+        // runtime, and the latch above keeps one clean stop from draining twice.
+        if tokio::task::spawn_blocking(degenbot_core::process_exit::drain_clean_stop)
+            .await
+            .is_err()
+        {
+            op_warn!(
+                domain = pump,
+                "the clean-stop teardown chain panicked; the process-exit chain remains the drain"
+            );
+        }
         *slot = Some(report);
         report
     }
@@ -1990,6 +2003,27 @@ mod tests {
         assert!(
             runtime().block_on(async { stream.recv().await }).is_none(),
             "a second read stays ended"
+        );
+    }
+
+    /// A clean stop drains the process clean-stop chain, which is how a
+    /// process-global whose drain is a thread join — the simulation JIT's
+    /// compile workers — is joined without waiting for exit.
+    #[test]
+    fn close_drains_the_clean_stop_chain() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DRAINS: AtomicUsize = AtomicUsize::new(0);
+        degenbot_core::process_exit::register_clean_stop("driver-close-test", || {
+            DRAINS.fetch_add(1, Ordering::Relaxed);
+        });
+        let before = DRAINS.load(Ordering::Relaxed);
+        let driver = driver_for_test();
+        let _ = runtime().block_on(driver.close());
+        assert!(
+            DRAINS.load(Ordering::Relaxed) > before,
+            "the close ran the clean-stop chain: the chain is how a process-global with a \
+             thread join is drained before exit"
         );
     }
 

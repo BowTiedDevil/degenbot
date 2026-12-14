@@ -97,6 +97,18 @@ pub fn shared_runner() -> Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>> {
     }
 }
 
+/// Drains the process-shared JIT pool for exit: terminal for the process.
+///
+/// Takes the holder out of the process slot and drops it, which joins every
+/// compile worker before it returns; no later [`shared_runner`] arms a pool
+/// again. The process-exit hook the first arming installs calls this, so a
+/// compile still in codegen is joined before libc's exit handlers reach LLVM's
+/// `cl::opt` statics.
+pub fn shutdown() {
+    #[cfg(feature = "evm2-jit")]
+    armed::shutdown();
+}
+
 /// The armed backend's cumulative compile/lookup telemetry, or `None` when the
 /// JIT is not armed in this process (feature off, or `simulation.sim_jit` off).
 ///
@@ -138,11 +150,15 @@ mod armed {
     use ::evm2::evm::InterpreterRunner;
     use ::evm2::BaseEvmTypes;
     use ::evm2_jit::runtime::{
-        ArtifactStore, CompilationEvent, CompilationKind, JitBackend, RuntimeConfig,
-        RuntimeStatsSnapshot, RuntimeTuning,
+        ArtifactStore, CompilationEvent, CompilationKind, JitBackend, LookupCode, LookupRequest,
+        RuntimeCacheKey, RuntimeConfig, RuntimeStatsSnapshot, RuntimeTuning,
     };
+    use alloy::primitives::keccak256;
     use degenbot_bot::instruments::{record, CensusEvent};
-    use degenbot_core::op_warn;
+    use degenbot_core::process_exit;
+    use degenbot_core::{op_error, op_info, op_warn};
+
+    use crate::sim::evm2::handle::EVM2_PRODUCTION_SPEC;
 
     /// The generation stamp of one backend.
     ///
@@ -320,13 +336,233 @@ mod armed {
         slot.acquire(Instant::now(), durable_store)
     }
 
+    /// How long a drain waits for the compile workers to be joined.
+    ///
+    /// The same window upstream's `sync_compile_timeout` gives a synchronous
+    /// compile; a worker still inside LLVM past it is not waited for at exit,
+    /// where the process has already reached the exit handlers.
+    pub(super) const DRAIN_DEADLINE: Duration = Duration::from_secs(25);
+
+    /// The status the exit drain leaves the process with when it overruns
+    /// [`DRAIN_DEADLINE`].
+    ///
+    /// An exit handler is given no exit status to preserve, so the overrun
+    /// names its own: fail-closed (a run that could not drain exits non-zero)
+    /// rather than `0`, which would mask the failure.
+    pub(super) const DRAIN_OVERRUN_EXIT_STATUS: i32 = 1;
+
+    /// One opcode: the warm-up compile's whole program.
+    const WARMUP_CODE: &[u8] = &[0x00];
+
+    /// The warm-up compile request: a program that compiles in one translation
+    /// unit, run only to construct LLVM's static state.
+    fn warmup_request() -> LookupRequest<'static> {
+        LookupRequest {
+            key: RuntimeCacheKey {
+                code_hash: keccak256(WARMUP_CODE),
+                spec_id: EVM2_PRODUCTION_SPEC,
+            },
+            code: LookupCode::Bytes(WARMUP_CODE),
+        }
+    }
+
     /// Whether `simulation.sim_jit` arms the JIT in this process.
     fn arm() -> Option<Mutex<HolderSlot>> {
-        if degenbot_config::holder::config().simulation.sim_jit {
-            Some(Mutex::new(HolderSlot::new()))
-        } else {
-            None
+        if !degenbot_config::holder::config().simulation.sim_jit {
+            return None;
         }
+        let mut slot = HolderSlot::new();
+        // LLVM constructs the statics its target-init path uses lazily, on the
+        // first compile, and registers their destructors with the C exit
+        // machinery THEN — after an earlier exit-handler installation, and
+        // therefore (LIFO) running ahead of it. One tiny synchronous compile
+        // here constructs that state before the exit handler is installed, so
+        // those destructors sit behind the drain instead of ahead of it.
+        if let Some(holder) = slot.acquire(Instant::now(), durable_store) {
+            let warm = holder.backend.compile_jit_sync(warmup_request());
+            if let Err(error) = warm {
+                op_warn!(
+                    domain = sim,
+                    error = %error,
+                    "the JIT warm-up compile failed; the exit drain may run after LLVM's lazily-constructed statics are destroyed"
+                );
+            }
+        }
+        register_process_hooks();
+        Some(Mutex::new(slot))
+    }
+
+    /// Installs this process's JIT teardown, once per process: [`arm`] runs
+    /// once, from `SLOT`'s `get_or_init`.
+    ///
+    /// The exit handler is installed only now — after the warm-up compile
+    /// constructed LLVM's lazily-registered statics — so its LIFO position is
+    /// ahead of every one of their destructors. The exit hook drains the slot
+    /// terminally there; the clean-stop hook drains it at a session stop and
+    /// leaves the slot serving, so a later session arms a fresh pool.
+    fn register_process_hooks() {
+        process_exit::install_exit_handler();
+        process_exit::register_exit("evm2-jit", shutdown);
+        process_exit::register_clean_stop("evm2-jit", release);
+    }
+
+    /// Takes the serving holder out of the slot under its lock.
+    ///
+    /// The caller drops the returned `Arc` OUTSIDE the lock: the drop joins the
+    /// compile workers, and a `holder()` caller arriving during that join must
+    /// not wait behind the slot lock for it.
+    fn take_from_slot(
+        take: impl FnOnce(&mut HolderSlot) -> Option<Arc<Holder>>,
+    ) -> Option<Arc<Holder>> {
+        let slot = SLOT.get()?.as_ref()?;
+        let mut slot = match slot.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        take(&mut slot)
+    }
+
+    /// What one drain did, for the line both callers report.
+    struct DrainOutcome {
+        /// Whether the join finished inside [`DRAIN_DEADLINE`].
+        joined: bool,
+        /// Compiles dispatched and not yet settled when the drain began.
+        in_flight: u64,
+        /// Handles still holding the runner when the drain began: each keeps the
+        /// backend (and with it the pool) alive past the holder's drop.
+        shared_runners: usize,
+        /// How long the drain took, in milliseconds.
+        elapsed_ms: u64,
+    }
+
+    /// Drops `holder` on a detached thread, waiting at most [`DRAIN_DEADLINE`]
+    /// for the drop to finish.
+    ///
+    /// The drop IS the pool's join: the last `JitBackend` clone drops the
+    /// backend thread, whose `WorkerPool` joins every compile worker. An
+    /// in-process LLVM codegen cannot be cancelled (`cancel_in_flight` only
+    /// reaches the out-of-process helper), so the deadline is the only bound.
+    fn drain(holder: Option<Arc<Holder>>) -> DrainOutcome {
+        let Some(holder) = holder else {
+            return DrainOutcome {
+                joined: true,
+                in_flight: 0,
+                shared_runners: 0,
+                elapsed_ms: 0,
+            };
+        };
+        let in_flight = in_flight_compiles(&holder.backend);
+        let shared_runners = Arc::strong_count(&holder.runner).saturating_sub(1);
+        let started = Instant::now();
+        let handed = Arc::new(Mutex::new(Some(holder)));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_side = Arc::clone(&handed);
+        let spawned = std::thread::Builder::new()
+            .name("evm2-jit-drain".to_owned())
+            .spawn(move || {
+                let holder = match worker_side.lock() {
+                    Ok(mut slot) => slot.take(),
+                    Err(poisoned) => poisoned.into_inner().take(),
+                };
+                drop(holder);
+                let _ = done_tx.send(());
+            });
+        let joined = match spawned {
+            Ok(_) => done_rx.recv_timeout(DRAIN_DEADLINE).is_ok(),
+            // No thread to bound: the drop runs on this thread rather than
+            // leaving the pool undrained.
+            Err(_) => {
+                let holder = match handed.lock() {
+                    Ok(mut slot) => slot.take(),
+                    Err(poisoned) => poisoned.into_inner().take(),
+                };
+                drop(holder);
+                true
+            }
+        };
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        DrainOutcome {
+            joined,
+            in_flight,
+            shared_runners,
+            elapsed_ms,
+        }
+    }
+
+    /// Compiles dispatched through `backend` and not yet settled.
+    fn in_flight_compiles(backend: &JitBackend) -> u64 {
+        let stats = backend.stats();
+        stats.compilations_dispatched.saturating_sub(
+            stats
+                .compilations_succeeded
+                .saturating_add(stats.compilations_failed)
+                .saturating_add(stats.compilations_discarded),
+        )
+    }
+
+    /// Reports one drain. A drain that left handles alive, or did not finish
+    /// inside the deadline, is named: the pool outlives the call and the exit
+    /// handlers can still reach the statics it uses.
+    fn report_drain(kind: &'static str, outcome: &DrainOutcome) {
+        if outcome.shared_runners > 0 {
+            op_warn!(
+                domain = sim,
+                drain = kind,
+                shared_runners = outcome.shared_runners,
+                "handles still hold the JIT runner after the drain; the pool stays alive with them"
+            );
+        }
+        if outcome.joined {
+            op_info!(
+                domain = sim,
+                drain = kind,
+                elapsed_ms = outcome.elapsed_ms,
+                in_flight = outcome.in_flight,
+                "the JIT pool drained"
+            );
+        } else {
+            op_error!(
+                domain = sim,
+                drain = kind,
+                elapsed_ms = outcome.elapsed_ms,
+                in_flight = outcome.in_flight,
+                "the JIT drain overran its deadline; the compile workers are still running"
+            );
+        }
+    }
+
+    /// The exit drain: seals the slot (terminal) and drops the holder, joining
+    /// the compile workers inside [`DRAIN_DEADLINE`].
+    ///
+    /// Past the deadline the process leaves without running the remaining exit
+    /// handlers: those are the C++ static destructors that would otherwise run
+    /// against the compile the deadline did not wait out.
+    pub(super) fn shutdown() {
+        let outcome = drain(take_from_slot(HolderSlot::seal));
+        report_drain("exit", &outcome);
+        if !outcome.joined {
+            process_exit::exit_without_handlers(DRAIN_OVERRUN_EXIT_STATUS);
+        }
+    }
+
+    /// The clean-stop drain: drops the holder and joins the compile workers
+    /// inside [`DRAIN_DEADLINE`], leaving the slot serving so the next demand
+    /// arms a fresh pool.
+    pub(super) fn release() {
+        report_drain("clean-stop", &drain(take_from_slot(HolderSlot::release)));
+    }
+
+    /// Whether the slot may still serve or build a holder.
+    ///
+    /// [`HolderSlot::seal`] is terminal: the process is going away, and a
+    /// demand that re-armed a pool after the exit drain would leave its workers
+    /// alive while libc's exit handlers destroy the statics they use.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum SlotPhase {
+        /// Serving and re-armable.
+        Open,
+        /// Exited: no holder is served, and none is built again.
+        Sealed,
     }
 
     /// The holder currently serving this process, and what the last durable
@@ -337,6 +573,8 @@ mod armed {
         pub(super) store: StoreAttempt,
         /// Failed attempts in the current streak, for the warning's text.
         failures: u32,
+        /// Whether the slot may still build or serve a holder.
+        phase: SlotPhase,
     }
 
     /// What one durable-store attempt concluded, and when the next one is
@@ -380,7 +618,26 @@ mod armed {
                 holder: None,
                 store: StoreAttempt::Unmade,
                 failures: 0,
+                phase: SlotPhase::Open,
             }
+        }
+
+        /// Takes the serving holder out for a clean stop and resets the store
+        /// ladder, leaving the slot open: the next demand opens a fresh pool.
+        pub(super) fn release(&mut self) -> Option<Arc<Holder>> {
+            if self.phase == SlotPhase::Sealed {
+                return None;
+            }
+            self.store = StoreAttempt::Unmade;
+            self.failures = 0;
+            self.holder.take()
+        }
+
+        /// Takes the serving holder out and seals the slot for good: nothing
+        /// after the exit drain builds or serves a holder.
+        pub(super) fn seal(&mut self) -> Option<Arc<Holder>> {
+            self.phase = SlotPhase::Sealed;
+            self.holder.take()
         }
 
         /// The holder to serve at `now`, attempting the durable store only when
@@ -393,6 +650,9 @@ mod armed {
             now: Instant,
             open: impl FnOnce() -> Option<Arc<dyn ArtifactStore>>,
         ) -> Option<Arc<Holder>> {
+            if self.phase == SlotPhase::Sealed {
+                return None;
+            }
             if self.attempt_due(now) {
                 match attempt_holder(open()) {
                     Some(built) => {
@@ -542,6 +802,11 @@ mod armed {
     ///   competes for the same cores the fan-out runs on, so the pool takes a
     ///   smaller slice than the sims it serves, and more workers than distinct
     ///   hot contracts would only idle threads.
+    /// - `shutdown_timeout` (upstream 5 s) becomes [`DRAIN_DEADLINE`] plus a
+    ///   margin: the pool's join runs inside the backend's drop, which waits at
+    ///   most this long for the workers to finish. A timeout that fires before
+    ///   the drain's own deadline would leave the compile workers alive while
+    ///   reporting the backend dropped.
     ///
     /// Every other knob stays at [`RuntimeTuning::default`], for these reasons:
     ///
@@ -581,6 +846,7 @@ mod armed {
         RuntimeTuning {
             jit_hot_threshold: fanout_width,
             jit_worker_count: (fanout_width / 2).clamp(1, upstream.jit_worker_count),
+            shutdown_timeout: DRAIN_DEADLINE + Duration::from_secs(5),
             ..upstream
         }
     }
@@ -698,6 +964,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::Component;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use ::evm2_jit::eyre;
     use ::evm2_jit::runtime::{
@@ -1245,6 +1512,184 @@ mod tests {
             interval_sample(Some(previous), busy.epoch, rewound),
             IntervalSample::Indeterminate { epoch: busy.epoch },
             "a restarted counter set inside one generation is absent, never a measurement"
+        );
+    }
+
+    // ── Process teardown ────────────────────────────────────────────────────
+    //
+    // The pool's exit drain can only be observed from outside the test that
+    // leaves a compile in flight: the child below arms the process slot,
+    // dispatches one slow compile and returns from its body while the worker is
+    // still inside LLVM, and the parent reads the child's exit status.
+
+    /// The child's own verdicts, so the parent reads one number rather than
+    /// reconstructing the failure from prose.
+    const CHILD_EXIT_NOT_SEALED: i32 = 71;
+    /// The drain returned while the pool's compile workers were still alive:
+    /// the join did not happen.
+    const CHILD_EXIT_WORKERS_ALIVE: i32 = 72;
+    /// The clean-stop chain did not drain the pool: the slot served the same
+    /// holder again.
+    const CHILD_EXIT_REARM_SAME_POOL: i32 = 73;
+
+    const CHILD_TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The compile workers the upstream pool names `evm2_jit-<NN>`, counted by
+    /// reading `/proc/self/task`. Outside unix the count is zero, and the parent
+    /// tests are unix-only (so is the exit handler).
+    fn live_jit_workers() -> usize {
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return 0;
+        };
+        tasks
+            .filter_map(Result::ok)
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|comm| comm.trim_start().starts_with("evm2_jit-"))
+            })
+            .count()
+    }
+
+    /// A compile large enough that codegen outlives the milliseconds between the
+    /// dispatch observation and the process leaving `main`: straight-line code
+    /// just under the tuning's `jit_max_bytecode_len`.
+    fn slow_lookup_request() -> LookupRequest<'static> {
+        const REPEATS: usize = 3800;
+        let mut code = Vec::with_capacity(REPEATS * 6 + 1);
+        for _ in 0..REPEATS {
+            // PUSH1 1, PUSH1 2, ADD, POP
+            code.extend_from_slice(&[0x60, 0x01, 0x60, 0x02, 0x01, 0x50]);
+        }
+        code.push(0x00);
+        let code: &'static [u8] = Box::leak(code.into_boxed_slice());
+        LookupRequest {
+            key: RuntimeCacheKey {
+                code_hash: keccak256(code),
+                spec_id: EVM2_PRODUCTION_SPEC,
+            },
+            code: LookupCode::Bytes(code),
+        }
+    }
+
+    /// Runs one ignored child test by name in this test binary and returns its
+    /// exit status plus captured stderr.
+    fn run_child_test(name: &str) -> (std::process::ExitStatus, String) {
+        let exe = std::env::current_exe().expect("the running test binary");
+        let module = module_path!();
+        let module = module
+            .strip_prefix("degenbot_simulation::")
+            .unwrap_or(module);
+        let child = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                &format!("{module}::{name}"),
+            ])
+            .output()
+            .expect("spawn the child test");
+        let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+        (child.status, stderr)
+    }
+
+    /// The child: arms the process slot, dispatches one slow compile, and returns
+    /// while that compile is still in the pool. Nothing in the child drains the
+    /// slot itself — the only drain is the one the exit hook performs.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "spawned by the_exit_drain_joins_a_compile_in_flight"]
+    fn exit_while_a_compile_is_in_flight() {
+        // Registered BEFORE the slot arms: the exit chain drains in reverse
+        // registration order, so the JIT's own drain runs first and this hook
+        // observes the pool it left behind.
+        degenbot_core::process_exit::register_exit("test-observe-drained-jit", || {
+            if super::shared_runner().is_some() {
+                degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_NOT_SEALED);
+            }
+            if live_jit_workers() > 0 {
+                degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_WORKERS_ALIVE);
+            }
+        });
+
+        let holder = super::armed::holder().expect("the slot arms: sim_jit defaults on");
+        holder.backend.compile_jit(slow_lookup_request());
+        let started = Instant::now();
+        loop {
+            let stats = holder.backend.stats();
+            let settled = stats
+                .compilations_succeeded
+                .saturating_add(stats.compilations_failed)
+                .saturating_add(stats.compilations_discarded);
+            if stats.compilations_dispatched > settled {
+                break;
+            }
+            assert!(
+                started.elapsed() < CHILD_TEST_TIMEOUT,
+                "the dispatched compile never left the queue: {stats:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The slot must be the pool's only remaining owner: a live handle keeps
+        // the backend, and therefore the workers, alive past the drain.
+        drop(holder);
+    }
+
+    /// The exit hook drains and joins the pool while a compile is still in
+    /// flight: the observing hook that runs after it finds the slot sealed and
+    /// no compile worker left in the process.
+    #[cfg(unix)]
+    #[test]
+    fn the_exit_drain_joins_a_compile_in_flight() {
+        let (status, stderr) = run_child_test("exit_while_a_compile_is_in_flight");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child exited {status:?}; 71 = the slot was not sealed by the exit drain, \
+             72 = the drain returned with the compile workers still alive (stderr: {stderr})"
+        );
+    }
+
+    /// The child: the clean-stop chain drains the pool — its workers gone — but
+    /// leaves the slot serving, so the next demand builds a fresh pool; the exit
+    /// drain seals it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "spawned by the_clean_stop_releases_the_pool_and_the_next_demand_rearms_it"]
+    fn clean_stop_releases_then_rearms_then_exit_seals() {
+        let first = super::armed::holder().expect("the slot arms: sim_jit defaults on");
+        let first_epoch = first.epoch;
+        drop(first);
+        degenbot_core::process_exit::drain_clean_stop();
+        if live_jit_workers() > 0 {
+            degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_WORKERS_ALIVE);
+        }
+        let second = super::armed::holder().expect("a clean stop leaves the slot serving");
+        if second.epoch == first_epoch {
+            degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_REARM_SAME_POOL);
+        }
+        drop(second);
+        super::shutdown();
+        if super::shared_runner().is_some() {
+            degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_NOT_SEALED);
+        }
+        if live_jit_workers() > 0 {
+            degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_WORKERS_ALIVE);
+        }
+    }
+
+    /// The clean-stop chain drains the armed pool at a session stop — its workers
+    /// gone, and the process able to arm again; the exit drain is what ends the
+    /// process's ability to serve a pool.
+    #[cfg(unix)]
+    #[test]
+    fn the_clean_stop_releases_the_pool_and_the_next_demand_rearms_it() {
+        let (status, stderr) = run_child_test("clean_stop_releases_then_rearms_then_exit_seals");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child exited {status:?}; 73 = the clean-stop chain served the same pool again, \
+             71 = a sealed slot still served a holder, 72 = the pool's workers outlived the \
+             drain (stderr: {stderr})"
         );
     }
 }
