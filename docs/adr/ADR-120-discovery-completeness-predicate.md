@@ -1,0 +1,65 @@
+# ADR-120 — Discovery completeness is a two-sided predicate
+
+- Status: **proposed**
+- Decided: during `ITMPEG` boundary 6
+- Supersedes: nothing
+- Related: [ADR-119](ADR-119-moving-pin-pool-synchronization.md) (the coordinator this predicate governs), [ADR-073](ADR-073-central-dispatch-census.md) (the census whose scan is broader than its rule)
+
+## Context
+
+Boundary 6 routed all three pool families through one coordinator entry point. That entry must decide, per run, whether discovery was **complete** — whether the pools in the store are the pools the chain has.
+
+Across six review rounds the same defect class recurred, and — this is the part worth recording — it recurred **in both directions**:
+
+| Direction | Symptom | Rounds |
+|---|---|---|
+| too eager | the run reports `Complete` with unscanned history | `a1`–`a4` |
+| too strict | the run reports `DiscoveryIncomplete` **forever** | `a5` |
+
+Each round found one instance at a different boundary: an empty live set, a creation outside the lookback window, an unavailable range, a creation at genesis, a partially discovered candidate set, and then a `reported` count taken before its scope filter. Every one was patched. The oscillation between the two directions is the tell: **the predicate was being fixed by shape, not stated as a property.**
+
+## Decision
+
+Discovery completeness is a **two-sided predicate**, named and falsifiable. Both sides are the acceptance target — not the code shape that happens to implement them.
+
+Let `outstanding = reported − view.total()`, where `reported` is the factory's candidate count **scoped to this exchange and family**, and `view.total()` is the number of reconciled rows.
+
+- **P1 (safety — never eager):** a run never reports `Complete` while `outstanding > 0`.
+- **P2 (liveness — never strict):** `Complete` is reachable when `outstanding == 0`.
+
+Two supporting invariants make P1 and P2 decidable:
+
+- **P3 (scope):** `reported` counts only addresses in **this exchange's own scope**. A factory shared with another exchange may neither inflate nor deflate this exchange's count.
+- **P4 (overshoot):** `reconciliation_overshoot` — `view.total() − reported` — is zero whenever the store holds no row outside the census. A non-zero value is **recorded**, never silently reconciled.
+
+### Why both sides
+
+A one-sided predicate is the failure mode this ADR exists to prevent. Safety alone is satisfied by a rule that always refuses; liveness alone by a rule that always accepts. Six rounds of evidence say a completeness rule stated in one direction will be fixed toward the other and call itself done.
+
+P2 is not a nicety: a run that can never complete blocks the operator's only signal that the store is caught up. **A rule that never completes is as wrong as one that always does.**
+
+### What binds each property
+
+Each property is to be bound to tests over **all three families** (V2, V3, V4) and **all scope cases**, so a new family or a new scope case cannot silently open a hole:
+
+- **P1** × { empty registry, creation outside the window, unavailable range, creation at genesis, partial discovery, shared factory, row-less candidate }
+- **P2** × { fully reconciled set, genuinely empty factory, shared factory with both exchanges reconciled }
+
+Written as a property matrix — parameterised over family and scope case — rather than a list of hand-written cases a future variant can be forgotten from.
+
+## Consequences
+
+- The predicate, not the implementation shape, is what a reviewer falsifies. A refactor that preserves P1–P4 is safe; one that does not is a regression regardless of how correct it looks.
+- A new pool family must appear in the property matrix before it can claim completeness. That is the cost of P1/P2 being family-uniform.
+- Scope must be computable **per address**, not as a raw factory total. A raw total is undecidable against a shared factory: it cannot say whose candidate an address is.
+- A consistency contradiction becomes visible rather than absorbed. `saturating_sub` hides overshoot; recording it does not.
+
+## Known limits
+
+1. **A node that silently serves a truncated range** — one that omits logs rather than refusing — cannot be detected here. Only explicit refusals are caught. P1 holds against refusals and against any range the client can observe.
+2. **A row-less address from a shared factory** is attributed to the enumerating exchange. Two exchanges sharing a factory would each count it. This biases toward `outstanding > 0` — the *incomplete* direction — so P2 is not violated but may be delayed. The attribution is an ambiguity, not a resolution.
+3. P1 is stated over the **scanned interval**, not the head height. `covered_history` means the interval began at block 0; the two coincide only while the interval is genesis-inclusive.
+
+## Historical
+
+None. This ADR records the predicate as decided during boundary 6 rather than as a revision of an earlier statement.
