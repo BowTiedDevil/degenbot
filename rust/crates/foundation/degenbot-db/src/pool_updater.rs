@@ -1157,6 +1157,31 @@ impl<'db> PoolUpdaterDb<'db> {
         registry.record_diagnostics_on(&mut conn, guard, writes)
     }
 
+    /// The connection this capability reads through, for this crate's own
+    /// capabilities only (the legacy-migration store's streaming reader and its
+    /// per-subject lookups take it here rather than a raw door).
+    pub(crate) fn read_connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection.lock()
+    }
+
+    /// Run `work` inside ONE transaction scoped to one exchange, committing only
+    /// on `Ok` — the legacy-migration store's write unit (card B8-SC1).
+    ///
+    /// # Errors
+    ///
+    /// Whatever `work` returns, or the transaction's own failure.
+    pub fn pool_sync_migration_transaction<T>(
+        &self,
+        _exchange_id: i64,
+        work: impl FnOnce(&Connection) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
+        let mut connection = self.connection.lock();
+        let transaction = connection.transaction()?;
+        let outcome = work(&transaction)?;
+        transaction.commit()?;
+        Ok(outcome)
+    }
+
     /// The handle's write connection, for this crate's own capabilities only:
     /// [`crate::sync::PoolChunkWriter`] takes it inside each of its
     /// synchronous windows, and nothing outside this crate can name it.

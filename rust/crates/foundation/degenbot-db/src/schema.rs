@@ -43,7 +43,7 @@ pub const SCHEMA_HEAD: &str = concat!(
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 19;
+pub const RUST_SCHEMA_VERSION: u32 = 20;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -149,6 +149,11 @@ pub mod table {
     /// The durable verification passes: which pass ran, at which block, over
     /// which scope, and when (ADR-111 D13/D14).
     pub const LIQUIDITY_VERIFICATION_PASSES: &str = "liquidity_verification_passes";
+
+    /// The legacy-migration progress marker: how far the last apply pass got for
+    /// one exchange. Telemetry only — resume is derived from the cursor rows, so a
+    /// marker that outran its writes cannot skip a pool (card B8-SC1).
+    pub const POOL_SYNC_MIGRATION_CHECKPOINTS: &str = "pool_sync_migration_checkpoints";
 
     /// The family-neutral managed-pool sync cursors: one snapshot +
     /// synced-through coordinate pair and sync state per managed pool

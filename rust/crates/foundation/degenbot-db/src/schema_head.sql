@@ -455,6 +455,15 @@ CREATE TABLE IF NOT EXISTS pool_sync_cursors (
 );
 CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_state ON pool_sync_cursors (exchange_id, state, subject_kind, subject_id);
 CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_coverage ON pool_sync_cursors (exchange_id, synced_through_block, subject_kind, subject_id);
+CREATE TABLE IF NOT EXISTS pool_sync_migration_checkpoints (
+	exchange_id INTEGER NOT NULL,
+	completed INTEGER NOT NULL,
+	target INTEGER NOT NULL,
+	updated_at_ms INTEGER NOT NULL,
+	PRIMARY KEY (exchange_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK (completed >= 0 AND target >= 0)
+);
 CREATE TABLE IF NOT EXISTS pool_sync_event_receipts (
 	exchange_id INTEGER NOT NULL,
 	subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),

@@ -425,7 +425,7 @@ fn a_mixed_case_legacy_hash_migrates_to_the_canonical_spelling() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stamp, 19);
+    assert_eq!(stamp, 20);
     drop(conn);
 
     // The naming lookup finds the migrated identity instead of minting a second.

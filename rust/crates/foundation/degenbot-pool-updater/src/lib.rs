@@ -37,6 +37,8 @@ pub mod coordinator;
 pub mod coordinator_run;
 pub mod family_sync;
 pub mod fetch;
+pub mod migration;
+pub mod migration_runner;
 pub mod registry;
 pub mod run;
 pub mod spec;

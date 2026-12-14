@@ -60,6 +60,9 @@ pub mod pool_sync;
 /// (ADR-119 D2/D9); writer-feature only, like every write body it delegates to.
 #[cfg(any(test, feature = "writer"))]
 pub mod pool_sync_family;
+/// The legacy-migration storage half (card B8-SC1): durable cursor writes, a
+/// derived resume position, and a streaming reader for the 3.6M-row registry.
+pub mod pool_sync_migration;
 pub mod pool_sync_tx;
 pub mod registry;
 pub mod stopping;

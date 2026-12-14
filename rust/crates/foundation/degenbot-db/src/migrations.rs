@@ -270,6 +270,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "managed_pool_identities_strict_hash",
         body: MigrationBody::ManagedPoolIdentitiesStrictHash,
     },
+    MigrationStep {
+        version: 20,
+        name: "pool_sync_migration_checkpoints",
+        body: MigrationBody::Sql(crate::sync::pool_sync_migration::MIGRATION_CHECKPOINTS_DDL),
+    },
 ];
 
 /// The v18 step's table DDL — the same text the schema head states, so a fresh
