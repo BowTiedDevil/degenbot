@@ -317,6 +317,48 @@ impl<'db> PoolUpdaterDb<'db> {
         Ok(rows.collect::<Result<HashMap<_, _>, rusqlite::Error>>()?)
     }
 
+    /// Record that `exchange_id`'s discovery scan began at genesis, so a later
+    /// process — or this one after a restart — answers ADR-120's coverage
+    /// question without re-running the scan.
+    ///
+    /// The record is durable and historical: it is written when a scan starts at
+    /// block 0, and a pool exchange reset retires it alongside the rows the
+    /// purge removes. A windowed scan records nothing, because nothing about the
+    /// creation history was covered.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no row of `chain_id` carries `exchange_id`:
+    /// a record that reached no row would leave the coverage predicate false
+    /// forever with nothing in the database naming what broke.
+    pub fn mark_exchange_discovered_from_genesis(
+        &self,
+        chain_id: i64,
+        exchange_id: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.db().lock();
+        crate::discovery_coverage::mark_covered_on_conn(&conn, chain_id, exchange_id)
+    }
+
+    /// Whether `exchange_id`'s discovery has ever begun at genesis: the durable
+    /// half of the ADR-120 coverage predicate, read through this handle.
+    ///
+    /// A row that never recorded the fact reads `false` — absence claims nothing
+    /// — while a row that is not there at all is refused, so a run's completion
+    /// decision names a missing exchange instead of reporting it as uncovered.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no row of `chain_id` carries `exchange_id`.
+    pub fn exchange_discovered_from_genesis(
+        &self,
+        chain_id: i64,
+        exchange_id: i64,
+    ) -> Result<bool, DbError> {
+        let conn = self.db().lock();
+        crate::discovery_coverage::covers_genesis_on_conn(&conn, chain_id, exchange_id)
+    }
+
     /// The `pools` row at `address` on `chain`, read through this handle.
     ///
     /// # Errors

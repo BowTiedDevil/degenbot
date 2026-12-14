@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
 	deployer VARCHAR(42),
 	cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous')),
 	last_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),
+	discovered_from_genesis BOOLEAN CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1),
 	PRIMARY KEY (id)
 );
 CREATE TABLE IF NOT EXISTS lfj_pools (

@@ -116,6 +116,13 @@ pub enum MigrationBody {
     /// and the backfill canonicalises every legacy hash before writing it, so an
     /// UPPERCASE legacy spelling cannot hide from the naming lookup.
     ManagedPoolIdentitiesStrictHash,
+    /// The exchange's durable discovery-coverage record (ADR-120 P2): the
+    /// nullable `exchanges.discovered_from_genesis` flag a discovery scan
+    /// starting at block 0 writes and a resumed run reads. The body is code, not
+    /// a DDL batch, because `SQLite` has no `ADD COLUMN IF NOT EXISTS` and a file
+    /// whose baseline step replayed the current head already carries the column
+    /// — see [`crate::discovery_coverage`].
+    DiscoveryCoverage,
 }
 
 impl MigrationBody {
@@ -144,6 +151,7 @@ impl MigrationBody {
             Self::ManagedPoolIdentitiesStrictHash => {
                 crate::connection::DegenbotDb::apply_managed_pool_identities_strict_hash_step(conn)
             }
+            Self::DiscoveryCoverage => crate::discovery_coverage::apply_step(conn),
         }
     }
 }
@@ -274,6 +282,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 20,
         name: "pool_sync_migration_checkpoints",
         body: MigrationBody::Sql(crate::sync::pool_sync_migration::MIGRATION_CHECKPOINTS_DDL),
+    },
+    MigrationStep {
+        version: 21,
+        name: "exchange_discovery_coverage",
+        body: MigrationBody::DiscoveryCoverage,
     },
 ];
 

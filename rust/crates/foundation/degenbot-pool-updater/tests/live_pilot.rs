@@ -205,10 +205,10 @@ fn bounded_run(
             B256::repeat_byte(0x01),
         )),
         reported: u64::try_from(census.len()).unwrap(),
-        covered_history: true,
         cancel: &cancel,
         candidates: Vec::new(),
         recheck: Box::new(|_: &[Address]| Ok(Vec::new())),
+        durable_coverage: Box::new(|scan_from_genesis: bool| Ok(scan_from_genesis)),
     };
     let started = Instant::now();
     let report = drive_assembled(coordinator, context, &plan()).unwrap();

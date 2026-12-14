@@ -23,7 +23,8 @@
         "factory",
         "deployer",
         "cursor_origin",
-        "last_update_block_hash"
+        "last_update_block_hash",
+        "discovered_from_genesis"
       ],
       "rows": [
         [
@@ -35,7 +36,8 @@
           "0xbd770416a3345f91e4b34576cb804a576fa48eb1",
           null,
           "continuous",
-          "0x1147bf8bb08ef568c27436399027d0b84a8f742247d29c66484bec3aa141438b"
+          "0x1147bf8bb08ef568c27436399027d0b84a8f742247d29c66484bec3aa141438b",
+          null
         ]
       ],
       "table": "exchanges"

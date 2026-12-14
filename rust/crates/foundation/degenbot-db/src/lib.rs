@@ -126,6 +126,9 @@ pub mod backup;
 pub mod connection;
 pub mod digest;
 pub mod discovery;
+/// The exchange's durable discovery-coverage record; see [`discovery_coverage`]
+/// (ADR-120 P2).
+pub mod discovery_coverage;
 pub mod discovery_read;
 pub mod error;
 /// The exchange/pool-manager configuration capability; see [`exchange_config`]

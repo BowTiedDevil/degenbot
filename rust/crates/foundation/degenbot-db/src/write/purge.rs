@@ -46,9 +46,9 @@
 //! [`DegenbotDb::reset_pool_exchange_on_conn`] clears every row ONE exchange's
 //! pool probe populated and rewinds the exchange's cursor to the cold-boot pair
 //! (`last_update_block` absent, `cursor_origin = 'cold_boot'`, no terminal
-//! hash), so the same bootstrap the updater takes over an empty database
-//! re-populates that exchange from block 1. Every other exchange's pools, and
-//! the rows no exchange keys, are untouched.
+//! hash, and no discovery-coverage claim), so the same bootstrap the updater
+//! takes over an empty database re-populates that exchange from block 1. Every
+//! other exchange's pools, and the rows no exchange keys, are untouched.
 //!
 //! Three relations stay, because the cold boot resolves them and this door
 //! cannot infer them:
@@ -290,10 +290,13 @@ const EXCHANGE_MANAGERS: &str =
     "manager_id IN (SELECT id FROM pool_managers WHERE exchange_id = ?1)";
 
 /// The cold-boot triple a pool reset states: no numeric marker, no terminal
-/// hash, and the bootstrap origin the run's resume resolution accepts.
+/// hash, and the bootstrap origin the run's resume resolution accepts. It
+/// retires the discovery-coverage claim in the same statement: the purge removes
+/// the rows that claim was about, and a standing claim would let the next run
+/// report complete over the registry the purge just emptied (ADR-120 P1).
 const EXCHANGE_COLD_BOOT_REWIND: &str = "\
 UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
-    cursor_origin = ?2 WHERE id = ?1";
+    discovered_from_genesis = NULL, cursor_origin = ?2 WHERE id = ?1";
 
 /// The per-exchange relations a pool purge clears, in foreign-key-safe order,
 /// each with the predicate that selects its rows for `?1` = the exchange id.

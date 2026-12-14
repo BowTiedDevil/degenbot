@@ -267,17 +267,16 @@ fn run_v4(
     // not list its pools, so the only discovery evidence is the `Initialize` scan.
     // The uniform rule therefore leans on `covered_history` here: a V4 run whose
     // scan window was truncated cannot claim an empty registry is complete.
-    let covered_history = discovery_covers_history(&provider)?;
     let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
     drive_assembled(
         coordinator,
         RunContext {
             target,
             reported: 0,
-            covered_history,
             cancel,
             candidates: Vec::new(),
             recheck: Box::new(empty_recheck),
+            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
         },
         &plan,
     )
@@ -346,17 +345,16 @@ pub fn assemble_v4_run<'a>(
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
     let target = resolve_target(&provider, ceiling)?;
-    let covered_history = discovery_covers_history(&provider)?;
     let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
     Ok((
         coordinator,
         RunContext {
             target,
             reported: 0,
-            covered_history,
             cancel,
             candidates: Vec::new(),
             recheck: Box::new(empty_recheck),
+            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
         },
     ))
 }
@@ -378,7 +376,6 @@ pub fn assemble_v4_run<'a>(
 pub struct RunContext<'a> {
     pub target: Option<BlockCoordinate>,
     pub reported: u64,
-    pub covered_history: bool,
     pub cancel: &'a AtomicBool,
     /// The factory's candidate addresses with no committed row at assembly time.
     /// Completion requires EACH to hold a row, so a pool gained elsewhere cannot
@@ -386,6 +383,34 @@ pub struct RunContext<'a> {
     pub candidates: Vec<Address>,
     /// Re-reads those addresses and answers the ones still without a row.
     pub recheck: Box<dyn Fn(&[Address]) -> Result<Vec<Address>, CoordinatorRunError> + 'a>,
+    /// The DURABLE coverage predicate: given whether this scan began at block 0, it
+    /// records that fact when true and returns what the database says the exchange's
+    /// discovery has ever covered. This — not a process-local scan bound — decides
+    /// completion, so a resumed run can finish (ADR-120 P2).
+    pub durable_coverage: Box<dyn Fn(bool) -> Result<bool, CoordinatorRunError> + 'a>,
+}
+
+/// The durable coverage closure for one exchange: records the claim when a scan
+/// really began at block 0, then answers what the database holds.
+fn durable_coverage_reader<'a>(
+    db: &'a PoolUpdaterDb<'a>,
+    chain_id: i64,
+    exchange_id: i64,
+) -> impl Fn(bool) -> Result<bool, CoordinatorRunError> + 'a {
+    move |scan_from_genesis| {
+        if scan_from_genesis {
+            db.mark_exchange_discovered_from_genesis(chain_id, exchange_id)
+                .map_err(|error| CoordinatorRunError::Census {
+                    exchange_id,
+                    reason: format!("recording discovery coverage failed: {error}"),
+                })?;
+        }
+        db.exchange_discovered_from_genesis(chain_id, exchange_id)
+            .map_err(|error| CoordinatorRunError::Census {
+                exchange_id,
+                reason: format!("reading discovery coverage failed: {error}"),
+            })
+    }
 }
 
 /// A recheck for a family that enumerates no candidates: there is nothing to answer.
@@ -411,29 +436,6 @@ fn assemble<A: PoolSyncAdapter, S: PoolSyncStore>(
         .map_err(CoordinatorRunError::Coordinator)
 }
 
-fn drive<A: PoolSyncAdapter, S: PoolSyncStore>(
-    adapter: A,
-    store: S,
-    exchange_id: i64,
-    known: &[PoolSubject],
-    plan: &V4SnapshotReadPlan,
-    target: Option<BlockCoordinate>,
-    cancel: &AtomicBool,
-    reported: u64,
-    covered_history: bool,
-) -> Result<CoordinatorRunReport, CoordinatorRunError> {
-    let coordinator = assemble(adapter, store, exchange_id, plan, known)?;
-    let context = RunContext {
-        target,
-        reported,
-        covered_history,
-        cancel,
-        candidates: Vec::new(),
-        recheck: Box::new(empty_recheck),
-    };
-    drive_assembled(coordinator, context, plan)
-}
-
 /// Drive an already-assembled coordinator to its stop condition.
 ///
 /// # Errors
@@ -447,10 +449,10 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
     let RunContext {
         target,
         reported,
-        covered_history,
         cancel,
         candidates,
         recheck,
+        durable_coverage,
     } = context;
     coordinator.recover_stale_snapshotting()?;
     let mut batches: Vec<BatchTiming> = Vec::new();
@@ -501,11 +503,13 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
         // Coverage is the fact the SCAN produced: did the interval begin at block 0?
         // Neither the head nor the cursor table can answer that. The caller-supplied
         // flag stays declared but no longer decides anything.
-        let _ = covered_history;
-        // Name the computed value distinctly from the caller-supplied field: the
-        // shadow was the whole defect (the report carried the declared value, not
-        // the scan's), and a distinct name makes that impossible to repeat.
-        let covered_from_scan = coordinator.adapter_mut().scanned_from() == Some(0);
+        // Two differently named facts, never one: `scan_from_genesis` is where THIS
+        // process's scan began, `covered_from_scan` is the durable claim the database
+        // holds. The claim is recorded HERE -- at the scan's outcome, before the
+        // candidate re-read and the refusal test -- so a node that refused the range
+        // can never write it (F1) and a later failure cannot lose it (F2).
+        let scan_from_genesis = coordinator.adapter_mut().scanned_from() == Some(0);
+        let covered_from_scan = (durable_coverage)(scan_from_genesis && !discovery_refused)?;
         // The decision is made of IDENTITIES, not counts: `missing` names every
         // factory candidate that still has no row, so no subtraction can absorb one.
         let missing = (recheck)(candidates.as_slice())?;
@@ -684,7 +688,6 @@ fn run_v3(
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
     let target = resolve_target(&provider, ceiling)?;
-    let covered_history = discovery_covers_history(&provider)?;
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
     let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
         let mut missing = Vec::new();
@@ -702,10 +705,10 @@ fn run_v3(
         RunContext {
             target,
             reported,
-            covered_history,
             cancel,
             candidates,
             recheck: Box::new(recheck),
+            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
         },
         &plan,
     )
@@ -778,7 +781,6 @@ pub fn assemble_v2_run<'a>(
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
     let target = resolve_target(&provider, ceiling)?;
-    let covered_history = discovery_covers_history(&provider)?;
     let coordinator = assemble(adapter, store, exchange.id, plan, &known)?;
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
     let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
@@ -795,10 +797,10 @@ pub fn assemble_v2_run<'a>(
         RunContext {
             target,
             reported: reconciled.saturating_add(u64::try_from(candidates.len()).unwrap_or(0)),
-            covered_history,
             cancel,
             candidates,
             recheck: Box::new(recheck),
+            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
         },
     ))
 }
@@ -815,20 +817,4 @@ fn resolve_target(
         }
         None => Ok(None),
     }
-}
-
-/// Whether the discovery scan interval actually included the chain start.
-///
-/// The empty-live scan looks back `DISCOVERY_LOOKBACK_BLOCKS`; history is covered/// only when that window reaches GENESIS, i.e. when the scan begins at block 0.
-/// Stated over the scanned interval rather than the head height, because the
-/// two are only equal while the interval is inclusive of block 0.
-fn discovery_covers_history(provider: &AlloyProvider) -> Result<bool, CoordinatorRunError> {
-    let head = bridged_block_on(provider.get_block_number()).map_err(|error| {
-        CoordinatorRunError::Census {
-            exchange_id: 0,
-            reason: format!("the head read failed: {error}"),
-        }
-    })?;
-    let scanned_from = head.saturating_sub(crate::coordinator::DISCOVERY_LOOKBACK_BLOCKS);
-    Ok(scanned_from == 0)
 }

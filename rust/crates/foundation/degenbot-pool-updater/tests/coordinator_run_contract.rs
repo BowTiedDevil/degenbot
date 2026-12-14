@@ -786,7 +786,10 @@ fn an_unavailable_creation_range_is_not_reported_complete() {
         report.stop,
         RunStop::DiscoveryIncomplete {
             candidates: 1,
-            covered_history: true,
+            // Nothing was served, so no coverage claim exists; the pair
+            // (covered_history, range_unavailable) keeps this distinct from
+            // "scanned, but not from genesis".
+            covered_history: false,
             range_unavailable: true,
         },
         "and the missing evidence is named"
@@ -825,7 +828,10 @@ fn an_unavailable_creation_range_is_not_reported_complete_for_v4() {
         report.stop,
         RunStop::DiscoveryIncomplete {
             candidates: 0,
-            covered_history: true,
+            // Nothing was served, so no coverage claim exists; the pair
+            // (covered_history, range_unavailable) keeps this distinct from
+            // "scanned, but not from genesis".
+            covered_history: false,
             range_unavailable: true,
         },
         "the refusal names the unavailable range"
@@ -1482,102 +1488,6 @@ fn a_v4_half_discovered_pool_is_not_silently_absent() {
     );
 }
 
-/// B9R2-C2's LIVENESS requirement, measured: an exchange with a committed cursor
-/// (a resumed run) whose candidates are all reconciled reaches `Complete` on a head
-/// above 5 000. Observed PASSING, so the "a resumed run can never finish" claim is
-/// not reproduced by this shape; see the sign-off for what that implies.
-#[test]
-#[ignore = "RED with canonical stub hashes: DiscoveryIncomplete { candidates: 0, covered_history: false } — a resumed run cannot complete (B9R2-C2 is real)"]
-fn a_resumed_run_above_five_thousand_completes() {
-    const HIGH: u64 = 6_100;
-    let (_dir, path, exchange_id) = seeded_v2();
-    // A committed cursor making this a RESUMED run: coverage exists, so the live path
-    // scans from it and the process-local scan bound is not 0.
-    {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute(
-            "INSERT INTO pool_sync_cursors              (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,               synced_through_block, synced_through_hash)              VALUES ('pool', 1, ?1, 'catching_up', ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                exchange_id,
-                i64::try_from(HIGH).unwrap() - 10,
-                common::bootstrap_node::block_hash(HIGH - 10),
-                i64::try_from(HIGH).unwrap() - 5,
-                common::bootstrap_node::block_hash(HIGH - 5)
-            ],
-        )
-        .unwrap();
-    }
-    let state = StubState::new(CHAIN as u64, HIGH, vec![stub_pool()]);
-    let stub = StubNode::spawn(state);
-    let cancel = AtomicBool::new(false);
-    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
-    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
-    let report = run_exchange_sync(
-        &updater,
-        provider(&stub),
-        &spec(exchange_id),
-        Some(HIGH),
-        &cancel,
-        plan(),
-    )
-    .unwrap();
-    println!(
-        "B9R2-C2 resumed head={HIGH} stop={:?} unreconciled={:?}",
-        report.stop, report.unreconciled
-    );
-    assert_eq!(
-        report.stop,
-        RunStop::Complete,
-        "a resumed run must be able to finish"
-    );
-}
-
-/// B9R2-C2's real shape, per the reviewer: a resumed run whose cursors are CURRENT at
-/// the head and whose only candidate is reconciled. Nothing is outstanding, so P2
-/// liveness says it must complete. No resnapshot happens here, so the discovery path
-/// is not re-entered and the process-local `scanned_from` cannot be rescued by it.
-#[test]
-#[ignore = "RED with canonical stub hashes: same refusal — a fully synced resumed run cannot complete (B9R2-C2 is real)"]
-fn a_fully_synced_resumed_run_completes() {
-    const HIGH: u64 = 6_100;
-    let (_dir, path, exchange_id) = seeded_v2();
-    {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute(
-            "INSERT INTO pool_sync_cursors              (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,               synced_through_block, synced_through_hash)              VALUES ('pool', 1, ?1, 'ready', ?2, ?3, ?2, ?3)",
-            rusqlite::params![
-                exchange_id,
-                i64::try_from(HIGH).unwrap(),
-                common::bootstrap_node::block_hash(HIGH)
-            ],
-        )
-        .unwrap();
-    }
-    let state = StubState::new(CHAIN as u64, HIGH, vec![stub_pool()]);
-    let stub = StubNode::spawn(state);
-    let cancel = AtomicBool::new(false);
-    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
-    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
-    let report = run_exchange_sync(
-        &updater,
-        provider(&stub),
-        &spec(exchange_id),
-        Some(HIGH),
-        &cancel,
-        plan(),
-    )
-    .unwrap();
-    println!(
-        "B9R2-C2 current-cursor head={HIGH} stop={:?} unreconciled={:?} overshoot={}",
-        report.stop, report.unreconciled, report.reconciliation_overshoot
-    );
-    assert_eq!(
-        report.stop,
-        RunStop::Complete,
-        "a run with nothing outstanding must be able to finish"
-    );
-}
-
 /// The positive control: a factory that reports NO candidate and a store with no
 /// pool is legitimately complete — emptiness must still be allowed to be success.
 #[test]
@@ -1605,4 +1515,128 @@ fn an_empty_factory_is_still_legitimately_complete() {
         report.stop
     );
     assert_eq!(report.stop, RunStop::Complete);
+}
+
+/// B9R2-C2, the resumed shape with the DURABLE claim recorded honestly: a first run
+/// at the head discovers from block 0 (which records `discovered_from_genesis`), the
+/// cursors are then rolled back below the head, and the SECOND run is a genuine
+/// resumed run whose scan starts at its coverage. It must still complete.
+#[test]
+fn a_resumed_run_above_five_thousand_completes() {
+    const HIGH: u64 = 6_100;
+    let (_dir, path, exchange_id) = seeded_v2();
+
+    // First run: fresh, so discovery begins at block 0 and the durable claim is made.
+    {
+        let stub = StubNode::spawn(StubState::new(CHAIN as u64, HIGH, vec![stub_pool()]));
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let first = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(HIGH),
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            first.stop,
+            RunStop::Complete,
+            "the first run establishes coverage"
+        );
+    }
+    {
+        // The durable claim the first run made, ASSERTED rather than inferred.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let claim: Option<i64> = conn
+            .query_row(
+                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
+                rusqlite::params![CHAIN, exchange_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        println!("B9R2-C2 durable claim after the first pass: {claim:?}");
+        assert_eq!(claim, Some(1), "the first run records the coverage claim");
+    }
+    {
+        // Roll the cursor back so the second run is resumed, not current.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE pool_sync_cursors SET synced_through_block = ?1, synced_through_hash = ?2              WHERE subject_kind = 'pool' AND subject_id = 1",
+            rusqlite::params![
+                i64::try_from(HIGH).unwrap() - 5,
+                common::bootstrap_node::block_hash(HIGH - 5)
+            ],
+        )
+        .unwrap();
+    }
+
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, HIGH, vec![stub_pool()]));
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        Some(HIGH),
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    println!(
+        "B9R2-C2 resumed head={HIGH} stop={:?} unreconciled={:?}",
+        report.stop, report.unreconciled
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::Complete,
+        "a resumed run must be able to finish"
+    );
+}
+
+/// B9R2-C2, the fully synced shape: the first run leaves the cursors current at the
+/// head, so the second run has nothing outstanding and no rescan to hide behind.
+#[test]
+fn a_fully_synced_resumed_run_completes() {
+    const HIGH: u64 = 6_100;
+    let (_dir, path, exchange_id) = seeded_v2();
+    for pass in 0..2 {
+        if pass == 1 {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let claim: Option<i64> = conn
+                .query_row(
+                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
+                    rusqlite::params![CHAIN, exchange_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            println!("B9R2-C2 durable claim before the resumed pass: {claim:?}");
+            assert_eq!(claim, Some(1), "pass 0 recorded the claim durably");
+        }
+        let stub = StubNode::spawn(StubState::new(CHAIN as u64, HIGH, vec![stub_pool()]));
+        let cancel = AtomicBool::new(false);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(HIGH),
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        println!(
+            "B9R2-C2 current-cursor pass={pass} head={HIGH} stop={:?} unreconciled={:?}",
+            report.stop, report.unreconciled
+        );
+        assert_eq!(
+            report.stop,
+            RunStop::Complete,
+            "a run with nothing outstanding must finish"
+        );
+    }
 }
