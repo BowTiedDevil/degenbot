@@ -29,11 +29,11 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use alloy::primitives::{Address, B256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::rpc::types::Log;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
-use degenbot_db::discovery::V3PoolRowInput;
+use degenbot_db::discovery::{V2PoolRowInput, V3PoolRowInput};
 use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncError};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_math::concentrated_liquidity::liquidity_map::{
@@ -43,6 +43,7 @@ use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::liquidity_verifier::LiquidityMap as ReadLiquidityMap;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use degenbot_rpc::tick_map_bootstrap::fetch_tick_maps;
+use degenbot_rpc::v2_state::V2PairFamily;
 use hashbrown::HashMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -116,39 +117,59 @@ fn require_position(kind: &str, log: &Log) -> Result<(u64, u64), AdapterError> {
 }
 
 /// The `pools.id` the next creation write will allocate.
-fn next_pool_row_id(db: &PoolUpdaterDb<'_>, exchange_id: i64) -> Result<i64, AdapterError> {
-    db.pool_sync_transaction::<i64, PoolSyncError>(exchange_id, |tx| {
-        let next =
-            tx.connection()
-                .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM pools", [], |row| {
-                    row.get::<_, i64>(0)
-                })?;
-        Ok(next)
-    })
-    .map_err(|error| AdapterError::Other(format!("reading the next pool id failed: {error}")))
+fn name_pool_row(
+    db: &PoolUpdaterDb<'_>,
+    exchange_id: i64,
+    chain_id: i64,
+    kind: &str,
+    address: Address,
+    token0: Address,
+    token1: Address,
+) -> Result<(i64, bool), AdapterError> {
+    let address = address.to_checksum(None);
+    let token0 = token0.to_checksum(None);
+    let token1 = token1.to_checksum(None);
+    let (pool_id, created) = db
+        .pool_sync_transaction::<(i64, bool), PoolSyncError>(exchange_id, |tx| {
+            let named = degenbot_db::sync::pool_sync_family::find_or_create_pool(
+                tx.connection(),
+                chain_id,
+                kind,
+                exchange_id,
+                &address,
+                &token0,
+                &token1,
+            )?;
+            Ok(named)
+        })
+        .map_err(|error| AdapterError::Other(format!("naming the pool row failed: {error}")))?;
+    Ok((pool_id, created))
 }
 
 /// The `pools.id` a creation row holds, read back through the transaction.
-fn stored_pool_row_id(
-    connection: &Connection,
-    chain_id: i64,
-    address: Address,
-) -> Result<Option<i64>, AdapterError> {
-    connection
-        .query_row(
-            "SELECT id FROM pools WHERE chain = ?1 AND address = ?2",
-            rusqlite::params![chain_id, address.to_checksum(None)],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(|error| {
-            AdapterError::Other(format!(
-                "reading pool {address}'s row id back failed: {error}"
-            ))
-        })
+/// The family scan's provider failure, classified.
+/// The answer fragments a node states when a STATE read is past its pruning
+/// window, classified into the typed D9 refusal.
+const PRUNED_STATE_MARKERS: [&str; 4] = [
+    "missing trie node",
+    "historical state",
+    "state is not available",
+    "state has been pruned",
+];
+
+/// Classify a snapshot read failure: pruned state is the typed D9 refusal
+/// every family adapter shares.
+fn classify_state_read(error: &ProviderError) -> AdapterError {
+    let text = error.to_string().to_ascii_lowercase();
+    if PRUNED_STATE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return AdapterError::PrunedState;
+    }
+    AdapterError::Other(format!("the family snapshot read failed: {error}"))
 }
 
-/// The family scan's provider failure, classified.
 fn classify_scan(error: &ProviderError) -> AdapterError {
     if matches!(error, ProviderError::InvalidBlockRange { .. }) {
         return AdapterError::EventRangeUnavailable;
@@ -535,18 +556,21 @@ impl<'db> V3PoolAdapter<'db> {
                     "the census names pool {address} twice (ids {other} and {pool_id})"
                 )));
             }
-            let state = db
+            let Some(state) = db
                 .v3_pool_update_state(chain_id, &address.to_checksum(None))
                 .map_err(|error| {
                     AdapterError::Other(format!(
                         "reading pool {address}'s updater state failed: {error}"
                     ))
                 })?
-                .ok_or_else(|| {
-                    AdapterError::Other(format!(
-                        "the census names V3 pool {address} with no updater state"
-                    ))
-                })?;
+            else {
+                // A base-only row is a creation the family NAMED but whose
+                // detail has not committed yet (a rolled-back chunk). It is
+                // PENDING: skipped here, never snapshotted. Its redelivered
+                // creation resolves the SAME id on `pools(address, chain)`
+                // and writes the detail onto it — no second id (B5-C1).
+                continue;
+            };
             if state.pool_id != *pool_id {
                 return Err(AdapterError::Other(format!(
                     "the census names pool id {pool_id} for {address}, whose updater state is pool {}",
@@ -781,7 +805,6 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
             ],
         )?;
         let mut events = Vec::with_capacity(logs.len());
-        let mut allocated: i64 = 0;
         for log in logs {
             let emitter = log.address();
             let from_our_pool = self.subject_of(emitter).is_some();
@@ -820,11 +843,15 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                 let (pool_id, row_exists) = if let Some(pool_id) = existing {
                     (pool_id, true)
                 } else {
-                    let next = next_pool_row_id(self.db, self.exchange_id)?;
-                    let pool_id = next.checked_add(allocated).ok_or_else(|| {
-                        AdapterError::Other(String::from("a scan allocated past the pool id range"))
-                    })?;
-                    allocated += 1;
+                    let (pool_id, created) = name_pool_row(
+                        self.db,
+                        self.exchange_id,
+                        self.chain_id,
+                        &self.kind,
+                        address,
+                        decoded.token0,
+                        decoded.token1,
+                    )?;
                     self.pools.insert(
                         pool_id,
                         V3PoolRef {
@@ -833,7 +860,7 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                             marker: None,
                         },
                     );
-                    (pool_id, false)
+                    (pool_id, !created)
                 };
                 let subject = PoolSubject::Pool { id: pool_id };
                 events.push(
@@ -977,7 +1004,7 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
             pin.block_number(),
             MAX_READS_IN_FLIGHT,
         ))
-        .map_err(|error| AdapterError::Other(format!("the V3 tick-map read failed: {error}")))?;
+        .map_err(|error| classify_state_read(&error))?;
         let stated = lane.stated_heights();
         if stated.is_empty()
             || stated
@@ -1052,31 +1079,33 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
         let subject = event.subject();
         match event.payload() {
             V3EventPayload::Creation(creation) => {
-                if !creation.row_exists {
+                // Detail is written on EVERY creation delivery: the door names
+                // the row once (row_exists) but a retry after a rolled-back
+                // chunk still owes its detail (IN5VQV).
+                {
                     let connection = family.ok_or_else(|| {
                         AdapterError::Other(String::from(
                             "a V3 creation needs the coordinator transaction's connection; this store has none",
                         ))
                     })?;
-                    degenbot_db::sync::pool_sync_family::upsert_v3_pools(
+                    // Detail ONLY: the base row and its identity were named by
+                    // the creation door at scan time (IN5VQV), so this write can
+                    // never mint a second base row and the id the cursor names is
+                    // the door's own answer.
+                    degenbot_db::sync::pool_sync_family::write_v3_pool_detail(
                         connection,
-                        self.chain_id,
+                        subject.id(),
                         &creation.kind,
-                        self.exchange_id,
+                        creation.row.fee,
+                        creation.row.fee,
                         creation.fee_denominator,
-                        std::slice::from_ref(&creation.row),
+                        creation.row.tick_spacing,
                     )
                     .map_err(|error| {
-                        AdapterError::Other(format!("the V3 creation write refused: {error}"))
+                        AdapterError::Other(format!(
+                            "the V3 creation detail write refused: {error}"
+                        ))
                     })?;
-                    let stored = stored_pool_row_id(connection, self.chain_id, creation.address())?;
-                    if stored != Some(subject.id()) {
-                        return Err(AdapterError::Other(format!(
-                            "the V3 creation of {} answered row {stored:?} instead of the discovery id {}: a cursor may only name the row its own creation wrote",
-                            creation.address(),
-                            subject.id()
-                        )));
-                    }
                 }
                 self.pools.insert(
                     subject.id(),
@@ -1123,6 +1152,616 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                 Ok(())
             }
             V3EventPayload::Observed(_) => Ok(()),
+        }
+    }
+}
+
+// ── V2 ─────────────────────────────────────────────────────────────────────
+
+/// The exchange-scoped facts a V2 adapter is built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2AdapterSpec {
+    /// The `exchanges.id` this adapter serves.
+    pub exchange_id: i64,
+    /// The chain the factory and pairs live on.
+    pub chain_id: i64,
+    /// The factory that emits this family's `PairCreated`.
+    pub factory: Address,
+    /// The `pools.kind` discriminator (`uniswap_v2`, `sushiswap_v2`, ...).
+    pub kind: String,
+    /// The family's fee denominator, threaded into creation rows.
+    pub fee_denominator: i64,
+    /// The family's constant fee numerator, stored in both fee columns.
+    pub fee_token: i64,
+}
+
+impl V2AdapterSpec {
+    /// Whether this family's creation is the Aerodrome `PoolCreated` (which
+    /// carries the `stable` flag) rather than the canonical `PairCreated`.
+    fn is_stable_family(&self) -> bool {
+        self.kind == "aerodrome_v2"
+    }
+}
+
+/// One V2 pair's identity as the adapter needs it. V2 carries no mutable
+/// per-pool state in the schema, so the address is the whole record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct V2PoolRef {
+    address: Address,
+}
+
+/// One pair's reserves at the pin: the family's read-only snapshot evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2Reserves {
+    pool: Address,
+    reserve0: U256,
+    reserve1: U256,
+    block_timestamp_last: u32,
+    family: V2PairFamily,
+}
+
+impl V2Reserves {
+    /// The pair the reserves were read from.
+    #[must_use]
+    pub const fn pool(&self) -> Address {
+        self.pool
+    }
+
+    /// `getReserves()`'s first reserve word.
+    #[must_use]
+    pub const fn reserve0(&self) -> U256 {
+        self.reserve0
+    }
+
+    /// `getReserves()`'s second reserve word.
+    #[must_use]
+    pub const fn reserve1(&self) -> U256 {
+        self.reserve1
+    }
+
+    /// The pair's own `blockTimestampLast`.
+    #[must_use]
+    pub const fn block_timestamp_last(&self) -> u32 {
+        self.block_timestamp_last
+    }
+
+    /// The family the pair's answers named.
+    #[must_use]
+    pub const fn family(&self) -> V2PairFamily {
+        self.family
+    }
+}
+
+/// One V2 pool's pinned snapshot.
+///
+/// The reserves are EVIDENCE, not committed state: the schema stores no V2
+/// per-pool columns, so a V2 snapshot's family write is empty and the pool's
+/// committed record is its `pools` row plus its sync cursor. There is therefore
+/// no marker to stamp and no family row a concurrent writer could move, which is
+/// what the V3/V4 marker fence exists to catch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2SnapshotWrite {
+    pool_id: i64,
+    reserves: V2Reserves,
+    pin: BlockCoordinate,
+}
+
+impl V2SnapshotWrite {
+    /// The pinned read of `pool_id` at `pin`.
+    #[must_use]
+    pub const fn new(pool_id: i64, reserves: V2Reserves, pin: BlockCoordinate) -> Self {
+        Self {
+            pool_id,
+            reserves,
+            pin,
+        }
+    }
+
+    /// The `pools.id` this snapshot belongs to.
+    #[must_use]
+    pub const fn pool_id(&self) -> i64 {
+        self.pool_id
+    }
+
+    /// The reserves read at the pin.
+    #[must_use]
+    pub const fn reserves(&self) -> &V2Reserves {
+        &self.reserves
+    }
+
+    /// The coordinate every subcall of this read stated.
+    #[must_use]
+    pub const fn pin(&self) -> BlockCoordinate {
+        self.pin
+    }
+}
+
+/// One `PairCreated` (or Aerodrome `PoolCreated`) that creates its pool row.
+#[derive(Debug, Clone)]
+pub struct V2Creation {
+    kind: String,
+    fee_denominator: i64,
+    row: V2PoolRowInput,
+    row_exists: bool,
+}
+
+impl V2Creation {
+    /// The address the creation wrote (or found).
+    #[must_use]
+    pub fn address(&self) -> Address {
+        self.row.address
+    }
+
+    /// Whether the row already existed, so the chunk only registers the cursor.
+    #[must_use]
+    pub const fn row_exists(&self) -> bool {
+        self.row_exists
+    }
+}
+
+/// A V2 event sequenced as coverage evidence. V2 stores no per-pool state, so a
+/// `Sync` or `Swap` leaves the pool's committed record untouched; the receipt and
+/// the coverage advance are what the coordinator commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V2Observed {
+    pool_id: i64,
+    block_number: u64,
+    log_index: u64,
+    kind: V2ObservedKind,
+}
+
+/// Which V2 event was sequenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2ObservedKind {
+    /// A `Sync` states the pair's absolute reserves.
+    Sync,
+    /// A `Swap` states the amounts in and out.
+    Swap,
+}
+
+impl V2Observed {
+    /// The `pools.id` the event named.
+    #[must_use]
+    pub const fn pool_id(&self) -> i64 {
+        self.pool_id
+    }
+
+    /// Which event it was.
+    #[must_use]
+    pub const fn kind(&self) -> V2ObservedKind {
+        self.kind
+    }
+}
+
+/// One decoded V2 event, as the coordinator sequences it.
+#[derive(Debug, Clone)]
+pub enum V2EventPayload {
+    /// A creation: the D6 carve-out writes the row and registers the cursor.
+    Creation(Box<V2Creation>),
+    /// A `Sync`/`Swap`: sequenced coverage evidence with no persisted effect.
+    Observed(V2Observed),
+}
+
+/// The V2 family adapter: pinned reserve reads, `Sync`/`Swap` sequencing, and
+/// `PairCreated` discovery, behind the same coordinator seam as V3 and V4.
+///
+/// Every scan refusal, the read lane and the creation row-id probe are the
+/// SHARED ones in this module, so a second adapter cannot drift from them.
+pub struct V2PoolAdapter<'db> {
+    db: &'db PoolUpdaterDb<'db>,
+    provider: Arc<AlloyProvider>,
+    fetcher: LogFetcher,
+    spec: V2AdapterSpec,
+    pools: BTreeMap<i64, V2PoolRef>,
+}
+
+impl<'db> V2PoolAdapter<'db> {
+    /// The adapter for one V2 exchange; `census` is the factory's pool census
+    /// (`pools.id` and address).
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when a census pool has no committed row, belongs to
+    /// another exchange or kind, or the census names an id or address twice.
+    pub fn new(
+        db: &'db PoolUpdaterDb<'db>,
+        provider: Arc<AlloyProvider>,
+        spec: V2AdapterSpec,
+        census: &[(i64, Address)],
+    ) -> Result<Self, AdapterError> {
+        let mut pools: BTreeMap<i64, V2PoolRef> = BTreeMap::new();
+        let mut seen_addresses: BTreeMap<Address, i64> = BTreeMap::new();
+        for (pool_id, address) in census {
+            let row = db
+                .pool_by_address(*address, spec.chain_id)
+                .map_err(|error| {
+                    AdapterError::Other(format!("reading pair {address}'s row failed: {error}"))
+                })?
+                .ok_or_else(|| {
+                    AdapterError::Other(format!(
+                        "the census names pair {address}, which has no committed row"
+                    ))
+                })?;
+            if row.id != *pool_id || row.exchange_id != spec.exchange_id || row.kind != spec.kind {
+                return Err(AdapterError::Other(format!(
+                    "the census names pool id {pool_id} for {address}, whose committed row is id {} on exchange {} / kind {}",
+                    row.id, row.exchange_id, row.kind
+                )));
+            }
+            if let Some(other) = seen_addresses.insert(*address, *pool_id) {
+                return Err(AdapterError::Other(format!(
+                    "the census names pair {address} twice (ids {other} and {pool_id})"
+                )));
+            }
+            // A base-only row is a creation the family NAMED but whose detail
+            // has not committed (a rolled-back chunk, or a creation that was
+            // withdrawn). It is PENDING: skipped here, never snapshotted, and
+            // never deleted, so a redelivered creation resolves the SAME id on
+            // `pools(address, chain)` and writes the detail onto it (B5-C1).
+            let complete = db
+                .pool_sync_transaction::<bool, PoolSyncError>(spec.exchange_id, |tx| {
+                    let present = degenbot_db::DegenbotDb::fetch_family_detail_exists_on_conn(
+                        tx.connection(),
+                        *pool_id,
+                        &spec.kind,
+                    )?;
+                    Ok(present)
+                })
+                .map_err(|error| {
+                    AdapterError::Other(format!(
+                        "reading pair {address} detail presence failed: {error}"
+                    ))
+                })?;
+            if !complete {
+                continue;
+            }
+            if pools
+                .insert(*pool_id, V2PoolRef { address: *address })
+                .is_some()
+            {
+                return Err(AdapterError::Other(format!(
+                    "the census names pool id {pool_id} twice"
+                )));
+            }
+        }
+        Ok(Self {
+            db,
+            fetcher: LogFetcher::new(Arc::clone(&provider), MAX_BLOCKS_PER_REQUEST),
+            provider,
+            spec,
+            pools,
+        })
+    }
+
+    /// The pairs this adapter can name.
+    #[must_use]
+    pub fn known_pools(&self) -> usize {
+        self.pools.len()
+    }
+
+    /// Rebuild the registry from the committed rows: an identity whose row is
+    /// absent is dropped, so a creation that rolled back cannot survive.
+    fn learn_rows(&mut self) -> Result<(), AdapterError> {
+        let mut absent = Vec::new();
+        for (pool_id, pool) in &self.pools {
+            let row = self
+                .db
+                .pool_by_address(pool.address, self.spec.chain_id)
+                .map_err(|error| {
+                    AdapterError::Other(format!(
+                        "reading pair {}'s row failed: {error}",
+                        pool.address
+                    ))
+                })?;
+            if row.is_none() {
+                absent.push(*pool_id);
+            }
+        }
+        for pool_id in absent {
+            self.pools.remove(&pool_id);
+        }
+        Ok(())
+    }
+
+    fn subject_of(&self, address: Address) -> Option<i64> {
+        self.pools
+            .iter()
+            .find(|(_, pool)| pool.address == address)
+            .map(|(pool_id, _)| *pool_id)
+    }
+}
+
+impl PoolSyncAdapter for V2PoolAdapter<'_> {
+    type EventPayload = V2EventPayload;
+    type SnapshotPayload = V2SnapshotWrite;
+
+    fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
+        head_coordinate(&self.provider, self.spec.chain_id.cast_unsigned())
+    }
+
+    fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError> {
+        let hash = bridged_block_on(self.provider.get_block_hash_at(block_number))
+            .map_err(|error| AdapterError::Other(format!("the hash read failed: {error}")))?;
+        hash.ok_or_else(|| {
+            AdapterError::Other(format!(
+                "the node states no canonical header at block {block_number}"
+            ))
+        })
+    }
+
+    fn scan_events(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+    ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
+        self.learn_rows()?;
+        let from_block = after_block.saturating_add(1);
+        let through_block = through.block_number();
+        if from_block > through_block {
+            return Ok(Vec::new());
+        }
+        let mut emitters: Vec<Address> = self.pools.values().map(|pool| pool.address).collect();
+        emitters.push(self.spec.factory);
+        let logs = fetch_family_logs(
+            &self.fetcher,
+            from_block,
+            through_block,
+            &emitters,
+            &[
+                degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
+                degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC,
+                degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC,
+                degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC,
+            ],
+        )?;
+        let mut events = Vec::with_capacity(logs.len());
+        for log in logs {
+            let emitter = log.address();
+            let from_our_pool = self.subject_of(emitter).is_some();
+            if emitter != self.spec.factory && !from_our_pool {
+                continue;
+            }
+            if log.removed {
+                return Err(refuse_removed(emitter, &log));
+            }
+            let Some(topic0) = log.topics().first().copied() else {
+                continue;
+            };
+            let kind = if topic0 == degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC {
+                "PairCreated"
+            } else if topic0
+                == degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC
+            {
+                "AerodromePoolCreated"
+            } else if topic0 == degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC {
+                "Sync"
+            } else if topic0 == degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC {
+                "Swap"
+            } else {
+                continue;
+            };
+            let position = require_position(kind, &log)?;
+            let (block_number, log_index) = position;
+            if kind == "PairCreated" || kind == "AerodromePoolCreated" {
+                if emitter != self.spec.factory {
+                    continue;
+                }
+                if kind == "AerodromePoolCreated" && !self.spec.is_stable_family() {
+                    continue;
+                }
+                let (address, token0, token1, stable) = if kind == "PairCreated" {
+                    let decoded =
+                        degenbot_decoders::pool_created_decoder::decode_v2_pair_created_log(&log)
+                            .ok_or_else(|| decode_failure(kind, position))?;
+                    (decoded.pool_address, decoded.token0, decoded.token1, None)
+                } else {
+                    let decoded = degenbot_decoders::pool_created_decoder::decode_aerodrome_v2_pool_created_log(&log)
+                        .ok_or_else(|| decode_failure(kind, position))?;
+                    (
+                        decoded.pool_address,
+                        decoded.token0,
+                        decoded.token1,
+                        Some(decoded.stable),
+                    )
+                };
+                let (pool_id, row_exists) = if let Some(pool_id) = self.subject_of(address) {
+                    (pool_id, true)
+                } else {
+                    let (pool_id, created) = name_pool_row(
+                        self.db,
+                        self.spec.exchange_id,
+                        self.spec.chain_id,
+                        &self.spec.kind,
+                        address,
+                        token0,
+                        token1,
+                    )?;
+                    self.pools.insert(pool_id, V2PoolRef { address });
+                    (pool_id, !created)
+                };
+                let subject = PoolSubject::Pool { id: pool_id };
+                events.push(
+                    PoolSyncEvent::new(
+                        subject,
+                        block_number,
+                        log_index,
+                        V2EventPayload::Creation(Box::new(V2Creation {
+                            kind: self.spec.kind.clone(),
+                            fee_denominator: self.spec.fee_denominator,
+                            row: V2PoolRowInput {
+                                address,
+                                token0_address: token0,
+                                token1_address: token1,
+                                fee_token0: self.spec.fee_token,
+                                fee_token1: self.spec.fee_token,
+                                stable,
+                            },
+                            row_exists,
+                        })),
+                    )
+                    .with_discovery(subject),
+                );
+                continue;
+            }
+            if !from_our_pool {
+                continue;
+            }
+            let Some(pool_id) = self.subject_of(emitter) else {
+                continue;
+            };
+            let observed = if kind == "Sync" {
+                degenbot_decoders::v2_sync_decoder::decode_sync_log(&log)
+                    .ok_or_else(|| decode_failure(kind, position))?;
+                V2ObservedKind::Sync
+            } else {
+                degenbot_decoders::v2_swap_decoder::decode_v2_swap_log(&log)
+                    .ok_or_else(|| decode_failure(kind, position))?;
+                V2ObservedKind::Swap
+            };
+            events.push(PoolSyncEvent::new(
+                PoolSubject::Pool { id: pool_id },
+                block_number,
+                log_index,
+                V2EventPayload::Observed(V2Observed {
+                    pool_id,
+                    block_number,
+                    log_index,
+                    kind: observed,
+                }),
+            ));
+        }
+        Ok(events)
+    }
+
+    fn read_snapshot(
+        &mut self,
+        pin: BlockCoordinate,
+        subjects: &[PoolSubject],
+    ) -> Result<Vec<SnapshotRead<Self::SnapshotPayload>>, AdapterError> {
+        if subjects.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut addresses = Vec::with_capacity(subjects.len());
+        for subject in subjects {
+            let PoolSubject::Pool { id } = subject else {
+                return Err(AdapterError::Other(format!(
+                    "a V2 snapshot batch serves pools; {subject:?} is not one"
+                )));
+            };
+            let Some(pool) = self.pools.get(id).copied() else {
+                return Err(AdapterError::Other(format!(
+                    "pool {id} has no committed V2 identity in this adapter"
+                )));
+            };
+            addresses.push(pool.address);
+        }
+        let lane = PinnedLane::new(&self.provider, pin);
+        let states = bridged_block_on(degenbot_rpc::v2_state::read_v2_pool_states(
+            &lane,
+            &addresses,
+            pin.block_number(),
+            MAX_READS_IN_FLIGHT,
+        ))
+        .map_err(|error| classify_state_read(&error))?;
+        let stated = lane.stated_heights();
+        if stated.is_empty()
+            || stated
+                .iter()
+                .any(|height| *height != Some(pin.block_number()))
+        {
+            return Err(AdapterError::Other(format!(
+                "a V2 snapshot subcall did not state the batch pin {pin}"
+            )));
+        }
+        let mut reads = Vec::with_capacity(states.len());
+        for ((subject, state), address) in subjects.iter().zip(states).zip(&addresses) {
+            if state.pool != *address {
+                return Err(AdapterError::Other(format!(
+                    "the V2 reserve read answered {} for the requested pair {address}",
+                    state.pool
+                )));
+            }
+            reads.push(SnapshotRead::new(
+                *subject,
+                pin,
+                V2SnapshotWrite::new(
+                    subject.id(),
+                    V2Reserves {
+                        pool: state.pool,
+                        reserve0: state.reserve0,
+                        reserve1: state.reserve1,
+                        block_timestamp_last: state.block_timestamp_last,
+                        family: state.family,
+                    },
+                    pin,
+                ),
+            ));
+        }
+        Ok(reads)
+    }
+
+    fn persist_snapshot(
+        &mut self,
+        pin: BlockCoordinate,
+        reads: &[SnapshotRead<Self::SnapshotPayload>],
+        _family: Option<&Connection>,
+    ) -> Result<(), AdapterError> {
+        // V2 persists NO per-pool state: the schema has no V2 reserve or marker
+        // columns, so the batch's committed record is its `pools` row (written by
+        // a creation) plus the cursor the coordinator commits. The reads are
+        // still checked against the batch pin so a mis-pinned batch cannot
+        // certify coverage at another block.
+        for read in reads {
+            if read.pin_used() != pin {
+                return Err(AdapterError::Other(format!(
+                    "a V2 snapshot read was taken at {} but the batch commits at {pin}",
+                    read.pin_used()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_event(
+        &mut self,
+        event: &PoolSyncEvent<Self::EventPayload>,
+        family: Option<&Connection>,
+    ) -> Result<(), AdapterError> {
+        let subject = event.subject();
+        match event.payload() {
+            V2EventPayload::Creation(creation) => {
+                {
+                    let connection = family.ok_or_else(|| {
+                        AdapterError::Other(String::from(
+                            "a V2 creation needs the coordinator transaction's connection; this store has none",
+                        ))
+                    })?;
+                    // Detail ONLY: the base row and its identity were named by
+                    // the creation door at scan time (IN5VQV).
+                    degenbot_db::sync::pool_sync_family::write_v2_pool_detail(
+                        connection,
+                        subject.id(),
+                        &creation.kind,
+                        creation.row.fee_token0,
+                        creation.row.fee_token1,
+                        creation.fee_denominator,
+                        creation.row.stable,
+                    )
+                    .map_err(|error| {
+                        AdapterError::Other(format!(
+                            "the V2 creation detail write refused: {error}"
+                        ))
+                    })?;
+                }
+                self.pools.insert(
+                    subject.id(),
+                    V2PoolRef {
+                        address: creation.address(),
+                    },
+                );
+                Ok(())
+            }
+            V2EventPayload::Observed(_) => Ok(()),
         }
     }
 }

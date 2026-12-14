@@ -331,6 +331,16 @@ impl<'db> PoolUpdaterDb<'db> {
         DegenbotDb::fetch_pool_by_address_on_conn(&conn, address, chain)
     }
 
+    /// Whether a V2/V3 pool's family detail row exists, read through this handle.
+    ///
+    /// # Errors
+    ///
+    /// See [`DegenbotDb::fetch_family_detail_exists_on_conn`].
+    pub fn family_detail_exists(&self, pool_id: i64, kind: &str) -> Result<bool, DbError> {
+        let conn = self.connection.lock();
+        DegenbotDb::fetch_family_detail_exists_on_conn(&conn, pool_id, kind)
+    }
+
     /// Every pool row on `chain_id` whose address is one of `addresses`, as
     /// `(address, exchange_id)` pairs, read through this handle.
     ///
@@ -1888,14 +1898,45 @@ mod tests {
             .unwrap();
         db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, exchange.id)
             .unwrap();
+        // A duplicate identity is no longer PRODUCIBLE through the batch writer
+        // (the identity record forbids it) — that is what this card fixes. The read
+        // gate below defends against LEGACY state, so after one legitimate row the
+        // fixture adds the second base+detail pair the way such a file holds it:
+        // by hand, with no identity record.
         let row = v4_pool_row(&pool_hash, 500, 60);
-        db.upsert_v4_pools(
-            CHAIN,
-            &manager.to_checksum(None),
-            1_000_000,
-            &[row.clone(), row],
-        )
-        .unwrap();
+        db.upsert_v4_pools(CHAIN, &manager.to_checksum(None), 1_000_000, &[row])
+            .unwrap();
+        {
+            let conn = db.lock();
+            let (manager_id, currency0_id, currency1_id): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT m.manager_id, v4.currency0_id, v4.currency1_id \
+                     FROM uniswap_v4_pools v4 JOIN managed_pools m ON m.id = v4.managed_pool_id \
+                     WHERE v4.pool_hash = ?1",
+                    rusqlite::params![pool_hash],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO managed_pools (kind, manager_id) VALUES ('uniswap_v4', ?1)",
+                rusqlite::params![manager_id],
+            )
+            .unwrap();
+            let duplicate = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, currency0_id, \
+                 currency1_id, fee_currency0, fee_currency1, fee_denominator, tick_spacing) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 1000000, 60)",
+                rusqlite::params![
+                    duplicate,
+                    pool_hash,
+                    Address::repeat_byte(1).to_checksum(None),
+                    currency0_id,
+                    currency1_id
+                ],
+            )
+            .unwrap();
+        }
         let sibling_hash = v4_pool_id_text(0xb2);
         let sibling = seed_v4_pool_row(
             &db,

@@ -459,32 +459,28 @@ impl<'db> V4PoolEvents<'db> {
         self.identities.get(&pool_id).cloned()
     }
 
-    /// The `managed_pools.id` the next creation write will allocate.
+    /// The id the family NAMES for a creating event, and whether the door
+    /// created it.
     ///
-    /// A creating event must name the row its own application creates (D6), and
-    /// the create door allocates that id, so the id is read from the database's
-    /// own allocation (`SQLite` hands the next `INTEGER PRIMARY KEY` rowid
-    /// `MAX(id) + 1`) BEFORE the write. The creation apply VERIFIES the id it
-    /// allocated: a mismatch aborts the chunk uncommitted instead of certifying a
-    /// cursor for a row it did not create, and the retry's read sees the new
-    /// allocation.
-    fn next_managed_pool_id(&self) -> Result<i64, AdapterError> {
-        let next = self
-            .db
-            .pool_sync_transaction::<i64, PoolSyncError>(self.exchange_id, |tx| {
-                let next = tx.connection().query_row(
-                    "SELECT COALESCE(MAX(id), 0) + 1 FROM managed_pools",
-                    [],
-                    |row| row.get::<_, i64>(0),
+    /// The door resolves on the pool identity record, so the id is stated
+    /// truthfully BEFORE the detail row exists and a duplicate `Initialize`
+    /// answers the same id with `created == false` (ADR-119 D6, IN5VQV).
+    fn name_creation_row(&self, pool_hash: &str) -> Result<(i64, bool), AdapterError> {
+        let manager = self.manager.to_checksum(None);
+        self.db
+            .pool_sync_transaction::<(i64, bool), PoolSyncError>(self.exchange_id, |tx| {
+                let named = degenbot_db::sync::pool_sync_family::find_or_create_v4_managed_pool(
+                    tx.connection(),
+                    self.chain_id,
+                    &manager,
+                    pool_hash,
                 )?;
-                Ok(next)
+                Ok(named)
             })
             .map_err(|error| {
-                AdapterError::Other(format!("reading the next managed pool id failed: {error}"))
-            })?;
-        Ok(next)
+                AdapterError::Other(format!("naming the creation row failed: {error}"))
+            })
     }
-
     /// Every managed pool's committed coverage block, for the fold's floor.
     fn coverage_floors(&self) -> Result<BTreeMap<i64, u64>, AdapterError> {
         let cursors = self
@@ -636,7 +632,6 @@ impl<'db> V4PoolEvents<'db> {
         .map_err(|error| classify_scan(&error))?;
         let floors = self.coverage_floors()?;
         let mut events = Vec::with_capacity(logs.len());
-        let mut allocated: i64 = 0;
         let mut pending_creations: BTreeMap<B256, V4ReadIdentity> = BTreeMap::new();
         for log in logs {
             if log.address() != self.manager {
@@ -672,7 +667,7 @@ impl<'db> V4PoolEvents<'db> {
             };
             let event = match kind {
                 V4ScannedKind::Initialize => {
-                    self.decode_creation(&log, position, &mut allocated, &mut pending_creations)?
+                    self.decode_creation(&log, position, &mut pending_creations)?
                 }
                 V4ScannedKind::ModifyLiquidity => self.decode_movement(&log, position, &floors)?,
                 V4ScannedKind::Swap => self.decode_swap(&log, position)?,
@@ -691,7 +686,6 @@ impl<'db> V4PoolEvents<'db> {
         &mut self,
         log: &alloy::rpc::types::Log,
         position: (u64, u64),
-        allocated: &mut i64,
         pending: &mut BTreeMap<B256, V4ReadIdentity>,
     ) -> Result<Option<PoolSyncEvent<V4EventPayload>>, AdapterError> {
         let (block_number, log_index) = position;
@@ -718,16 +712,10 @@ impl<'db> V4PoolEvents<'db> {
         } else if let Some(committed) = self.resolve(pool_id) {
             committed
         } else {
-            let next = self.next_managed_pool_id()?;
-            let id = next.checked_add(*allocated).ok_or_else(|| {
-                AdapterError::Other(String::from(
-                    "a scan allocated past the managed pool id range",
-                ))
-            })?;
-            *allocated += 1;
-            let reserved = V4ReadIdentity::new(id, self.manager, key.clone(), pool_id);
-            pending.insert(pool_id, reserved.clone());
-            reserved
+            let (id, _created) = self.name_creation_row(&pool_hash_text(pool_id))?;
+            let named = V4ReadIdentity::new(id, self.manager, key.clone(), pool_id);
+            pending.insert(pool_id, named.clone());
+            named
         };
         let row_exists = self.identities.contains_key(&pool_id);
         let subject = PoolSubject::ManagedPool {
@@ -858,30 +846,27 @@ impl<'db> V4PoolEvents<'db> {
         let subject = event.subject();
         match event.payload() {
             V4EventPayload::Creation(creation) => {
-                if !creation.row_exists {
-                    let connection = family.ok_or_else(|| {
-                        AdapterError::Other(String::from(
-                            "a V4 creation needs the coordinator transaction's connection; this store has none",
-                        ))
-                    })?;
-                    let manager = creation.manager.to_checksum(None);
-                    let created = degenbot_db::sync::pool_sync_family::upsert_v4_pools(
-                        connection,
-                        self.chain_id,
-                        &manager,
-                        creation.fee_denominator,
-                        std::slice::from_ref(&creation.row),
-                    )
-                    .map_err(|error| {
-                        AdapterError::Other(format!("the V4 creation write refused: {error}"))
-                    })?;
-                    if created != [subject.id()] {
-                        return Err(AdapterError::Other(format!(
-                            "the V4 creation allocated {created:?} instead of the discovery id {}: a cursor may only name the row its own creation wrote",
-                            subject.id()
-                        )));
-                    }
-                }
+                let connection = family.ok_or_else(|| {
+                    AdapterError::Other(String::from(
+                        "a V4 creation needs the coordinator transaction's connection; this store has none",
+                    ))
+                })?;
+                // Detail ONLY: the base row and its identity record were named
+                // by the creation door at scan time, so this write can never
+                // mint a second base row, and the id the cursor names is the
+                // door's own answer (IN5VQV). The write is idempotent
+                // (ON CONFLICT DO UPDATE), which is also what a retry after a
+                // rolled-back chunk needs.
+                degenbot_db::sync::pool_sync_family::upsert_v4_pool_detail(
+                    connection,
+                    subject.id(),
+                    self.chain_id,
+                    creation.fee_denominator,
+                    &creation.row,
+                )
+                .map_err(|error| {
+                    AdapterError::Other(format!("the V4 creation detail write refused: {error}"))
+                })?;
                 // The identity is published by the NEXT scan's rebuild from
                 // committed rows, never from here: this apply runs inside the
                 // coordinator's transaction, and a rolled-back row must not

@@ -39,16 +39,15 @@
 #[cfg(any(test, feature = "writer"))]
 use std::collections::HashMap;
 
-use alloy::primitives::Address;
-#[cfg(any(test, feature = "writer"))]
-use alloy::primitives::B256;
+use alloy::primitives::{Address, B256};
 #[cfg(any(test, feature = "writer"))]
 use rusqlite::params_from_iter;
 use rusqlite::{params, OptionalExtension};
 
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
-#[cfg(any(test, feature = "writer"))]
+// Pure kind/table projection: no writer dependency, and the ungated detail-exists
+// read below resolves through it, so this import must not be gated.
 use crate::schema::table;
 
 // ── row-input structs (the PyO3 seam extracts Python args into these) ──────
@@ -462,6 +461,533 @@ impl DegenbotDb {
         Self::upsert_v4_pools_on_conn(&conn, chain, manager_address, fee_denominator, rows)
     }
 
+    /// Apply the v18 step: create the identity record and backfill it from every
+    /// existing V4 row, inside the caller's step transaction.
+    ///
+    /// A legacy file can carry ONE identity on TWO managed pools — nothing
+    /// prevented that before the `UNIQUE (manager_id, pool_hash)` constraint
+    /// existed — and such a file is REFUSED by name here: the check below states
+    /// which identity collides and how many rows carry it, the step's transaction
+    /// rolls back, and the database stays at v17. That is deliberate. An
+    /// `INSERT OR IGNORE` would suppress the violation instead, silently leaving
+    /// one of the pools with NO identity record: it would then be un-nameable, a
+    /// later `find_or_create` would miss the lookup and mint a THIRD
+    /// `managed_pools` row, and the cross-wiring this record exists to remove
+    /// would come back through the migration path.
+    ///
+    /// The collision is a repairable input, not corruption of the new record: an
+    /// operator resolves it by deciding which managed pool owns the identity and
+    /// deleting (or re-pointing) the other V4 row before upgrading again.
+    ///
+    /// # Errors
+    ///
+    /// A `rusqlite` error carrying the named collision when one identity is
+    /// carried by several managed pools, the step's own DDL failure, or the
+    /// backfill insert's failure (which the UNIQUE constraint still raises as the
+    /// backstop).
+    pub(crate) fn apply_managed_pool_identities_step(
+        conn: &rusqlite::Connection,
+    ) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(crate::migrations::MANAGED_POOL_IDENTITIES_DDL)?;
+        Self::backfill_managed_pool_identities(conn)
+    }
+
+    /// The v19 step: rebuild the identity record under the strict hash CHECK and
+    /// re-backfill it with CANONICAL hashes (IN5VQV review B5-S2).
+    ///
+    /// A row whose legacy hash is not a `PoolId` is refused by name, and so is one
+    /// identity carried by two managed pools — after canonicalisation, so an
+    /// UPPERCASE spelling collides with its lowercase twin instead of sneaking in
+    /// as a second identity.
+    ///
+    /// # Errors
+    ///
+    /// A `rusqlite` error carrying the named refusal, or the rebuild's own DDL
+    /// failure.
+    pub(crate) fn apply_managed_pool_identities_strict_hash_step(
+        conn: &rusqlite::Connection,
+    ) -> Result<(), rusqlite::Error> {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS managed_pool_identities;\
+             CREATE TABLE IF NOT EXISTS managed_pool_identities (\n\
+             \tmanaged_pool_id INTEGER NOT NULL,\n\
+             \tmanager_id INTEGER NOT NULL,\n\
+             \tpool_hash VARCHAR(66) NOT NULL,\n\
+             \tPRIMARY KEY (managed_pool_id),\n\
+             \tUNIQUE (manager_id, pool_hash),\n\
+             \tFOREIGN KEY(managed_pool_id) REFERENCES managed_pools (id),\n\
+             \tFOREIGN KEY(manager_id) REFERENCES pool_managers (id),\n\
+             \tCHECK (length(pool_hash) = 66 AND substr(pool_hash, 1, 2) = '0x'\n\
+             \t\tAND pool_hash = lower(pool_hash)\n\
+             \t\tAND ltrim(substr(pool_hash, 3), '0123456789abcdef') = '')\n\
+             );",
+        )?;
+        Self::backfill_managed_pool_identities(conn)
+    }
+
+    /// Backfill the identity record from the catalogue's V4 rows, CANONICALISING
+    /// every hash and refusing anything that is not a `PoolId`.
+    ///
+    /// The backfill is deliberately three explicit steps rather than one
+    /// `INSERT … SELECT`: the hash text a legacy row carries may be an UPPERCASE
+    /// (or otherwise non-canonical) spelling that the naming lookup — which
+    /// canonicalises — would never find, so the text must be normalised BEFORE it
+    /// is stored; and a collision must be named rather than raised as a bare
+    /// constraint failure or (worse) silently suppressed.
+    ///
+    /// # Errors
+    ///
+    /// A `rusqlite` error carrying the named refusal for a non-`PoolId` hash or a
+    /// colliding canonical identity, or an insert failure.
+    fn backfill_managed_pool_identities(
+        conn: &rusqlite::Connection,
+    ) -> Result<(), rusqlite::Error> {
+        let rows: Vec<(i64, i64, String)> = {
+            let mut statement = conn.prepare(
+                "SELECT v4.managed_pool_id, m.manager_id, v4.pool_hash \
+                 FROM uniswap_v4_pools v4 JOIN managed_pools m ON m.id = v4.managed_pool_id \
+                 ORDER BY v4.managed_pool_id",
+            )?;
+            let collected = statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            collected
+        };
+        let mut canonical: Vec<(i64, i64, String)> = Vec::with_capacity(rows.len());
+        for (managed_pool_id, manager_id, hash) in rows {
+            let parsed = hash.parse::<B256>().map_err(|_| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+                    Some(format!(
+                        "managed pool identity: managed pool {managed_pool_id} carries pool hash \
+                         {hash:?}, which is not a PoolId (0x + 64 hex digits); the identity record \
+                         cannot name it. Repair or remove that uniswap_v4_pools row and upgrade again"
+                    )),
+                )
+            })?;
+            canonical.push((managed_pool_id, manager_id, parsed.to_string()));
+        }
+        canonical.sort_by(|left, right| (left.1, &left.2).cmp(&(right.1, &right.2)));
+        for pair in canonical.windows(2) {
+            if pair[0].1 == pair[1].1 && pair[0].2 == pair[1].2 {
+                let rows = canonical
+                    .iter()
+                    .filter(|row| row.1 == pair[0].1 && row.2 == pair[0].2)
+                    .count();
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
+                    Some(format!(
+                        "managed pool identity collision: manager {} carries pool hash {} on \
+                         {rows} managed pools (after canonicalisation); the identity record \
+                         requires one identity per managed pool. Resolve which managed pool owns \
+                         the identity (delete or re-point the other uniswap_v4_pools row) and \
+                         upgrade again",
+                        pair[0].1, pair[0].2
+                    )),
+                ));
+            }
+        }
+        for (managed_pool_id, manager_id, hash) in canonical {
+            conn.execute(
+                "INSERT INTO managed_pool_identities \
+                 (managed_pool_id, manager_id, pool_hash) VALUES (?1, ?2, ?3)",
+                params![managed_pool_id, manager_id, hash],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether a V2/V3 pool's family DETAIL row exists, resolved from `kind`
+    /// through the schema's own subclass-table projection.
+    ///
+    /// `true` iff the pool id has a row in its family's subclass table. This is
+    /// the read a creation carve-out needs: a base row NAMED at scan time whose
+    /// detail never committed is a pool whose creation did not complete (or was
+    /// withdrawn), and a snapshot must not be taken for it. A base-only row
+    /// answers `false` here; the same row answers `true` once its detail lands.
+    ///
+    /// Read only — it writes nothing and needs no feature gate.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V2/V3 family discriminator (a V4
+    /// kind has no `pools`-keyed subclass table), and [`DbError::Sqlite`] on a
+    /// query failure.
+    pub fn fetch_family_detail_exists_on_conn(
+        conn: &rusqlite::Connection,
+        pool_id: i64,
+        kind: &str,
+    ) -> Result<bool, DbError> {
+        let table_name = table::v2_v3_subclass_table(kind).ok_or_else(|| {
+            DbError::Decode(format!(
+                "{kind:?} is not a V2/V3 family discriminator, so pool {pool_id} has no \
+                 pools-keyed subclass detail table"
+            ))
+        })?;
+        let found: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table_name} WHERE pool_id = ?1"),
+            params![pool_id],
+            |row| row.get(0),
+        )?;
+        Ok(found > 0)
+    }
+
+    /// The `&self` form of [`Self::fetch_family_detail_exists_on_conn`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::fetch_family_detail_exists_on_conn`].
+    pub fn fetch_family_detail_exists(&self, pool_id: i64, kind: &str) -> Result<bool, DbError> {
+        let conn = self.lock();
+        Self::fetch_family_detail_exists_on_conn(&conn, pool_id, kind)
+    }
+
+    /// Find or create ONE V2/V3 pool's base `pools` row for an identity
+    /// `(chain, address)`, returning `(pool_id, created)`.
+    ///
+    /// The identity is genuinely UNIQUE in the schema —
+    /// `ix_liquidity_pool_address_chain` is a UNIQUE index on
+    /// `pools (address, chain)` — so the lookup resolves WITHOUT touching any
+    /// family detail table and a duplicate creation event resolves the same id
+    /// instead of minting a second base row. The row is named here and its
+    /// detail is written separately ([`Self::write_v2_pool_detail_on_conn`] /
+    /// [`Self::write_v3_pool_detail_on_conn`]), so a creation event never needs a
+    /// `MAX(pools.id) + 1` probe.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V2/V3 family discriminator, and
+    /// [`DbError::Sqlite`] on any read/insert failure.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn find_or_create_pool_on_conn(
+        conn: &rusqlite::Connection,
+        chain: i64,
+        kind: &str,
+        exchange_id: i64,
+        address: &str,
+        token0_address: &str,
+        token1_address: &str,
+    ) -> Result<(i64, bool), DbError> {
+        if table::v2_v3_subclass_table(kind).is_none() {
+            return Err(DbError::Decode(format!("not a V2/V3 kind: {kind:?}")));
+        }
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM pools WHERE chain = ?1 AND address = ?2",
+                params![chain, address],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok((id, false));
+        }
+        let token0_id =
+            Self::get_or_create_erc20_token_on_conn(conn, chain, token0_address, None, None, None)?;
+        let token1_id =
+            Self::get_or_create_erc20_token_on_conn(conn, chain, token1_address, None, None, None)?;
+        let id: i64 = conn.query_row(
+            "INSERT INTO pools (address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id",
+            params![address, chain, kind, token0_id, token1_id, exchange_id],
+            |r| r.get(0),
+        )?;
+        Ok((id, true))
+    }
+
+    /// Write ONE V2 pool's subclass detail onto an already-named `pool_id`.
+    ///
+    /// Detail only: this door never creates a `pools` base row, so it cannot mint
+    /// a second identity for a pool a creation event already named.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V2 kind, and [`DbError::Sqlite`]
+    /// on any write failure.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn write_v2_pool_detail_on_conn(
+        conn: &rusqlite::Connection,
+        pool_id: i64,
+        kind: &str,
+        fee_token0: i64,
+        fee_token1: i64,
+        fee_denominator: i64,
+        stable: Option<bool>,
+    ) -> Result<(), DbError> {
+        let sub = Self::v2_detail_table(kind)?;
+        if kind == "aerodrome_v2" {
+            let stable = stable.ok_or_else(|| {
+                DbError::Decode(
+                    "an aerodrome_v2 detail row requires its stable flag: the column is NOT NULL"
+                        .to_string(),
+                )
+            })?;
+            conn.execute(
+                &format!(
+                    "INSERT INTO {sub} (pool_id, fee_token0, fee_token1, fee_denominator, stable) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(pool_id) DO UPDATE SET fee_token0 = excluded.fee_token0, \
+                     fee_token1 = excluded.fee_token1, \
+                     fee_denominator = excluded.fee_denominator, stable = excluded.stable"
+                ),
+                params![pool_id, fee_token0, fee_token1, fee_denominator, stable],
+            )?;
+        } else {
+            conn.execute(
+                &format!(
+                    "INSERT INTO {sub} (pool_id, fee_token0, fee_token1, fee_denominator) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(pool_id) DO UPDATE SET fee_token0 = excluded.fee_token0, \
+                     fee_token1 = excluded.fee_token1, \
+                     fee_denominator = excluded.fee_denominator"
+                ),
+                params![pool_id, fee_token0, fee_token1, fee_denominator],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Write ONE V3 pool's subclass detail onto an already-named `pool_id`
+    /// (detail only; never creates a base row).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V3 kind, and [`DbError::Sqlite`]
+    /// on any write failure.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn write_v3_pool_detail_on_conn(
+        conn: &rusqlite::Connection,
+        pool_id: i64,
+        kind: &str,
+        fee_token0: i64,
+        fee_token1: i64,
+        fee_denominator: i64,
+        tick_spacing: i64,
+    ) -> Result<(), DbError> {
+        let sub = Self::v3_detail_table(kind)?;
+        conn.execute(
+            &format!(
+                "INSERT INTO {sub} (pool_id, tick_spacing, fee_token0, fee_token1, \
+                 fee_denominator) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(pool_id) DO UPDATE SET tick_spacing = excluded.tick_spacing, \
+                 fee_token0 = excluded.fee_token0, fee_token1 = excluded.fee_token1, \
+                 fee_denominator = excluded.fee_denominator"
+            ),
+            params![
+                pool_id,
+                tick_spacing,
+                fee_token0,
+                fee_token1,
+                fee_denominator
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "writer"))]
+    fn v2_detail_table(kind: &str) -> Result<&'static str, DbError> {
+        let sub = table::v2_v3_subclass_table(kind)
+            .ok_or_else(|| DbError::Decode(format!("not a V2/V3 kind: {kind:?}")))?;
+        if !table::is_v2_kind(kind) {
+            return Err(DbError::Decode(format!("not a V2 kind: {kind:?}")));
+        }
+        Ok(sub)
+    }
+
+    #[cfg(any(test, feature = "writer"))]
+    fn v3_detail_table(kind: &str) -> Result<&'static str, DbError> {
+        let sub = table::v2_v3_subclass_table(kind)
+            .ok_or_else(|| DbError::Decode(format!("not a V2/V3 kind: {kind:?}")))?;
+        if !table::is_v3_kind(kind) {
+            return Err(DbError::Decode(format!("not a V3 kind: {kind:?}")));
+        }
+        Ok(sub)
+    }
+
+    /// Write ONE V4 managed pool's detail row onto an already-named
+    /// `managed_pool_id` (ADR-119 D6).
+    ///
+    /// Detail only: it never inserts `managed_pools`, so a creation event that
+    /// named its row through [`Self::find_or_create_v4_managed_pool_on_conn`]
+    /// cannot end up with a second base row (which an identity-blind
+    /// `upsert_v4_pools` would mint, splitting the identity again — the defect
+    /// this card closes).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on any write failure.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn upsert_v4_pool_detail_on_conn(
+        conn: &rusqlite::Connection,
+        managed_pool_id: i64,
+        chain: i64,
+        fee_denominator: i64,
+        row: &V4PoolRowInput,
+    ) -> Result<(), DbError> {
+        let currency0_id = Self::get_or_create_erc20_token_on_conn(
+            conn,
+            chain,
+            &row.currency0_address.to_checksum(None),
+            None,
+            None,
+            None,
+        )?;
+        let currency1_id = Self::get_or_create_erc20_token_on_conn(
+            conn,
+            chain,
+            &row.currency1_address.to_checksum(None),
+            None,
+            None,
+            None,
+        )?;
+        conn.execute(
+            "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, currency0_id, \
+             currency1_id, fee_currency0, fee_currency1, fee_denominator, tick_spacing) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(managed_pool_id) DO UPDATE SET pool_hash = excluded.pool_hash, \
+             hooks = excluded.hooks, currency0_id = excluded.currency0_id, \
+             currency1_id = excluded.currency1_id, fee_currency0 = excluded.fee_currency0, \
+             fee_currency1 = excluded.fee_currency1, \
+             fee_denominator = excluded.fee_denominator, \
+             tick_spacing = excluded.tick_spacing",
+            params![
+                managed_pool_id,
+                canonical_pool_hash(&row.pool_hash),
+                row.hooks.to_checksum(None),
+                currency0_id,
+                currency1_id,
+                row.fee,
+                row.fee,
+                fee_denominator,
+                row.tick_spacing
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Find or create ONE V4 managed pool's base row for an identity
+    /// `(chain, manager, pool_hash)`, returning `(managed_pool_id, created)`.
+    ///
+    /// # Why a find-or-create and not an explicit-id upsert
+    ///
+    /// A V4 event names its pool by `(PoolManager, PoolId)` — the identity — and
+    /// the coordinator keys that pool's `Discovered` cursor and its event
+    /// receipts by the row id, so the family must be able to NAME the row its own
+    /// application writes before it writes. Reserving an id in the caller
+    /// (`MAX(managed_pools.id) + 1`, then verify) rests on SQLite rowid
+    /// allocation and on there being exactly one writer; an explicit-id upsert
+    /// only moves that guess into the caller. This door allocates the id in the
+    /// one place that can state it truthfully and returns it, so the caller
+    /// writes detail rows and cursors for an id it already holds.
+    ///
+    /// The lookup is identity-keyed, so a duplicate `Initialize` for a pool the
+    /// catalogue already holds returns the EXISTING id with `created == false`
+    /// instead of minting a second row.
+    ///
+    /// # Residual (stated, not hidden)
+    ///
+    /// `(manager_id, pool_hash)` is not UNIQUE in the schema and the writer fence
+    /// is what currently serialises two creators, so this door is atomic under
+    /// the single-run discipline; racing an unfenced second writer would need a
+    /// unique index — a schema change this door deliberately does not make.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when no `pool_managers` row exists for
+    /// `(chain, manager_address)`, and [`DbError::Sqlite`] on any read/insert
+    /// failure.
+    #[cfg(any(test, feature = "writer"))]
+    pub(crate) fn find_or_create_v4_managed_pool_on_conn(
+        conn: &rusqlite::Connection,
+        chain: i64,
+        manager_address: &str,
+        pool_hash: &str,
+    ) -> Result<(i64, bool), DbError> {
+        let manager_id =
+            Self::fetch_pool_manager_id_by_address_on_conn(conn, chain, manager_address)?
+                .ok_or_else(|| {
+                    DbError::Decode(format!(
+                        "no pool_manager for chain {chain} address {manager_address:?}"
+                    ))
+                })?;
+        // Parse BEFORE anything is written: a naming call that does not name a
+        // real `PoolId` must not mint a base row it can never certify. The CHECK
+        // on the identity table enforces the same shape, but by then the base row
+        // would already exist — this refusal is what keeps that from happening.
+        let identity = pool_hash
+            .parse::<B256>()
+            .map_err(|_| {
+                DbError::Decode(format!(
+                    "{pool_hash:?} is not a PoolId (0x + 64 hex digits), so it cannot name a \
+                 managed pool"
+                ))
+            })?
+            .to_string();
+        // The lookup resolves through the IDENTITY record, never through the
+        // detail table: the whole point of this door is to name the row before
+        // its `uniswap_v4_pools` detail exists, so a detail join could only find
+        // a row that was already written — and two names taken before that write
+        // would mint two rows for one pool (PM probe, card IN5VQV).
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT managed_pool_id FROM managed_pool_identities \
+                 WHERE manager_id = ?1 AND pool_hash = ?2",
+                params![manager_id, identity],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok((id, false));
+        }
+        // One atomic identity write: the base row and its identity record land
+        // together, so a later call in the SAME batch resolves the same id and no
+        // reader can observe a half-named pool.
+        let id: i64 = conn.query_row(
+            "INSERT INTO managed_pools (kind, manager_id) VALUES ('uniswap_v4', ?1) \
+             RETURNING id",
+            params![manager_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO managed_pool_identities (managed_pool_id, manager_id, pool_hash) \
+             VALUES (?1, ?2, ?3)",
+            params![id, manager_id, identity],
+        )?;
+        Ok((id, true))
+    }
+
+    /// The `&self` form of [`Self::find_or_create_v4_managed_pool_on_conn`].
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as the `_on_conn` form.
+    #[cfg(any(test, feature = "writer"))]
+    pub fn find_or_create_v4_managed_pool(
+        &self,
+        chain: i64,
+        manager_address: &str,
+        pool_hash: &str,
+    ) -> Result<(i64, bool), DbError> {
+        // Atomic on its own: the base row and its identity record are one
+        // statement pair, so the direct `&self` form must commit them together.
+        // Without this transaction a CHECK/UNIQUE failure on the identity insert
+        // would leave an ALREADY-COMMITTED base row with no identity — the
+        // half-named state this door exists to prevent (IN5VQV review B5-C2).
+        // Callers inside `pool_sync_transaction` compose with that transaction
+        // instead; this wrapper owns one of its own only when called directly.
+        let mut conn = self.lock();
+        let transaction = conn.transaction()?;
+        let outcome = Self::find_or_create_v4_managed_pool_on_conn(
+            &transaction,
+            chain,
+            manager_address,
+            pool_hash,
+        )?;
+        transaction.commit()?;
+        Ok(outcome)
+    }
+
     /// The single-transaction-bound variant of [`Self::upsert_v4_pools`]
     /// See [`Self::upsert_v2_pools_on_conn`].
     /// # Errors
@@ -564,6 +1090,26 @@ impl DegenbotDb {
                 ),
                 params_from_iter(detail_params),
             )?;
+            // The base rows this batch just minted must be NAMEABLE afterwards:
+            // an identity-blind batch row would let a later `Initialize` miss
+            // the find-or-create lookup and mint a second managed pool for one
+            // identity. `DO NOTHING` on the id key only — a genuine
+            // `(manager_id, pool_hash)` conflict must still raise.
+            for (r, id) in chunk.iter().zip(ids.iter().copied()) {
+                // Only a real `PoolId` is an identity. Text that is no PoolId is
+                // still KEPT (this writer never drops a caller row over its own
+                // spelling) but it cannot name anything, so it gets no identity
+                // record — the readers that must parse an identity refuse it
+                // loudly, which is the pre-existing contract.
+                if r.pool_hash.parse::<B256>().is_ok() {
+                    conn.execute(
+                        "INSERT INTO managed_pool_identities \
+                         (managed_pool_id, manager_id, pool_hash) VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(managed_pool_id) DO NOTHING",
+                        params![id, manager_id, canonical_pool_hash(&r.pool_hash)],
+                    )?;
+                }
+            }
             managed_ids.extend(ids);
         }
         Ok(managed_ids)

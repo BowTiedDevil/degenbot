@@ -755,6 +755,42 @@ pub fn v4_log(
     serde_json::to_value(log).expect("the served log serializes")
 }
 
+/// A canonical V2 `PairCreated` log: `token0`/`token1` indexed, then
+/// `(pair, totalSupply)`.
+pub fn v2_pair_created_log(
+    factory: Address,
+    pair: Address,
+    token0: Address,
+    token1: Address,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    let mut data = vec![0_u8; 64];
+    data[12..32].copy_from_slice(pair.as_slice());
+    let topics = vec![
+        degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
+        B256::from_slice(&word_address(token0)),
+        B256::from_slice(&word_address(token1)),
+    ];
+    v4_log(factory, topics, data, block, log_index)
+}
+
+/// A canonical V2 `Sync` log: no topics beyond the signature, then
+/// `(reserve0, reserve1)` as two uint112 words.
+pub fn v2_sync_log(
+    pool: Address,
+    reserve0: u128,
+    reserve1: u128,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    let mut data = Vec::with_capacity(64);
+    data.extend_from_slice(&word(U256::from(reserve0)));
+    data.extend_from_slice(&word(U256::from(reserve1)));
+    let topics = vec![degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC];
+    v4_log(pool, topics, data, block, log_index)
+}
+
 /// A canonical V3 `Mint` log: `owner`/`tickLower`/`tickUpper` indexed, then
 /// `(sender, amount, amount0, amount1)`.
 pub fn v3_mint_log(

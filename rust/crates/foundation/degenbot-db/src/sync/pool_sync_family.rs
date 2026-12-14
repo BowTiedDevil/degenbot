@@ -83,6 +83,137 @@ pub fn upsert_v4_pools(
     DegenbotDb::upsert_v4_pools_on_conn(conn, chain, manager_address, fee_denominator, rows)
 }
 
+/// Find or create one V4 managed pool's base row on `conn`, returning
+/// `(managed_pool_id, created)`: the id the family NAMES before it writes the
+/// row's detail state in the same transaction (ADR-119 D6's creation carve-out).
+///
+/// A V4 event names its pool by `(PoolManager, PoolId)`, so the coordinator's
+/// `Discovered` cursor and the event receipts are keyed by the row id. Taking the
+/// id from this door — rather than probing `MAX(managed_pools.id) + 1` and
+/// verifying afterwards — is what lets the family cite the row its own
+/// application writes. A duplicate `Initialize` returns the existing id with
+/// `created == false`.
+///
+/// # Errors
+///
+/// [`DbError::Decode`] when no `pool_managers` row exists for
+/// `(chain, manager_address)`, and [`DbError`] on any read/insert failure.
+#[cfg(any(test, feature = "writer"))]
+pub fn find_or_create_v4_managed_pool(
+    conn: &Connection,
+    chain: i64,
+    manager_address: &str,
+    pool_hash: &str,
+) -> Result<(i64, bool), DbError> {
+    DegenbotDb::find_or_create_v4_managed_pool_on_conn(conn, chain, manager_address, pool_hash)
+}
+
+/// Find or create one V2/V3 pool's base `pools` row on `conn`, returning
+/// `(pool_id, created)`.
+///
+/// The identity is `(chain, address)`, which the schema makes genuinely UNIQUE
+/// (`ix_liquidity_pool_address_chain`), so the id is stated WITHOUT reading any
+/// family detail table: a creation event names its row here instead of probing
+/// `MAX(pools.id) + 1`, and a duplicate creation event resolves the same id.
+///
+/// # Errors
+///
+/// [`DbError::Decode`] when `kind` is not a V2/V3 family discriminator, and
+/// [`DbError`] on any read/insert failure.
+#[cfg(any(test, feature = "writer"))]
+pub fn find_or_create_pool(
+    conn: &Connection,
+    chain: i64,
+    kind: &str,
+    exchange_id: i64,
+    address: &str,
+    token0_address: &str,
+    token1_address: &str,
+) -> Result<(i64, bool), DbError> {
+    DegenbotDb::find_or_create_pool_on_conn(
+        conn,
+        chain,
+        kind,
+        exchange_id,
+        address,
+        token0_address,
+        token1_address,
+    )
+}
+
+/// Write one V2 pool's detail onto an ALREADY-NAMED `pool_id` (detail only —
+/// never creates a `pools` base row).
+///
+/// # Errors
+///
+/// [`DbError::Decode`] when `kind` is not a V2 kind, and [`DbError`] on any write
+/// failure.
+#[cfg(any(test, feature = "writer"))]
+pub fn write_v2_pool_detail(
+    conn: &Connection,
+    pool_id: i64,
+    kind: &str,
+    fee_token0: i64,
+    fee_token1: i64,
+    fee_denominator: i64,
+    stable: Option<bool>,
+) -> Result<(), DbError> {
+    DegenbotDb::write_v2_pool_detail_on_conn(
+        conn,
+        pool_id,
+        kind,
+        fee_token0,
+        fee_token1,
+        fee_denominator,
+        stable,
+    )
+}
+
+/// Write one V3 pool's detail onto an ALREADY-NAMED `pool_id` (detail only).
+///
+/// # Errors
+///
+/// [`DbError::Decode`] when `kind` is not a V3 kind, and [`DbError`] on any write
+/// failure.
+#[cfg(any(test, feature = "writer"))]
+pub fn write_v3_pool_detail(
+    conn: &Connection,
+    pool_id: i64,
+    kind: &str,
+    fee_token0: i64,
+    fee_token1: i64,
+    fee_denominator: i64,
+    tick_spacing: i64,
+) -> Result<(), DbError> {
+    DegenbotDb::write_v3_pool_detail_on_conn(
+        conn,
+        pool_id,
+        kind,
+        fee_token0,
+        fee_token1,
+        fee_denominator,
+        tick_spacing,
+    )
+}
+
+/// Write one V4 managed pool's detail onto an ALREADY-NAMED `managed_pool_id`
+/// (detail only — never creates a `managed_pools` base row, so it cannot split
+/// the identity a creation event just named).
+///
+/// # Errors
+///
+/// [`DbError`] on any write failure.
+#[cfg(any(test, feature = "writer"))]
+pub fn upsert_v4_pool_detail(
+    conn: &Connection,
+    managed_pool_id: i64,
+    chain: i64,
+    fee_denominator: i64,
+    row: &V4PoolRowInput,
+) -> Result<(), DbError> {
+    DegenbotDb::upsert_v4_pool_detail_on_conn(conn, managed_pool_id, chain, fee_denominator, row)
+}
+
 /// Replace a V3 pool's committed liquidity map on `conn`: delete the rows the
 /// snapshot omits, upsert the live ones, and stamp the last-event marker.
 ///

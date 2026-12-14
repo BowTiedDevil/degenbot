@@ -104,6 +104,18 @@ pub enum MigrationBody {
     /// snapshot/synced-through coordinates and sync states, backfilled
     /// `Discovered` for every pool the registry already holds.
     PoolSync,
+    /// The V4 pool identity record (card IN5VQV): the `(manager, pool_hash) ->
+    /// managed pool` mapping a pre-v18 file gains, backfilled from its existing
+    /// V4 rows. A legacy file carrying ONE identity on TWO managed pools is
+    /// REFUSED by name — see
+    /// [`crate::discovery::apply_managed_pool_identities_step`].
+    ManagedPoolIdentities,
+    /// The strict-hash rebuild of that record (IN5VQV review B5-S2): the same
+    /// identities, but the hash CHECK now demands canonical lowercase hex — a
+    /// `0x` + 64-character string that is not hex is refused instead of stored —
+    /// and the backfill canonicalises every legacy hash before writing it, so an
+    /// UPPERCASE legacy spelling cannot hide from the naming lookup.
+    ManagedPoolIdentitiesStrictHash,
 }
 
 impl MigrationBody {
@@ -126,6 +138,12 @@ impl MigrationBody {
             Self::IdentityEvidence => crate::identity::apply_identity_evidence_step(conn),
             Self::PoolContinuous => crate::sync::pool_continuous::apply_pool_continuous_step(conn),
             Self::PoolSync => crate::sync::pool_sync::apply_pool_sync_step(conn),
+            Self::ManagedPoolIdentities => {
+                crate::connection::DegenbotDb::apply_managed_pool_identities_step(conn)
+            }
+            Self::ManagedPoolIdentitiesStrictHash => {
+                crate::connection::DegenbotDb::apply_managed_pool_identities_strict_hash_step(conn)
+            }
         }
     }
 }
@@ -242,7 +260,39 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "pool_sync_cursors",
         body: MigrationBody::PoolSync,
     },
+    MigrationStep {
+        version: 18,
+        name: "managed_pool_identities",
+        body: MigrationBody::ManagedPoolIdentities,
+    },
+    MigrationStep {
+        version: 19,
+        name: "managed_pool_identities_strict_hash",
+        body: MigrationBody::ManagedPoolIdentitiesStrictHash,
+    },
 ];
+
+/// The v18 step's table DDL — the same text the schema head states, so a fresh
+/// file and an upgraded one cannot disagree.
+///
+/// The BACKFILL lives in code, not here:
+/// [`crate::discovery::apply_managed_pool_identities_step`] pre-checks for one
+/// identity carried by two managed pools and refuses by name, then inserts
+/// without `OR IGNORE`, because suppressing the UNIQUE violation would silently
+/// drop a managed pool's identity record — leaving that pool un-nameable and
+/// re-introducing exactly the cross-wiring this record exists to remove.
+pub const MANAGED_POOL_IDENTITIES_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS managed_pool_identities (\n\
+\tmanaged_pool_id INTEGER NOT NULL,\n\
+\tmanager_id INTEGER NOT NULL,\n\
+\tpool_hash VARCHAR(66) NOT NULL,\n\
+\tPRIMARY KEY (managed_pool_id),\n\
+\tUNIQUE (manager_id, pool_hash),\n\
+\tFOREIGN KEY(managed_pool_id) REFERENCES managed_pools (id),\n\
+\tFOREIGN KEY(manager_id) REFERENCES pool_managers (id),\n\
+\tCHECK (substr(pool_hash, 1, 2) = '0x' AND length(pool_hash) = 66)\n\
+);\n\
+";
 
 /// The v4 → v5 step: the per-market relational Projection checkpoint — the exact
 /// cursor it captures, the generation relationships the projection read under,

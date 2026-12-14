@@ -69,6 +69,13 @@ heights across pools are the normal, legitimate result — pools committed in
 different batches carry different snapshot pins, and that is evidence, not
 corruption.
 
+V2 states the commit rule vacuously, and this record says so rather than
+implying more than the code does: V2 stores no per-pool state columns
+(`uniswap_v2_pools` and its siblings carry fee/stable configuration only), so
+a V2 snapshot commits ONLY its cursor — there is no family row that could
+disagree with it — and V2 has no marker to fence, because the fence's
+precondition is a marker.
+
 ### D3 — Two coordinates per pool, kept separate
 
 Each managed pool carries two distinct coordinates, both `(block_number,
@@ -253,15 +260,15 @@ event's subject, so a creating event must be able to NAME the family row its
 own application writes — before that row exists. This is an assumption the
 carve-out rests on, not an implementation detail settled at apply time: the
 sequenced subject *is* the identity the write must produce, and a creating
-event that cannot state it has no cursor to key. The current implementation
-satisfies the assumption by probing the database's next managed-pool id
-(`MAX(id) + 1`, advanced per creation within one scan) and then **verifying**
-the allocation at apply: an apply that creates a different id aborts the whole
-chunk uncommitted, so a cursor can never certify a row its own creation did
-not write. That probe is the present accommodation, not the contract — a
-find-or-create door that allocates inside the transaction is tracked as
-follow-up work, and it would satisfy the same assumption without the
-verification step.
+event that cannot state it has no cursor to key. The store's find-or-create
+door satisfies it directly: it returns the managed-pool id (with whether it
+created the row) BEFORE the detail write, so the event names its row instead
+of probing `MAX(id) + 1` and verifying the allocation afterwards. The door's
+placement fixes that naming at SCAN time, outside the chunk's transaction, so
+a rolled-back creation leaves a named base row with no detail and no cursor;
+the retry writes the detail onto that id, and a discovered-but-unsnapped pool —
+named, undetailed, uncursored — is exactly the `Discovered` pending state this
+section describes (D1).
 
 ### D7 — Canonical-hash verification and reorg handling
 

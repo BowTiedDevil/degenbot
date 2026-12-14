@@ -287,6 +287,16 @@ fn receipts(path: &Path, managed_pool_id: i64) -> Vec<(i64, i64)> {
         .collect()
 }
 
+fn detail_row_count(path: &std::path::Path, managed_pool_id: i64) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM uniswap_v4_pools WHERE managed_pool_id = ?1",
+        params![managed_pool_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 fn managed_pool_rows(path: &Path) -> Vec<i64> {
     let conn = Connection::open(path).unwrap();
     let mut statement = conn
@@ -1419,11 +1429,20 @@ fn a_rolled_back_creation_is_retried_by_the_same_instance() {
             .expect("the creation write succeeds inside the transaction");
         // The transaction is dropped without a commit: the row is rolled back.
     }
+    // IN5VQV: the creation door NAMES the row before the detail exists, so a
+    // rolled-back chunk leaves the base row (idempotently re-found by the next
+    // scan) but no detail and no cursor.
     assert_eq!(
         managed_pool_rows(&path),
-        vec![1],
-        "the rolled-back creation wrote no row"
+        vec![1, 2],
+        "the door named the base row"
     );
+    assert_eq!(
+        detail_row_count(&path, 2),
+        0,
+        "the rolled-back chunk wrote no detail row"
+    );
+    assert_eq!(cursor_opt(&path, 2), None, "and no cursor");
 
     // The same instance retries: the scan rebuilds from committed rows, so the
     // pool is still a creation and the row write is not skipped.
@@ -1437,9 +1456,9 @@ fn a_rolled_back_creation_is_retried_by_the_same_instance() {
         transaction.commit().unwrap();
     }
     assert_eq!(
-        managed_pool_rows(&path),
-        vec![1, 2],
-        "the retry created the row its cursor will name"
+        detail_row_count(&path, 2),
+        1,
+        "the retry wrote the detail row for the id the door named"
     );
     assert!(
         events.identity_for(2).is_some(),

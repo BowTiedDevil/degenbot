@@ -187,6 +187,18 @@ CREATE TABLE IF NOT EXISTS liquidity_positions (
 	PRIMARY KEY (id),
 	FOREIGN KEY(pool_id) REFERENCES pools (id)
 );
+CREATE TABLE IF NOT EXISTS managed_pool_identities (
+	managed_pool_id INTEGER NOT NULL,
+	manager_id INTEGER NOT NULL,
+	pool_hash VARCHAR(66) NOT NULL,
+	PRIMARY KEY (managed_pool_id),
+	UNIQUE (manager_id, pool_hash),
+	FOREIGN KEY(managed_pool_id) REFERENCES managed_pools (id),
+	FOREIGN KEY(manager_id) REFERENCES pool_managers (id),
+	CHECK (length(pool_hash) = 66 AND substr(pool_hash, 1, 2) = '0x'
+		AND pool_hash = lower(pool_hash)
+		AND ltrim(substr(pool_hash, 3), '0123456789abcdef') = '')
+);
 CREATE TABLE IF NOT EXISTS managed_pool_liquidity_positions (
 	id INTEGER NOT NULL,
 	managed_pool_id INTEGER NOT NULL,

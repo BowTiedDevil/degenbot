@@ -43,7 +43,7 @@ pub const SCHEMA_HEAD: &str = concat!(
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 17;
+pub const RUST_SCHEMA_VERSION: u32 = 19;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -124,6 +124,11 @@ pub mod table {
     pub const LIQUIDITY_POSITIONS: &str = "liquidity_positions";
     pub const POOL_MANAGERS: &str = "pool_managers";
     pub const MANAGED_POOLS: &str = "managed_pools";
+
+    /// The V4 pool identity record: one `(manager, pool_hash) -> managed pool`
+    /// mapping per managed pool, written with its base row so the identity is
+    /// resolvable BEFORE any detail row exists (ADR-119 D6, card IN5VQV).
+    pub const MANAGED_POOL_IDENTITIES: &str = "managed_pool_identities";
     pub const UNISWAP_V4_POOLS: &str = "uniswap_v4_pools";
     pub const MANAGED_POOL_LIQUIDITY_POSITIONS: &str = "managed_pool_liquidity_positions";
     pub const UNISWAP_V3_POOLS: &str = "uniswap_v3_pools";

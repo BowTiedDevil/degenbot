@@ -616,6 +616,16 @@ fn a_mismatched_or_duplicated_census_is_refused() {
     }
 }
 
+fn v3_detail_count(path: &std::path::Path, pool_id: i64) -> i64 {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM uniswap_v3_pools WHERE pool_id = ?1",
+        params![pool_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 fn pool_row_count(path: &std::path::Path) -> i64 {
     let conn = Connection::open(path).unwrap();
     conn.query_row("SELECT COUNT(*) FROM pools", [], |row| row.get(0))
@@ -714,8 +724,13 @@ fn a_rolled_back_v3_creation_is_retried_by_the_same_instance() {
     }
     assert_eq!(
         pool_row_count(&path),
-        1,
-        "the rolled-back creation wrote no row"
+        2,
+        "the creation door named the base row at scan time"
+    );
+    assert_eq!(
+        v3_detail_count(&path, 2),
+        0,
+        "the rolled-back chunk wrote no detail row"
     );
 
     let retry = creation(&mut adapter);
@@ -727,7 +742,11 @@ fn a_rolled_back_v3_creation_is_retried_by_the_same_instance() {
             .expect("the retry writes the row");
         transaction.commit().unwrap();
     }
-    assert_eq!(pool_row_count(&path), 2, "the retry created the row");
+    assert_eq!(
+        v3_detail_count(&path, 2),
+        1,
+        "the retry wrote the detail row for the id the door named"
+    );
 }
 
 /// A creation delivered twice names ONE subject, so the coordinator collapses
