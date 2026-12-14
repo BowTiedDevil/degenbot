@@ -47,6 +47,7 @@ pub mod cancel;
 pub mod command;
 pub mod config;
 pub mod context;
+mod coordinated;
 pub mod database;
 pub mod error;
 pub mod exchange;
@@ -71,6 +72,7 @@ pub use cancel::CancelHandle;
 pub use command::{Command, DatabaseCommand};
 pub use config::ConfigCommand;
 pub use context::CliContext;
+pub use coordinated::{COORDINATED_BATCH_SIZE, COORDINATED_MAX_IN_FLIGHT};
 pub use database::database_backup_path;
 pub use error::{CliError, ExitCode};
 pub use exchange::{
@@ -91,7 +93,8 @@ pub use registrations::{ensure_supported_registrations, RegistrationReport};
 pub use report::{
     schema_state_label, AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry,
     AaveUpdateOutcome, ActivateOutcome, ClearUpdaterOutcome, CommandOutcome, CommandReport,
-    ConfigReport, ConfigValue, CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind,
+    ConfigReport, ConfigValue, CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome,
+    CoordinatedSync, CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind,
     ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport, PoolReinit,
     PoolReport, StrategyReport,
 };

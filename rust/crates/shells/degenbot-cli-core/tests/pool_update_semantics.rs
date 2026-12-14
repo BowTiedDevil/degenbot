@@ -1,0 +1,227 @@
+//! Acceptance fixtures for the coordinator-driven `pool update` report
+//! (ADR-119 D8, ADR-120): the derived counts a surface must present, and the
+//! two-sided completeness predicate that decides whether a run may say
+//! "complete".
+#![expect(clippy::panic)]
+
+use degenbot_cli_core::{
+    CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome, CoordinatedSync, PoolReport,
+};
+use degenbot_pool_updater::RunStop;
+
+/// A report with the given derived state and committed batch pins.
+fn report(
+    target: Option<u64>,
+    pending_parts: (u64, u64, u64, u64),
+    ready: u64,
+    coverage: Option<u64>,
+    pins: &[u64],
+    outcome: CoordinatedOutcome,
+) -> PoolReport {
+    let (discovered, snapshotting, catching_up, resnapshot_required) = pending_parts;
+    let batches: Vec<CoordinatedBatch> = pins
+        .iter()
+        .map(|pin| CoordinatedBatch {
+            exchange: String::from("uniswap_v3"),
+            pin: *pin,
+            subjects: 16,
+            elapsed_ms: 220,
+        })
+        .collect();
+    let fresh_pin = pins.iter().copied().max();
+    PoolReport::UpdatedCoordinated {
+        chain_id: 8453,
+        verified: None,
+        sync: CoordinatedSync {
+            target,
+            total: discovered + snapshotting + catching_up + resnapshot_required + ready,
+            discovered,
+            snapshotting,
+            catching_up,
+            ready,
+            resnapshot_required,
+            min_synced_through: coverage,
+            fresh_pin,
+            batches,
+            aborted_batches: 1,
+            resnapshot_marks: 2,
+            exchanges: vec![CoordinatedExchange {
+                name: String::from("uniswap_v3"),
+                stop: RunStop::Complete,
+                pending: discovered + snapshotting + catching_up + resnapshot_required,
+                coverage,
+            }],
+            outcome,
+        },
+    }
+}
+
+/// The rendered lines, joined for containment assertions.
+fn rendered(report: &PoolReport) -> String {
+    report.render_lines().join("\n")
+}
+
+#[test]
+fn target_reachability_is_reported_separately_from_per_pool_coverage() {
+    // A target the run drove at is a CEILING (ADR-119 D8), not a pin every pool
+    // was read at: the report states the ceiling and the coverage floor as
+    // separate facts, and a floor short of the ceiling is an incomplete run.
+    let short = report(
+        Some(100),
+        (0, 0, 0, 0),
+        3,
+        Some(94),
+        &[96, 99],
+        CoordinatedOutcome::Complete,
+    );
+    let text = rendered(&short);
+    assert!(text.contains("target 100"), "{text}");
+    assert!(
+        text.contains("minimum synced-through coverage 94"),
+        "{text}"
+    );
+    assert!(text.contains("INCOMPLETE"), "{text}");
+    assert!(!text.contains("complete —"), "{text}");
+    let PoolReport::UpdatedCoordinated { sync, .. } = &short else {
+        panic!("expected the coordinated report, got {short:?}");
+    };
+    assert!(
+        !sync.is_complete(),
+        "a claimed completion whose coverage floor is short is not complete"
+    );
+
+    // The same state with the floor at the ceiling is the only completion.
+    let reached = report(
+        Some(100),
+        (0, 0, 0, 0),
+        3,
+        Some(100),
+        &[96, 99],
+        CoordinatedOutcome::Complete,
+    );
+    let text = rendered(&reached);
+    assert!(text.contains("complete — target 100 reached"), "{text}");
+    let PoolReport::UpdatedCoordinated { sync, .. } = &reached else {
+        panic!("expected the coordinated report, got {reached:?}");
+    };
+    assert!(sync.is_complete());
+}
+
+#[test]
+fn mixed_per_pool_snapshot_heights_are_legitimate_not_corrupt() {
+    // Each batch commits at its own pin, so one run legitimately states several
+    // snapshot heights. The report shows each batch's pin and cost and says
+    // outright that differing heights are by design; nothing calls the registry
+    // corrupt.
+    let mixed = report(
+        Some(100),
+        (0, 0, 0, 0),
+        48,
+        Some(100),
+        &[91, 96, 99],
+        CoordinatedOutcome::Complete,
+    );
+    let text = rendered(&mixed);
+    assert!(text.contains("at pin 91"), "{text}");
+    assert!(text.contains("at pin 96"), "{text}");
+    assert!(text.contains("at pin 99"), "{text}");
+    assert!(text.contains("fresh pin 99"), "{text}");
+    assert!(
+        text.contains("legitimately sit at different snapshot heights"),
+        "{text}"
+    );
+    assert!(!text.to_lowercase().contains("corrupt"), "{text}");
+    assert!(text.contains("complete — target 100 reached"), "{text}");
+}
+
+#[test]
+fn complete_requires_zero_pending_and_coverage_at_the_target() {
+    // Pending work alone blocks completion, whatever the coverage floor says.
+    let pending = report(
+        Some(100),
+        (1, 0, 1, 0),
+        46,
+        Some(100),
+        &[99],
+        CoordinatedOutcome::Complete,
+    );
+    let PoolReport::UpdatedCoordinated { sync, .. } = &pending else {
+        panic!("expected the coordinated report, got {pending:?}");
+    };
+    assert_eq!(sync.pending(), 2);
+    assert!(!sync.is_complete());
+    assert!(
+        rendered(&pending).contains("pending 2"),
+        "{}",
+        rendered(&pending)
+    );
+
+    // A short coverage floor alone blocks completion too.
+    let short = report(
+        Some(100),
+        (0, 0, 0, 0),
+        48,
+        Some(99),
+        &[99],
+        CoordinatedOutcome::Complete,
+    );
+    let PoolReport::UpdatedCoordinated { sync, .. } = &short else {
+        panic!("expected the coordinated report, got {short:?}");
+    };
+    assert_eq!(sync.pending(), 0);
+    assert!(!sync.is_complete());
+
+    // Both satisfied is the only shape that completes.
+    let complete = report(
+        Some(100),
+        (0, 0, 0, 0),
+        48,
+        Some(100),
+        &[99],
+        CoordinatedOutcome::Complete,
+    );
+    let PoolReport::UpdatedCoordinated { sync, .. } = &complete else {
+        panic!("expected the coordinated report, got {complete:?}");
+    };
+    assert_eq!(sync.pending(), 0);
+    assert!(sync.is_complete());
+}
+
+#[test]
+fn an_interrupted_run_never_renders_as_complete() {
+    // A cancelled run whose counts happen to look finished is still cancelled:
+    // the terminal state, not the counters, decides what the report may claim.
+    let cancelled = report(
+        Some(100),
+        (0, 0, 0, 0),
+        48,
+        Some(100),
+        &[99],
+        CoordinatedOutcome::Cancelled,
+    );
+    let text = rendered(&cancelled);
+    assert!(
+        text.contains("cancelled — target 100 NOT reached"),
+        "{text}"
+    );
+    assert!(!text.contains("complete —"), "{text}");
+    let PoolReport::UpdatedCoordinated { sync, .. } = &cancelled else {
+        panic!("expected the coordinated report, got {cancelled:?}");
+    };
+    assert!(!sync.is_complete());
+
+    // The step-budget and discovery arms say INCOMPLETE in their own words.
+    for outcome in [
+        CoordinatedOutcome::StepBudget { steps: 256 },
+        CoordinatedOutcome::DiscoveryIncomplete {
+            candidates: 3,
+            covered_history: false,
+            range_unavailable: true,
+        },
+    ] {
+        let report = report(Some(100), (0, 0, 0, 0), 48, Some(100), &[99], outcome);
+        let text = rendered(&report);
+        assert!(text.contains("INCOMPLETE"), "{text}");
+        assert!(!text.contains("complete —"), "{text}");
+    }
+}

@@ -236,35 +236,44 @@ pub enum ExchangeSub {
 #[derive(Debug, Subcommand)]
 pub enum PoolSub {
     /// Update liquidity pool information for activated exchanges.
+    ///
+    /// The run is driven by the pool-sync coordinator: each pool carries its own
+    /// snapshot and synced-through coordinate, so `--to-block` is a target
+    /// CEILING that pools reach through their own coverage rather than one
+    /// exchange-wide pin.
     Update {
-        /// The maximum number of blocks to process before committing changes to
-        /// the database.
+        /// The retired chunk loop's commit width. The coordinator commits one
+        /// snapshot batch at one explicit pin, so a non-default value is refused
+        /// rather than silently ignored.
         #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
         chunk_size: u64,
-        /// The maximum number of blocks a single `eth_getLogs` request may
-        /// span, independent of `--chunk`. Lower it for RPC providers that
-        /// cap the `eth_getLogs` block range (e.g. dRPC's free plan).
+        /// The retired chunk loop's log-range width. The coordinator pins every
+        /// snapshot subcall to its batch coordinate and sizes its own ranges, so a
+        /// non-default value is refused rather than silently ignored.
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 PoolManager (schema v2).
+        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 `PoolManager` (schema v2).
+        /// Consumed only by the `--v4-replay` arm; a plain update discovers
+        /// through its family's factory census and creation events, so supplying
+        /// one there is refused.
         #[arg(long = "registry-manifest", value_name = "PATH")]
         registry_manifest: Option<PathBuf>,
-        /// The last block in the update range. Must be a valid block
-        /// identifier: 'earliest', 'finalized', 'safe', 'latest', 'pending'.
-        /// An identifier can be given with an optional offset, e.g. 'latest:-64'
-        /// stops 64 blocks before the chain tip, 'safe:128' stops 128 blocks
-        /// after the last 'safe' block. Omitted, the target is the chain's
-        /// observed finalized block: the lower of the run's observed tip and its
-        /// finalized block, with no reorg-horizon term.
+        /// The update's target CEILING. Must be a valid block identifier:
+        /// 'earliest', 'finalized', 'safe', 'latest', 'pending', with an optional
+        /// offset (e.g. 'latest:-64'). Every pool reaches the ceiling through its
+        /// own coverage, so pools legitimately end at different snapshot heights;
+        /// omitted, the run drives the registry to the head it observes until no
+        /// pool is pending.
         #[arg(long = "to-block", value_name = "BLOCK")]
         to_block: Option<String>,
-        /// The pre-commit market-wide verification policy. (The per-chunk
-        /// on-chain-truth gate has no flag: every chunk is verified.)
+        /// The pre-commit market-wide verification policy. The coordinator run
+        /// performs no pre-commit verification, so `--verify-all` is refused on
+        /// this arm; verify with `pool verify` after the run, or use
+        /// `--v4-replay` for the archive-replay arm that still verifies.
         #[command(flatten)]
         verify: MarketVerifyFlags,
-        /// Block interval for the `--verify-all` full-verification gate. A chunk
-        /// that crosses or lands-on a multiple of this interval triggers a
-        /// pre-commit market-wide verify. Ignored unless `--verify-all` is set.
+        /// Block interval for the `--verify-all` full-verification gate. Applies
+        /// only to the `--v4-replay` arm; ignored unless `--verify-all` is set.
         #[arg(
             long = "verify-all-interval",
             value_name = "BLOCKS",
@@ -300,7 +309,7 @@ pub enum PoolSub {
         /// span, independent of `--chunk`.
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 PoolManager (schema v2).
+        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 `PoolManager` (schema v2).
         #[arg(long = "registry-manifest", value_name = "PATH")]
         registry_manifest: Option<PathBuf>,
         /// Capture a checkpoint every this many blocks.

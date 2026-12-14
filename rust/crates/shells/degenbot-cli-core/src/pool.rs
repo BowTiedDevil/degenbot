@@ -281,6 +281,19 @@ fn update(
             )));
         }
     }
+    // The retired chunk-loop inputs are refused before any transport is built, so
+    // an operator learns a flag has no effect on the coordinator path without a
+    // dial, and a verification gate can never be silently skipped. They are
+    // retired for the COORDINATOR path only: the explicitly retained V4 archive
+    // replay arm owns its manifest, its verification policy, and its own chunk and
+    // range widths, so the gate exempts that arm or the arm becomes unreachable.
+    refuse_retired_update_inputs(
+        chunk_size,
+        max_block_range,
+        verify_all,
+        registry_manifest,
+        replay.is_some(),
+    )?;
     let database_path = ctx.database_path()?.value;
     let chain_id = ctx.chain_id()?.value;
     let rpc_url = ctx.node_request_uri()?.value;
@@ -311,14 +324,29 @@ fn update(
     }) {
         Ok(Ok(provider)) => provider,
         Ok(Err(err)) => {
-            return Err(pool_failure(
-                PoolSyncError::from(RunError::from(err)),
-                &rpc_url,
-                chain,
-                from_block,
-                requested,
-                &database_path,
-            ))
+            let error = PoolSyncError::from(RunError::from(err));
+            // The archive-replay arm keeps the ranged failure diagnostic (it owns
+            // a requested range and per-exchange chunk cursors); the coordinated
+            // arm states its own class and names the transport build.
+            return Err(if replay.is_some() {
+                pool_failure(
+                    error,
+                    &rpc_url,
+                    chain,
+                    from_block,
+                    requested,
+                    &database_path,
+                )
+            } else {
+                CliError::PoolCoordinated {
+                    chain_id: chain,
+                    rpc_url: rpc_url.clone(),
+                    message: format!(
+                        "the run's transport could not be built: {error}{}",
+                        crate::coordinated::read_only_state_lines(&database_path, chain)
+                    ),
+                }
+            });
         }
         Err(cli_err) => return Err(cli_err),
     };
@@ -343,51 +371,126 @@ fn update(
             &registry,
         );
     }
-    // The policy is DATA on the one engine: `update` stops at the block it names
-    // and `sync` follows, and the run resolves that stop ONCE against the head it
-    // observes at its start (ADR-111 D1/D4).
-    let spec = PoolSyncSpec {
-        chain_id: chain,
-        stopping: requested.map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
-        chunk_size,
-        max_block_range,
-        max_chunks: None,
-        verify_all_interval: if verify_all {
-            Some(verify_all_interval)
-        } else {
-            None
-        },
-        verify_all_at_completion: verify_all,
-        cancel: cancel.flag(),
-        progress: Arc::new(NoProgress),
-        provider,
-        now_ms: crate::database::now_ms()?,
-        poll_ms: 0,
-        checkpoint_cadence: 0,
-    };
-    let registry = load_registry(registry_manifest, &cancel.flag())?;
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-    match run_pool_sync_with_registry(&database, spec, &registry) {
-        Ok(report) => {
-            // The durable trust mark the run left behind (ADR-111 D13/Q16): the
-            // first pass over an inherited map is what makes a previously
-            // backfilled database trustworthy, and the operator sees it here.
-            let verified = database.trust_mark(chain)?;
-            let stop = RunStop::of(report.outcome);
-            Ok(pool_update_report(report, stop, verified))
-        }
-        Err(error) => Err(match error {
-            PoolSyncError::Target(error) => CliError::from(error),
-            other => pool_failure(
-                other,
-                &rpc_url,
-                chain,
-                from_block,
-                requested,
-                &database_path,
+    let sync = crate::coordinated::run_coordinated_update(
+        &database,
+        provider,
+        chain,
+        &rpc_url,
+        requested,
+        &cancel.flag(),
+    )?;
+    match sync.outcome {
+        // A cancel is a terminal outcome the operator asked for, not a failure:
+        // the committed batches stay durable and the report says what is left.
+        crate::report::CoordinatedOutcome::Cancelled => Ok(PoolReport::UpdatedCoordinated {
+            chain_id: chain,
+            sync,
+            verified: None,
+        }),
+        // Every other stop that is not the two-sided completeness predicate is a
+        // typed failure: rendering it as a successful report would exit success
+        // on unfinished work. The message still names the derived state.
+        _ if !sync.is_complete() => Err(CliError::PoolCoordinated {
+            chain_id: chain,
+            rpc_url: rpc_url.clone(),
+            message: format!(
+                "the update did not reach its target — {}; {} pool(s) pending, minimum \
+                 synced-through coverage {}",
+                coordinated_outcome_text(&sync),
+                sync.pending(),
+                sync.min_synced_through
+                    .map_or_else(|| "unknown".to_string(), |block| block.to_string())
             ),
         }),
+        _ => {
+            let verified = database.trust_mark(chain)?;
+            Ok(PoolReport::UpdatedCoordinated {
+                chain_id: chain,
+                sync,
+                verified,
+            })
+        }
     }
+}
+
+/// The operator spelling of a coordinated outcome that stopped short.
+fn coordinated_outcome_text(sync: &crate::report::CoordinatedSync) -> String {
+    match &sync.outcome {
+        crate::report::CoordinatedOutcome::Complete => "complete".to_string(),
+        crate::report::CoordinatedOutcome::Cancelled => "cancelled".to_string(),
+        crate::report::CoordinatedOutcome::NoActiveExchanges => "no active exchange".to_string(),
+        crate::report::CoordinatedOutcome::StepBudget { steps } => {
+            format!("the step budget ({steps} steps) was spent")
+        }
+        crate::report::CoordinatedOutcome::DiscoveryIncomplete {
+            candidates,
+            covered_history,
+            range_unavailable,
+        } => format!(
+            "the discovery census is unreconciled ({candidates} factory pool(s) without a \
+             committed row; creation history covered: {covered_history}; creation range \
+             unavailable: {range_unavailable})"
+        ),
+    }
+}
+
+/// Refuse the retired chunk-loop inputs on the coordinator-driven update path.
+///
+/// The coordinator commits one snapshot batch at one explicit pin per family and
+/// discovers through each family's factory census and creation events, so it
+/// consumes none of the chunk loop's knobs. A flag that would silently do nothing
+/// is refused at the boundary (ADR-087) rather than accepted and ignored, and a
+/// pre-commit verification gate the run does not perform can never be skipped
+/// without the operator knowing.
+fn refuse_retired_update_inputs(
+    chunk_size: u64,
+    max_block_range: u64,
+    verify_all: bool,
+    registry_manifest: Option<&Path>,
+    replay: bool,
+) -> Result<(), CliError> {
+    // The V4 archive-replay arm is a different path with its own legitimate use
+    // for every input below: it requires a registry manifest and runs its own
+    // pre-commit verification and scan widths. Only the coordinator path retires
+    // them.
+    if replay {
+        return Ok(());
+    }
+    if verify_all {
+        return Err(CliError::InvalidArgument(
+            "--verify-all is not available on the coordinator-driven update path: the run \
+             commits per-batch snapshots and runs no pre-commit market-wide verification; \
+             verify with `pool verify` after the run, or use `pool update --v4-replay` for \
+             the archive-replay arm that still verifies"
+                .to_string(),
+        ));
+    }
+    if registry_manifest.is_some() {
+        return Err(CliError::InvalidArgument(
+            "--registry-manifest is not consumed by the coordinator-driven update path: \
+             discovery runs through each family's creation events and factory census; drop \
+             the flag"
+                .to_string(),
+        ));
+    }
+    if chunk_size != crate::block::DEFAULT_CHUNK_SIZE {
+        return Err(CliError::InvalidArgument(format!(
+            "--chunk {chunk_size} has no effect on the coordinator-driven update path: \
+             commits follow per-batch pins, not a block chunk (drop the flag to use the \
+             default {})",
+            crate::block::DEFAULT_CHUNK_SIZE
+        )));
+    }
+    if max_block_range != crate::block::DEFAULT_MAX_BLOCK_RANGE {
+        return Err(CliError::InvalidArgument(format!(
+            "--max-block-range {max_block_range} has no effect on the coordinator-driven \
+             update path: every snapshot subcall is pinned to the batch coordinate and the \
+             run sizes its own log ranges (drop the flag to use the default {})",
+            crate::block::DEFAULT_MAX_BLOCK_RANGE
+        )));
+    }
+    Ok(())
 }
 
 /// Early, URL-free validation of a `--v4-replay` update: the archive node

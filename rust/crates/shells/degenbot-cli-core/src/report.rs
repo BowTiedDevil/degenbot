@@ -544,6 +544,204 @@ pub struct PoolReinit {
     pub clear: PoolResetClearOutcome,
 }
 
+/// One committed snapshot batch, named with the exchange it advanced.
+///
+/// The pin is the coordinate every pool in the batch was read at (ADR-119 D2),
+/// so two batches of one run may legitimately name different heights: a target
+/// is a ceiling to reach, not a pin the whole registry shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatedBatch {
+    /// The exchange the batch advanced.
+    pub exchange: String,
+    /// The batch's pin.
+    pub pin: u64,
+    /// How many pools the batch committed.
+    pub subjects: usize,
+    /// The batch's wall-clock cost.
+    pub elapsed_ms: u64,
+}
+
+/// How one exchange's coordinated run stopped, and the state it left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatedExchange {
+    /// The exchange name (the `exchanges.name` discriminator).
+    pub name: String,
+    /// The run's own terminal state, verbatim.
+    pub stop: degenbot_pool_updater::RunStop,
+    /// Pools of this exchange that are not `Ready`.
+    pub pending: u64,
+    /// The smallest synced-through block this exchange states, when it states one.
+    pub coverage: Option<u64>,
+}
+
+/// How the coordinated update as a whole stopped.
+///
+/// Only [`Self::Complete`] claims the target; a cancelled run, an exhausted step
+/// budget, and an unreconciled discovery census each say what they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoordinatedOutcome {
+    /// Every active exchange reached the target (or there was none to reach).
+    Complete,
+    /// The cooperative cancel was observed: the report is partial progress.
+    Cancelled,
+    /// No exchange is active on the chain, so no pool was advanced at all.
+    NoActiveExchanges,
+    /// A run spent its whole step budget without reaching the target.
+    StepBudget {
+        /// The steps the run spent.
+        steps: usize,
+    },
+    /// Factory evidence names pools the store never saw, or the discovery scan
+    /// did not cover the history it needed: the registry is unreconciled.
+    DiscoveryIncomplete {
+        /// Factory-reported pools with no committed row.
+        candidates: u64,
+        /// Whether the discovery scan covered the whole creation history.
+        covered_history: bool,
+        /// Whether the node refused the creation range the scan needed.
+        range_unavailable: bool,
+    },
+}
+
+/// The derived coordinator state one `pool update` reports (ADR-119 D8).
+///
+/// Every count is read from per-pool rows, so the report states the registry the
+/// contract creates rather than an exchange-wide stamp: `pending` is the pools
+/// that are not `Ready`, and `min_synced_through` is the coverage floor that
+/// decides completeness beside the pending count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatedSync {
+    /// The target ceiling the run drove at; `None` when the request named none.
+    pub target: Option<u64>,
+    /// Every managed pool across the run's active exchanges.
+    pub total: u64,
+    /// Pools with no snapshot committed.
+    pub discovered: u64,
+    /// Pools inside an in-flight snapshot batch.
+    pub snapshotting: u64,
+    /// Pools committed but not yet caught up to the target.
+    pub catching_up: u64,
+    /// Pools at the target.
+    pub ready: u64,
+    /// Pools whose committed evidence is no longer usable.
+    pub resnapshot_required: u64,
+    /// The smallest synced-through block any pool states; `None` when some pool
+    /// states no coverage at all (the completeness floor is then unknown).
+    pub min_synced_through: Option<u64>,
+    /// The freshest pin any committed batch used in this run.
+    pub fresh_pin: Option<u64>,
+    /// Every batch that committed, with its own pin and wall-clock cost.
+    pub batches: Vec<CoordinatedBatch>,
+    /// Batches that aborted uncommitted (a pruning or persist retry).
+    pub aborted_batches: u64,
+    /// Pools marked `ResnapshotRequired` during the run.
+    pub resnapshot_marks: u64,
+    /// Per-exchange terminal states.
+    pub exchanges: Vec<CoordinatedExchange>,
+    /// How the update as a whole stopped.
+    pub outcome: CoordinatedOutcome,
+}
+
+impl CoordinatedSync {
+    /// An all-zero report at `target`, still complete until an outcome says
+    /// otherwise.
+    #[must_use]
+    pub const fn empty(target: Option<u64>) -> Self {
+        Self {
+            target,
+            total: 0,
+            discovered: 0,
+            snapshotting: 0,
+            catching_up: 0,
+            ready: 0,
+            resnapshot_required: 0,
+            min_synced_through: None,
+            fresh_pin: None,
+            batches: Vec::new(),
+            aborted_batches: 0,
+            resnapshot_marks: 0,
+            exchanges: Vec::new(),
+            outcome: CoordinatedOutcome::Complete,
+        }
+    }
+
+    /// A report for a chain with no active exchange: nothing was advanced.
+    #[must_use]
+    pub const fn no_active_exchanges(target: Option<u64>) -> Self {
+        Self {
+            target,
+            total: 0,
+            discovered: 0,
+            snapshotting: 0,
+            catching_up: 0,
+            ready: 0,
+            resnapshot_required: 0,
+            min_synced_through: None,
+            fresh_pin: None,
+            batches: Vec::new(),
+            aborted_batches: 0,
+            resnapshot_marks: 0,
+            exchanges: Vec::new(),
+            outcome: CoordinatedOutcome::NoActiveExchanges,
+        }
+    }
+
+    /// A report for a run the operator cancelled before any exchange ran.
+    #[must_use]
+    pub const fn cancelled(target: Option<u64>) -> Self {
+        Self {
+            target,
+            total: 0,
+            discovered: 0,
+            snapshotting: 0,
+            catching_up: 0,
+            ready: 0,
+            resnapshot_required: 0,
+            min_synced_through: None,
+            fresh_pin: None,
+            batches: Vec::new(),
+            aborted_batches: 0,
+            resnapshot_marks: 0,
+            exchanges: Vec::new(),
+            outcome: CoordinatedOutcome::Cancelled,
+        }
+    }
+
+    /// Pools that block completeness: every registered pool that is not `Ready`.
+    #[must_use]
+    pub const fn pending(&self) -> u64 {
+        self.discovered + self.snapshotting + self.catching_up + self.resnapshot_required
+    }
+
+    /// Whether no pending work remains AND the minimum coverage reaches the
+    /// target — the two-sided predicate of ADR-119 D8, never one alone.
+    #[must_use]
+    pub const fn coverage_reaches_target(&self) -> bool {
+        if self.pending() != 0 {
+            return false;
+        }
+        match (self.target, self.min_synced_through) {
+            (None, _) => true,
+            (Some(target), Some(coverage)) => coverage >= target,
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether the run may render as complete: the outcome claims the target and
+    /// the derived predicate agrees, so a cancelled or budget-exhausted run can
+    /// never read as a finished one.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        match self.outcome {
+            CoordinatedOutcome::Complete => self.coverage_reaches_target(),
+            CoordinatedOutcome::NoActiveExchanges => true,
+            CoordinatedOutcome::Cancelled
+            | CoordinatedOutcome::StepBudget { .. }
+            | CoordinatedOutcome::DiscoveryIncomplete { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolReport {
     Updated {
@@ -592,6 +790,16 @@ pub enum PoolReport {
         total_liquidity_applies: usize,
         /// Why the follow loop stopped.
         outcome: StopReason,
+    },
+    /// `pool update` driven through the coordinator (ADR-119 D8): the derived
+    /// per-pool state — counts, coverage floor, committed batch pins and timings
+    /// — rather than one exchange-wide stamp.
+    UpdatedCoordinated {
+        chain_id: i64,
+        sync: CoordinatedSync,
+        /// The chain's durable trust mark, when the run's first pass over
+        /// inherited data recorded one (ADR-111 D13/Q16).
+        verified: Option<degenbot_db::VerificationPass>,
     },
     /// `pool reset`: ONE exchange's purge and cold-boot re-seed.
     Reset {
@@ -705,6 +913,11 @@ impl PoolReport {
                 }
                 lines
             }
+            Self::UpdatedCoordinated {
+                chain_id,
+                sync,
+                verified,
+            } => updated_coordinated_lines(*chain_id, sync, verified.as_ref()),
             Self::Reset {
                 chain_id,
                 exchange_id,
@@ -727,6 +940,160 @@ impl PoolReport {
                 divergences,
             } => verification_lines(pool, *family, *block_number, divergences),
         }
+    }
+}
+
+/// The lines for a coordinator-driven `pool update`: the derived per-pool state
+/// (counts, coverage floor, committed pins and batch timings), with the terminal
+/// line stating truthfully whether the target was reached.
+fn coordinated_lines(chain_id: i64, sync: &CoordinatedSync) -> Vec<String> {
+    let mut lines = Vec::with_capacity(6 + sync.batches.len() + sync.exchanges.len());
+    let pending = sync.pending();
+    let coverage = render_block(sync.min_synced_through);
+    let coverage = coverage.as_str();
+    // The derived predicate, not the run's own claim, decides what this report
+    // may say: a run that reports completion while a pool is pending or while the
+    // coverage floor sits below the target renders as INCOMPLETE with the
+    // disagreement named (ADR-119 D8).
+    if sync.outcome == CoordinatedOutcome::Complete && !sync.is_complete() {
+        lines.push(format!(
+            "Chain {chain_id}: INCOMPLETE — the run claimed completion but the derived predicate \
+             disagrees: target {}, minimum synced-through coverage {coverage}, {pending} pool(s) \
+             pending.",
+            render_block(sync.target)
+        ));
+        push_coordinated_body(&mut lines, sync, &coverage, pending);
+        return lines;
+    }
+    match &sync.outcome {
+        CoordinatedOutcome::NoActiveExchanges => {
+            lines.push(format!(
+                "Chain {chain_id}: no active exchange; no pool was advanced."
+            ));
+            return lines;
+        }
+        CoordinatedOutcome::Complete => lines.push(format!(
+            "Chain {chain_id}: complete — target {} reached with no pending pool; \
+             minimum synced-through coverage {coverage}.",
+            render_block(sync.target)
+        )),
+        CoordinatedOutcome::Cancelled => lines.push(format!(
+            "Chain {chain_id}: cancelled — target {} NOT reached; {pending} pool(s) pending \
+             and minimum synced-through coverage {coverage}; committed batches stay durable.",
+            render_block(sync.target)
+        )),
+        CoordinatedOutcome::StepBudget { steps } => lines.push(format!(
+            "Chain {chain_id}: INCOMPLETE — the step budget ({steps} steps) was spent before \
+             target {}; {pending} pool(s) pending, minimum synced-through coverage {coverage}.",
+            render_block(sync.target)
+        )),
+        CoordinatedOutcome::DiscoveryIncomplete {
+            candidates,
+            covered_history,
+            range_unavailable,
+        } => lines.push(format!(
+            "Chain {chain_id}: INCOMPLETE — the discovery census is unreconciled: {candidates} \
+             factory-reported pool(s) have no committed row, creation history covered: \
+             {covered_history}, creation range unavailable: {range_unavailable}; {pending} \
+             pool(s) pending, minimum synced-through coverage {coverage} (target {}).",
+            render_block(sync.target)
+        )),
+    }
+    push_coordinated_body(&mut lines, sync, coverage, pending);
+    lines
+}
+
+/// The coordinated report plus the trust mark a run's first pass recorded.
+fn updated_coordinated_lines(
+    chain_id: i64,
+    sync: &CoordinatedSync,
+    verified: Option<&degenbot_db::VerificationPass>,
+) -> Vec<String> {
+    let mut lines = coordinated_lines(chain_id, sync);
+    if let Some(pass) = verified {
+        lines.push(format!(
+            "Liquidity map verified against chain truth: {} at block {} over {} \
+             (recorded {} ms after the epoch) — the inherited map is trustworthy.",
+            pass.kind.as_str(),
+            pass.block_number,
+            pass.scope,
+            pass.verified_at_ms
+        ));
+    }
+    lines
+}
+
+/// The derived state every coordinated report states beside its terminal line:
+/// the per-state counts, the target/pin/coverage triple, the committed batches
+/// with their own pins and costs, each exchange's terminal state, and the
+/// mixed-heights note that keeps differing pins from reading as a fault.
+fn push_coordinated_body(
+    lines: &mut Vec<String>,
+    sync: &CoordinatedSync,
+    coverage: &str,
+    pending: u64,
+) {
+    lines.push(format!(
+        "  pools: {} registered — pending {pending} ({} discovered, {} snapshotting, \
+         {} catching up, {} resnapshot required), ready {}",
+        sync.total,
+        sync.discovered,
+        sync.snapshotting,
+        sync.catching_up,
+        sync.resnapshot_required,
+        sync.ready
+    ));
+    lines.push(format!(
+        "  target {}; fresh pin {}; minimum synced-through coverage {coverage}",
+        render_block(sync.target),
+        render_block(sync.fresh_pin)
+    ));
+    lines.push(format!(
+        "  batches: {} committed, {} aborted (pruning or persist retry), \
+         {} pool(s) marked resnapshot required",
+        sync.batches.len(),
+        sync.aborted_batches,
+        sync.resnapshot_marks
+    ));
+    for batch in &sync.batches {
+        lines.push(format!(
+            "    {} at pin {}: {} pool(s) in {} ms",
+            batch.exchange, batch.pin, batch.subjects, batch.elapsed_ms
+        ));
+    }
+    for exchange in &sync.exchanges {
+        lines.push(format!(
+            "  {}: {} ({} pool(s) pending, coverage {})",
+            exchange.name,
+            coordinated_stop_text(&exchange.stop),
+            exchange.pending,
+            render_block(exchange.coverage)
+        ));
+    }
+    if distinct_pins(sync) > 1 {
+        lines.push(
+            "  pools legitimately sit at different snapshot heights: each batch commits at its \
+             own pin, and coverage — not one exchange-wide stamp — derives completeness."
+                .to_string(),
+        );
+    }
+}
+
+/// How many distinct snapshot pins the run's committed batches named.
+fn distinct_pins(sync: &CoordinatedSync) -> usize {
+    let mut pins: Vec<u64> = sync.batches.iter().map(|batch| batch.pin).collect();
+    pins.sort_unstable();
+    pins.dedup();
+    pins.len()
+}
+
+/// The one-line spelling of an exchange's coordinator terminal state.
+fn coordinated_stop_text(stop: &degenbot_pool_updater::RunStop) -> &'static str {
+    match stop {
+        degenbot_pool_updater::RunStop::Complete => "complete",
+        degenbot_pool_updater::RunStop::Cancelled => "cancelled",
+        degenbot_pool_updater::RunStop::StepBudget { .. } => "step budget spent",
+        degenbot_pool_updater::RunStop::DiscoveryIncomplete { .. } => "discovery incomplete",
     }
 }
 

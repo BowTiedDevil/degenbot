@@ -345,6 +345,17 @@ pub enum CliError {
     /// The payload is boxed to keep the variant out of the
     /// `result_large_err` budget every arm's `Result` shares.
     PoolUpdate(Box<PoolUpdateFailure>),
+    /// A `pool update` driven through the coordinator failed outside a per-pool
+    /// refusal: a census, assembly, ceiling, or coordinator read failed, so the
+    /// run states the endpoint, the chain, and the cause.
+    PoolCoordinated {
+        /// The chain the run advances.
+        chain_id: i64,
+        /// The RPC endpoint the run was bound to.
+        rpc_url: String,
+        /// The refusal, spelled for the operator.
+        message: String,
+    },
     /// An `aave` core failure (DB/RPC/verification/market-not-found).
     AaveUpdate(AaveRunError),
     /// An `aave sync` run that recorded a terminal outcome: the stop reason it
@@ -412,6 +423,11 @@ impl CliError {
             Self::Database(err) => err.to_string(),
             Self::Io(err) => err.to_string(),
             Self::Config(err) => err.to_string(),
+            Self::PoolCoordinated {
+                chain_id,
+                rpc_url,
+                message,
+            } => format!("Chain {chain_id}: pool update against {rpc_url} failed: {message}"),
             Self::UnknownChain { chain } => format!(
                 "Unknown chain {chain:?}: expected a chain slug (base, ethereum) or a numeric \
                  chain id."
@@ -634,6 +650,7 @@ impl CliError {
             | Self::UnknownDeployment { .. }
             | Self::UnknownExchange { .. }
             | Self::PoolSync { .. }
+            | Self::PoolCoordinated { .. }
             | Self::InvalidBlockTag(_)
             | Self::BlockResolution(_)
             | Self::InvalidAddress(_)

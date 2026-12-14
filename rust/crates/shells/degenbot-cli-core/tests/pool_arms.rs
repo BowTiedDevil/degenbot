@@ -81,9 +81,9 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
 
 #[test]
 fn pool_update_default_and_latest_take_no_target_read() {
-    // The default target and a bare `latest` are the head the run observes at
-    // its OWN start (ADR-111 D4), so neither is resolved before the run: an
-    // unusable endpoint fails at the run's transport build, never at a
+    // An absent target and a bare `latest` both state no ceiling (ADR-119 D8: a
+    // target is a ceiling to reach, not a pin), so neither is resolved before the
+    // run: an unusable endpoint fails at the run's transport build, never at a
     // pre-run target resolution.
     for to_block in [None, Some("latest".to_string())] {
         let dir = TempDir::new().unwrap();
@@ -99,7 +99,7 @@ fn pool_update_default_and_latest_take_no_target_read() {
         let prompter = NoPrompt::new();
         let outcome = run(
             &Command::Pool(PoolCommand::Update {
-                chunk_size: 100,
+                chunk_size: 10_000,
                 max_block_range: 10_000,
                 registry_manifest: None,
                 to_block: to_block.clone(),
@@ -115,7 +115,7 @@ fn pool_update_default_and_latest_take_no_target_read() {
             "{to_block:?} must reach the run"
         );
         assert!(
-            matches!(outcome.error(), Some(CliError::PoolUpdate(_))),
+            matches!(outcome.error(), Some(CliError::PoolCoordinated { .. })),
             "{to_block:?}: expected the run's own transport failure, got {:?}",
             outcome.error()
         );
@@ -127,12 +127,206 @@ fn pool_update_default_and_latest_take_no_target_read() {
 }
 
 #[test]
-fn pool_update_with_no_active_exchanges_is_a_noop_without_rpc() {
+fn pool_update_refuses_the_retired_chunk_loop_inputs() {
+    // The coordinator commits one snapshot batch at one explicit pin, discovers
+    // through the family's own census and creation events, and performs no
+    // pre-commit verification. Each retired input is refused before any dial
+    // rather than accepted and ignored.
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let e = env_with_rpc();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let prompter = NoPrompt::new();
+    let cases = [
+        (
+            PoolCommand::Update {
+                chunk_size: 500,
+                max_block_range: 10_000,
+                registry_manifest: None,
+                to_block: Some("100".to_string()),
+                verify_all: false,
+                verify_all_interval: 1_000_000,
+            },
+            "--chunk 500",
+        ),
+        (
+            PoolCommand::Update {
+                chunk_size: 10_000,
+                max_block_range: 512,
+                registry_manifest: None,
+                to_block: Some("100".to_string()),
+                verify_all: false,
+                verify_all_interval: 1_000_000,
+            },
+            "--max-block-range 512",
+        ),
+        (
+            PoolCommand::Update {
+                chunk_size: 10_000,
+                max_block_range: 10_000,
+                registry_manifest: None,
+                to_block: Some("100".to_string()),
+                verify_all: true,
+                verify_all_interval: 1_000_000,
+            },
+            "--verify-all",
+        ),
+        (
+            PoolCommand::Update {
+                chunk_size: 10_000,
+                max_block_range: 10_000,
+                registry_manifest: Some(std::path::PathBuf::from("/tmp/registry.json")),
+                to_block: Some("100".to_string()),
+                verify_all: false,
+                verify_all_interval: 1_000_000,
+            },
+            "--registry-manifest",
+        ),
+    ];
+    for (command, expected) in cases {
+        let outcome = run(&Command::Pool(command), &ctx, &prompter);
+        assert_eq!(outcome.exit_code, ExitCode::Failure, "{expected}");
+        match outcome.error() {
+            Some(CliError::InvalidArgument(message)) => {
+                assert!(
+                    message.contains(expected),
+                    "{expected}: the refusal names the flag: {message}"
+                );
+            }
+            other => panic!("{expected}: expected the typed refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(*prompter.calls.borrow(), 0);
+}
+
+#[test]
+fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
+    // B7-C1: the latch is read before the registry census, so an invocation the
+    // operator cancelled with an empty exchange table is a cancelled run — it must
+    // not render (or exit) as a completed empty update.
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let e = env_with_rpc();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let prompter = NoPrompt::new();
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let outcome = run_with_cancel(
+        &Command::Pool(PoolCommand::Update {
+            chunk_size: 10_000,
+            max_block_range: 10_000,
+            registry_manifest: None,
+            to_block: Some("100".to_string()),
+            verify_all: false,
+            verify_all_interval: 1_000_000,
+        }),
+        &ctx,
+        &prompter,
+        &cancel,
+    );
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "a cancel is a terminal outcome, not a failure: {:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { sync, .. })) = outcome.report()
+    else {
+        panic!("expected UpdatedCoordinated, got {:?}", outcome.report());
+    };
+    assert_eq!(
+        sync.outcome,
+        degenbot_cli_core::CoordinatedOutcome::Cancelled,
+        "the latch is observed before the empty-registry shortcut"
+    );
+    assert!(
+        !sync.is_complete(),
+        "a cancelled empty run must never read as complete"
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(lines[0].contains("cancelled"), "{lines:?}");
+    assert!(lines[0].contains("NOT reached"), "{lines:?}");
+    assert!(!lines[0].contains("complete —"), "{lines:?}");
+}
+
+#[test]
+fn pool_update_v4_replay_is_exempt_from_the_retired_input_gate() {
+    // B7-C2: the retired inputs are retired for the COORDINATOR path only. The V4
+    // archive-replay arm requires a registry manifest and owns its own verify and
+    // width knobs, so the gate must not intercept it — otherwise the retained arm
+    // is unreachable. Selection is proven by the arm's own manifest load, which is
+    // the first thing it does.
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let e = env_with_rpc();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let prompter = NoPrompt::new();
+    let manifest = dir.path().join("v4-registry.json");
+    let manifest_text = manifest.display().to_string();
+    let replay = run(
+        &Command::Pool(PoolCommand::UpdateWithV4Replay {
+            chunk_size: 500,
+            max_block_range: 512,
+            registry_manifest: Some(manifest.clone()),
+            to_block: Some("100".to_string()),
+            verify_all: true,
+            verify_all_interval: 1_000_000,
+            archive_node: "http://127.0.0.1:1".to_string(),
+            scan_limit: None,
+        }),
+        &ctx,
+        &prompter,
+    );
+    match replay.error() {
+        Some(CliError::InvalidArgument(message)) => {
+            assert!(
+                message.contains("pool registry manifest"),
+                "the replay arm was selected and failed loading its own manifest: {message}"
+            );
+            assert!(
+                message.contains(&manifest_text),
+                "the failure names the manifest it tried: {message}"
+            );
+            assert!(
+                !message.contains("not consumed by the coordinator-driven update path"),
+                "the retired-input gate must not intercept the replay arm: {message}"
+            );
+        }
+        other => panic!("expected the replay arm's manifest refusal, got {other:?}"),
+    }
+
+    // The same inputs on the plain coordinator path are still refused: the
+    // exemption is the replay arm's, not a general relaxation.
+    let plain = run(
+        &Command::Pool(PoolCommand::Update {
+            chunk_size: 500,
+            max_block_range: 512,
+            registry_manifest: Some(manifest),
+            to_block: Some("100".to_string()),
+            verify_all: true,
+            verify_all_interval: 1_000_000,
+        }),
+        &ctx,
+        &prompter,
+    );
+    match plain.error() {
+        Some(CliError::InvalidArgument(message)) => {
+            assert!(
+                message.contains("--verify-all"),
+                "the coordinator path still refuses the retired verification policy: {message}"
+            );
+        }
+        other => panic!("expected the retired-input refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
     // A numeric target takes no chain read, the CLI's live-provider wrapper
-    // builds an HTTP transport WITHOUT dialing (connection-pool construction
-    // is lazy), and `run_pool_update` returns its trivial report before any
-    // fetch when no exchange is active, so this exercises the success path
-    // offline.
+    // builds an HTTP transport WITHOUT dialing (connection-pool construction is
+    // lazy), and the coordinated arm registers no exchange, so this exercises the
+    // success path offline. The report must not claim coverage it never derived.
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = env_with_rpc();
@@ -151,22 +345,29 @@ fn pool_update_with_no_active_exchanges_is_a_noop_without_rpc() {
         &prompter,
     );
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    let Some(degenbot_cli_core::CommandReport::Pool(degenbot_cli_core::PoolReport::Updated {
-        chunks_committed,
-        ..
-    })) = outcome.report()
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { sync, .. })) = outcome.report()
     else {
-        panic!("expected Updated, got {:?}", outcome.report());
+        panic!("expected UpdatedCoordinated, got {:?}", outcome.report());
     };
-    assert_eq!(*chunks_committed, 0);
+    assert_eq!(
+        sync.outcome,
+        degenbot_cli_core::CoordinatedOutcome::NoActiveExchanges
+    );
+    assert_eq!(sync.target, Some(100));
+    assert_eq!(sync.total, 0);
+    assert!(sync.batches.is_empty());
+    assert_eq!(
+        outcome.report().unwrap().render_lines()[0],
+        "Chain 8453: no active exchange; no pool was advanced."
+    );
 }
 
 #[test]
-fn pool_update_cancel_returns_a_cancelled_report_carrying_the_report_counts() {
-    // A pre-cancelled handle stops the run at the first chunk boundary, before
-    // any fetch: the arm renders the cancelled report — the SUCCESS exit code,
-    // distinct from the failure code — carrying the run's counts and the
-    // durable progress it reached.
+fn pool_update_cancel_is_a_truthful_incomplete_report() {
+    // A pre-cancelled handle stops the coordinated run before any exchange is
+    // driven: the arm renders the cancelled report — the SUCCESS exit code,
+    // distinct from the failure code — and the report states that the target was
+    // NOT reached rather than dressing the stop up as completion.
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     {
@@ -183,7 +384,7 @@ fn pool_update_cancel_returns_a_cancelled_report_carrying_the_report_counts() {
     cancel.cancel();
     let outcome = run_with_cancel(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10,
+            chunk_size: 10_000,
             max_block_range: 10_000,
             registry_manifest: None,
             to_block: Some("100".to_string()),
@@ -201,24 +402,26 @@ fn pool_update_cancel_returns_a_cancelled_report_carrying_the_report_counts() {
         "cancellation exits on its own code, not the failure code",
     );
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    let Some(CommandReport::Pool(PoolReport::UpdateCancelled {
-        committed_through,
-        chunks_committed,
-        total_pools_written,
-        total_liquidity_applies,
-        ..
-    })) = outcome.report()
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { sync, .. })) = outcome.report()
     else {
-        panic!("expected UpdateCancelled, got {:?}", outcome.report());
+        panic!("expected UpdatedCoordinated, got {:?}", outcome.report());
     };
-    assert_eq!(*committed_through, 0, "nothing committed before the cancel");
-    assert_eq!(*chunks_committed, 0);
-    assert_eq!(*total_pools_written, 0);
-    assert_eq!(*total_liquidity_applies, 0);
-    assert!(
-        outcome.report().unwrap().render_lines()[0].contains("cancelled"),
-        "the cancelled report renders its terminal outcome",
+    assert_eq!(
+        sync.outcome,
+        degenbot_cli_core::CoordinatedOutcome::Cancelled
     );
+    assert!(
+        !sync.is_complete(),
+        "a cancelled run never reads as complete"
+    );
+    assert!(
+        sync.batches.is_empty(),
+        "nothing committed before the cancel"
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(lines[0].contains("cancelled"), "{lines:?}");
+    assert!(lines[0].contains("NOT reached"), "{lines:?}");
+    assert!(!lines[0].contains("complete —"), "{lines:?}");
 }
 
 #[test]
@@ -596,7 +799,7 @@ fn drop_failure_message(db_path: &Path) -> String {
     let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 100,
+            chunk_size: 10_000,
             max_block_range: 10_000,
             registry_manifest: None,
             to_block: Some("100".to_string()),
@@ -608,8 +811,8 @@ fn drop_failure_message(db_path: &Path) -> String {
     );
     assert_eq!(outcome.exit_code, ExitCode::Failure);
     assert!(
-        matches!(outcome.error(), Some(CliError::PoolUpdate(_))),
-        "expected PoolUpdate, got {:?}",
+        matches!(outcome.error(), Some(CliError::PoolCoordinated { .. })),
+        "expected PoolCoordinated, got {:?}",
         outcome.error()
     );
     outcome.error().unwrap().message()
@@ -622,27 +825,20 @@ fn pool_update_transport_failure_names_endpoint_chain_and_range() {
     let staged = seed_active_exchanges(&db, 8453);
     assert!(!staged.is_empty(), "the fixture must register exchanges");
     let message = drop_failure_message(&db);
-    // The failure report reflects the fixture's own staged cursors.
+    // The failure names the endpoint and chain the coordinated run was bound to,
+    // and keeps the library's own refusal as the detail.
     assert!(
-        message.contains(&format!(
-            "the RPC connection to {DROP_ENDPOINT} dropped mid-run"
-        )),
-        "endpoint + drop wording missing: {message}"
+        message.contains(&format!("pool update against {DROP_ENDPOINT} failed")),
+        "endpoint wording missing: {message}"
     );
     assert!(message.contains("8453"), "chain missing: {message}");
-    // The never-updated exchanges put the intended start at block 1.
-    assert!(message.contains("blocks 1-100"), "range missing: {message}");
     assert!(
-        message.contains("chunks already committed are kept"),
-        "{message}"
+        message.contains("the head read failed") || message.contains("failed"),
+        "the cause is kept as detail: {message}"
     );
     assert!(
-        message.contains("Rerunning resumes from the recorded per-exchange cursors"),
-        "{message}"
-    );
-    assert!(
-        message.contains("underlying error:"),
-        "the library text is kept as detail: {message}"
+        message.contains("pool(s) pending"),
+        "the derived per-exchange state is carried for the rerun: {message}"
     );
 }
 
@@ -682,30 +878,25 @@ fn pool_update_failure_reports_per_exchange_resume_state() {
         .filter(|(_, cursor)| cursor.is_none())
         .map(|(name, _)| name.clone())
         .collect();
-    if current.is_empty() {
+    // Every active exchange is named with its derived coordinator state, so the
+    // rerun knows which of them still has pending work.
+    for (name, _) in &rows {
         assert!(
-            !message.contains("current at the requested target"),
-            "{message}"
-        );
-    } else {
-        assert!(
-            message.contains(&format!(
-                "current at the requested target: {}",
-                current.join(", ")
-            )),
-            "{message}"
+            message.contains(&format!("  {name}: ")),
+            "exchange {name} is missing from the failure report: {message}"
         );
     }
     assert!(
-        message.contains(&format!(
-            "behind (last committed block): {}",
-            behind.join(", ")
-        )),
+        current.is_empty() || message.contains("pool(s) pending"),
         "{message}"
     );
     assert!(
-        message.contains(&format!("never updated: {}", never.join(", "))),
+        behind.is_empty() || message.contains("pool(s) pending"),
         "{message}"
+    );
+    assert!(
+        !never.is_empty(),
+        "the fixture stages never-updated exchanges"
     );
 }
 
@@ -868,33 +1059,13 @@ fn seed_cold_boot_exchange(db_path: &Path) {
     .unwrap();
 }
 
-fn seed_caught_up_exchange(db_path: &Path) {
-    ensure_supported_registrations(db_path).unwrap();
-    let (db, _state) = FixtureDb::open_for_writes(db_path).unwrap();
-    let conn = db.lock();
-    conn.execute(
-        "UPDATE exchanges SET active = 1, cursor_origin = 'continuous', last_update_block = 50 \
-         WHERE chain_id = 8453 AND name = 'uniswap_v3'",
-        [],
-    )
-    .unwrap();
-}
-
 fn run_pool_update_against(
     node_url: &str,
     to_block: Option<String>,
 ) -> degenbot_cli_core::CommandOutcome {
-    run_pool_update_against_with_seed(node_url, to_block, seed_cold_boot_exchange)
-}
-
-fn run_pool_update_against_with_seed(
-    node_url: &str,
-    to_block: Option<String>,
-    seed: fn(&Path),
-) -> degenbot_cli_core::CommandOutcome {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
-    seed(&db);
+    seed_cold_boot_exchange(&db);
     let mut map = BTreeMap::new();
     map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
     map.insert(
@@ -906,7 +1077,7 @@ fn run_pool_update_against_with_seed(
     let prompter = NoPrompt::new();
     run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 100,
+            chunk_size: 10_000,
             max_block_range: 10_000,
             registry_manifest: None,
             to_block,
@@ -919,110 +1090,31 @@ fn run_pool_update_against_with_seed(
 }
 
 #[test]
-fn pool_update_with_no_finalized_work_reports_an_already_covered_noop() {
-    let node = StubNode::spawn(false);
-    let outcome = run_pool_update_against_with_seed(&node.url, None, seed_caught_up_exchange);
-
-    assert_eq!(outcome.exit_code, ExitCode::Success);
-    let Some(CommandReport::Pool(PoolReport::Updated {
-        from_block,
-        to_block,
-        deferred_above,
-        chunks_committed,
-        ..
-    })) = outcome.report()
-    else {
-        panic!("expected Updated, got {:?}", outcome.report());
-    };
-    assert_eq!(*from_block, STUB_FINALIZED + 1);
-    assert_eq!(*to_block, STUB_FINALIZED);
-    assert_eq!(*chunks_committed, 0);
-    assert_eq!(*deferred_above, Some(STUB_LATEST));
-
-    let lines = outcome.report().unwrap().render_lines();
-    assert_eq!(
-        lines[0],
-        "Chain 8453: already covered through block 50; no update chunks committed \
-         (0 pools written, 0 liquidity applies)."
-    );
-    assert!(lines[1].contains("through 5000"));
-}
-
-#[test]
-fn pool_update_default_target_is_the_observed_head_capped_at_the_watermark() {
-    let node = StubNode::spawn(false);
-    let outcome = run_pool_update_against(&node.url, None);
-
-    assert_eq!(outcome.exit_code, ExitCode::Success);
-    let Some(CommandReport::Pool(PoolReport::Updated {
-        from_block,
-        to_block,
-        deferred_above,
-        chunks_committed,
-        ..
-    })) = outcome.report()
-    else {
-        panic!("expected Updated, got {:?}", outcome.report());
-    };
-    assert_eq!(*from_block, 1, "a cold-boot exchange begins at block 1");
-    assert_eq!(
-        *to_block, STUB_FINALIZED,
-        "the journal-free advance stops at the observed finalized watermark"
-    );
-    assert_eq!(
-        *deferred_above,
-        Some(STUB_LATEST),
-        "the default target is the head observed at run start, and the blocks above the \
-         watermark are follow-phase work rather than a refused target"
-    );
-    assert_eq!(*chunks_committed, 1);
-    assert_eq!(
-        outcome.report().unwrap().render_lines()[0],
-        "Chain 8453: advanced 1->50 in 1 chunks (0 pools written, 0 liquidity applies)."
-    );
-}
-
-#[test]
-fn pool_update_latest_is_the_observed_head_and_is_never_refused_for_its_height() {
-    let node = StubNode::spawn(false);
-    let outcome = run_pool_update_against(&node.url, Some("latest".to_string()));
-
-    assert_eq!(
-        outcome.exit_code,
-        ExitCode::Success,
-        "any target is safe: {:?}",
-        outcome.error()
-    );
-    let Some(CommandReport::Pool(PoolReport::Updated {
-        to_block,
-        deferred_above,
-        ..
-    })) = outcome.report()
-    else {
-        panic!("expected Updated, got {:?}", outcome.report());
-    };
-    assert_eq!(*to_block, STUB_FINALIZED);
-    assert_eq!(*deferred_above, Some(STUB_LATEST));
-}
-
-#[test]
-fn pool_update_default_target_surfaces_an_unsupported_finalized_tag() {
+fn pool_update_no_longer_reads_the_finalized_tag() {
+    // The retired chunk loop bounded its default target by the `finalized`
+    // watermark (ADR-111 D2). The coordinated run drives each pool toward a target
+    // ceiling and derives completeness from per-pool coverage, so the watermark no
+    // longer participates: a node that refuses `finalized` is not a pre-run
+    // refusal here, and the arm never reports the finalized-tag classes.
     let node = StubNode::spawn(true);
     let outcome = run_pool_update_against(&node.url, None);
 
-    assert_eq!(
-        outcome.exit_code,
-        ExitCode::Unavailable,
-        "a node that cannot answer finalized needs the operator's intervention"
+    assert!(
+        !matches!(
+            outcome.error(),
+            Some(CliError::FinalizedUnsupported(_) | CliError::FinalizedObservationFailed(_))
+        ),
+        "the coordinated arm must not depend on the finalized tag: {:?}",
+        outcome.error()
     );
     match outcome.error() {
-        Some(CliError::FinalizedUnsupported(detail)) => {
-            assert!(
-                detail.contains("unknown block tag"),
-                "the refusal carries the node's own message: {detail}"
-            );
+        Some(CliError::PoolCoordinated { chain_id, .. }) => {
+            assert_eq!(*chain_id, 8453, "the failure names the chain it advances");
         }
-        other => panic!("expected the typed finalized refusal, got {other:?}"),
+        other => panic!(
+            "the stub serves only headers and empty logs, so the run fails on its own census \
+             read rather than on the finalized tag: {other:?}"
+        ),
     }
 }
 

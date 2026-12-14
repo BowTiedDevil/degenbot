@@ -53,12 +53,14 @@ Written as a property matrix — parameterised over family and scope case — ra
 - A new pool family must appear in the property matrix before it can claim completeness. That is the cost of P1/P2 being family-uniform.
 - Scope must be computable **per address**, not as a raw factory total. A raw total is undecidable against a shared factory: it cannot say whose candidate an address is.
 - A consistency contradiction becomes visible rather than absorbed. `saturating_sub` hides overshoot; recording it does not.
+- The cells no test can close are named here, not implied by a test list: the three `SilentlyTruncatedRange` cells (limit 1, once per family) and the five V4 factory-scoped cells (limit 4 — `P1`/`SharedFactory`, `P1`/`RowLessCandidate`, `P2`/`SharedFactoryBothReconciled`, `P3`/`SharedFactory`, `P3`/`SharedFactoryBothReconciled`). The matrix fails if a cell is marked `permanent` without a limit stated here to match it.
 
 ## Known limits
 
 1. **A node that silently serves a truncated range** — one that omits logs rather than refusing — cannot be detected here. Only explicit refusals are caught. P1 holds against refusals and against any range the client can observe.
 2. **A row-less address from a shared factory** is attributed to the enumerating exchange. Two exchanges sharing a factory would each count it. This biases toward `outstanding > 0` — the *incomplete* direction — so P2 is not violated but may be delayed. The attribution is an ambiguity, not a resolution.
 3. P1 is stated over the **scanned interval**, not the head height. `covered_history` means the interval began at block 0; the two coincide only while the interval is genesis-inclusive.
+4. **V4 has no factory enumeration.** The `PoolManager` exposes no factory-level listing — no census door reports how many pools exist — so `reported` is 0 for V4 and per-candidate reconciliation cannot apply to that family. V4's completeness therefore rests on `covered_history` and the absence of `range_unavailable` alone: what was scanned, and whether the node refused a range. Consequence: every scope case that presupposes a candidate list is undecidable for V4 — `SharedFactory`, `SharedFactoryBothReconciled` and `RowLessCandidate` — and those cells stand as `permanent` in the property matrix rather than as open work. This is a property of the family, not a workaround: no amount of V4 code makes a factory census exist.
 
 ## Historical
 
