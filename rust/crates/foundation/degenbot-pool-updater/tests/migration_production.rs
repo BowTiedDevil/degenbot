@@ -11,6 +11,15 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 const CHAIN: i64 = 1;
+/// The projection writer fence a migration must hold: the caller acquires it and
+/// `MigrationRunner::run` requires it, so no unfenced write can be written.
+fn fence(path: &std::path::Path, exchange_id: i64) -> degenbot_db::sync::ProjectionWriterGuard {
+    let projection =
+        degenbot_db::sync::ProjectionId::pool_exchange(path, CHAIN, exchange_id).unwrap();
+    degenbot_db::sync::ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection))
+        .unwrap()
+}
+
 const HEAD: u64 = 1_000;
 
 fn hash(block: u64) -> String {
@@ -133,12 +142,14 @@ fn the_production_runner_plans_and_applies_a_real_exchange() {
 
     // A budgeted pass stops at a checkpoint.
     let choice = plan.recommend();
-    let interrupted = runner.run(&plan, choice, Some(1), 7);
+    let interrupted = runner.run(&plan, choice, Some(1), 7, &fence(&path, exchange_id));
     assert!(interrupted.is_err(), "the budget stops the pass");
     assert_eq!(checkpoint(&path).map(|(done, _)| done), Some(1));
 
     // The next pass resumes without repeating the written row.
-    let resumed = runner.run(&plan, choice, None, 8).unwrap();
+    let resumed = runner
+        .run(&plan, choice, None, 8, &fence(&path, exchange_id))
+        .unwrap();
     // Only the bare identity still needs a write: the partial pool's stored cursor
     // already states exactly what the migration wants, so it is not rewritten.
     assert_eq!(resumed.written, 1, "the bare identity is written");
@@ -148,7 +159,9 @@ fn the_production_runner_plans_and_applies_a_real_exchange() {
     );
 
     // Idempotent: a third pass writes nothing.
-    let again = runner.run(&plan, choice, None, 9).unwrap();
+    let again = runner
+        .run(&plan, choice, None, 9, &fence(&path, exchange_id))
+        .unwrap();
     assert_eq!(again.written, 0);
 
     let states = cursor_states(&path);
@@ -178,7 +191,9 @@ fn the_migrated_exchange_is_ready_for_the_coordinator() {
         .into_iter()
         .find(|choice| matches!(choice, RecoveryChoice::CatchUp { .. }))
         .unwrap();
-    runner.run(&plan, catch_up, None, 7).unwrap();
+    runner
+        .run(&plan, catch_up, None, 7, &fence(&path, exchange_id))
+        .unwrap();
 
     // Readiness is asserted through the coordinator's own report, not the cursor
     // table: the store must be able to answer for the exchange it now holds.
@@ -201,7 +216,9 @@ fn the_migrated_exchange_is_ready_for_the_coordinator() {
         .into_iter()
         .find(|choice| matches!(choice, RecoveryChoice::Resnapshot { .. }))
         .unwrap();
-    runner2.run(&plan2, resnapshot, None, 7).unwrap();
+    runner2
+        .run(&plan2, resnapshot, None, 7, &fence(&path2, exchange2))
+        .unwrap();
     let report2 = db2.pool_sync_report(exchange2).unwrap();
     assert_eq!(
         report2.resnapshot_required(),
@@ -239,13 +256,15 @@ fn a_malformed_stored_cursor_stops_the_apply_and_leaves_every_row_untouched() {
         // Length-correct and 0x-prefixed, so the CHECK passes, but not hex: the
         // store's own B256 reader refuses it.
         conn.execute(
-            "UPDATE pool_sync_cursors SET snapshot_hash = ?1 WHERE subject_kind = 'pool'              AND subject_id = 1",
+            "UPDATE pool_sync_cursors SET snapshot_hash = ?1 WHERE subject_kind = 'pool' AND subject_id = 1",
             params![format!("0x{}", "z".repeat(64))],
         )
         .unwrap();
     }
 
-    let error = runner.run(&plan, plan.recommend(), None, 7).unwrap_err();
+    let error = runner
+        .run(&plan, plan.recommend(), None, 7, &fence(&path, exchange_id))
+        .unwrap_err();
     assert!(
         matches!(error, MigrationError::CursorRead { .. }),
         "an unreadable stored cursor is a typed failure, not missing evidence: {error:?}"

@@ -116,6 +116,24 @@ pub enum DatabaseCommand {
         /// Skip the confirmation prompt.
         force: bool,
     },
+    /// Classify and apply the per-pool sync migration for one exchange.
+    /// Explicit, operator-driven, never implicit.
+    MigratePoolSync {
+        /// The exchange whose legacy rows are migrated.
+        exchange: i64,
+        /// The resume anchor the plan targets.
+        target: u64,
+        /// What one resnapshot is assumed to cost, in pool-blocks. `None` means the
+        /// operator supplied no measurement: the policy's uncalibrated default then
+        /// prices the plan, and an apply that would commit a `resnapshot_required`
+        /// choice on it asks first.
+        resnapshot_unit: Option<u64>,
+        /// Report the plan and write nothing.
+        dry_run: bool,
+        /// Skip the confirmation prompt.
+        force: bool,
+    },
+
     /// Compact the database (`VACUUM`); never prompts.
     Compact,
     /// Flip an Alembic-stamped DB into Rust schema ownership (ADR-010).
@@ -167,6 +185,7 @@ impl DatabaseCommand {
                 Err(_) => PromptPlan::UnlessForce,
             },
             Self::Reset { .. }
+            | Self::MigratePoolSync { .. }
             | Self::Upgrade { .. }
             | Self::Cutover { .. }
             | Self::Heal { .. } => PromptPlan::UnlessForce,

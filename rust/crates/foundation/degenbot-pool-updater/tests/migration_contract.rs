@@ -670,3 +670,177 @@ fn a_cursor_read_failure_is_never_treated_as_an_absent_row() {
         "the row ahead of the failure is untouched"
     );
 }
+
+/// B12R1-01, the refusing side: a subject whose stored coverage sits ABOVE what the plan
+/// proposes is refused rather than rewound. The pins must still be there afterwards —
+/// that is the `DO UPDATE` NULLing this prevents.
+#[test]
+fn a_subject_ahead_of_the_plan_is_refused_not_rewound() {
+    let rows = vec![
+        LegacyRow {
+            subject: ManagedPool(1),
+            exchange_id: 1,
+            state: Some(String::from("catching_up")),
+            snapshot: Some(pin(800)),
+            synced_through: Some(pin(850)),
+        },
+        LegacyRow {
+            subject: ManagedPool(2),
+            exchange_id: 1,
+            state: None,
+            snapshot: None,
+            synced_through: None,
+        },
+    ];
+    let plan = plan(1_000, 1, &rows).unwrap();
+    let mut sink = RecordingSink::default();
+    // Advanced after planning: 900 is above the plan's 850.
+    sink.cursors.insert(
+        key(ManagedPool(1)),
+        CursorWrite {
+            subject: ManagedPool(1),
+            exchange_id: 1,
+            state: String::from("ready"),
+            snapshot: Some(pin(880)),
+            synced_through: Some(pin(900)),
+        },
+    );
+
+    let error = apply(&plan, plan.recommend(), &mut sink).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MigrationError::EvidenceAdvanced {
+                subject: ManagedPool(1),
+                stored: Pin { block: 900, .. },
+                planned: Some(Pin { block: 850, .. }),
+            }
+        ),
+        "the refusal names the subject and both reaches: {error:?}"
+    );
+    assert!(
+        sink.writes.is_empty(),
+        "nothing was written before the refusal"
+    );
+    let kept = sink.cursor(ManagedPool(1)).unwrap().unwrap();
+    assert_eq!(
+        kept.synced_through.as_ref().map(|pin| pin.block),
+        Some(900),
+        "the stored pins survive: they are not NULLed by an overwrite"
+    );
+    assert_eq!(kept.snapshot.as_ref().map(|pin| pin.block), Some(880));
+}
+
+/// B12R1-01, the NULLing case specifically: a plan that promises NO evidence (a
+/// `Discovered` row) must refuse a subject that holds any — otherwise the write would
+/// null both pin pairs.
+#[test]
+fn a_row_created_after_planning_is_refused_by_a_discovered_plan() {
+    let rows = vec![LegacyRow {
+        subject: ManagedPool(3),
+        exchange_id: 1,
+        state: None,
+        snapshot: None,
+        synced_through: None,
+    }];
+    let plan = plan(1_000, 1, &rows).unwrap();
+    let mut sink = RecordingSink::default();
+    // It gained evidence between classification and apply.
+    sink.cursors.insert(
+        key(ManagedPool(3)),
+        CursorWrite {
+            subject: ManagedPool(3),
+            exchange_id: 1,
+            state: String::from("catching_up"),
+            snapshot: Some(pin(400)),
+            synced_through: Some(pin(500)),
+        },
+    );
+
+    let error = apply(&plan, plan.recommend(), &mut sink).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MigrationError::EvidenceAdvanced {
+                subject: ManagedPool(3),
+                planned: None,
+                ..
+            }
+        ),
+        "a Discovered plan refuses any stored evidence: {error:?}"
+    );
+    let kept = sink.cursor(ManagedPool(3)).unwrap().unwrap();
+    assert_eq!(
+        kept.synced_through.as_ref().map(|pin| pin.block),
+        Some(500),
+        "the evidence is untouched, not nulled"
+    );
+}
+
+/// B12R2-11: the advance comparison reads BOTH halves of the coordinate. A stored
+/// cursor at the plan's own HEIGHT but naming a different block is a state the plan
+/// would destroy, so it is refused; the same block in the store's legacy upper-case
+/// spelling is one coordinate and is not an advance.
+#[test]
+fn a_stored_coordinate_at_the_plans_height_is_compared_on_both_halves() {
+    let rows = vec![LegacyRow {
+        subject: ManagedPool(4),
+        exchange_id: 1,
+        state: Some(String::from("catching_up")),
+        snapshot: Some(pin(800)),
+        synced_through: Some(pin(850)),
+    }];
+    let plan = plan(1_000, 1, &rows).unwrap();
+
+    let other_block = Pin {
+        block: 850,
+        hash: format!("0x{:064x}", 0xff_u64),
+    };
+    let mut sink = RecordingSink::default();
+    sink.cursors.insert(
+        key(ManagedPool(4)),
+        CursorWrite {
+            subject: ManagedPool(4),
+            exchange_id: 1,
+            state: String::from("catching_up"),
+            snapshot: Some(pin(800)),
+            synced_through: Some(other_block),
+        },
+    );
+    let error = apply(&plan, plan.recommend(), &mut sink).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MigrationError::EvidenceAdvanced {
+                subject: ManagedPool(4),
+                stored: Pin { block: 850, .. },
+                planned: Some(Pin { block: 850, .. }),
+            }
+        ),
+        "the same height naming another block is ahead of the plan: {error:?}"
+    );
+    assert!(
+        sink.writes.is_empty(),
+        "nothing was written before the refusal"
+    );
+
+    let same_block_loud = Pin {
+        block: 850,
+        hash: format!("0x{:064X}", 850_u64),
+    };
+    let mut sink = RecordingSink::default();
+    sink.cursors.insert(
+        key(ManagedPool(4)),
+        CursorWrite {
+            subject: ManagedPool(4),
+            exchange_id: 1,
+            state: String::from("catching_up"),
+            snapshot: Some(pin(800)),
+            synced_through: Some(same_block_loud),
+        },
+    );
+    assert!(
+        apply(&plan, plan.recommend(), &mut sink).is_ok(),
+        "the same block at the same height is one coordinate, not an advance"
+    );
+}

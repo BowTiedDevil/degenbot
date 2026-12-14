@@ -33,6 +33,15 @@ const KNOWN_STATES: [&str; 5] = [
     "resnapshot_required",
 ];
 
+/// What one resnapshot is assumed to cost, in pool-blocks, when the two recovery
+/// choices are measured against each other.
+///
+/// One block of replay per pool, i.e. a resnapshot costs as much as catching a single
+/// pool up by one block. The unit is chosen so the two figures are comparable; it is
+/// **not calibrated against a live node**, and `--resnapshot-unit` exists so an operator
+/// can supply the measurement their own run produces.
+pub const RESNAPSHOT_UNIT_BLOCKS: u64 = 1;
+
 /// One half of a legacy cursor: the height and the identity of a block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
@@ -214,6 +223,18 @@ pub enum MigrationError {
     /// deliberately NOT the same as an absent cursor: writing over an unreadable
     /// row would turn a decode or I/O failure into evidence loss.
     CursorRead { subject: Subject, detail: String },
+    /// The stored cursor sits AHEAD of the plan: a writer advanced this subject between
+    /// classification and apply, and overwriting would rewind committed evidence.
+    /// Refused rather than mixed (the same posture `TargetBelowEvidence` takes).
+    EvidenceAdvanced {
+        subject: Subject,
+        /// The stored coordinate that sits ahead: both halves, because the height
+        /// alone cannot say which block the store recorded there.
+        stored: Pin,
+        /// The coordinate the plan would have written; `None` for a `Discovered`
+        /// row, which plans no evidence at all.
+        planned: Option<Pin>,
+    },
     /// The sink refused a write.
     Sink(String),
 }
@@ -370,6 +391,16 @@ fn canonical(pin: &Pin) -> Pin {
     }
 }
 
+/// Whether `stored` sits ahead of `planned`, compared on BOTH halves of the
+/// coordinate: a greater height is ahead, and the same height naming a DIFFERENT block
+/// is a state the plan cannot overwrite without discarding which block the store
+/// recorded. The hashes compare case-insensitively, so a legacy upper-case hash and
+/// the canonical lower-case one name the same block (see [`canonical`]).
+fn coordinate_ahead(stored: &Pin, planned: &Pin) -> bool {
+    stored.block > planned.block
+        || (stored.block == planned.block && !stored.hash.eq_ignore_ascii_case(&planned.hash))
+}
+
 /// One cursor write the migration would make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CursorWrite {
@@ -467,6 +498,37 @@ pub fn apply(
         };
 
         let stored = sink.cursor(row.subject)?;
+        // A writer holding the projection fence between classification and apply can
+        // advance this subject; overwriting would rewind committed evidence. Compare the
+        // whole coordinate, never the count: a height alone cannot say which block the
+        // store recorded there. "Discovered" plans no evidence, so ANY stored evidence
+        // is ahead of it.
+        if let Some(existing) = &stored {
+            let stored_reach = existing
+                .synced_through
+                .as_ref()
+                .or(existing.snapshot.as_ref());
+            let planned_reach = match &row.disposition {
+                Disposition::Current { through } => Some(through),
+                Disposition::CatchUp { snapshot, through } => {
+                    Some(through.as_ref().unwrap_or(snapshot))
+                }
+                Disposition::Discovered => None,
+            };
+            if let Some(stored_reach) = stored_reach {
+                let advanced = match planned_reach {
+                    Some(planned) => coordinate_ahead(stored_reach, planned),
+                    None => true,
+                };
+                if advanced {
+                    return Err(MigrationError::EvidenceAdvanced {
+                        subject: row.subject,
+                        stored: stored_reach.clone(),
+                        planned: planned_reach.cloned(),
+                    });
+                }
+            }
+        }
         if stored.as_ref() == Some(&target) {
             already_applied += 1;
             continue;

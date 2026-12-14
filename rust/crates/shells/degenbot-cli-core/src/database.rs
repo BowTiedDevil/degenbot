@@ -43,6 +43,22 @@ pub(crate) fn execute(
         DatabaseCommand::Backup => backup(&path, plan, prompter),
         DatabaseCommand::Reset { force } => reset(&path, plan, *force, prompter),
         DatabaseCommand::Upgrade { force } => upgrade(&path, plan, *force, prompter),
+        DatabaseCommand::MigratePoolSync {
+            exchange,
+            target,
+            resnapshot_unit,
+            dry_run,
+            force,
+        } => migrate_pool_sync(
+            &path,
+            plan,
+            *exchange,
+            *target,
+            *resnapshot_unit,
+            *dry_run,
+            *force,
+            prompter,
+        ),
         DatabaseCommand::Compact => compact(&path),
         DatabaseCommand::Cutover { dry_run, force } => {
             cutover(&path, plan, *dry_run, *force, prompter)
@@ -53,6 +69,205 @@ pub(crate) fn execute(
         DatabaseCommand::ClearUpdater { projection, reason } => {
             clear_updater(&path, projection, reason.as_deref())
         }
+    }
+}
+
+/// `migrate-pool-sync`: classify the exchange's legacy per-pool sync rows and,
+/// unless `--dry-run` was given, apply the plan. The counters are the payload.
+///
+/// The open's [`SchemaState`] is judged before anything else: a write open hands back
+/// a writer over an Alembic-stamped file, so a legacy file is refused here instead of
+/// migrated by an arm that never adopted its schema. That same open is what applies
+/// the head DDL, so `--dry-run` writes nothing to existing state but still
+/// initialises a missing or empty file before it reads the plan.
+fn migrate_pool_sync(
+    path: &Path,
+    prompt_plan: PromptPlan,
+    exchange: i64,
+    target: u64,
+    resnapshot_unit: Option<u64>,
+    dry_run: bool,
+    force: bool,
+    prompter: &dyn Prompter,
+) -> Result<DatabaseReport, CliError> {
+    use degenbot_pool_updater::migration::{Disposition, RecoveryChoice, RESNAPSHOT_UNIT_BLOCKS};
+    use degenbot_pool_updater::migration_runner::MigrationRunner;
+
+    let (database, state) = degenbot_db::PoolUpdaterDb::open(path)?;
+    if matches!(state, SchemaState::LegacyAlembic) {
+        return Err(CliError::LegacyAlembic);
+    }
+    // A supplied unit is a MEASUREMENT; the fallback is the policy's uncalibrated one.
+    // `unit_supplied` is what the apply arm asks about below.
+    let unit_supplied = resnapshot_unit.is_some();
+    let resnapshot_unit = resnapshot_unit.unwrap_or(RESNAPSHOT_UNIT_BLOCKS);
+    // Dry run takes no fence: it writes nothing. The apply arm fences BEFORE
+    // classification, so the plan cannot be derived from state the fence does not hold.
+    // The confirmation sits before the fence, so a declined prompt never takes one.
+    let held_guard = if dry_run {
+        None
+    } else {
+        if prompt_plan.asks(force)
+            && !prompter.confirm(&migrate_pool_sync_prompt(path, exchange), false)
+        {
+            return Err(CliError::Aborted);
+        }
+        // The chain comes from the data, never from operator input: a fence built from a
+        // typed chain could silence the wrong projection.
+        let chain_id =
+            database
+                .exchange_chain_id(exchange)
+                .map_err(|error| CliError::MigratePoolSync {
+                    exchange,
+                    reason: format!("the exchange's chain could not be read: {error}"),
+                })?;
+        let projection = degenbot_db::sync::ProjectionId::pool_exchange(path, chain_id, exchange)
+            .map_err(|error| CliError::MigratePoolSync {
+            exchange,
+            reason: format!("the projection id could not be built: {error}"),
+        })?;
+        Some(
+            degenbot_db::sync::ProjectionWriterGuard::acquire(
+                path,
+                std::slice::from_ref(&projection),
+            )
+            .map_err(|error| CliError::MigratePoolSync {
+                exchange,
+                reason: format!("the projection writer fence was refused: {error}"),
+            })?,
+        )
+    };
+
+    let runner = MigrationRunner::new(&database, exchange, target, resnapshot_unit);
+    // The plan is read-only: `--dry-run` stops before any fence exists.
+    let plan = runner
+        .dry_run()
+        .map_err(|error| CliError::MigratePoolSync {
+            exchange,
+            reason: migration_message(&error),
+        })?;
+
+    let choice = plan.recommend();
+    let mut needs_catch_up = 0_usize;
+    let mut needs_first_snapshot = 0_usize;
+    for row in &plan.rows {
+        match &row.disposition {
+            Disposition::Current { .. } => {}
+            Disposition::CatchUp { .. } => needs_catch_up += 1,
+            Disposition::Discovered => needs_first_snapshot += 1,
+        }
+    }
+    let recommended = match choice {
+        RecoveryChoice::CatchUp { .. } => String::from("catch-up"),
+        RecoveryChoice::Resnapshot { .. } => String::from("resnapshot"),
+    };
+
+    let (written, already_applied) = if dry_run {
+        (None, None)
+    } else {
+        let guard = held_guard
+            .as_ref()
+            .ok_or_else(|| CliError::MigratePoolSync {
+                exchange,
+                reason: String::from("the apply arm ran without its fence"),
+            })?;
+        // A recommendation priced by the uncalibrated constant does not decide on its
+        // own: committing it would drop the synced-through evidence the database already
+        // holds. The operator supplies the measurement, or answers for the constant.
+        if !unit_supplied
+            && matches!(choice, RecoveryChoice::Resnapshot { .. })
+            && !prompter.confirm(
+                &migrate_pool_sync_uncalibrated_prompt(path, exchange, &plan),
+                false,
+            )
+        {
+            return Err(CliError::Aborted);
+        }
+        let report = runner
+            .run(&plan, choice, None::<usize>, now_ms()?, guard)
+            .map_err(|error| CliError::MigratePoolSync {
+                exchange,
+                reason: migration_message(&error),
+            })?;
+        (Some(report.written), Some(report.already_applied))
+    };
+
+    Ok(DatabaseReport::MigratePoolSync {
+        path: path.to_path_buf(),
+        dry_run,
+        accounts_for: plan.accounts_for(),
+        already_current: plan.already_current(),
+        needs_catch_up,
+        needs_first_snapshot,
+        catch_up_blocks: plan.cost.catch_up_blocks,
+        // Every pool needing work, not only the ones needing a first snapshot: this
+        // figure prices the second population, the counters name the first.
+        resnapshot_all_blocks: {
+            let [_, resnapshot] = plan.choices();
+            resnapshot.blocks()
+        },
+        resnapshot_unit,
+        resnapshot_unit_calibrated: unit_supplied,
+        recommended,
+        written,
+        already_applied,
+    })
+}
+
+/// The confirmation question the migration asks before it rewrites cursors.
+fn migrate_pool_sync_prompt(path: &Path, exchange: i64) -> String {
+    format!(
+        "Rewrite the per-pool sync cursors of exchange {exchange} in {}? This updates committed cursor state for every legacy row of that exchange.",
+        path.display()
+    )
+}
+
+/// The question an apply asks when its recommendation rests on the policy's
+/// uncalibrated resnapshot unit: the figures it weighed, the constant that set one of
+/// them, and what agreeing commits.
+fn migrate_pool_sync_uncalibrated_prompt(
+    path: &Path,
+    exchange: i64,
+    plan: &degenbot_pool_updater::migration::MigrationPlan,
+) -> String {
+    let [_, resnapshot] = plan.choices();
+    format!(
+        "recommend=resnapshot for exchange {exchange} in {} prices one resnapshot at the \
+         policy's uncalibrated unit of {} block(s) of replay per pool, a figure never \
+         measured against a live node: {resnapshot_blocks} pool-blocks for {pools} pool(s) \
+         needing work. Applying it writes `resnapshot_required` state, which drops the \
+         synced-through coverage the database holds for each matched pool. Pass \
+         --resnapshot-unit <N> with a measurement from your own run, or proceed?",
+        path.display(),
+        plan.cost.resnapshot_unit_blocks,
+        resnapshot_blocks = resnapshot.blocks(),
+        pools = plan.cost.pools_needing_work,
+    )
+}
+
+/// The operator-facing text for a migration refusal: the two causes an operator can
+/// produce read as instructions; anything else keeps its debug form.
+fn migration_message(error: &degenbot_pool_updater::migration::MigrationError) -> String {
+    use degenbot_pool_updater::migration::MigrationError;
+    match error {
+        MigrationError::TargetBelowEvidence {
+            subject,
+            evidence,
+            target,
+        } => format!(
+            "the target {target} is below evidence already held at {evidence} for {subject:?}; refusing to mix heights"
+        ),
+        MigrationError::Ambiguous { subjects } => {
+            let mut text = format!(
+                "{} legacy rows cannot be interpreted (an operator must inspect them):",
+                subjects.len()
+            );
+            for (subject, reason) in subjects {
+                text.push_str(&format!("\n  {subject:?}: {reason}"));
+            }
+            text
+        }
+        other => format!("{other:?}"),
     }
 }
 

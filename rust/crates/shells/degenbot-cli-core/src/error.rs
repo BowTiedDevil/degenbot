@@ -250,6 +250,11 @@ pub enum CliError {
     /// The schema state offers nothing for this arm (e.g. `cutover` on an empty
     /// file with no legacy history).
     DatabaseNothingToDo,
+    /// The file is Alembic-stamped (a legacy schema). No arm of this binary writes
+    /// into one outside `database heal` (ADR-011), and a write open hands back a
+    /// writer over it — so the arm whose open produced this state refuses it,
+    /// before any prompt and before any write.
+    LegacyAlembic,
     /// Any other database failure (I/O, integrity, heal verification).
     Database(DbError),
     /// A filesystem failure outside the database (e.g. `database reset`
@@ -390,6 +395,8 @@ pub enum CliError {
     /// empty posture patch, an unknown hop-family string), raised BEFORE the
     /// socket is touched. Domain validation stays server-side.
     OperatorHygiene(String),
+    /// Migrating one exchange's fixed-pin rows to per-pool sync cursors failed.
+    MigratePoolSync { exchange: i64, reason: String },
 }
 
 impl CliError {
@@ -419,6 +426,11 @@ impl CliError {
             }
             Self::DatabaseNothingToDo => {
                 "The database has no legacy history; there is nothing to cut over.".to_string()
+            }
+            Self::LegacyAlembic => {
+                "The database is Alembic-stamped (a legacy schema); this command writes nothing \
+                 into one. Run `degenbot database heal` first."
+                    .to_string()
             }
             Self::Database(err) => err.to_string(),
             Self::Io(err) => err.to_string(),
@@ -483,6 +495,9 @@ impl CliError {
                 message,
             } => format!("Aave market {market_id} continuous sync failed: {message} ({reason})."),
             Self::Sync(err) => err.to_string(),
+            Self::MigratePoolSync { exchange, reason } => {
+                format!("migrating exchange {exchange}'s per-pool sync rows failed: {reason}")
+            }
             Self::RuntimeNested => "the command arms own their tokio runtime; do not run them \
                  from inside an existing runtime"
                 .to_string(),
@@ -643,6 +658,7 @@ impl CliError {
             | Self::Aborted
             | Self::DatabaseForeign
             | Self::DatabaseNothingToDo
+            | Self::LegacyAlembic
             | Self::Database(_)
             | Self::Io(_)
             | Self::Config(_)
@@ -660,7 +676,8 @@ impl CliError {
             | Self::RuntimeNested
             | Self::OperatorRefused(_)
             | Self::OperatorProtocol(_)
-            | Self::OperatorHygiene(_) => None,
+            | Self::OperatorHygiene(_)
+            | Self::MigratePoolSync { .. } => None,
         }
     }
 }

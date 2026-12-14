@@ -178,6 +178,30 @@ pub enum DatabaseSub {
         #[arg(long)]
         force: bool,
     },
+    /// Classify and apply the per-pool sync migration for one exchange
+    /// (explicit and operator-driven; an ordinary open never migrates).
+    MigratePoolSync {
+        /// The exchange whose legacy fixed-pin rows are migrated.
+        #[arg(long)]
+        exchange: i64,
+        /// The resume anchor: the block the plan targets.
+        #[arg(long)]
+        target: u64,
+        /// What one resnapshot is assumed to cost, in pool-blocks. Without it the
+        /// plan is measured by the policy constant, which is NOT calibrated against
+        /// a live node; the report then marks the unit uncalibrated and an apply
+        /// that would commit a `resnapshot_required` choice asks first.
+        #[arg(long)]
+        resnapshot_unit: Option<u64>,
+        /// Report the plan and write nothing. It writes nothing to EXISTING state:
+        /// the open still applies the head schema, so a missing or empty file is
+        /// initialised before the plan is read.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        force: bool,
+    },
     /// Inspect the database schema state (read-only; never writes).
     Inspect,
     /// Report every registered projection's updater run record, cursor,
@@ -1000,6 +1024,19 @@ fn database(command: &DatabaseSub) -> DatabaseCommand {
             dry_run: *dry_run,
             force: *force,
         },
+        DatabaseSub::MigratePoolSync {
+            exchange,
+            target,
+            resnapshot_unit,
+            dry_run,
+            force,
+        } => DatabaseCommand::MigratePoolSync {
+            exchange: *exchange,
+            target: *target,
+            resnapshot_unit: *resnapshot_unit,
+            dry_run: *dry_run,
+            force: *force,
+        },
         DatabaseSub::Inspect => DatabaseCommand::Inspect,
         DatabaseSub::Status => DatabaseCommand::Status,
         DatabaseSub::ClearUpdater { projection, reason } => DatabaseCommand::ClearUpdater {
@@ -1366,6 +1403,21 @@ fn chain_or_default(cli: &Cli, ctx: &CliContext<'_>, default: u64) -> Result<u64
 #[expect(clippy::expect_used, clippy::panic, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate_pool_sync_requires_target() {
+        assert!(
+            Cli::try_parse_from([
+                "degenbot",
+                "database",
+                "migrate-pool-sync",
+                "--exchange",
+                "17"
+            ])
+            .is_err(),
+            "a migration without a target has no completion condition"
+        );
+    }
 
     fn mapped_pool(args: &[&str]) -> Result<PoolCommand, CliError> {
         let cli = Cli::try_parse_from(args).expect("the argv parses");

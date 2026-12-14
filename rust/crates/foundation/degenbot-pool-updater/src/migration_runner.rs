@@ -26,26 +26,29 @@ use crate::migration::{
 /// Both layers exist on purpose: the policy refuses a foreign plan before the
 /// first write, and the store refuses a foreign row that reaches it anyway.
 #[derive(Debug)]
-pub struct PoolSyncMigrationAdapter<'db> {
+pub struct PoolSyncMigrationAdapter<'db, 'fence> {
     store: PoolSyncMigrationStore<'db>,
     exchange_id: i64,
     target: usize,
     now_ms: i64,
+    fence: &'fence degenbot_db::sync::ProjectionWriterGuard,
 }
 
-impl<'db> PoolSyncMigrationAdapter<'db> {
+impl<'db, 'fence> PoolSyncMigrationAdapter<'db, 'fence> {
     #[must_use]
     pub const fn new(
         db: &'db PoolUpdaterDb<'db>,
         exchange_id: i64,
         target: usize,
         now_ms: i64,
+        fence: &'fence degenbot_db::sync::ProjectionWriterGuard,
     ) -> Self {
         Self {
             store: PoolSyncMigrationStore::new(db, exchange_id),
             exchange_id,
             target,
             now_ms,
+            fence,
         }
     }
 }
@@ -90,7 +93,7 @@ fn to_state(word: &str) -> Result<PoolSyncState, String> {
     }
 }
 
-impl MigrationSink for PoolSyncMigrationAdapter<'_> {
+impl MigrationSink for PoolSyncMigrationAdapter<'_, '_> {
     fn exchange(&self) -> i64 {
         self.exchange_id
     }
@@ -128,7 +131,7 @@ impl MigrationSink for PoolSyncMigrationAdapter<'_> {
                 .transpose()?,
         };
         self.store
-            .write_cursor(&stored)
+            .write_cursor(self.fence, &stored)
             .map_err(|error| error.to_string())
     }
 
@@ -172,8 +175,18 @@ impl<'db> MigrationRunner<'db> {
 
     /// Stream the exchange's legacy rows and classify them. **Writes nothing.**
     ///
-    /// The plan accounts for every subject the reader delivers; the reader is the
-    /// database's own paged scan, so peak memory is the page size plus the plan.
+    /// # Known limit: the plan is fully materialised
+    ///
+    /// The plan holds one entry per legacy row (two owned hash strings each), so an
+    /// exchange the size of the stopped Base V4 bootstrap — 3,598,504 managed pools —
+    /// keeps a resident plan for the duration of the run. This is a limit, not a TODO:
+    /// the reader streams, but the classification cannot, and the paged
+    /// classify/apply with page-boundary checkpoints is the shape that would remove it.
+    ///
+    /// The plan accounts for every subject the reader delivers, and `rows` is
+    /// BORROWED, not dropped, when `plan()` builds it: the streamed rows and the plan
+    /// are both live at peak, so peak memory is the page's worth of rows PLUS the plan,
+    /// not the plan alone.
     ///
     /// # Errors
     ///
@@ -206,15 +219,33 @@ impl<'db> MigrationRunner<'db> {
     ///
     /// [`MigrationError::ExchangeMismatch`] when the plan holds another exchange's
     /// rows, and [`MigrationError::Sink`] when the store refuses a write.
+    /// `guard` is REQUIRED and is held by the caller across this call: the migration is
+    /// a projection writer, so an unfenced write does not compile. The dry path takes
+    /// no guard because it takes no write at all.
+    ///
+    /// # Known limit: per-row transactions
+    ///
+    /// Each cursor write is its own transaction, each followed by a checkpoint, so a
+    /// full run over the stopped Base V4 bootstrap (3,598,504 managed pools) issues
+    /// roughly 7.2 M transactions in one invocation. Paged apply with page-boundary
+    /// checkpoints is the shape that removes this; until then `budget` is what bounds a
+    /// single invocation. Named as a limit, not a TODO.
     pub fn run(
         &self,
         plan: &MigrationPlan,
         choice: RecoveryChoice,
         budget: Option<usize>,
         now_ms: i64,
+        guard: &degenbot_db::sync::ProjectionWriterGuard,
     ) -> Result<ApplyReport, MigrationError> {
-        let mut adapter =
-            PoolSyncMigrationAdapter::new(self.db, self.exchange_id, plan.rows.len(), now_ms);
+        let _fenced = guard;
+        let mut adapter = PoolSyncMigrationAdapter::new(
+            self.db,
+            self.exchange_id,
+            plan.rows.len(),
+            now_ms,
+            guard,
+        );
         match budget {
             None => apply(plan, choice, &mut adapter),
             Some(budget) => apply(

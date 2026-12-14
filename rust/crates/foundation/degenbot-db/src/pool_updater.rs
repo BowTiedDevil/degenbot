@@ -340,6 +340,31 @@ impl<'db> PoolUpdaterDb<'db> {
         crate::discovery_coverage::mark_covered_on_conn(&conn, chain_id, exchange_id)
     }
 
+    /// The chain `exchange_id` belongs to, read through this handle.
+    ///
+    /// The chain comes from the data, never from operator input: `exchanges.id` is the
+    /// table's PRIMARY KEY, so a row id determines its chain uniquely, and a fence built
+    /// from a typed chain could hold a valid guard on the wrong projection.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no row carries `exchange_id` — an absent exchange
+    /// is a typed refusal, never a silent default.
+    pub fn exchange_chain_id(&self, exchange_id: i64) -> Result<i64, DbError> {
+        let conn = self.db().lock();
+        conn.query_row(
+            "SELECT chain_id FROM exchanges WHERE id = ?1",
+            [exchange_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => {
+                DbError::MissingRow(format!("exchanges row for exchange {exchange_id}"))
+            }
+            other => DbError::Sqlite(other),
+        })
+    }
+
     /// Whether `exchange_id`'s discovery has ever begun at genesis: the durable
     /// half of the ADR-120 coverage predicate, read through this handle.
     ///
@@ -1206,15 +1231,21 @@ impl<'db> PoolUpdaterDb<'db> {
         self.connection.lock()
     }
 
-    /// Run `work` inside ONE transaction scoped to one exchange, committing only
-    /// on `Ok` — the legacy-migration store's write unit (card B8-SC1).
+    /// Run `work` inside ONE transaction, committing only on `Ok` — the
+    /// legacy-migration store's write unit (card B8-SC1).
+    ///
+    /// Crate-private because the SCOPE belongs to `PoolSyncMigrationStore`, not to
+    /// this function: the store carries the exchange binding and refuses a row that
+    /// names another, its cursor write cannot be reached without the projection
+    /// writer fence its caller holds, and its checkpoint write is telemetry that no
+    /// resume reads. An exchange argument here would restate a scope this function
+    /// cannot enforce.
     ///
     /// # Errors
     ///
     /// Whatever `work` returns, or the transaction's own failure.
-    pub fn pool_sync_migration_transaction<T>(
+    pub(crate) fn pool_sync_migration_transaction<T>(
         &self,
-        _exchange_id: i64,
         work: impl FnOnce(&Connection) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
         let mut connection = self.connection.lock();
@@ -1456,6 +1487,21 @@ mod tests {
         let exchanges = handle.active_exchanges(1).unwrap();
         assert_eq!(exchanges.len(), 1);
         assert_eq!(exchanges[0].id, 1);
+
+        // The accessor's SQL runs against the real table: a renamed or missing column
+        // fails here rather than at a rollout's fence acquisition.
+        assert_eq!(
+            handle.exchange_chain_id(1).unwrap(),
+            1,
+            "the row's chain_id is what the accessor answers"
+        );
+        assert!(
+            matches!(
+                handle.exchange_chain_id(999).unwrap_err(),
+                DbError::MissingRow(_)
+            ),
+            "an absent exchange is a typed refusal, never a silent default"
+        );
         assert!(handle.pool_by_address(Address::ZERO, 1).unwrap().is_none());
         assert_eq!(handle.v3_pool_addresses(1).unwrap().len(), 0);
         assert_eq!(handle.v4_pool_hashes(1).unwrap(), []);

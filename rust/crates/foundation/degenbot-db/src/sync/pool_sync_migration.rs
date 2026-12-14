@@ -215,14 +215,23 @@ impl<'db> PoolSyncMigrationStore<'db> {
     ///
     /// [`DbError`] when the exchange does not own the subject, a coordinate does
     /// not fit its column, or the write fails.
-    pub fn write_cursor(&self, cursor: &MigrationCursor) -> Result<(), DbError> {
+    pub fn write_cursor(
+        &self,
+        fence: &crate::sync::ProjectionWriterGuard,
+        cursor: &MigrationCursor,
+    ) -> Result<(), DbError> {
+        // The witness is held by the caller across the write: this door cannot be
+        // reached without a projection writer fence.
+        #[expect(
+            clippy::no_effect_underscore_binding,
+            reason = "RAII fence witness: the guard is held across the write and nothing reads it"
+        )]
+        let _fenced = fence;
         // The store is bound to one exchange and acts as the GUARD; the row states
         // the exchange that gets written, and disagreement is refused (see
         // `write_cursor_on`).
         self.db
-            .pool_sync_migration_transaction(self.exchange_id, |conn| {
-                write_cursor_on(conn, self.exchange_id, cursor)
-            })
+            .pool_sync_migration_transaction(|conn| write_cursor_on(conn, self.exchange_id, cursor))
     }
 
     /// Persist the progress marker for this exchange, durably.
@@ -237,17 +246,16 @@ impl<'db> PoolSyncMigrationStore<'db> {
             crate::integer_column::integer_column(completed).map_err(DbError::IntegerColumn)?;
         let target =
             crate::integer_column::integer_column(target).map_err(DbError::IntegerColumn)?;
-        self.db
-            .pool_sync_migration_transaction(self.exchange_id, |conn| {
-                conn.execute(
-                    "INSERT INTO pool_sync_migration_checkpoints \
+        self.db.pool_sync_migration_transaction(|conn| {
+            conn.execute(
+                "INSERT INTO pool_sync_migration_checkpoints \
                      (exchange_id, completed, target, updated_at_ms) VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(exchange_id) DO UPDATE SET completed = excluded.completed, \
                      target = excluded.target, updated_at_ms = excluded.updated_at_ms",
-                    params![self.exchange_id, completed, target, now_ms],
-                )?;
-                Ok(())
-            })
+                params![self.exchange_id, completed, target, now_ms],
+            )?;
+            Ok(())
+        })
     }
 
     /// The durable progress marker, when this exchange has one.

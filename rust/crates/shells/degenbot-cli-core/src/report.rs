@@ -299,6 +299,31 @@ pub enum DatabaseReport {
         path: PathBuf,
         snapshot: UpdaterStatusSnapshot,
     },
+    /// A `database migrate-pool-sync` plan, and its apply report when it ran.
+    MigratePoolSync {
+        path: PathBuf,
+        dry_run: bool,
+        accounts_for: usize,
+        already_current: usize,
+        needs_catch_up: usize,
+        /// Pools holding NO cursor row at all — the only population a first snapshot
+        /// serves. It is not the population the resnapshot figure below prices, so the
+        /// two are named apart rather than left to look contradictory.
+        needs_first_snapshot: usize,
+        catch_up_blocks: u64,
+        /// The second measurement, priced over EVERY pool needing work
+        /// (`needs_catch_up + needs_first_snapshot`) at `resnapshot_unit`, so the
+        /// operator sees both figures and not the winner.
+        resnapshot_all_blocks: u64,
+        /// The unit both figures were measured with.
+        resnapshot_unit: u64,
+        /// Whether the operator supplied that unit. A `false` names the policy
+        /// constant, which is not calibrated against a live node.
+        resnapshot_unit_calibrated: bool,
+        recommended: String,
+        written: Option<usize>,
+        already_applied: Option<usize>,
+    },
 }
 
 /// The acknowledgement `database clear-updater` wrote under the exclusive
@@ -385,6 +410,40 @@ impl DatabaseReport {
             },
             Self::Healed { path, report } => healed_lines(path, report),
             Self::ClearedUpdater { path, outcome } => cleared_updater_lines(path, outcome),
+            Self::MigratePoolSync {
+                path,
+                dry_run,
+                accounts_for,
+                already_current,
+                needs_catch_up,
+                needs_first_snapshot,
+                catch_up_blocks,
+                resnapshot_all_blocks,
+                resnapshot_unit,
+                resnapshot_unit_calibrated,
+                recommended,
+                written,
+                already_applied,
+            } => {
+                let mode = if *dry_run { "dry-run" } else { "apply" };
+                let mut lines = vec![
+                    format!("migrate-pool-sync database={} mode={mode}", path.display()),
+                    format!("accounts_for={accounts_for}"),
+                    format!("already_current={already_current}"),
+                    format!("needs_catch_up={needs_catch_up}"),
+                    format!("needs_first_snapshot={needs_first_snapshot}"),
+                    format!("catch_up_blocks={catch_up_blocks}"),
+                    format!("resnapshot_all_blocks={resnapshot_all_blocks}"),
+                    format!("resnapshot_unit={resnapshot_unit}"),
+                    format!("resnapshot_unit_calibrated={resnapshot_unit_calibrated}"),
+                    format!("recommend={recommended}"),
+                ];
+                if let (Some(written), Some(applied_count)) = (written, already_applied) {
+                    lines.push(format!("written={written}"));
+                    lines.push(format!("already_applied={applied_count}"));
+                }
+                lines
+            }
             Self::Status { path, snapshot } => updater_status_lines(path, snapshot),
             Self::DryRun { state, kind, .. } => vec![match kind {
                 DryRunKind::Cutover => cutover_dry_run_line(state),

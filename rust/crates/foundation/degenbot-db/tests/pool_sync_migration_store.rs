@@ -18,6 +18,7 @@ use degenbot_db::sync::pool_sync_migration::{
     MigrationCursor, MigrationSubject, PoolSyncMigrationStore, ScanControl,
 };
 use degenbot_db::sync::PoolSyncState;
+use degenbot_db::sync::{ProjectionId, ProjectionWriterGuard};
 use degenbot_db::DbError;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -85,6 +86,13 @@ fn seeded() -> (TempDir, std::path::PathBuf, i64) {
     (dir, path, exchange_id)
 }
 
+/// A free fence for one exchange's projection: these tests are single-process and
+/// unopposed, so the guard is held for the test's duration.
+fn fence(path: &std::path::Path, chain_id: i64, exchange: i64) -> ProjectionWriterGuard {
+    let projection = ProjectionId::pool_exchange(path, chain_id, exchange).unwrap();
+    ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap()
+}
+
 fn stored(path: &std::path::Path, id: i64) -> (String, Option<String>) {
     let conn = Connection::open(path).unwrap();
     conn.query_row(
@@ -113,6 +121,7 @@ fn an_interrupted_apply_resumes_at_the_first_unwritten_pool() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    let fence_guard = fence(&path, CHAIN, exchange_id);
 
     // The scan streams: it visits every subject without materialising the set.
     let mut scanned = Vec::new();
@@ -132,12 +141,15 @@ fn an_interrupted_apply_resumes_at_the_first_unwritten_pool() {
                 return Ok(ScanControl::Stop);
             }
             store
-                .write_cursor(&MigrationCursor {
-                    state: PoolSyncState::CatchingUp,
-                    snapshot: Some(pin(120, 0xaa)),
-                    synced_through: Some(pin(120, 0xaa)),
-                    ..caught_up(exchange_id, row.subject, 120)
-                })
+                .write_cursor(
+                    &fence_guard,
+                    &MigrationCursor {
+                        state: PoolSyncState::CatchingUp,
+                        snapshot: Some(pin(120, 0xaa)),
+                        synced_through: Some(pin(120, 0xaa)),
+                        ..caught_up(exchange_id, row.subject, 120)
+                    },
+                )
                 .unwrap();
             written += 1;
             Ok(ScanControl::Continue)
@@ -160,7 +172,7 @@ fn an_interrupted_apply_resumes_at_the_first_unwritten_pool() {
     );
     for subject in &resumed.remaining {
         store
-            .write_cursor(&caught_up(exchange_id, *subject, 120))
+            .write_cursor(&fence_guard, &caught_up(exchange_id, *subject, 120))
             .unwrap();
     }
 
@@ -183,7 +195,7 @@ fn an_interrupted_apply_resumes_at_the_first_unwritten_pool() {
 /// own — nothing is written on a refusal.
 #[test]
 fn a_write_for_a_foreign_subject_writes_nothing() {
-    let (_dir, path, exchange_id) = seeded();
+    let (_dir, path, _exchange_id) = seeded();
     let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let other = fixture
         .upsert_exchange(CHAIN, "uniswap_v3", Address::repeat_byte(0xf2), None)
@@ -202,8 +214,12 @@ fn a_write_for_a_foreign_subject_writes_nothing() {
 
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, other.id);
+    let fence_guard = fence(&path, CHAIN, other.id);
     let refused = store
-        .write_cursor(&caught_up(other.id, MigrationSubject::ManagedPool(1), 120))
+        .write_cursor(
+            &fence_guard,
+            &caught_up(other.id, MigrationSubject::ManagedPool(1), 120),
+        )
         .unwrap_err();
     assert!(
         matches!(refused, DbError::Decode(_)),
@@ -238,6 +254,8 @@ fn a_pool_without_a_cursor_row_is_still_in_remaining() {
     }
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    // Held across the body: the store's read path is exercised under a live fence.
+    let _fence_guard = fence(&path, CHAIN, exchange_id);
 
     // The stream yields it, with no state and no coordinates.
     let mut seen = Vec::new();
@@ -301,6 +319,8 @@ fn a_cursor_less_pool_of_another_exchange_is_not_streamed() {
     }
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    // Held across the body: the store's read path is exercised under a live fence.
+    let _fence_guard = fence(&path, CHAIN, exchange_id);
     let resumed = store.resume(PoolSyncState::CatchingUp).unwrap();
     assert!(
         !resumed.remaining.contains(&MigrationSubject::Pool(50)),
@@ -323,6 +343,7 @@ fn a_migrated_cursor_less_pool_leaves_the_remaining_set() {
     }
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    let fence_guard = fence(&path, CHAIN, exchange_id);
     assert!(
         store
             .resume(PoolSyncState::CatchingUp)
@@ -332,11 +353,10 @@ fn a_migrated_cursor_less_pool_leaves_the_remaining_set() {
         "it starts in the work set"
     );
     store
-        .write_cursor(&caught_up(
-            exchange_id,
-            MigrationSubject::ManagedPool(98),
-            150,
-        ))
+        .write_cursor(
+            &fence_guard,
+            &caught_up(exchange_id, MigrationSubject::ManagedPool(98), 150),
+        )
         .unwrap();
     assert!(
         !store
@@ -421,10 +441,14 @@ fn a_cursor_naming_another_exchange_is_refused_by_the_bound_store() {
     drop(fixture);
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    let fence_guard = fence(&path, CHAIN, exchange_id);
     let before = stored(&path, 1);
     // The row claims the OTHER exchange while this store is bound to `exchange_id`.
     let refused = store
-        .write_cursor(&caught_up(other.id, MigrationSubject::ManagedPool(1), 120))
+        .write_cursor(
+            &fence_guard,
+            &caught_up(other.id, MigrationSubject::ManagedPool(1), 120),
+        )
         .unwrap_err();
     assert!(
         refused.to_string().contains("bound to exchange"),
@@ -447,15 +471,19 @@ fn a_pool_already_at_its_target_is_not_rebuilt() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    let fence_guard = fence(&path, CHAIN, exchange_id);
     // Pool 1 is already ready at a real pin — the migration must not touch it.
     store
-        .write_cursor(&MigrationCursor {
-            exchange_id,
-            subject: MigrationSubject::ManagedPool(1),
-            state: PoolSyncState::Ready,
-            snapshot: Some(pin(200, 0xbb)),
-            synced_through: Some(pin(200, 0xbb)),
-        })
+        .write_cursor(
+            &fence_guard,
+            &MigrationCursor {
+                exchange_id,
+                subject: MigrationSubject::ManagedPool(1),
+                state: PoolSyncState::Ready,
+                snapshot: Some(pin(200, 0xbb)),
+                synced_through: Some(pin(200, 0xbb)),
+            },
+        )
         .unwrap();
     let before = stored(&path, 1);
 
@@ -467,13 +495,16 @@ fn a_pool_already_at_its_target_is_not_rebuilt() {
     );
     for subject in &remaining {
         store
-            .write_cursor(&MigrationCursor {
-                exchange_id,
-                subject: *subject,
-                state: PoolSyncState::Ready,
-                snapshot: Some(pin(200, 0xbb)),
-                synced_through: Some(pin(200, 0xbb)),
-            })
+            .write_cursor(
+                &fence_guard,
+                &MigrationCursor {
+                    exchange_id,
+                    subject: *subject,
+                    state: PoolSyncState::Ready,
+                    snapshot: Some(pin(200, 0xbb)),
+                    synced_through: Some(pin(200, 0xbb)),
+                },
+            )
             .unwrap();
     }
     assert_eq!(
@@ -489,6 +520,8 @@ fn the_scan_stops_where_the_caller_asks() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let store = PoolSyncMigrationStore::new(&db, exchange_id);
+    // Held across the body: the store's read path is exercised under a live fence.
+    let _fence_guard = fence(&path, CHAIN, exchange_id);
     let mut visited = 0;
     store
         .for_each_legacy_row(|_row| {
