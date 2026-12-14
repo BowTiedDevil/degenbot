@@ -509,6 +509,8 @@ pub struct V3PoolAdapter<'db> {
     fee_denominator: i64,
     pools: BTreeMap<i64, V3PoolRef>,
     maps: BTreeMap<i64, LiquidityMap>,
+    /// The lowest block a scan has started at: the fact coverage is judged on.
+    scanned_from: Option<u64>,
 }
 
 impl<'db> V3PoolAdapter<'db> {
@@ -610,6 +612,7 @@ impl<'db> V3PoolAdapter<'db> {
             fee_denominator,
             pools,
             maps: BTreeMap::new(),
+            scanned_from: None,
         })
     }
 
@@ -777,11 +780,19 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
         clippy::too_many_lines,
         reason = "one pass over the family log stream: address scope, the shared refusals, and the four kind dispatches read as one sequence"
     )]
+    fn scanned_from(&self) -> Option<u64> {
+        self.scanned_from
+    }
+
     fn scan_events(
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
+        self.scanned_from = Some(
+            self.scanned_from
+                .map_or(after_block, |lowest| lowest.min(after_block)),
+        );
         self.maps.clear();
         self.learn_rows()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
@@ -1361,6 +1372,8 @@ pub struct V2PoolAdapter<'db> {
     fetcher: LogFetcher,
     spec: V2AdapterSpec,
     pools: BTreeMap<i64, V2PoolRef>,
+    /// The lowest block a scan has started at: the fact coverage is judged on.
+    scanned_from: Option<u64>,
 }
 
 impl<'db> V2PoolAdapter<'db> {
@@ -1438,6 +1451,7 @@ impl<'db> V2PoolAdapter<'db> {
             provider,
             spec,
             pools,
+            scanned_from: None,
         })
     }
 
@@ -1497,11 +1511,19 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
         })
     }
 
+    fn scanned_from(&self) -> Option<u64> {
+        self.scanned_from
+    }
+
     fn scan_events(
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
+        self.scanned_from = Some(
+            self.scanned_from
+                .map_or(after_block, |lowest| lowest.min(after_block)),
+        );
         self.learn_rows()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
         // `after_block == 0` means the window reaches block 0, and skipping it would

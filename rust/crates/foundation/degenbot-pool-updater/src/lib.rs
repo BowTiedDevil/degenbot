@@ -59,8 +59,9 @@ pub use boot_gap::{
     DEFAULT_MAX_BOOT_GAP,
 };
 pub use bootstrap::{
-    run_pool_bootstrap, run_pool_bootstrap_with_registry, BootstrapBatch, BootstrapEnumeration,
-    BootstrapError, BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
+    run_pool_bootstrap, run_pool_bootstrap_with_registry, set_v4_snapshot_read_concurrency,
+    v4_snapshot_read_concurrency, BootstrapBatch, BootstrapEnumeration, BootstrapError,
+    BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
     NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
     POOL_BOOTSTRAP_FAMILY,
 };
@@ -71,7 +72,8 @@ pub use coordinator::{
     RECEIPT_RETENTION_WINDOW_BLOCKS,
 };
 pub use coordinator_run::{
-    run_exchange_sync, BatchTiming, CoordinatorRunError, CoordinatorRunReport, RunStop,
+    assemble_v2_run, drive_assembled, run_exchange_sync, BatchTiming, CoordinatorRunError,
+    CoordinatorRunReport, RunContext, RunStop,
 };
 pub use family_sync::{
     V2AdapterSpec, V2Creation, V2EventPayload, V2Observed, V2ObservedKind, V2PoolAdapter,

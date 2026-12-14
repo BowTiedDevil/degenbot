@@ -61,6 +61,7 @@
 //! unified engine's own epilogue, so the run registry never stays active.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -142,10 +143,31 @@ const V2_SNAPSHOT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(16) {
     None => NonZeroUsize::MIN,
 };
 
-const V4_SNAPSHOT_READ_CONCURRENCY: NonZeroUsize = match NonZeroUsize::new(64) {
-    Some(value) => value,
-    None => NonZeroUsize::MIN,
-};
+/// The in-flight V4 snapshot read count used unless a measurement requests another.
+const V4_SNAPSHOT_READ_CONCURRENCY_DEFAULT: usize = 64;
+
+/// The configured V4 read concurrency: zero means the default. Kept settable so the
+/// cost of a wave can be observed at more than one setting rather than assumed.
+static V4_SNAPSHOT_READ_CONCURRENCY: AtomicUsize = AtomicUsize::new(0);
+
+/// The in-flight read count a V4 snapshot wave uses.
+#[must_use]
+pub fn v4_snapshot_read_concurrency() -> NonZeroUsize {
+    let configured = V4_SNAPSHOT_READ_CONCURRENCY.load(Ordering::Relaxed);
+    let value = if configured == 0 {
+        V4_SNAPSHOT_READ_CONCURRENCY_DEFAULT
+    } else {
+        configured
+    };
+    NonZeroUsize::new(value).unwrap_or(NonZeroUsize::MIN)
+}
+
+/// Set the V4 snapshot read concurrency; `0` restores the default. A caller measures
+/// the cost of a wave at two settings and compares, so the value is evidence-gated
+/// rather than a constant nobody questioned.
+pub fn set_v4_snapshot_read_concurrency(concurrency: usize) {
+    V4_SNAPSHOT_READ_CONCURRENCY.store(concurrency, Ordering::Relaxed);
+}
 
 /// The cadence of the operator-facing enumeration line. A leg is 1024 entries, so a
 /// 3M-pair scan would otherwise print 3000 lines; the throttle keeps the console readable
@@ -1957,7 +1979,7 @@ impl BootstrapRun<'_, '_> {
             self.provider,
             &specs,
             block,
-            V4_SNAPSHOT_READ_CONCURRENCY,
+            v4_snapshot_read_concurrency(),
         ))?;
         if snapshots.len() != reads.len() {
             return Err(BootstrapError::Provider(ProviderError::DecodingError {
@@ -2036,7 +2058,7 @@ impl BootstrapRun<'_, '_> {
                 self.provider,
                 &specs,
                 block,
-                V4_SNAPSHOT_READ_CONCURRENCY,
+                v4_snapshot_read_concurrency(),
             ))?;
             if scalars.len() != batch.len() {
                 return Err(BootstrapError::Provider(ProviderError::DecodingError {
@@ -2194,7 +2216,7 @@ impl BootstrapRun<'_, '_> {
                 block,
                 exchange.spec.factory,
                 identities,
-                V4_SNAPSHOT_READ_CONCURRENCY,
+                v4_snapshot_read_concurrency(),
                 self.cancel,
                 &sink,
             ))?;
@@ -2978,7 +3000,7 @@ mod tests {
             replay::PIN_BLOCK,
             replay::manager(),
             &identities,
-            V4_SNAPSHOT_READ_CONCURRENCY,
+            v4_snapshot_read_concurrency(),
         )
         .await
         .expect("the fixture books verify against the pinned scalars");

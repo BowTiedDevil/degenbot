@@ -1033,6 +1033,14 @@ pub trait PoolSyncAdapter {
         through: BlockCoordinate,
     ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError>;
 
+    /// The lowest block this adapter's scans have actually started at, or `None`
+    /// before the first scan. Coverage is a fact the SCAN produces: whether the
+    /// scanned interval began at block 0 cannot be read from a cursor table or a
+    /// head height.
+    fn scanned_from(&self) -> Option<u64> {
+        None
+    }
+
     /// Read every subject's snapshot at `pin` — each subcall pinned to
     /// that one block, the returned reads stating the pin actually
     /// used. Nothing read is visible until the coordinator commits.
@@ -1453,9 +1461,12 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // identity-level discoveries, and an orphaned head is already swept
             // by the rewind machinery (`OrphanedAboveHead`). Reading it here
             // would also steal a batch pin fault that belongs to the batch.
-            let after_block = head
-                .block_number()
-                .saturating_sub(DISCOVERY_LOOKBACK_BLOCKS);
+            // A fresh exchange's discovery IS its history scan. Starting at
+            // `head - DISCOVERY_LOOKBACK_BLOCKS` could never establish that the
+            // creation history was covered, which is exactly what ADR-120's
+            // two-sided predicate asks (P1 safety, P2 liveness): at any head at or
+            // above the lookback the run refused to complete, forever.
+            let after_block = 0;
             let events = match self.adapter.scan_events(after_block, head) {
                 Ok(events) => events,
                 // A range the node no longer serves cannot discover anything.

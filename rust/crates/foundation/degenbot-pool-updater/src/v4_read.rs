@@ -463,6 +463,12 @@ pub trait V4EventHalf {
         through: BlockCoordinate,
     ) -> Result<Vec<PoolSyncEvent<Self::Event>>, AdapterError>;
 
+    /// The lowest block this half's scans have started at, or `None` before the
+    /// first scan: the fact coverage is judged on.
+    fn scanned_from(&self) -> Option<u64> {
+        None
+    }
+
     /// Apply one sequenced event's family effect through the coordinator's
     /// transaction connection.
     ///
@@ -612,6 +618,10 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
 impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E> {
     type EventPayload = E::Event;
     type SnapshotPayload = V4PinnedSnapshot;
+
+    fn scanned_from(&self) -> Option<u64> {
+        self.events.scanned_from()
+    }
 
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         self.head_coordinate()

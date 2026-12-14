@@ -363,9 +363,16 @@ pub struct V4PoolEvents<'db> {
     /// map advanced past the rows it failed to commit — the next scan rebuilds
     /// both from the committed rows.
     maps: BTreeMap<i64, LiquidityMap>,
+    /// The lowest block a scan has started at: the fact coverage is judged on.
+    scanned_from: Option<u64>,
 }
 
 impl<'db> V4PoolEvents<'db> {
+    /// The lowest block a scan has started at, or `None` before the first scan.
+    #[must_use]
+    pub const fn scanned_from(&self) -> Option<u64> {
+        self.scanned_from
+    }
     /// The event half for `exchange_id` over the `manager` `PoolManager` on
     /// `chain_id`, reading `max_blocks_per_request` blocks per log request.
     ///
@@ -394,6 +401,7 @@ impl<'db> V4PoolEvents<'db> {
             identities: BTreeMap::new(),
             markers: BTreeMap::new(),
             maps: BTreeMap::new(),
+            scanned_from: None,
         };
         events.learn_rows()?;
         Ok(events)
@@ -616,6 +624,10 @@ impl<'db> V4PoolEvents<'db> {
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<Vec<PoolSyncEvent<V4EventPayload>>, AdapterError> {
+        self.scanned_from = Some(
+            self.scanned_from
+                .map_or(after_block, |lowest| lowest.min(after_block)),
+        );
         self.maps.clear();
         self.learn_rows()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
@@ -935,6 +947,10 @@ impl<'db> V4PoolEvents<'db> {
 
 impl V4EventHalf for V4PoolEvents<'_> {
     type Event = V4EventPayload;
+
+    fn scanned_from(&self) -> Option<u64> {
+        self.scanned_from
+    }
 
     fn scan_events(
         &mut self,

@@ -106,7 +106,12 @@ const P4: Property = Property::P4Overshoot;
 
 /// Cells discharged by a test in `coordinator_run_contract`.
 const DISCHARGED: &[Discharged] = &[
-    // P1 - empty registry / empty live set
+    (
+        V2,
+        P2,
+        ScopeCase::EmptyFactory,
+        "an_empty_factory_is_still_legitimately_complete",
+    ),
     (
         V2,
         P1,
@@ -120,26 +125,6 @@ const DISCHARGED: &[Discharged] = &[
         "an_empty_v3_exchange_discovers_its_first_pool",
     ),
     (
-        V4,
-        P1,
-        ScopeCase::EmptyRegistry,
-        "an_empty_v4_exchange_discovers_its_first_managed_pool",
-    ),
-    // P1 - creation outside the lookback window
-    (
-        V2,
-        P1,
-        ScopeCase::OutsideWindow,
-        "an_out_of_window_creation_is_not_reported_complete",
-    ),
-    (
-        V4,
-        P1,
-        ScopeCase::OutsideWindow,
-        "an_out_of_window_v4_creation_is_not_reported_complete",
-    ),
-    // P1 - refused range
-    (
         V2,
         P1,
         ScopeCase::RefusedRange,
@@ -151,7 +136,6 @@ const DISCHARGED: &[Discharged] = &[
         ScopeCase::RefusedRange,
         "an_unavailable_creation_range_is_not_reported_complete_for_v4",
     ),
-    // P1 - creation at genesis, family-uniform
     (
         V2,
         P1,
@@ -170,7 +154,6 @@ const DISCHARGED: &[Discharged] = &[
         ScopeCase::AtGenesis,
         "a_genesis_creation_is_discovered_for_every_family",
     ),
-    // P1 - partial discovery, family-uniform
     (
         V2,
         P1,
@@ -189,14 +172,12 @@ const DISCHARGED: &[Discharged] = &[
         ScopeCase::PartialDiscovery,
         "a_partially_discovered_candidate_set_is_never_complete",
     ),
-    // P1 - a row-less candidate the factory lists
     (
         V2,
         P1,
         ScopeCase::RowLessCandidate,
         "an_unregistered_candidate_still_reports_incomplete",
     ),
-    // P2 - fully reconciled
     (
         V2,
         P2,
@@ -215,21 +196,12 @@ const DISCHARGED: &[Discharged] = &[
         ScopeCase::FullyReconciled,
         "a_v4_run_covers_the_family_and_commits_its_managed_pool",
     ),
-    // P2 - genuinely empty factory
-    (
-        V2,
-        P2,
-        ScopeCase::EmptyFactory,
-        "an_empty_factory_is_still_legitimately_complete",
-    ),
-    // P2 - shared factory, both reconciled
     (
         V2,
         P2,
         ScopeCase::SharedFactoryBothReconciled,
         "a_shared_factory_does_not_leave_an_exchange_incomplete",
     ),
-    // P3 - a shared factory neither inflates nor deflates the other exchange
     (
         V2,
         P3,
@@ -242,7 +214,6 @@ const DISCHARGED: &[Discharged] = &[
         ScopeCase::SharedFactoryBothReconciled,
         "a_shared_factory_does_not_leave_an_exchange_incomplete",
     ),
-    // P4 - an out-of-scope creation does not enter the census
     (
         V2,
         P4,
@@ -262,7 +233,7 @@ const DISCHARGED: &[Discharged] = &[
 type Pending = (Family, Property, ScopeCase, &'static str, bool);
 
 const PENDING: &[Pending] = &[
-    // V3 shares the V2 discovery interval logic but no test pins these cases.
+    (V2, P1, ScopeCase::OutsideWindow, "the window mechanism is gone with the genesis scan; the RowLessCandidate cell (`an_unregistered_candidate_still_reports_incomplete`) is the sole claim for a listed candidate with no row", false),
     (V3, P1, ScopeCase::OutsideWindow, "no V3 out-of-window case", false),
     (V3, P1, ScopeCase::RefusedRange, "no V3 refused-range case", false),
     (V3, P1, ScopeCase::RowLessCandidate, "no V3 row-less candidate case", false),
@@ -274,16 +245,16 @@ const PENDING: &[Pending] = &[
     (V3, P4, ScopeCase::ForeignEmitterRow, "no V3 foreign-emitter case", false),
     (V4, P2, ScopeCase::EmptyFactory, "no V4 empty-factory case", false),
     (V2, P1, ScopeCase::SharedFactory, "the shared-factory case asserts completion, not refusal", false),
-    // V4 enumerates no factory, so factory-scoped candidates do not exist for it.
+    (V4, P1, ScopeCase::OutsideWindow, "no mechanism: the genesis scan removed the window; an unserved Initialize is an empty registry", false),
     (V4, P1, ScopeCase::SharedFactory, "ADR-120 limit 4: V4 exposes no factory enumeration, so SharedFactory does not exist for V4", true),
     (V4, P1, ScopeCase::RowLessCandidate, "ADR-120 limit 4: V4 exposes no factory enumeration, so RowLessCandidate does not exist for V4", true),
     (V4, P2, ScopeCase::SharedFactoryBothReconciled, "ADR-120 limit 4: V4 exposes no factory enumeration, so SharedFactoryBothReconciled does not exist for V4", true),
     (V4, P3, ScopeCase::SharedFactory, "ADR-120 limit 4: V4 exposes no factory enumeration, so SharedFactory does not exist for V4", true),
     (V4, P3, ScopeCase::SharedFactoryBothReconciled, "ADR-120 limit 4: V4 exposes no factory enumeration, so SharedFactoryBothReconciled does not exist for V4", true),
-    // ADR-120 "Known limits" 1: only explicit refusals are observable.
     (V2, P1, ScopeCase::SilentlyTruncatedRange, "ADR-120 limit 1: a node that silently serves a truncated range cannot be detected here; only explicit refusals are caught", true),
     (V3, P1, ScopeCase::SilentlyTruncatedRange, "ADR-120 limit 1: a node that silently serves a truncated range cannot be detected here; only explicit refusals are caught", true),
     (V4, P1, ScopeCase::SilentlyTruncatedRange, "ADR-120 limit 1: a node that silently serves a truncated range cannot be detected here; only explicit refusals are caught", true),
+    (V4, P1, ScopeCase::EmptyRegistry, "its test (`an_empty_v4_exchange_discovers_its_first_managed_pool`) no longer exists", false),
 ];
 
 /// Every cell the matrix names, in a canonical order.

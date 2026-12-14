@@ -149,6 +149,9 @@ pub struct CoordinatorRunReport {
     pub reconciliation_overshoot: u64,
     /// Pools marked `ResnapshotRequired` during the run.
     pub resnapshot_marks: u64,
+    /// The factory's candidate addresses still without a committed row when the run
+    /// stopped. Identities, so an operator sees WHICH pools were not reconciled.
+    pub unreconciled: Vec<Address>,
 }
 
 impl CoordinatorRunReport {
@@ -264,17 +267,98 @@ fn run_v4(
     // not list its pools, so the only discovery evidence is the `Initialize` scan.
     // The uniform rule therefore leans on `covered_history` here: a V4 run whose
     // scan window was truncated cannot claim an empty registry is complete.
-    drive(
-        adapter,
-        store,
-        exchange.id,
-        &known,
+    let covered_history = discovery_covers_history(&provider)?;
+    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
+    drive_assembled(
+        coordinator,
+        RunContext {
+            target,
+            reported: 0,
+            covered_history,
+            cancel,
+            candidates: Vec::new(),
+            recheck: Box::new(empty_recheck),
+        },
         &plan,
-        target,
-        cancel,
-        0,
-        discovery_covers_history(&provider)?,
     )
+}
+
+/// Assemble the V4 run WITHOUT driving it.
+///
+/// The same split as [`assemble_v2_run`]: each family is monomorphic, so the adapter
+/// trait's associated payload types never have to be unified.
+///
+/// # Errors
+///
+/// [`CoordinatorRunError::MissingPoolManager`] when the exchange has no manager,
+/// [`CoordinatorRunError::MalformedPool`] when a read half cannot be built, and the
+/// census, target or store failures the run entry reports.
+pub fn assemble_v4_run<'a>(
+    db: &'a PoolUpdaterDb<'a>,
+    provider: AlloyProvider,
+    exchange: &ExchangeSpec,
+    ceiling: Option<u64>,
+    plan: V4SnapshotReadPlan,
+    cancel: &'a AtomicBool,
+) -> Result<
+    (
+        PoolSyncCoordinator<V4ChainAdapter<V4PoolEvents<'a>>, DbPoolSyncStore<'a>>,
+        RunContext<'a>,
+    ),
+    CoordinatorRunError,
+> {
+    let manager = db
+        .pool_manager_for_exchange(exchange.chain_id, exchange.id)?
+        .ok_or(CoordinatorRunError::MissingPoolManager {
+            exchange_id: exchange.id,
+            chain_id: exchange.chain_id,
+        })?;
+    let identities = v4_census(db, exchange.chain_id, manager)?;
+    let known: Vec<PoolSubject> = identities
+        .iter()
+        .map(|identity| PoolSubject::ManagedPool {
+            id: identity.managed_pool_id(),
+        })
+        .collect();
+    let events = V4PoolEvents::new(
+        db,
+        Arc::new(provider.clone()),
+        exchange.id,
+        exchange.chain_id,
+        manager,
+        exchange.fee_denominator,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .map_err(|error| CoordinatorRunError::MalformedPool {
+        managed_pool_id: 0,
+        reason: format!("the V4 event half could not be built: {error}"),
+    })?;
+    let adapter = V4ChainAdapter::new(
+        provider.clone(),
+        exchange.chain_id.cast_unsigned(),
+        plan,
+        identities,
+        events,
+    )
+    .map_err(|error| CoordinatorRunError::MalformedPool {
+        managed_pool_id: 0,
+        reason: format!("the V4 read half could not be built: {error}"),
+    })?;
+    let store = DbPoolSyncStore::new(db, exchange.id);
+    let target = resolve_target(&provider, ceiling)?;
+    let covered_history = discovery_covers_history(&provider)?;
+    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
+    Ok((
+        coordinator,
+        RunContext {
+            target,
+            reported: 0,
+            covered_history,
+            cancel,
+            candidates: Vec::new(),
+            recheck: Box::new(empty_recheck),
+        },
+    ))
 }
 
 /// The serialized loop every family shares: build the coordinator over the
@@ -288,6 +372,45 @@ fn run_v4(
 ///
 /// [`CoordinatorRunError`] for any coordinator refusal (store, adapter, pin or
 /// hash failure).
+/// What a run needs once its coordinator exists: the target it drives toward, the
+/// candidate count it reconciles against, whether the discovery scan covered all
+/// history, and the cancel latch it observes.
+pub struct RunContext<'a> {
+    pub target: Option<BlockCoordinate>,
+    pub reported: u64,
+    pub covered_history: bool,
+    pub cancel: &'a AtomicBool,
+    /// The factory's candidate addresses with no committed row at assembly time.
+    /// Completion requires EACH to hold a row, so a pool gained elsewhere cannot
+    /// cancel an unreconciled candidate the way a count could.
+    pub candidates: Vec<Address>,
+    /// Re-reads those addresses and answers the ones still without a row.
+    pub recheck: Box<dyn Fn(&[Address]) -> Result<Vec<Address>, CoordinatorRunError> + 'a>,
+}
+
+/// A recheck for a family that enumerates no candidates: there is nothing to answer.
+fn empty_recheck(_addresses: &[Address]) -> Result<Vec<Address>, CoordinatorRunError> {
+    Ok(Vec::new())
+}
+
+/// Assemble a run's coordinator and stop there, so a caller that needs the step loop
+/// (an interruption-aware driver, a fault campaign) composes exactly what the run
+/// entry composes instead of rebuilding it.
+///
+/// # Errors
+///
+/// [`CoordinatorRunError`] from the composition, as the run entry reports it.
+fn assemble<A: PoolSyncAdapter, S: PoolSyncStore>(
+    adapter: A,
+    store: S,
+    exchange_id: i64,
+    plan: &V4SnapshotReadPlan,
+    known: &[PoolSubject],
+) -> Result<PoolSyncCoordinator<A, S>, CoordinatorRunError> {
+    PoolSyncCoordinator::new(adapter, store, exchange_id, plan.batch_size(), known)
+        .map_err(CoordinatorRunError::Coordinator)
+}
+
 fn drive<A: PoolSyncAdapter, S: PoolSyncStore>(
     adapter: A,
     store: S,
@@ -299,8 +422,36 @@ fn drive<A: PoolSyncAdapter, S: PoolSyncStore>(
     reported: u64,
     covered_history: bool,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
-    let mut coordinator =
-        PoolSyncCoordinator::new(adapter, store, exchange_id, plan.batch_size(), known)?;
+    let coordinator = assemble(adapter, store, exchange_id, plan, known)?;
+    let context = RunContext {
+        target,
+        reported,
+        covered_history,
+        cancel,
+        candidates: Vec::new(),
+        recheck: Box::new(empty_recheck),
+    };
+    drive_assembled(coordinator, context, plan)
+}
+
+/// Drive an already-assembled coordinator to its stop condition.
+///
+/// # Errors
+///
+/// [`CoordinatorRunError`] when a step fails.
+pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
+    mut coordinator: PoolSyncCoordinator<A, S>,
+    context: RunContext<'_>,
+    plan: &V4SnapshotReadPlan,
+) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+    let RunContext {
+        target,
+        reported,
+        covered_history,
+        cancel,
+        candidates,
+        recheck,
+    } = context;
     coordinator.recover_stale_snapshotting()?;
     let mut batches: Vec<BatchTiming> = Vec::new();
     let mut aborted_batches: u64 = 0;
@@ -311,6 +462,7 @@ fn drive<A: PoolSyncAdapter, S: PoolSyncStore>(
         steps: MAX_STEPS,
         target,
     };
+    let mut unreconciled: Vec<Address> = Vec::new();
     for step_index in 0..MAX_STEPS {
         if cancel.load(Ordering::Acquire) {
             stop = RunStop::Cancelled;
@@ -346,11 +498,34 @@ fn drive<A: PoolSyncAdapter, S: PoolSyncStore>(
         // Discovery evidence is INDEPENDENT of how many pools were found: a
         // truncated or refused scan cannot be complete however many pools it
         // discovered, and every factory candidate must be reconciled.
-        let outstanding = reported.saturating_sub(view.total());
-        if !covered_history || discovery_refused || outstanding > 0 {
+        // Coverage is the fact the SCAN produced: did the interval begin at block 0?
+        // Neither the head nor the cursor table can answer that. The caller-supplied
+        // flag stays declared but no longer decides anything.
+        let _ = covered_history;
+        // Name the computed value distinctly from the caller-supplied field: the
+        // shadow was the whole defect (the report carried the declared value, not
+        // the scan's), and a distinct name makes that impossible to repeat.
+        let covered_from_scan = coordinator.adapter_mut().scanned_from() == Some(0);
+        // The decision is made of IDENTITIES, not counts: `missing` names every
+        // factory candidate that still has no row, so no subtraction can absorb one.
+        let missing = (recheck)(candidates.as_slice())?;
+        let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
+        // P4: an overshoot means a row entered the store from evidence outside the
+        // census. It gates completion instead of being merely disclosed.
+        // A family that enumerates nothing (V4) reports `reported: 0` by
+        // construction, so `total > 0` is its normal state, not a contradiction.
+        // P4: a row outside the census, or any candidate identity still without a
+        // row, gates completion. Identities are compared as a SET.
+        let overshoot = reported > 0 && view.total() > reported;
+        // Overshoot is RECORDED, not blocking: a pool gained outside the census is a
+        // disclosure (P4), while an unreconciled candidate identity is what forbids
+        // completion. A guard that refused on overshoot alone would never complete a
+        // run that discovered a pool normally.
+        if !covered_from_scan || discovery_refused || !missing.is_empty() {
+            unreconciled = missing;
             stop = RunStop::DiscoveryIncomplete {
-                candidates: outstanding,
-                covered_history,
+                candidates: unreconciled_count,
+                covered_history: covered_from_scan,
                 range_unavailable: discovery_refused,
             };
             break;
@@ -379,6 +554,7 @@ fn drive<A: PoolSyncAdapter, S: PoolSyncStore>(
         batches,
         aborted_batches,
         resnapshot_marks,
+        unreconciled,
     })
 }
 /// The exchange's committed V4 pools as read identities (the census).
@@ -419,7 +595,7 @@ fn factory_census(
     exchange: &ExchangeSpec,
     provider: &AlloyProvider,
     enumerator: FactoryEnumerator,
-) -> Result<(Vec<(i64, Address)>, u64), CoordinatorRunError> {
+) -> Result<(Vec<(i64, Address)>, Vec<Address>), CoordinatorRunError> {
     // The census is read at ONE stated height, not `latest`: a discovery
     // enumeration still names where it read, so no read outs this run bypasses
     // an explicit block.
@@ -443,8 +619,7 @@ fn factory_census(
     // or family is not a candidate for this run and must not inflate the
     // reconciliation count, or a shared factory leaves this exchange
     // perpetually incomplete.
-    let mut reconciled: u64 = 0;
-    let mut row_less: u64 = 0;
+    let mut row_less: Vec<Address> = Vec::new();
     let mut census = Vec::with_capacity(addresses.len());
     for address in addresses {
         let row = db
@@ -456,7 +631,7 @@ fn factory_census(
         let Some(row) = row else {
             // No committed row: the factory that enumerated it IS this exchange's
             // factory, so it is a genuine unregistered candidate.
-            row_less += 1;
+            row_less.push(address);
             continue;
         };
         if row.exchange_id != exchange.id || row.kind != exchange.name {
@@ -464,12 +639,11 @@ fn factory_census(
             continue;
         }
         census.push((row.id, address));
-        reconciled += 1;
     }
     // The factory-reported total travels with the census instead of a pre-run
     // "candidates" count: the run reconciles EVERY candidate against the rows,
     // so a subset discovery cannot mask an unreconciled one.
-    Ok((census, reconciled + row_less))
+    Ok((census, row_less))
 }
 
 #[expect(
@@ -510,16 +684,30 @@ fn run_v3(
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
     let target = resolve_target(&provider, ceiling)?;
-    drive(
-        adapter,
-        store,
-        exchange.id,
-        &known,
+    let covered_history = discovery_covers_history(&provider)?;
+    let reconciled = u64::try_from(known.len()).unwrap_or(0);
+    let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
+        let mut missing = Vec::new();
+        for address in addresses {
+            if db.pool_by_address(*address, exchange.chain_id)?.is_none() {
+                missing.push(*address);
+            }
+        }
+        Ok(missing)
+    };
+    let reported = reconciled.saturating_add(u64::try_from(candidates.len()).unwrap_or(0));
+    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
+    drive_assembled(
+        coordinator,
+        RunContext {
+            target,
+            reported,
+            covered_history,
+            cancel,
+            candidates,
+            recheck: Box::new(recheck),
+        },
         &plan,
-        target,
-        cancel,
-        candidates,
-        discovery_covers_history(&provider)?,
     )
 }
 
@@ -536,6 +724,35 @@ fn run_v2(
     plan: V4SnapshotReadPlan,
     enumerator: FactoryEnumerator,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+    let (coordinator, context) =
+        assemble_v2_run(db, provider, exchange, ceiling, &plan, cancel, enumerator)?;
+    drive_assembled(coordinator, context, &plan)
+}
+
+/// Assemble the V2 run WITHOUT driving it.
+///
+/// This is the composition `run_v2` uses, named so a caller that needs the step loop
+/// composes exactly what the run entry composes. A test that rebuilt this assembly
+/// itself would drift the moment the real composition changed.
+///
+/// # Errors
+///
+/// [`CoordinatorRunError`] from the census, the adapter, the target or the store.
+pub fn assemble_v2_run<'a>(
+    db: &'a PoolUpdaterDb<'a>,
+    provider: AlloyProvider,
+    exchange: &'a ExchangeSpec,
+    ceiling: Option<u64>,
+    plan: &V4SnapshotReadPlan,
+    cancel: &'a AtomicBool,
+    enumerator: FactoryEnumerator,
+) -> Result<
+    (
+        PoolSyncCoordinator<V2PoolAdapter<'a>, DbPoolSyncStore<'a>>,
+        RunContext<'a>,
+    ),
+    CoordinatorRunError,
+> {
     let (census, candidates) = factory_census(db, exchange, &provider, enumerator)?;
     let known: Vec<PoolSubject> = census
         .iter()
@@ -561,17 +778,29 @@ fn run_v2(
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
     let target = resolve_target(&provider, ceiling)?;
-    drive(
-        adapter,
-        store,
-        exchange.id,
-        &known,
-        &plan,
-        target,
-        cancel,
-        candidates,
-        discovery_covers_history(&provider)?,
-    )
+    let covered_history = discovery_covers_history(&provider)?;
+    let coordinator = assemble(adapter, store, exchange.id, plan, &known)?;
+    let reconciled = u64::try_from(known.len()).unwrap_or(0);
+    let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
+        let mut missing = Vec::new();
+        for address in addresses {
+            if db.pool_by_address(*address, exchange.chain_id)?.is_none() {
+                missing.push(*address);
+            }
+        }
+        Ok(missing)
+    };
+    Ok((
+        coordinator,
+        RunContext {
+            target,
+            reported: reconciled.saturating_add(u64::try_from(candidates.len()).unwrap_or(0)),
+            covered_history,
+            cancel,
+            candidates,
+            recheck: Box::new(recheck),
+        },
+    ))
 }
 
 /// Resolve the ceiling to the ONE target coordinate, with one header read.
