@@ -5,8 +5,6 @@
 //! The live measurement (observed wall time or call count at two settings against a
 //! real node) belongs to the operator; what lands here is the knob that makes such a
 //! measurement possible without editing a `const`.
-#![expect(clippy::unwrap_used, clippy::expect_used)]
-
 use std::num::NonZeroUsize;
 
 use degenbot_pool_updater::{set_v4_snapshot_read_concurrency, v4_snapshot_read_concurrency};

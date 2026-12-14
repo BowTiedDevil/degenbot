@@ -268,6 +268,38 @@ fn duplicate_coverage_delivery_is_a_noop_and_regression_is_refused() {
 }
 
 #[test]
+fn a_synthetic_target_reaches_by_height_while_a_real_hash_mismatch_is_a_conflict() {
+    let (_dir, path, exchange_id) = seeded();
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    db.register_pool_sync_subjects(exchange_id, &[POOL_ONE])
+        .unwrap();
+    db.begin_pool_snapshot_batch(exchange_id, &[POOL_ONE])
+        .unwrap();
+    db.commit_pool_snapshot_batch(exchange_id, at(100, 0xAA), &[POOL_ONE])
+        .unwrap();
+    db.advance_pool_coverage(exchange_id, &[POOL_ONE], at(120, 0xCC), at(120, 0xCC))
+        .unwrap();
+
+    let report = db.pool_sync_report(exchange_id).unwrap();
+    assert!(
+        report.is_complete_for(BlockCoordinate::new(120, B256::repeat_byte(0x01))),
+        "a provisional target hash reaches block 120 by height"
+    );
+    let conflict = db
+        .advance_pool_coverage(exchange_id, &[POOL_ONE], at(120, 0xDD), at(120, 0xCC))
+        .unwrap_err();
+    assert!(
+        matches!(conflict, PoolSyncError::CoverageConflict { .. }),
+        "real hash mismatch on stored coverage is still refused: {conflict:?}"
+    );
+    assert_ne!(
+        at(120, 0xCC),
+        at(120, 0xDD),
+        "coordinate equality still compares hashes"
+    );
+}
+
+#[test]
 fn no_event_advancement_converges_mixed_snapshot_heights_to_derived_completeness() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
@@ -304,8 +336,17 @@ fn no_event_advancement_converges_mixed_snapshot_heights_to_derived_completeness
     assert_eq!(report.min_synced_through(), Some(at(120, 0xCC)));
     assert!(report.is_complete_for(at(120, 0xCC)));
     assert!(
-        !report.is_complete_for(at(120, 0xDD)),
-        "the target hash is part of the claim"
+        report.is_complete_for(at(120, 0xDD)),
+        "completeness is judged at the target height; the target hash is not a pin"
+    );
+    assert!(
+        !report.is_complete_for(at(121, 0xCC)),
+        "a target block above coverage is not reached"
+    );
+    assert_ne!(
+        at(120, 0xCC),
+        at(120, 0xDD),
+        "coordinate equality still treats the hash as evidence"
     );
     // Mixed heights remain visible per pool; completeness never rewrites them.
     assert_eq!(

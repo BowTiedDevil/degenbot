@@ -123,6 +123,12 @@ pub enum MigrationBody {
     /// whose baseline step replayed the current head already carries the column
     /// — see [`crate::discovery_coverage`].
     DiscoveryCoverage,
+    /// The v22 repair of that record: the v21 step shipped matching by column
+    /// name, so a file it stamped with a plain unconstrained `BOOLEAN` column
+    /// never replays v21. This step re-runs the definition-aware guard, rebuilding
+    /// such a table to the head's checked shape while leaving a valid checked v21
+    /// file untouched.
+    DiscoveryCoverageRepair,
 }
 
 impl MigrationBody {
@@ -151,7 +157,9 @@ impl MigrationBody {
             Self::ManagedPoolIdentitiesStrictHash => {
                 crate::connection::DegenbotDb::apply_managed_pool_identities_strict_hash_step(conn)
             }
-            Self::DiscoveryCoverage => crate::discovery_coverage::apply_step(conn),
+            Self::DiscoveryCoverage | Self::DiscoveryCoverageRepair => {
+                crate::discovery_coverage::apply_step(conn)
+            }
         }
     }
 }
@@ -287,6 +295,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 21,
         name: "exchange_discovery_coverage",
         body: MigrationBody::DiscoveryCoverage,
+    },
+    MigrationStep {
+        version: 22,
+        name: "exchange_discovery_coverage_repair",
+        body: MigrationBody::DiscoveryCoverageRepair,
     },
 ];
 
@@ -1545,7 +1558,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         let fresh = Connection::open(&fresh_path).unwrap();
         let head_tables = table_names(&fresh);
 
-        let fixtures: [(u32, &[&str]); 7] = [
+        let fixtures: [(u32, &[&str]); 8] = [
             (3, &[]),
             (4, &[PROJECTION_PERSISTENCE_DDL]),
             (5, &[PROJECTION_PERSISTENCE_DDL, PROJECTION_CHECKPOINTS_DDL]),
@@ -1561,6 +1574,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
             (10, &[]),
             (11, &[]),
             (15, &[RUN_REGISTRY_V15_DROP, RUN_REGISTRY_DDL]),
+            (21, &[]),
         ];
         for (stamp, legacy) in fixtures {
             let path = dir.path().join(format!("v{stamp}.db"));

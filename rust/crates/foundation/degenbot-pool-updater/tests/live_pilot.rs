@@ -211,7 +211,7 @@ fn bounded_run(
         durable_coverage: Box::new(|scan_from_genesis: bool| Ok(scan_from_genesis)),
     };
     let started = Instant::now();
-    let report = drive_assembled(coordinator, context, &plan()).unwrap();
+    let report = drive_assembled(coordinator, context).unwrap();
     let elapsed = started.elapsed().as_millis();
     let aborted = format!("{:?}", report.stop).len();
     (elapsed, aborted)
@@ -518,7 +518,7 @@ mod offline {
         };
 
         let unlisted = address!("1111111111111111111111111111111111111111");
-        let mut stub_pool = |pool: Address| StubPool {
+        let stub_pool = |pool: Address| StubPool {
             pool,
             token0: TOKEN_WETH,
             token1: TOKEN_USDC,

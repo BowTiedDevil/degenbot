@@ -10,6 +10,7 @@
 //! pool reaches it through its own coverage. Batch pins stay per batch (ADR-119
 //! D2), so a run can legitimately report different snapshot heights per pool.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -278,7 +279,6 @@ fn run_v4(
             recheck: Box::new(empty_recheck),
             durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
         },
-        &plan,
     )
 }
 
@@ -391,25 +391,39 @@ pub struct RunContext<'a> {
 }
 
 /// The durable coverage closure for one exchange: records the claim when a scan
-/// really began at block 0, then answers what the database holds.
+/// really began at block 0, then answers what the database holds. The answer is
+/// cached for the run, so a multi-step run issues at most one claim write and one
+/// read instead of UPDATE+SELECT on every step.
 fn durable_coverage_reader<'a>(
     db: &'a PoolUpdaterDb<'a>,
     chain_id: i64,
     exchange_id: i64,
 ) -> impl Fn(bool) -> Result<bool, CoordinatorRunError> + 'a {
+    let recorded = Cell::new(false);
+    let covered = Cell::new(None::<bool>);
     move |scan_from_genesis| {
-        if scan_from_genesis {
-            db.mark_exchange_discovered_from_genesis(chain_id, exchange_id)
-                .map_err(|error| CoordinatorRunError::Census {
-                    exchange_id,
-                    reason: format!("recording discovery coverage failed: {error}"),
-                })?;
+        if scan_from_genesis && !recorded.get() {
+            if covered.get() != Some(true) {
+                db.mark_exchange_discovered_from_genesis(chain_id, exchange_id)
+                    .map_err(|error| CoordinatorRunError::Census {
+                        exchange_id,
+                        reason: format!("recording discovery coverage failed: {error}"),
+                    })?;
+                covered.set(Some(true));
+            }
+            recorded.set(true);
         }
-        db.exchange_discovered_from_genesis(chain_id, exchange_id)
+        if let Some(answer) = covered.get() {
+            return Ok(answer);
+        }
+        let answer = db
+            .exchange_discovered_from_genesis(chain_id, exchange_id)
             .map_err(|error| CoordinatorRunError::Census {
                 exchange_id,
                 reason: format!("reading discovery coverage failed: {error}"),
-            })
+            })?;
+        covered.set(Some(answer));
+        Ok(answer)
     }
 }
 
@@ -444,7 +458,6 @@ fn assemble<A: PoolSyncAdapter, S: PoolSyncStore>(
 pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
     mut coordinator: PoolSyncCoordinator<A, S>,
     context: RunContext<'_>,
-    plan: &V4SnapshotReadPlan,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
     let RunContext {
         target,
@@ -460,6 +473,7 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
     let mut resnapshot_marks: u64 = 0;
     let mut counted: usize = 0;
     let mut discovery_refused = false;
+    let mut head_unverified = false;
     let mut stop = RunStop::StepBudget {
         steps: MAX_STEPS,
         target,
@@ -478,6 +492,7 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
         for entry in &trace[counted..] {
             match entry {
                 CoordinatorTrace::DiscoveryRangeUnavailable { .. } => discovery_refused = true,
+                CoordinatorTrace::CatchUpHeadUnverified { .. } => head_unverified = true,
                 CoordinatorTrace::SnapshotBatchAborted { .. } => aborted_batches += 1,
                 CoordinatorTrace::PoolsMarkedResnapshotRequired { subjects, .. } => {
                     resnapshot_marks += u64::try_from(subjects.len()).unwrap_or(0);
@@ -500,32 +515,22 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
         // Discovery evidence is INDEPENDENT of how many pools were found: a
         // truncated or refused scan cannot be complete however many pools it
         // discovered, and every factory candidate must be reconciled.
-        // Coverage is the fact the SCAN produced: did the interval begin at block 0?
-        // Neither the head nor the cursor table can answer that. The caller-supplied
-        // flag stays declared but no longer decides anything.
-        // Two differently named facts, never one: `scan_from_genesis` is where THIS
-        // process's scan began, `covered_from_scan` is the durable claim the database
-        // holds. The claim is recorded HERE -- at the scan's outcome, before the
-        // candidate re-read and the refusal test -- so a node that refused the range
-        // can never write it (F1) and a later failure cannot lose it (F2).
-        let scan_from_genesis = coordinator.adapter_mut().scanned_from() == Some(0);
-        let covered_from_scan = (durable_coverage)(scan_from_genesis && !discovery_refused)?;
+        // Coverage is the fact the VERIFIED scan receipt produced: did its ACTUAL
+        // scanned interval begin at block 0? A receipt stays provisional until the
+        // coordinator verifies the scanned head and the apply commits; a refused
+        // range or an unverified head can neither seed a claim nor permit
+        // completion.
+        let scan_from_genesis = coordinator.verified_scanned_from() == Some(0);
+        let covered_from_scan =
+            (durable_coverage)(scan_from_genesis && !discovery_refused && !head_unverified)?;
         // The decision is made of IDENTITIES, not counts: `missing` names every
         // factory candidate that still has no row, so no subtraction can absorb one.
         let missing = (recheck)(candidates.as_slice())?;
         let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
-        // P4: an overshoot means a row entered the store from evidence outside the
-        // census. It gates completion instead of being merely disclosed.
-        // A family that enumerates nothing (V4) reports `reported: 0` by
-        // construction, so `total > 0` is its normal state, not a contradiction.
-        // P4: a row outside the census, or any candidate identity still without a
-        // row, gates completion. Identities are compared as a SET.
-        let overshoot = reported > 0 && view.total() > reported;
-        // Overshoot is RECORDED, not blocking: a pool gained outside the census is a
-        // disclosure (P4), while an unreconciled candidate identity is what forbids
-        // completion. A guard that refused on overshoot alone would never complete a
-        // run that discovered a pool normally.
-        if !covered_from_scan || discovery_refused || !missing.is_empty() {
+        // Identities gate completion: every factory candidate must hold a row. An
+        // overshoot (a row outside the census) is disclosure only and is recomputed on
+        // the final report below, never a refusal by itself.
+        if !covered_from_scan || discovery_refused || head_unverified || !missing.is_empty() {
             unreconciled = missing;
             stop = RunStop::DiscoveryIncomplete {
                 candidates: unreconciled_count,
@@ -710,14 +715,9 @@ fn run_v3(
             recheck: Box::new(recheck),
             durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
         },
-        &plan,
     )
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "the entry point owns the provider and hands a clone to the adapter, which consumes it"
-)]
 fn run_v2(
     db: &PoolUpdaterDb<'_>,
     provider: AlloyProvider,
@@ -729,7 +729,7 @@ fn run_v2(
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
     let (coordinator, context) =
         assemble_v2_run(db, provider, exchange, ceiling, &plan, cancel, enumerator)?;
-    drive_assembled(coordinator, context, &plan)
+    drive_assembled(coordinator, context)
 }
 
 /// Assemble the V2 run WITHOUT driving it.
@@ -816,5 +816,183 @@ fn resolve_target(
             Ok(Some(BlockCoordinate::new(anchor.number(), anchor.hash())))
         }
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::rc::Rc;
+
+    use alloy::primitives::B256;
+
+    use super::*;
+    use crate::coordinator::{AdapterError, PoolSyncEvent, ScanReceipt, SnapshotRead};
+    use degenbot_db::fixture::FixtureDb;
+    use tempfile::TempDir;
+
+    pub(super) struct ReceiptedScanAdapter {
+        head: BlockCoordinate,
+        receipt_from: Option<u64>,
+        requested: Rc<Cell<Option<u64>>>,
+    }
+
+    impl PoolSyncAdapter for ReceiptedScanAdapter {
+        type EventPayload = ();
+        type SnapshotPayload = ();
+
+        fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
+            Ok(self.head)
+        }
+
+        fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError> {
+            if block_number == self.head.block_number() {
+                Ok(self.head.block_hash())
+            } else {
+                Ok(B256::ZERO)
+            }
+        }
+
+        fn scan_events(
+            &mut self,
+            after_block: u64,
+            _through: BlockCoordinate,
+        ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
+            self.requested.set(Some(after_block));
+            Ok(ScanReceipt::new(Vec::new(), self.receipt_from))
+        }
+
+        fn scanned_from(&self) -> Option<u64> {
+            Some(0)
+        }
+
+        fn read_snapshot(
+            &mut self,
+            _pin: BlockCoordinate,
+            _subjects: &[PoolSubject],
+        ) -> Result<Vec<SnapshotRead<Self::SnapshotPayload>>, AdapterError> {
+            Ok(Vec::new())
+        }
+
+        fn persist_snapshot(
+            &mut self,
+            _pin: BlockCoordinate,
+            _reads: &[SnapshotRead<Self::SnapshotPayload>],
+            _family: Option<&rusqlite::Connection>,
+        ) -> Result<(), AdapterError> {
+            Ok(())
+        }
+
+        fn apply_event(
+            &mut self,
+            _event: &PoolSyncEvent<Self::EventPayload>,
+            _family: Option<&rusqlite::Connection>,
+        ) -> Result<(), AdapterError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn durable_coverage_records_at_most_one_claim_write_per_run() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("durable-coverage.db");
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange_id = fixture
+            .upsert_exchange(1, "uniswap_v2", Address::repeat_byte(0xf3), None)
+            .unwrap()
+            .id;
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let durable_coverage = durable_coverage_reader(&updater, 1, exchange_id);
+
+        assert!(
+            !durable_coverage(false).unwrap(),
+            "no claim exists before a genesis scan"
+        );
+        let before_mark = fixture.lock().total_changes();
+        assert!(
+            durable_coverage(true).unwrap(),
+            "a genesis scan records the claim"
+        );
+        let after_mark = fixture.lock().total_changes();
+        assert!(
+            after_mark > before_mark,
+            "the first genesis answer writes the claim"
+        );
+        assert!(
+            durable_coverage(true).unwrap(),
+            "the cached claim still answers true"
+        );
+        assert_eq!(
+            fixture.lock().total_changes(),
+            after_mark,
+            "later steps issue no second claim write"
+        );
+    }
+
+    #[test]
+    fn a_custom_adapters_actual_scan_bound_gates_the_genesis_claim() {
+        for receipt_from in [None, Some(80)] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("custom-scan-bound.db");
+            let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let exchange_id = fixture
+                .upsert_exchange(1, "uniswap_v2", Address::repeat_byte(0xf3), None)
+                .unwrap()
+                .id;
+            let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+            let requested = Rc::new(Cell::new(None));
+            let adapter = ReceiptedScanAdapter {
+                head: BlockCoordinate::new(100, B256::repeat_byte(0xab)),
+                receipt_from,
+                requested: Rc::clone(&requested),
+            };
+            let coordinator = PoolSyncCoordinator::new(
+                adapter,
+                DbPoolSyncStore::new(&updater, exchange_id),
+                exchange_id,
+                4,
+                &[],
+            )
+            .unwrap();
+            let cancel = AtomicBool::new(false);
+            let context = RunContext {
+                target: None,
+                reported: 0,
+                cancel: &cancel,
+                candidates: Vec::new(),
+                recheck: Box::new(empty_recheck),
+                durable_coverage: Box::new(durable_coverage_reader(&updater, 1, exchange_id)),
+            };
+            let report = drive_assembled(coordinator, context).unwrap();
+            assert_eq!(
+                requested.get(),
+                Some(0),
+                "the coordinator requested a block-0 scan"
+            );
+            assert!(
+                !report.is_complete(),
+                "actual bound {receipt_from:?} must not complete from requested block 0"
+            );
+            assert_eq!(
+                report.stop,
+                RunStop::DiscoveryIncomplete {
+                    candidates: 0,
+                    covered_history: false,
+                    range_unavailable: false,
+                }
+            );
+            let claim: Option<i64> = fixture
+                .lock()
+                .query_row(
+                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                    [exchange_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                claim, None,
+                "actual bound {receipt_from:?} writes no genesis claim"
+            );
+        }
     }
 }

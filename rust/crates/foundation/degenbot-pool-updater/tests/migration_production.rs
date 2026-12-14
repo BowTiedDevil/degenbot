@@ -1,7 +1,7 @@
 //! The production migration path: the real cursor store behind the port, the real
 //! paged reader, durable checkpoints, idempotent resume, and coordinator-level
 //! readiness after a migration.
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used)]
 
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::PoolUpdaterDb;

@@ -708,6 +708,7 @@ fn a_rolled_back_v3_creation_is_retried_by_the_same_instance() {
         adapter
             .scan_events(90, through)
             .unwrap()
+            .into_events()
             .into_iter()
             .find(|event| matches!(event.payload(), V3EventPayload::Creation(_)))
             .expect("the scan names the creation")
@@ -829,7 +830,7 @@ fn a_concurrent_v3_family_write_between_the_scan_and_the_apply_is_refused() {
     )
     .unwrap();
     let through = BlockCoordinate::new(100, block_hash(100).parse().unwrap());
-    let scanned = adapter.scan_events(90, through).unwrap();
+    let scanned = adapter.scan_events(90, through).unwrap().into_events();
     assert_eq!(scanned.len(), 1, "the scan names the movement");
 
     // A concurrent family write stamps a different marker and a different map.

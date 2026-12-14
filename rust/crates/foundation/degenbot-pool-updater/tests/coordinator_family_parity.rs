@@ -220,6 +220,89 @@ fn step(
     Ok(outcome)
 }
 
+/// A refused V2/V3 scan records no scanned interval; a later successful scan
+/// records its lower bound and a subsequent refusal preserves that minimum.
+#[test]
+fn refused_family_scans_do_not_record_scanned_from() {
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id) = seeded(family);
+        let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+        state.honor_log_address_filter = true;
+        state.log_range_unavailable = true;
+        let stub = StubNode::spawn(state);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let through = coordinate(90);
+        match family {
+            Family::V2 => {
+                let mut adapter = V2PoolAdapter::new(
+                    &updater,
+                    Arc::new(provider(&stub)),
+                    V2AdapterSpec {
+                        exchange_id,
+                        chain_id: CHAIN,
+                        factory: FACTORY,
+                        kind: String::from("uniswap_v2"),
+                        fee_denominator: 1_000,
+                        fee_token: 3,
+                    },
+                    &[(1, pair())],
+                )
+                .unwrap();
+                assert!(adapter.scan_events(0, through).is_err());
+                assert_eq!(
+                    adapter.scanned_from(),
+                    None,
+                    "V2: a refused scan records no interval"
+                );
+                stub.state().log_range_unavailable = false;
+                let receipt = adapter.scan_events(0, through).unwrap();
+                assert_eq!(receipt.scanned_from(), Some(0));
+                assert_eq!(adapter.scanned_from(), Some(0));
+                stub.state().log_range_unavailable = true;
+                assert!(adapter.scan_events(80, through).is_err());
+                assert_eq!(
+                    adapter.scanned_from(),
+                    Some(0),
+                    "V2: a later refusal preserves the prior minimum"
+                );
+            }
+            Family::V3 => {
+                let mut adapter = V3PoolAdapter::new(
+                    &updater,
+                    Arc::new(provider(&stub)),
+                    V3AdapterSpec {
+                        exchange_id,
+                        chain_id: CHAIN,
+                        factory: FACTORY,
+                        kind: String::from("uniswap_v3"),
+                        fee_denominator: 1_000_000,
+                    },
+                    &[(1, pair())],
+                )
+                .unwrap();
+                assert!(adapter.scan_events(0, through).is_err());
+                assert_eq!(
+                    adapter.scanned_from(),
+                    None,
+                    "V3: a refused scan records no interval"
+                );
+                stub.state().log_range_unavailable = false;
+                let receipt = adapter.scan_events(0, through).unwrap();
+                assert_eq!(receipt.scanned_from(), Some(0));
+                assert_eq!(adapter.scanned_from(), Some(0));
+                stub.state().log_range_unavailable = true;
+                assert!(adapter.scan_events(80, through).is_err());
+                assert_eq!(
+                    adapter.scanned_from(),
+                    Some(0),
+                    "V3: a later refusal preserves the prior minimum"
+                );
+            }
+        }
+    }
+}
+
 /// 1 — no-event coverage: a pool the scan did not touch advances its coverage.
 #[test]
 fn no_event_coverage_advances_for_both_families() {
@@ -540,7 +623,10 @@ fn a_reconstructed_v3_adapter_resumes_a_base_only_creation() {
                 1,
             ));
         }
-        let scanned = adapter.scan_events(90, coordinate(100)).unwrap();
+        let scanned = adapter
+            .scan_events(90, coordinate(100))
+            .unwrap()
+            .into_events();
         let creation = scanned
             .into_iter()
             .find(|event| matches!(event.payload(), V3EventPayload::Creation(_)))
@@ -645,7 +731,10 @@ fn a_reconstructed_v2_adapter_resumes_a_base_only_creation() {
                 1,
             ));
         }
-        let scanned = adapter.scan_events(90, coordinate(100)).unwrap();
+        let scanned = adapter
+            .scan_events(90, coordinate(100))
+            .unwrap()
+            .into_events();
         let creation = scanned
             .into_iter()
             .find(|event| matches!(event.payload(), V2EventPayload::Creation(_)))

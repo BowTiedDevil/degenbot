@@ -1243,7 +1243,7 @@ pub(crate) fn replayed_tick_map(
 }
 
 #[cfg(test)]
-#[expect(clippy::expect_used, clippy::panic)]
+#[expect(clippy::expect_used)]
 pub(crate) mod test_support {
     //! Offline fixtures for the replay verifier and the bootstrap's replay arm: a
     //! completed in-memory sidecar, a registry, and a scripted scalar transport that
@@ -1605,7 +1605,7 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[expect(clippy::expect_used)]
 mod tests {
     use super::test_support::{
         commit, delta, identity, identity_at, identity_with_topic, manager, pin_hash, pool_key,

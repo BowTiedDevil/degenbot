@@ -54,7 +54,10 @@ use degenbot_rpc::v4_tick_map_bootstrap::{fetch_v4_snapshots, V4PoolSnapshot, V4
 use hashbrown::HashMap;
 use rusqlite::Connection;
 
-use crate::coordinator::{AdapterError, PoolSyncAdapter, PoolSyncEvent, SnapshotRead};
+use crate::coordinator::{
+    AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanReceipt, SnapshotRead,
+    DISCOVERY_LOOKBACK_BLOCKS,
+};
 use crate::v4_batch::{persist_v4_snapshot, V4SnapshotWrite};
 
 /// The default pin-age budget, in blocks behind the head the batch selected.
@@ -461,13 +464,12 @@ pub trait V4EventHalf {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<Self::Event>>, AdapterError>;
+    ) -> Result<ScanReceipt<Self::Event>, AdapterError>;
 
     /// The lowest block this half's scans have started at, or `None` before the
-    /// first scan: the fact coverage is judged on.
-    fn scanned_from(&self) -> Option<u64> {
-        None
-    }
+    /// first scan: the fact coverage is judged on. A half must state it — a
+    /// family cannot silently default to "never scanned".
+    fn scanned_from(&self) -> Option<u64>;
 
     /// Apply one sequenced event's family effect through the coordinator's
     /// transaction connection.
@@ -623,6 +625,10 @@ impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E> {
         self.events.scanned_from()
     }
 
+    fn discovery_lookback_blocks(&self) -> u64 {
+        DISCOVERY_LOOKBACK_BLOCKS
+    }
+
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         self.head_coordinate()
     }
@@ -641,7 +647,7 @@ impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E> {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
+    ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
         self.events.scan_events(after_block, through)
     }
 

@@ -48,7 +48,7 @@ use hashbrown::HashMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 
-use crate::coordinator::{AdapterError, PoolSyncAdapter, PoolSyncEvent, SnapshotRead};
+use crate::coordinator::{AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanReceipt, SnapshotRead};
 use crate::v4_events::end_of_block;
 use crate::v4_read::PinnedLane;
 
@@ -106,6 +106,13 @@ fn missing_position(kind: &str, log: &Log) -> AdapterError {
         log.block_number.is_some(),
         log.log_index.is_some()
     ))
+}
+
+/// Record the lower bound of a scan that completed its fetch and decode,
+/// preserving the minimum across successful scans. A refused or failed scan
+/// never reaches this helper, so it cannot seed a coverage claim.
+fn record_scanned_from(scanned_from: &mut Option<u64>, after_block: u64) {
+    *scanned_from = Some(scanned_from.map_or(after_block, |lowest| lowest.min(after_block)));
 }
 
 /// The `(block_number, log_index)` a matching log states, or the refusal.
@@ -776,10 +783,6 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one pass over the family log stream: address scope, the shared refusals, and the four kind dispatches read as one sequence"
-    )]
     fn scanned_from(&self) -> Option<u64> {
         self.scanned_from
     }
@@ -788,11 +791,7 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
-        self.scanned_from = Some(
-            self.scanned_from
-                .map_or(after_block, |lowest| lowest.min(after_block)),
-        );
+    ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
         self.maps.clear();
         self.learn_rows()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
@@ -806,7 +805,8 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
         };
         let through_block = through.block_number();
         if from_block > through_block {
-            return Ok(Vec::new());
+            record_scanned_from(&mut self.scanned_from, after_block);
+            return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
         }
         let floors = self.coverage_floors()?;
         let mut emitters: Vec<Address> = self.pools.values().map(|pool| pool.address).collect();
@@ -991,7 +991,8 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                 payload,
             ));
         }
-        Ok(events)
+        record_scanned_from(&mut self.scanned_from, after_block);
+        Ok(ScanReceipt::new(events, Some(after_block)))
     }
 
     fn read_snapshot(
@@ -1519,11 +1520,7 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError> {
-        self.scanned_from = Some(
-            self.scanned_from
-                .map_or(after_block, |lowest| lowest.min(after_block)),
-        );
+    ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
         self.learn_rows()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
         // `after_block == 0` means the window reaches block 0, and skipping it would
@@ -1536,7 +1533,8 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
         };
         let through_block = through.block_number();
         if from_block > through_block {
-            return Ok(Vec::new());
+            record_scanned_from(&mut self.scanned_from, after_block);
+            return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
         }
         let mut emitters: Vec<Address> = self.pools.values().map(|pool| pool.address).collect();
         emitters.push(self.spec.factory);
@@ -1668,7 +1666,8 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
                 }),
             ));
         }
-        Ok(events)
+        record_scanned_from(&mut self.scanned_from, after_block);
+        Ok(ScanReceipt::new(events, Some(after_block)))
     }
 
     fn read_snapshot(

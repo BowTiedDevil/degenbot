@@ -2,7 +2,6 @@
 //! cutover must keep truthful, driven through `run_exchange_sync` itself.
 #![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     clippy::print_stdout,
     reason = "the B9-01 demonstration tests print the observed unreconciled identities and overshoot as their evidence"
 )]
@@ -17,7 +16,8 @@ use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_exchange_sync, ExchangeSpec, PoolFamily, RunStop, V4SnapshotReadPlan,
+    assemble_v2_run, drive_assembled, run_exchange_sync, CoordinatorRunReport, ExchangeSpec,
+    PoolFamily, RunStop, V4SnapshotReadPlan,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -217,6 +217,42 @@ fn a_v2_run_covers_the_family_and_pins_its_reserve_read() {
         coverages(&path),
         vec![(1, Some(90), Some(90))],
         "the pool snapshotted at the pin and covered it"
+    );
+}
+
+/// A provisional target hash is not coordinate equality: a run driven toward a
+/// synthetic target reaches it by block height and completes.
+#[test]
+fn a_provisional_target_hash_reaches_completeness_at_its_height() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let plan_value = plan();
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let exchange_spec = spec(exchange_id);
+    let (coordinator, mut context) = assemble_v2_run(
+        &updater,
+        provider(&stub),
+        &exchange_spec,
+        None,
+        &plan_value,
+        &cancel,
+        degenbot_rpc::factory_enumeration::FactoryEnumerator::AllPairs,
+    )
+    .unwrap();
+    context.target = Some(degenbot_db::sync::BlockCoordinate::new(
+        90,
+        B256::repeat_byte(0x01),
+    ));
+    let report = drive_assembled(coordinator, context).unwrap();
+    assert_eq!(report.view.total(), 1);
+    assert_eq!(
+        report.stop,
+        RunStop::Complete,
+        "a provisional target hash must not prevent reaching its block"
     );
 }
 
@@ -839,6 +875,241 @@ fn an_unavailable_creation_range_is_not_reported_complete_for_v4() {
     assert_eq!(report.view.total(), 0);
 }
 
+fn seed_live_v4_cursor(path: &std::path::Path, exchange_id: i64, block: u64) {
+    let conn = Connection::open(path).unwrap();
+    let hash = common::bootstrap_node::block_hash(block);
+    conn.execute(
+        "INSERT INTO pool_sync_cursors          (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,           synced_through_block, synced_through_hash)          VALUES ('managed_pool', 1, ?1, 'catching_up', ?2, ?3, ?2, ?3)",
+        params![
+            exchange_id,
+            i64::try_from(block).unwrap(),
+            hash
+        ],
+    )
+    .unwrap();
+}
+
+fn genesis_claim(path: &std::path::Path, exchange_id: i64) -> Option<i64> {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
+            params![CHAIN, exchange_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn refused_live_v4_run(
+    path: &std::path::Path,
+    exchange_id: i64,
+    durable_claim: bool,
+) -> (CoordinatorRunReport, Option<i64>) {
+    seed_live_v4_cursor(path, exchange_id, 90);
+    if durable_claim {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE exchanges SET discovered_from_genesis = 1 WHERE chain_id = ?1 AND id = ?2",
+                params![CHAIN, exchange_id],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        genesis_claim(path, exchange_id),
+        durable_claim.then_some(1),
+        "the pre-existing claim matches the scenario"
+    );
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = vec![v4_stub_pool()];
+    state.log_range_unavailable = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &v4_spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    let claim = genesis_claim(path, exchange_id);
+    (report, claim)
+}
+
+/// B13-C1: a pre-existing live V4 cursor below the lookback with NO stored
+/// genesis claim must not record one when its live scan is refused.
+#[test]
+fn a_refused_live_v4_scan_does_not_record_a_genesis_claim() {
+    let (_dir, path, exchange_id) = seeded_v4();
+    let (report, claim) = refused_live_v4_run(&path, exchange_id, false);
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: false,
+            range_unavailable: true,
+        },
+        "a refused live scan names the unavailable range and claims no genesis coverage"
+    );
+    assert_eq!(
+        claim, None,
+        "a refused scan must not write discovered_from_genesis"
+    );
+}
+
+/// B13-C1: an existing durable genesis claim does not turn a refused live scan
+/// into Complete — the refusal still gates the run.
+#[test]
+fn a_refused_live_v4_scan_with_a_durable_claim_still_refuses_completion() {
+    let (_dir, path, exchange_id) = seeded_v4();
+    let (report, claim) = refused_live_v4_run(&path, exchange_id, true);
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: true,
+            range_unavailable: true,
+        },
+        "the stored claim is reported alongside the refusal, never as Complete"
+    );
+    assert!(!report.is_complete(), "a refused interval cannot Complete");
+    assert_eq!(claim, Some(1), "the pre-existing claim is preserved");
+}
+
+fn head_mismatched_v4_run(
+    path: &std::path::Path,
+    exchange_id: i64,
+    live_cursor: bool,
+    durable_claim: bool,
+) -> (CoordinatorRunReport, Option<i64>, usize) {
+    if live_cursor {
+        seed_live_v4_cursor(path, exchange_id, 90);
+    }
+    if durable_claim {
+        Connection::open(path)
+            .unwrap()
+            .execute(
+                "UPDATE exchanges SET discovered_from_genesis = 1 WHERE chain_id = ?1 AND id = ?2",
+                params![CHAIN, exchange_id],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        genesis_claim(path, exchange_id),
+        durable_claim.then_some(1),
+        "the pre-existing claim matches the scenario"
+    );
+    // latest=100, finalized=98. The head resolves its anchor once, then the
+    // canonical-hash verification sees the moved identity.
+    let mut state = StubState::new(CHAIN as u64, 98, Vec::new());
+    state.honor_log_address_filter = true;
+    state.hash_overrides_after_first_header_read = vec![(100, B256::repeat_byte(0xEE))];
+    state.v4_pools = vec![v4_stub_pool()];
+    if !live_cursor {
+        state.logs.push(common::bootstrap_node::v4_initialize_log(
+            MANAGER,
+            &v4_key(),
+            alloy::primitives::U256::from(1_u8) << 96,
+            0,
+            80,
+            1,
+        ));
+    }
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &v4_spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    let claim = genesis_claim(path, exchange_id);
+    let scan_requests = stub.state().get_logs_count();
+    (report, claim, scan_requests)
+}
+
+/// B13-C2: a live V4 scan whose head fails canonical-hash verification must not
+/// promote its provisional block-0 lower bound into a durable genesis claim, and
+/// the run cannot complete from that unverified interval.
+#[test]
+fn an_unverified_live_v4_head_writes_no_claim_and_cannot_complete() {
+    let (_dir, path, exchange_id) = seeded_v4();
+    let (report, claim, _scan_requests) = head_mismatched_v4_run(&path, exchange_id, true, false);
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: false,
+            range_unavailable: false,
+        },
+        "an unverified head refuses completion"
+    );
+    assert_eq!(
+        claim, None,
+        "the provisional scan bound was discarded, not written"
+    );
+}
+
+/// B13-C2: a pre-existing durable claim does not let an unverified live head
+/// complete either.
+#[test]
+fn an_unverified_live_v4_head_with_a_durable_claim_still_cannot_complete() {
+    let (_dir, path, exchange_id) = seeded_v4();
+    let (report, claim, _scan_requests) = head_mismatched_v4_run(&path, exchange_id, true, true);
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: true,
+            range_unavailable: false,
+        },
+        "the durable claim is reported, but the unverified head still refuses completion"
+    );
+    assert!(!report.is_complete());
+    assert_eq!(claim, Some(1), "the pre-existing claim is preserved");
+}
+
+/// B13-C2: the empty-live discovery branch verifies the SCANNED head before
+/// applying discovery, so an unverified reorg commits nothing, writes no claim,
+/// and cannot complete even though the scan itself ran.
+#[test]
+fn an_unverified_empty_live_v4_head_writes_no_claim_and_commits_no_discovery() {
+    let (_dir, path, exchange_id) = seeded_v4_empty();
+    let (report, claim, scan_requests) = head_mismatched_v4_run(&path, exchange_id, false, false);
+    assert!(
+        scan_requests > 0,
+        "the empty-live scan ran before the scanned head was verified"
+    );
+    assert_eq!(
+        report.stop,
+        RunStop::DiscoveryIncomplete {
+            candidates: 0,
+            covered_history: false,
+            range_unavailable: false,
+        },
+        "an unverified empty-live head refuses completion"
+    );
+    assert_eq!(
+        report.view.total(),
+        0,
+        "no discovery commits on an unverified head"
+    );
+    assert_eq!(
+        claim, None,
+        "no durable claim is written from the unverified head"
+    );
+}
+
 /// A creation AT GENESIS must be discovered, not skipped by an interval
 /// that starts at block 1. Run for all three families.
 #[test]
@@ -1314,13 +1585,10 @@ fn a_pool_outside_the_census_cannot_mask_an_unreconciled_candidate() {
 }
 
 /// The counter-side: once the candidate has its row, the overshoot is the only
-/// difference and the run DOES complete -- recorded, not blocking.
-///
-/// NOT DEMONSTRATED: in this fixture the gained pool never enters the store
-/// (`total == census`, `overshoot == 0`), so the shape this test describes cannot be
-/// constructed here; the run does complete, which is what it observes.
+/// difference and the run DOES complete -- recorded, not blocking. The gained pool
+/// is served as state but omitted from the factory enumeration, so its row can only
+/// come from its own `PairCreated` and the census count stays one short of the store.
 #[test]
-#[ignore = "not demonstrated: the gained pool never entered the store in this fixture (total == census, overshoot == 0)"]
 fn a_gained_pool_alone_does_not_block_completion() {
     let (_dir, path, exchange_id) = seeded_v2();
     let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
@@ -1329,6 +1597,7 @@ fn a_gained_pool_alone_does_not_block_completion() {
     let mut gained_pool = stub_pool();
     gained_pool.pool = gained;
     state.pools.push(gained_pool);
+    state.omitted_from_enumeration.push(gained);
     state.logs.push(common::bootstrap_node::v2_pair_created_log(
         FACTORY,
         gained,
@@ -1356,6 +1625,11 @@ fn a_gained_pool_alone_does_not_block_completion() {
     );
     assert!(report.unreconciled.is_empty(), "no candidate is missing");
     assert_eq!(report.stop, RunStop::Complete);
+    assert_eq!(
+        report.view.total(),
+        2,
+        "the pair absent from the census is registered from its PairCreated"
+    );
     assert!(
         report.reconciliation_overshoot > 0,
         "the gained pool is recorded as overshoot"

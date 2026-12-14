@@ -14,7 +14,7 @@ use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet};
 use degenbot_pool_updater::{
     apply_v4_delta, persist_v4_snapshot, AdapterError, CoordinatorError, CoverageAdvance,
     DbPoolSyncStore, PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent, PoolSyncStore,
-    SnapshotRead, StepOutcome, V4SnapshotWrite,
+    ScanReceipt, SnapshotRead, StepOutcome, V4SnapshotWrite,
 };
 use hashbrown::HashMap;
 use rusqlite::{params, Connection};
@@ -189,6 +189,10 @@ impl PoolSyncAdapter for V4Adapter {
     type EventPayload = V4Event;
     type SnapshotPayload = V4SnapshotWrite;
 
+    fn scanned_from(&self) -> Option<u64> {
+        None
+    }
+
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         if let Some(head) = self.heads.pop_front() {
             self.head = head;
@@ -210,11 +214,11 @@ impl PoolSyncAdapter for V4Adapter {
 
     fn scan_events(
         &mut self,
-        _after_block: u64,
+        after_block: u64,
         _through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<V4Event>>, AdapterError> {
+    ) -> Result<ScanReceipt<V4Event>, AdapterError> {
         let events = self.events.clone();
-        Ok(events
+        let events = events
             .into_iter()
             .map(|event| {
                 let subject = PoolSubject::ManagedPool {
@@ -227,7 +231,8 @@ impl PoolSyncAdapter for V4Adapter {
                     delivered
                 }
             })
-            .collect())
+            .collect();
+        Ok(ScanReceipt::new(events, Some(after_block)))
     }
 
     fn read_snapshot(

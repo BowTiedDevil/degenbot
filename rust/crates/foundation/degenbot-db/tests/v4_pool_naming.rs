@@ -347,7 +347,7 @@ fn the_identity_check_refuses_a_non_hex_pool_hash() {
 #[test]
 fn naming_refuses_a_non_pool_id_hash_before_writing_anything() {
     let (_dir, path, exchange_id) = seeded();
-    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let (_db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let (handle, _state) = degenbot_db::DegenbotDb::open_for_writes(&path).unwrap();
     let refused = handle
         .find_or_create_v4_managed_pool(CHAIN, &manager_address(), "0xnot-a-pool-id")

@@ -1156,6 +1156,62 @@ fn an_initialize_for_a_committed_row_registers_its_cursor_without_rewriting_it()
     assert_eq!(tick_rows(&path, 2), vec![-240, 240]);
 }
 
+/// ZG4W65 cross-pass: a pool's `Initialize` can arrive in a later pass than
+/// the one that advanced coverage past its creation block. A scan bounded only
+/// by coverage (starting after block 90) would never fetch a creation at 85;
+/// the explicit lookback below coverage still names it.
+#[test]
+fn a_creation_below_coverage_arriving_in_a_later_pass_is_still_named() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let new_key = key(0x07);
+    let state = stub_state(
+        90,
+        vec![
+            stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)]),
+            stub_pool(new_key.clone(), vec![(-300, 100, -100), (300, 100, 100)]),
+        ],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("catching_up"), Some(90), Some(90)),
+        "the first pass advanced coverage to block 90"
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &new_key,
+            U256::from(1_u8) << 96,
+            0,
+            85,
+            1,
+        ));
+    }
+    let (_outcome, trace) = lane.step();
+
+    assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::PoolDiscovered {
+                subject: subject(2)
+            }
+        ),
+        "an Initialize below coverage is still discovered: {trace:?}"
+    );
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1, 2],
+        "the cross-pass creation names the pool"
+    );
+}
+
 // ── readiness ─────────────────────────────────────────────────────────────
 
 /// D8: readiness is derived from per-pool rows only. Mixed snapshot heights are
@@ -1256,6 +1312,13 @@ fn a_removed_log_refuses_the_range_and_resnapshots_instead_of_folding_it() {
         "the removed log refuses the range: {trace:?}"
     );
     assert!(
+        has(
+            &trace,
+            &CoordinatorTrace::DiscoveryRangeUnavailable { head: pin(100) }
+        ),
+        "the refused live scan also emits the discovery-refusal signal: {trace:?}"
+    );
+    assert!(
         applied(&trace).is_empty(),
         "an orphaned movement is never applied: {trace:?}"
     );
@@ -1277,6 +1340,66 @@ fn a_removed_log_refuses_the_range_and_resnapshots_instead_of_folding_it() {
         cursor(&path, 1),
         (String::from("catching_up"), Some(100), Some(100)),
         "coverage restarts at the fresh pin, never at the refused range's head"
+    );
+}
+
+/// A refused scan cannot seed scanned_from: only a scan whose fetch and
+/// decode completed records the interval, and a later failure preserves the
+/// minimum from earlier successful scans.
+#[test]
+fn a_refused_v4_scan_never_records_a_scanned_interval() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let mut state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    state.log_range_unavailable = true;
+    let stub = StubNode::spawn(state);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let mut events = V4PoolEvents::new(
+        &updater,
+        Arc::new(provider(&stub)),
+        exchange_id,
+        CHAIN,
+        MANAGER,
+        FEE_DENOMINATOR,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .unwrap();
+    let through = pin(90);
+
+    assert!(matches!(
+        events.scan_events(0, through),
+        Err(AdapterError::EventRangeUnavailable)
+    ));
+    assert_eq!(
+        events.scanned_from(),
+        None,
+        "a refused scan records no interval"
+    );
+    stub.state().log_range_unavailable = false;
+    let receipt = events.scan_events(0, through).unwrap();
+    assert_eq!(
+        receipt.scanned_from(),
+        Some(0),
+        "a successful scan's receipt states its actual lower bound"
+    );
+    assert_eq!(
+        events.scanned_from(),
+        Some(0),
+        "a successful scan records it"
+    );
+    stub.state().log_range_unavailable = true;
+    assert!(matches!(
+        events.scan_events(80, through),
+        Err(AdapterError::EventRangeUnavailable)
+    ));
+    assert_eq!(
+        events.scanned_from(),
+        Some(0),
+        "a later refusal preserves the prior minimum"
     );
 }
 
@@ -1420,7 +1543,7 @@ fn a_rolled_back_creation_is_retried_by_the_same_instance() {
             .expect("the scan names the creation")
     };
 
-    let first = creation(&events.scan_events(90, pin(100)).unwrap());
+    let first = creation(&events.scan_events(90, pin(100)).unwrap().into_events());
     {
         let mut guard = fixture.lock();
         let transaction = guard.transaction().unwrap();
@@ -1446,7 +1569,7 @@ fn a_rolled_back_creation_is_retried_by_the_same_instance() {
 
     // The same instance retries: the scan rebuilds from committed rows, so the
     // pool is still a creation and the row write is not skipped.
-    let retry = creation(&events.scan_events(90, pin(100)).unwrap());
+    let retry = creation(&events.scan_events(90, pin(100)).unwrap().into_events());
     {
         let mut guard = fixture.lock();
         let transaction = guard.transaction().unwrap();
@@ -1585,7 +1708,7 @@ fn a_concurrent_family_write_between_the_scan_and_the_apply_is_refused() {
         MAX_BLOCKS_PER_REQUEST,
     )
     .unwrap();
-    let scanned = events.scan_events(90, pin(100)).unwrap();
+    let scanned = events.scan_events(90, pin(100)).unwrap().into_events();
     assert_eq!(scanned.len(), 1, "the scan names the movement");
 
     // A concurrent family writer stamps a different position and a different tick.
@@ -1766,7 +1889,7 @@ fn a_concurrent_snapshot_replacement_between_the_scan_and_the_apply_is_refused()
         MAX_BLOCKS_PER_REQUEST,
     )
     .unwrap();
-    let scanned = events.scan_events(90, pin(100)).unwrap();
+    let scanned = events.scan_events(90, pin(100)).unwrap().into_events();
     assert_eq!(scanned.len(), 1, "the scan names the movement");
 
     // A concurrent SNAPSHOT-style replacement: a different map, a moved marker.

@@ -5,7 +5,7 @@
 //! One test per family plus the property itself: named-but-undetailed is false,
 //! the same pool after its detail write is true, and a V4 kind (which has no
 //! `pools`-keyed subclass table) is refused rather than answered with a lie.
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used)]
 
 use alloy::primitives::Address;
 use degenbot_db::fixture::FixtureDb;

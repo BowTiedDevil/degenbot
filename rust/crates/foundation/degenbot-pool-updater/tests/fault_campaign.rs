@@ -259,24 +259,6 @@ fn v4_key() -> degenbot_pools::V4PoolKey {
     }
 }
 
-fn v4_key2() -> degenbot_pools::V4PoolKey {
-    degenbot_pools::V4PoolKey {
-        currency0: Address::repeat_byte(0x03),
-        currency1: Address::repeat_byte(0x04),
-        fee: 500,
-        tick_spacing: 10,
-        hooks: Address::repeat_byte(0xdd),
-    }
-}
-
-fn v4_stub_pool_of(key: degenbot_pools::V4PoolKey) -> common::bootstrap_node::StubV4Pool {
-    let mut pool = common::bootstrap_node::StubV4Pool::new(MANAGER, key);
-    pool.ticks = vec![(-120, 20, -20), (120, 20, 20)];
-    pool.sqrt_price_x96 = alloy::primitives::U256::from(1_u8) << 96;
-    pool.liquidity = 1_000_000;
-    pool
-}
-
 fn v4_stub_pool() -> common::bootstrap_node::StubV4Pool {
     let mut pool = common::bootstrap_node::StubV4Pool::new(MANAGER, v4_key());
     pool.ticks = vec![(-120, 20, -20), (120, 20, 20)];
@@ -498,7 +480,7 @@ fn an_interruption_at_the_commit_seam_recovers_to_the_reference_state() {
             FactoryEnumerator::AllPairs,
         )
         .unwrap();
-        drive_assembled(coordinator, context, &plan()).unwrap();
+        drive_assembled(coordinator, context).unwrap();
     }
 
     // The resumed pass settles to the same fixed point the reference reaches.

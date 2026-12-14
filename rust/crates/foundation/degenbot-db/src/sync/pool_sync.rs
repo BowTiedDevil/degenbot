@@ -180,14 +180,15 @@ impl BlockCoordinate {
         self.block_hash
     }
 
-    /// Whether this coordinate reaches `target`: past the target block, or
-    /// at it with the target's hash. A higher block's hash is evidence
-    /// about that block, never about the target, so only equality at the
-    /// target block compares hashes.
+    /// Whether this coordinate reaches the target HEIGHT: at or past
+    /// `target.block_number`. A target is a height goal, not a pin, so its
+    /// hash is not compared — a provisional/synthetic target hash cannot turn
+    /// equality at the target block into inequality. Hash evidence stays on
+    /// coordinate equality (`PartialEq` compares hashes) and on pin/conflict
+    /// checks, never on target reach.
     #[must_use]
-    pub fn reaches(self, target: Self) -> bool {
-        self.block_number > target.block_number
-            || (self.block_number == target.block_number && self.block_hash == target.block_hash)
+    pub const fn reaches(self, target: Self) -> bool {
+        self.block_number >= target.block_number
     }
 }
 
@@ -318,9 +319,9 @@ impl PoolSyncReport {
         self.min_synced_through
     }
 
-    /// Whether the exchange is complete for `target` (ADR-119 D8): no
-    /// pending pool remains and the minimum coverage reaches the
-    /// target.
+    /// Whether the exchange is complete for `target`'s height (ADR-119 D8):
+    /// no pending pool remains and the minimum coverage reaches the target
+    /// height. The target's hash is not part of the completeness claim.
     #[must_use]
     pub fn is_complete_for(&self, target: BlockCoordinate) -> bool {
         self.pending_count() == 0
@@ -1343,12 +1344,26 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinate_reaches_only_its_target_block_with_its_hash() {
+    fn a_coordinate_reaches_by_target_height_and_hash_stays_coordinate_evidence() {
         let target = BlockCoordinate::new(120, hash(0xAA));
         assert!(BlockCoordinate::new(120, hash(0xAA)).reaches(target));
-        assert!(!BlockCoordinate::new(120, hash(0xBB)).reaches(target));
+        assert!(
+            BlockCoordinate::new(120, hash(0xBB)).reaches(target),
+            "the target height decides reach, not the target coordinate's hash"
+        );
         assert!(BlockCoordinate::new(121, hash(0xBB)).reaches(target));
         assert!(!BlockCoordinate::new(119, hash(0xAA)).reaches(target));
+
+        let provisional = BlockCoordinate::new(120, B256::repeat_byte(0x01));
+        assert!(
+            BlockCoordinate::new(120, hash(0xAA)).reaches(provisional),
+            "a provisional target hash still reaches at its block height"
+        );
+        assert_ne!(
+            provisional,
+            BlockCoordinate::new(120, hash(0xAA)),
+            "a provisional hash is never coordinate equality"
+        );
     }
 
     #[test]

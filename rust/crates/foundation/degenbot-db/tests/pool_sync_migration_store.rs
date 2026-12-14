@@ -8,7 +8,7 @@
 //! writes exactly the pools the interrupted pass did not, and a pool that the
 //! migration never needed is byte-identical afterwards. A second resume then
 //! reports nothing left — idempotence, not a rewrite.
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used)]
 
 use alloy::primitives::{Address, B256};
 use degenbot_db::fixture::FixtureDb;

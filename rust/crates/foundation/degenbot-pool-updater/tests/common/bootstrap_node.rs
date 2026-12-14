@@ -3,7 +3,7 @@
 //! log scan, while recording every request so a suite can assert what the driver did
 //! NOT ask for (`eth_getLogs` above all).
 
-#![expect(clippy::unwrap_used, clippy::expect_used, dead_code)]
+#![expect(clippy::expect_used, dead_code)]
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -132,6 +132,11 @@ pub struct StubState {
     /// Factory deployment heights; enumeration calls before one revert.
     pub factory_deployments: Vec<(Address, u64)>,
     pub pools: Vec<StubPool>,
+    /// Pool addresses whose state this stub still serves but whose factory
+    /// enumeration omits them: a created pool the factory's census never lists.
+    /// Keeps the census source distinct from the state source instead of having
+    /// `pools` serve both.
+    pub omitted_from_enumeration: Vec<Address>,
     pub v4_pools: Vec<StubV4Pool>,
     /// Every log the stub serves on `eth_getLogs`, in configuration order.
     pub logs: Vec<Value>,
@@ -153,6 +158,12 @@ pub struct StubState {
     /// Header hash overrides by height, so a suite can move one block's identity
     /// between two reads of the same height (the reorg-before-commit shape).
     pub hash_overrides: Vec<(u64, B256)>,
+    /// Header hashes that apply only after the first `eth_getBlockByNumber` read
+    /// at a height: the head resolves its anchor first, then the coordinator's
+    /// canonical-hash check sees the moved identity.
+    pub hash_overrides_after_first_header_read: Vec<(u64, B256)>,
+    /// Number of block-header reads served per height.
+    pub header_reads: HashMap<u64, usize>,
     /// Every `eth_getLogs` request the driver issued.
     pub get_logs: Vec<Value>,
     /// Every method name the driver issued, in order.
@@ -189,6 +200,7 @@ impl StubState {
             advance: false,
             factory_deployments: Vec::new(),
             pools,
+            omitted_from_enumeration: Vec::new(),
             v4_pools: Vec::new(),
             logs: Vec::new(),
             honor_log_address_filter: false,
@@ -196,6 +208,8 @@ impl StubState {
             ticks_after: Vec::new(),
             pruned_state_below: None,
             hash_overrides: Vec::new(),
+            hash_overrides_after_first_header_read: Vec::new(),
+            header_reads: HashMap::new(),
             get_logs: Vec::new(),
             methods: Vec::new(),
             block_tags: Vec::new(),
@@ -430,11 +444,24 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
                     None => 0,
                 },
             };
+            let header_read = {
+                let count = held.header_reads.entry(height).or_insert(0);
+                *count += 1;
+                *count
+            };
             let mut body = block_body(height);
             if let Some((_, override_hash)) =
                 held.hash_overrides.iter().find(|(at, _)| *at == height)
             {
                 body["hash"] = json!(format!("{override_hash}"));
+            } else if header_read > 1 {
+                if let Some((_, override_hash)) = held
+                    .hash_overrides_after_first_header_read
+                    .iter()
+                    .find(|(at, _)| *at == height)
+                {
+                    body["hash"] = json!(format!("{override_hash}"));
+                }
             }
             Ok(body)
         }
@@ -1138,12 +1165,14 @@ fn dispatch(
     let mut enumerated: Vec<StubPool> = state
         .pools
         .iter()
-        .filter(|pool| pool.factory == target)
+        .filter(|pool| {
+            pool.factory == target && !state.omitted_from_enumeration.contains(&pool.pool)
+        })
         .cloned()
         .collect();
     // A wholly foreign fixture stays enumerable so the production identity check,
     // rather than an empty factory, is what exercises the factory-mismatch refusal.
-    if enumerated.is_empty() {
+    if enumerated.is_empty() && !state.pools.iter().any(|pool| pool.factory == target) {
         enumerated.clone_from(&state.pools);
     }
     let enumeration = sel == selector("allPairsLength()")

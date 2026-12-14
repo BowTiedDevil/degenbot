@@ -20,7 +20,7 @@ use degenbot_db::sync::{
 use degenbot_pool_updater::{
     AbortReason, AdapterError, CoordinatorError, CoordinatorTrace, CoverageAdvance, FamilyWrite,
     PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent, PoolSyncStore, ResnapshotReason,
-    SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
+    ScanReceipt, SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
 };
 
 const EXCHANGE: i64 = 7;
@@ -640,6 +640,10 @@ impl PoolSyncAdapter for FakeAdapter {
     type EventPayload = u64;
     type SnapshotPayload = u64;
 
+    fn scanned_from(&self) -> Option<u64> {
+        None
+    }
+
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         if let Some(head) = self.heads.pop_front() {
             self.last_head = head;
@@ -670,15 +674,17 @@ impl PoolSyncAdapter for FakeAdapter {
 
     fn scan_events(
         &mut self,
-        _after_block: u64,
+        after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<u64>>, AdapterError> {
-        Ok(self
-            .events
-            .iter()
-            .filter(|event| event.block_number() <= through.block_number())
-            .cloned()
-            .collect())
+    ) -> Result<ScanReceipt<u64>, AdapterError> {
+        Ok(ScanReceipt::new(
+            self.events
+                .iter()
+                .filter(|event| event.block_number() <= through.block_number())
+                .cloned()
+                .collect(),
+            Some(after_block),
+        ))
     }
 
     fn read_snapshot(
@@ -971,6 +977,48 @@ fn pruning_retries_only_the_inflight_batch_at_a_fresh_head() {
     assert_eq!(coordinator.store().cursor(d).snapshot(), Some(coord(100)));
     assert_eq!(coordinator.store().cursor(a).snapshot(), Some(coord(115)));
     assert!(report.is_complete_for(coord(116)));
+}
+
+/// B13-C3: a block-0 lower bound from an unverified scan is discarded and
+/// never promoted by a later verified scan from >0.
+#[test]
+fn an_unverified_scan_bound_is_not_promoted_by_a_later_verified_scan() {
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[100, 100]);
+    adapter.hash_overrides.insert(100, B256::repeat_byte(0xEE));
+    let store = FakeStore::seeded(vec![StoredCursor::new(
+        subject,
+        PoolSyncState::CatchingUp,
+        Some(coord(0)),
+        Some(coord(0)),
+    )]);
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+    coordinator
+        .step()
+        .expect("an unverified head is a scoped outcome");
+    assert_eq!(
+        coordinator.verified_scanned_from(),
+        None,
+        "the unverified block-0 bound is discarded"
+    );
+
+    coordinator.store_mut().cursors.insert(
+        subject,
+        StoredCursor::new(
+            subject,
+            PoolSyncState::CatchingUp,
+            Some(coord(80)),
+            Some(coord(80)),
+        ),
+    );
+    coordinator.adapter_mut().hash_overrides.clear();
+    coordinator.step().expect("the later head verifies");
+    assert_eq!(
+        coordinator.verified_scanned_from(),
+        Some(80),
+        "only the later verified scan's actual bound is promoted"
+    );
 }
 
 /// ADR-119 example 8: an event discarded for a pending pool predates
@@ -1791,8 +1839,10 @@ fn fake_store_invalidates_receipts_like_the_shipped_doors() {
 #[test]
 fn a_pin_hash_read_failure_returns_the_batch_to_pending() {
     let subject = pool(1);
-    let mut adapter = FakeAdapter::new(&[100, 100, 100]);
-    adapter.faults.hash_read_at = Some(100);
+    // The empty-live catch-up verifies head 100; the batch pin at 110 is the
+    // hash read that fails.
+    let mut adapter = FakeAdapter::new(&[100, 110, 110, 110]);
+    adapter.faults.hash_read_at = Some(110);
     let store = FakeStore::seeded(vec![StoredCursor::new(
         subject,
         PoolSyncState::Discovered,
@@ -1827,7 +1877,7 @@ fn a_pin_hash_read_failure_returns_the_batch_to_pending() {
             .step()
             .expect("retry after the transient failure"),
         StepOutcome::Snapshotted {
-            pin: coord(100),
+            pin: coord(110),
             subjects: vec![subject],
         }
     );

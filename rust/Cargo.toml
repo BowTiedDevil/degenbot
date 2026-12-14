@@ -51,6 +51,13 @@ authors = ["BowTiedDevil <devil@bowtieddevil.com>"]
 # guard so a hotpath build without it fails loudly instead of silently dropping
 # the tokio RuntimeMetrics).
 unexpected_cfgs = { level = "deny", check-cfg = ['cfg(coverage, values(none()))', 'cfg(tokio_unstable)'] }
+# Four defect-class lints with zero baseline warnings: unused_variables,
+# dead_code, unused_mut, and clippy::no_effect_underscore_binding are denied
+# everywhere. The strict tier's pedantic baseline (doc_markdown, too_many_lines,
+# result_large_err, ...) stays separate.
+unused_variables = "deny"
+dead_code = "deny"
+unused_mut = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -77,6 +84,7 @@ debug_assert_with_mut_call = "deny"
 # NOTE: allow_attributes_without_reason would ALSO demand a reason on every #[expect]
 # (882 expects, only 19 reasoned) - too costly. keep allow_attributes (outer) + a CI rg guard for inner #![allow].
 allow_attributes = "deny"
+no_effect_underscore_binding = "deny"
 
 # Async hygiene - a future bound to `let _ =` is dropped on the spot and never runs,
 # so the async body never executes (the cancelling-async talk's opening example).

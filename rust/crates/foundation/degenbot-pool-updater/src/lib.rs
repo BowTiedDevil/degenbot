@@ -68,8 +68,8 @@ pub use bootstrap::{
 pub use coordinator::{
     AbortReason, AdapterError, CoordinatorError, CoordinatorTrace, CoverageAdvance,
     DbPoolSyncStore, FamilyWrite, PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent,
-    PoolSyncStore, ResnapshotReason, SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
-    RECEIPT_RETENTION_WINDOW_BLOCKS,
+    PoolSyncStore, ResnapshotReason, ScanReceipt, SnapshotRead, StepOutcome, StoredCursor,
+    SyncReportView, RECEIPT_RETENTION_WINDOW_BLOCKS,
 };
 pub use coordinator_run::{
     assemble_v2_run, drive_assembled, run_exchange_sync, BatchTiming, CoordinatorRunError,

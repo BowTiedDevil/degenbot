@@ -58,12 +58,14 @@ pub type FamilyWrite<'a> = dyn FnMut(Option<&Connection>) -> Result<(), AdapterE
 /// second event journal.
 pub const RECEIPT_RETENTION_WINDOW_BLOCKS: u64 = RECEIPT_RETENTION_BLOCKS;
 
-/// How far back a catch-up with NO live cursor scans for creation events.
+/// How far below a live coverage floor an adapter whose discovery is not
+/// backed by factory enumeration rescans for creation events.
 ///
-/// A fresh exchange has nothing to catch up and everything to discover: the
-/// events that register its first pools are delivered by the shared scan, so an
-/// empty live set still scans this bounded window instead of declaring the
-/// registry empty and complete.
+/// A pool's creation log can arrive in a later pass than the one that advanced
+/// coverage past its creation block, so a discovery scan bounded only by
+/// coverage would never name it. An adapter opts into this explicit lookback
+/// through [`PoolSyncAdapter::discovery_lookback_blocks`]; a fresh exchange
+/// (no live cursor) still scans from genesis.
 pub const DISCOVERY_LOOKBACK_BLOCKS: u64 = 5_000;
 
 /// The coverage a catch-up chunk commits beside its family effects and
@@ -189,6 +191,52 @@ impl<E> PoolSyncEvent<E> {
     #[must_use]
     pub const fn discovers(&self) -> Option<PoolSubject> {
         self.discovers
+    }
+}
+
+/// One adapter scan's result: the sequenced events plus the ACTUAL lower
+/// bound of the interval the adapter successfully scanned, when it states one.
+/// The coordinator promotes this per-scan bound only after canonical-head
+/// verification and a successful apply; the requested `after_block` is never
+/// trusted as a genesis proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReceipt<E> {
+    events: Vec<PoolSyncEvent<E>>,
+    scanned_from: Option<u64>,
+}
+
+impl<E> ScanReceipt<E> {
+    /// A scan receipt stating the actual successful lower bound, when known.
+    #[must_use]
+    pub const fn new(events: Vec<PoolSyncEvent<E>>, scanned_from: Option<u64>) -> Self {
+        Self {
+            events,
+            scanned_from,
+        }
+    }
+
+    /// The actual lower bound of the interval this scan successfully covered.
+    #[must_use]
+    pub const fn scanned_from(&self) -> Option<u64> {
+        self.scanned_from
+    }
+
+    /// The sequenced events the scan produced.
+    #[must_use]
+    pub fn events(&self) -> &[PoolSyncEvent<E>] {
+        &self.events
+    }
+
+    /// Consume the receipt into its events.
+    #[must_use]
+    pub fn into_events(self) -> Vec<PoolSyncEvent<E>> {
+        self.events
+    }
+
+    /// Consume the receipt into its events and actual scanned lower bound.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<PoolSyncEvent<E>>, Option<u64>) {
+        (self.events, self.scanned_from)
     }
 }
 
@@ -1031,14 +1079,21 @@ pub trait PoolSyncAdapter {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<Self::EventPayload>>, AdapterError>;
+    ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError>;
 
-    /// The lowest block this adapter's scans have actually started at, or `None`
-    /// before the first scan. Coverage is a fact the SCAN produces: whether the
-    /// scanned interval began at block 0 cannot be read from a cursor table or a
-    /// head height.
-    fn scanned_from(&self) -> Option<u64> {
-        None
+    /// The lowest block this adapter's successful scans have started at, or
+    /// `None` before the first scan. Cumulative diagnostic record only:
+    /// completion uses each scan's actual bound from the returned
+    /// [`ScanReceipt`], promoted only after head verification and apply.
+    fn scanned_from(&self) -> Option<u64>;
+
+    /// How far below the live coverage floor a catch-up scan rescans for
+    /// creation events, or 0 when discovery is backed by enumeration.
+    ///
+    /// A family whose manager enumerates no pools (V4) must keep naming pools
+    /// whose `Initialize` arrives after coverage passed its creation block.
+    fn discovery_lookback_blocks(&self) -> u64 {
+        0
     }
 
     /// Read every subject's snapshot at `pin` — each subcall pinned to
@@ -1096,6 +1151,9 @@ pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
     discarded_through: BTreeMap<PoolSubject, u64>,
     trace: Vec<CoordinatorTrace>,
     last_head: Option<BlockCoordinate>,
+    /// Lower bound of scans whose head canonical-hash verification passed. An
+    /// adapter's scan record stays provisional until promoted here.
+    verified_scanned_from: Option<u64>,
 }
 
 impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
@@ -1134,6 +1192,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             discarded_through: BTreeMap::new(),
             trace: Vec::new(),
             last_head: None,
+            verified_scanned_from: None,
         })
     }
 
@@ -1188,6 +1247,23 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     #[must_use]
     pub const fn last_head(&self) -> Option<BlockCoordinate> {
         self.last_head
+    }
+
+    /// The lowest actual scanned lower bound from scan receipts that passed
+    /// canonical-head verification and applied, or `None` before any verified
+    /// scan. A refusal, head mismatch, or failed apply discards its receipt.
+    #[must_use]
+    pub const fn verified_scanned_from(&self) -> Option<u64> {
+        self.verified_scanned_from
+    }
+
+    fn commit_verified_scan_from(&mut self, scanned_from: Option<u64>) {
+        if let Some(bound) = scanned_from {
+            self.verified_scanned_from = Some(
+                self.verified_scanned_from
+                    .map_or(bound, |lowest| lowest.min(bound)),
+            );
+        }
     }
 
     /// Register newly discovered pools as `Discovered` and remember
@@ -1452,23 +1528,22 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // An empty live set is NOT "nothing to do". A fresh
             // exchange has no snapshotted pool, and the creation events that
             // REGISTER its first pools are only delivered by this shared scan,
-            // so a bounded window is scanned and applied against an empty
-            // snapshotted map — which is the path that registers discoveries
-            // through the one atomic door.
+            // so it is scanned against an empty snapshotted map — the path that
+            // registers discoveries through the one atomic door.
             //
-            // Deliberately NO head-hash read here: head verification protects a
-            // COMMIT (family rows, cursor and receipts), while these writes are
-            // identity-level discoveries, and an orphaned head is already swept
-            // by the rewind machinery (`OrphanedAboveHead`). Reading it here
-            // would also steal a batch pin fault that belongs to the batch.
             // A fresh exchange's discovery IS its history scan. Starting at
             // `head - DISCOVERY_LOOKBACK_BLOCKS` could never establish that the
             // creation history was covered, which is exactly what ADR-120's
             // two-sided predicate asks (P1 safety, P2 liveness): at any head at or
             // above the lookback the run refused to complete, forever.
+            //
+            // The scanned head is verified AFTER the scan returns and BEFORE
+            // anything commits: a reorg between head selection and the scan must
+            // not let discovery rows, coverage, or a durable claim land from a
+            // now-noncanonical head.
             let after_block = 0;
-            let events = match self.adapter.scan_events(after_block, head) {
-                Ok(events) => events,
+            let receipt = match self.adapter.scan_events(after_block, head) {
+                Ok(receipt) => receipt,
                 // A range the node no longer serves cannot discover anything.
                 Err(AdapterError::EventRangeUnavailable) => {
                     self.trace
@@ -1477,18 +1552,27 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 }
                 Err(error) => return Err(error.into()),
             };
+            // Verify the SCANNED head before any discovery event commits: a
+            // reorg between head selection and the scan must not commit evidence
+            // from a now-noncanonical head.
+            if !self.verify_catch_up_head(head)? {
+                return Ok(head);
+            }
+            let (events, scanned_from) = receipt.into_parts();
             let empty: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
             self.apply_scan(&empty, events, head)?;
+            self.commit_verified_scan_from(scanned_from);
             return Ok(head);
         }
-        let after_block = live
+        let coverage_floor = live
             .iter()
             .filter_map(StoredCursor::synced_through)
             .map(BlockCoordinate::block_number)
             .min()
             .unwrap_or(head.block_number());
-        let events = match self.adapter.scan_events(after_block, head) {
-            Ok(events) => events,
+        let after_block = coverage_floor.saturating_sub(self.adapter.discovery_lookback_blocks());
+        let receipt = match self.adapter.scan_events(after_block, head) {
+            Ok(receipt) => receipt,
             Err(AdapterError::EventRangeUnavailable) => {
                 let subjects: Vec<PoolSubject> = live.iter().map(StoredCursor::subject).collect();
                 self.store.mark_resnapshot_required(&subjects)?;
@@ -1497,6 +1581,11 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                         subjects,
                         reason: ResnapshotReason::EventRangeUnavailable,
                     });
+                // A refused live scan is still a refused discovery range: the
+                // completion guard must see the refusal even though the pools
+                // above resnapshot.
+                self.trace
+                    .push(CoordinatorTrace::DiscoveryRangeUnavailable { head });
                 return Ok(head);
             }
             Err(error) => return Err(error.into()),
@@ -1516,6 +1605,19 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         // window. The NEXT pass's stored-coordinate scan marks exactly the
         // pools whose own snapshot or synced-through hash is actually
         // noncanonical.
+        if !self.verify_catch_up_head(head)? {
+            return Ok(head);
+        }
+        let (events, scanned_from) = receipt.into_parts();
+        self.apply_scan(&by_subject, events, head)?;
+        self.commit_verified_scan_from(scanned_from);
+        Ok(head)
+    }
+
+    /// Verify `head`'s hash is canonical before its scan evidence may commit.
+    /// Returns `false` after tracing `CatchUpHeadUnverified` on mismatch; a
+    /// hash-read failure returns the adapter error after tracing it.
+    fn verify_catch_up_head(&mut self, head: BlockCoordinate) -> Result<bool, CoordinatorError> {
         let canonical = match self.adapter.canonical_hash_at(head.block_number()) {
             Ok(canonical) => canonical,
             Err(error) => {
@@ -1527,10 +1629,9 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         if canonical != head.block_hash() {
             self.trace
                 .push(CoordinatorTrace::CatchUpHeadUnverified { head });
-            return Ok(head);
+            return Ok(false);
         }
-        self.apply_scan(&by_subject, events, head)?;
-        Ok(head)
+        Ok(true)
     }
 
     /// Mark pools `ResnapshotRequired` and trace why, in one place so

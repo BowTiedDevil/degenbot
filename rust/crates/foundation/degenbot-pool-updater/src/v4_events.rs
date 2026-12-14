@@ -65,7 +65,7 @@ use hashbrown::HashMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 
-use crate::coordinator::{AdapterError, PoolSyncEvent};
+use crate::coordinator::{AdapterError, PoolSyncEvent, ScanReceipt};
 use crate::fetch::fetch_v4_state_change_logs;
 use crate::v4_batch::apply_v4_delta;
 use crate::v4_read::{V4EventHalf, V4ReadIdentity};
@@ -623,11 +623,7 @@ impl<'db> V4PoolEvents<'db> {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<V4EventPayload>>, AdapterError> {
-        self.scanned_from = Some(
-            self.scanned_from
-                .map_or(after_block, |lowest| lowest.min(after_block)),
-        );
+    ) -> Result<ScanReceipt<V4EventPayload>, AdapterError> {
         self.maps.clear();
         self.learn_rows()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
@@ -640,7 +636,8 @@ impl<'db> V4PoolEvents<'db> {
         };
         let through_block = through.block_number();
         if from_block > through_block {
-            return Ok(Vec::new());
+            self.record_scanned_from(after_block);
+            return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
         }
         let logs = bridged_block_on(fetch_v4_state_change_logs(
             &self.fetcher,
@@ -695,7 +692,18 @@ impl<'db> V4PoolEvents<'db> {
                 events.push(event);
             }
         }
-        Ok(events)
+        self.record_scanned_from(after_block);
+        Ok(ScanReceipt::new(events, Some(after_block)))
+    }
+
+    /// Record the cumulative lower bound of a scan that completed its fetch
+    /// and decode, preserving the minimum across successful scans. The
+    /// per-scan actual bound travels on the returned [`ScanReceipt`].
+    fn record_scanned_from(&mut self, after_block: u64) {
+        self.scanned_from = Some(
+            self.scanned_from
+                .map_or(after_block, |lowest| lowest.min(after_block)),
+        );
     }
 
     /// The creation carve-out's event (D6): its subject is the managed pool id
@@ -956,7 +964,7 @@ impl V4EventHalf for V4PoolEvents<'_> {
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<Self::Event>>, AdapterError> {
+    ) -> Result<ScanReceipt<Self::Event>, AdapterError> {
         self.scan(after_block, through)
     }
 

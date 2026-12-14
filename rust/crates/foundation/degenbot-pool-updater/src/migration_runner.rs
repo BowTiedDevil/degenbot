@@ -238,7 +238,6 @@ impl<'db> MigrationRunner<'db> {
         now_ms: i64,
         guard: &degenbot_db::sync::ProjectionWriterGuard,
     ) -> Result<ApplyReport, MigrationError> {
-        let _fenced = guard;
         let mut adapter = PoolSyncMigrationAdapter::new(
             self.db,
             self.exchange_id,

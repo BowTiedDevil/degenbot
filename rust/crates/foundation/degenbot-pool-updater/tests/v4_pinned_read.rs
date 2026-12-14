@@ -21,7 +21,7 @@ use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_pool_updater::{
     apply_v4_delta, AdapterError, CoordinatorError, DbPoolSyncStore, PinnedLane, PoolSyncAdapter,
-    PoolSyncCoordinator, PoolSyncEvent, PoolSyncStore, ReadPlanRefusal, StepOutcome,
+    PoolSyncCoordinator, PoolSyncEvent, PoolSyncStore, ReadPlanRefusal, ScanReceipt, StepOutcome,
     V4ChainAdapter, V4EventHalf, V4ReadIdentity, V4SnapshotReadPlan, DEFAULT_PIN_AGE_BUDGET_BLOCKS,
 };
 use degenbot_pools::{v4_pool_id, V4PoolKey};
@@ -133,6 +133,7 @@ fn identities(keys: &[(i64, V4PoolKey)]) -> Vec<V4ReadIdentity> {
 struct ScriptedEvents {
     events: Vec<PoolSyncEvent<ScriptedDelta>>,
     applied: Vec<(i64, u64, u64)>,
+    scanned_from: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,19 +147,28 @@ struct ScriptedDelta {
 impl V4EventHalf for ScriptedEvents {
     type Event = ScriptedDelta;
 
+    fn scanned_from(&self) -> Option<u64> {
+        self.scanned_from
+    }
+
     fn scan_events(
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
-    ) -> Result<Vec<PoolSyncEvent<ScriptedDelta>>, AdapterError> {
-        Ok(self
+    ) -> Result<ScanReceipt<ScriptedDelta>, AdapterError> {
+        let events = self
             .events
             .iter()
             .filter(|event| {
                 event.block_number() > after_block && event.block_number() <= through.block_number()
             })
             .cloned()
-            .collect())
+            .collect();
+        self.scanned_from = Some(
+            self.scanned_from
+                .map_or(after_block, |lowest| lowest.min(after_block)),
+        );
+        Ok(ScanReceipt::new(events, Some(after_block)))
     }
 
     fn apply_event(
@@ -867,5 +877,39 @@ fn cancellation_before_the_commit_lands_nothing_and_after_it_resumes_at_a_newer_
     assert!(
         stub.state().v4_extsload_reads.is_empty(),
         "the committed snapshot is not re-read at the newer head"
+    );
+}
+
+/// The adapter delegates its scanned interval to the event half, and a half
+/// reports the minimum lower bound across successful scans.
+#[test]
+fn a_custom_event_halves_scanned_interval_flows_through_the_adapter() {
+    let keys = [(1_i64, key(0x02))];
+    let state = StubState::new(CHAIN as u64, 88, Vec::new());
+    let stub = StubNode::spawn(state);
+    let mut adapter = adapter(&stub, &keys, plan(4, 64), ScriptedEvents::default());
+
+    assert_eq!(
+        adapter.scanned_from(),
+        None,
+        "a half that never scanned states no interval"
+    );
+    let receipt = adapter.scan_events(90, pin(100)).unwrap();
+    assert_eq!(
+        receipt.scanned_from(),
+        Some(90),
+        "the custom half's scanned lower bound flows through V4ChainAdapter"
+    );
+    assert_eq!(
+        adapter.scanned_from(),
+        Some(90),
+        "the adapter's cumulative record matches its first scan"
+    );
+    let receipt = adapter.scan_events(70, pin(100)).unwrap();
+    assert_eq!(receipt.scanned_from(), Some(70));
+    assert_eq!(
+        adapter.scanned_from(),
+        Some(70),
+        "the adapter reports the minimum successful scan lower bound"
     );
 }
