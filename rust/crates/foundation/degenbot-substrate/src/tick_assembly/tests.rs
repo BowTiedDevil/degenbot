@@ -92,12 +92,30 @@ fn v3_db_with_pool() -> (SeededDb, i64) {
     let addr_s = pool_address.to_checksum(None);
     let pool_id: i64 = {
         let conn = fx.writer.lock();
-        conn.query_row(
-            "SELECT id FROM pools WHERE address = ?1 LIMIT 1",
-            [&addr_s],
-            |r| r.get(0),
+        let pool_id = conn
+            .query_row(
+                "SELECT id FROM pools WHERE address = ?1 LIMIT 1",
+                [&addr_s],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let exchange_id: i64 = conn
+            .query_row(
+                "SELECT id FROM exchanges WHERE name = 'uniswap_v3' AND chain_id = ?1 LIMIT 1",
+                [CHAIN],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hash = format!("0x{}", "11".repeat(32));
+        conn.execute(
+            "INSERT INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             VALUES ('pool', ?1, ?2, 'ready', 100, ?3, 100, ?3)",
+            rusqlite::params![pool_id, exchange_id, hash],
         )
-        .unwrap()
+        .unwrap();
+        pool_id
     };
     (fx, pool_id)
 }
@@ -135,12 +153,30 @@ fn v4_db_with_pool() -> (SeededDb, i64, [u8; 32]) {
         .unwrap();
     let managed_pool_id: i64 = {
         let conn = fx.writer.lock();
-        conn.query_row(
-            "SELECT managed_pool_id FROM uniswap_v4_pools WHERE pool_hash = ?1",
-            [&pool_hash],
-            |r| r.get(0),
+        let managed_pool_id = conn
+            .query_row(
+                "SELECT managed_pool_id FROM uniswap_v4_pools WHERE pool_hash = ?1",
+                [&pool_hash],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let exchange_id: i64 = conn
+            .query_row(
+                "SELECT id FROM exchanges WHERE name = 'uniswap_v4' AND chain_id = ?1 LIMIT 1",
+                [CHAIN],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hash = format!("0x{}", "22".repeat(32));
+        conn.execute(
+            "INSERT INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             VALUES ('managed_pool', ?1, ?2, 'ready', 100, ?3, 100, ?3)",
+            rusqlite::params![managed_pool_id, exchange_id, hash],
         )
-        .unwrap()
+        .unwrap();
+        managed_pool_id
     };
     (fx, managed_pool_id, pool_id)
 }
@@ -499,6 +535,57 @@ fn v3_chain_hit_after_store_db_miss_returns_sparse_ticks() {
     assert_eq!(ticks.len(), 2, "both seeded ticks present");
     assert_eq!(ticks.get(&10), Some(&chain_tick_info(10)));
     assert_eq!(ticks.get(&20), Some(&chain_tick_info(20)));
+}
+
+#[test]
+fn mixed_pending_v3_map_is_bypassed_and_chain_truth_prevents_stale_liquidity() {
+    use degenbot_db::snapshot::TickMapDb;
+
+    let (fx, pool_id) = v3_db_with_pool();
+    let addr = make_pool_addr();
+    seed_v3_ticks(&fx.writer, pool_id, &[10], 10);
+    fx.writer
+        .lock()
+        .execute(
+            "UPDATE pool_sync_cursors SET state = 'discovered' \
+             WHERE subject_kind = 'pool' AND subject_id = ?1",
+            rusqlite::params![pool_id],
+        )
+        .unwrap();
+
+    let maps = fx.tick_maps();
+    assert_eq!(
+        maps.seam.fetch_liquidity_map(addr).unwrap(),
+        None,
+        "the pending V3 snapshot map at 100 is bypassed"
+    );
+
+    let stale = sample_tick_info(10);
+    let mut post_mint = chain_tick_info(10);
+    post_mint.liquidity_gross = U128::from(123_456u64);
+    assert_ne!(post_mint.liquidity_gross, stale.liquidity_gross);
+    let rpc = FakeChainRpc {
+        hit: Some(FetchedTickWord {
+            bitmap: Some(U256::from(1u64) << 1),
+            word: 0,
+            ticks: [(10, post_mint.clone())].into_iter().collect(),
+        }),
+        fail_rpc: false,
+    };
+
+    let result = assemble_v3_tick_map(Some(&maps.seam), addr, 10, 10, 150, Some(&rpc))
+        .unwrap()
+        .expect("chain truth must seed the Sparse pool");
+    assert_eq!(
+        result.1,
+        PoolTickCoverage::Sparse,
+        "bypassed pending DB map falls back to the chain arm"
+    );
+    assert_eq!(
+        result.0.get(&10),
+        Some(&post_mint),
+        "the partial Mint at 150 is reflected instead of the stale DB map at 100"
+    );
 }
 
 #[test]

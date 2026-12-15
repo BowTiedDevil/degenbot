@@ -1550,6 +1550,22 @@ mod tests {
             .count()
     }
 
+    /// A joined thread can remain visible in `/proc/self/task` for a short
+    /// scheduler window after join returns; wait it out so the child probe
+    /// observes a real leak rather than the transient task entry.
+    fn jit_workers_drained(timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if live_jit_workers() == 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// A compile large enough that codegen outlives the milliseconds between the
     /// dispatch observation and the process leaving `main`: straight-line code
     /// just under the tuning's `jit_max_bytecode_len`.
@@ -1606,7 +1622,7 @@ mod tests {
             if super::shared_runner().is_some() {
                 degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_NOT_SEALED);
             }
-            if live_jit_workers() > 0 {
+            if !jit_workers_drained(Duration::from_millis(250)) {
                 degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_WORKERS_ALIVE);
             }
         });
@@ -1660,7 +1676,7 @@ mod tests {
         let first_epoch = first.epoch;
         drop(first);
         degenbot_core::process_exit::drain_clean_stop();
-        if live_jit_workers() > 0 {
+        if !jit_workers_drained(Duration::from_millis(250)) {
             degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_WORKERS_ALIVE);
         }
         let second = super::armed::holder().expect("a clean stop leaves the slot serving");
@@ -1672,7 +1688,7 @@ mod tests {
         if super::shared_runner().is_some() {
             degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_NOT_SEALED);
         }
-        if live_jit_workers() > 0 {
+        if !jit_workers_drained(Duration::from_millis(250)) {
             degenbot_core::process_exit::exit_without_handlers(CHILD_EXIT_WORKERS_ALIVE);
         }
     }

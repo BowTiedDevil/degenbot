@@ -95,6 +95,13 @@ const SEEDED: &str = "
         (id, managed_pool_id, tick, liquidity_net, liquidity_gross) VALUES
         (1, 20, -240, '700', '700'),
         (2, 21, 240, '-700', '700');
+    INSERT INTO pool_sync_cursors
+        (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,
+         synced_through_block, synced_through_hash) VALUES
+        ('pool', 10, 1, 'ready', 100, '0x1111111111111111111111111111111111111111111111111111111111111111', 100, '0x1111111111111111111111111111111111111111111111111111111111111111'),
+        ('pool', 11, 2, 'ready', 300, '0x2222222222222222222222222222222222222222222222222222222222222222', 300, '0x2222222222222222222222222222222222222222222222222222222222222222'),
+        ('managed_pool', 20, 3, 'ready', 250, '0x3333333333333333333333333333333333333333333333333333333333333333', 250, '0x3333333333333333333333333333333333333333333333333333333333333333'),
+        ('managed_pool', 21, 3, 'ready', 400, '0x4444444444444444444444444444444444444444444444444444444444444444', 400, '0x4444444444444444444444444444444444444444444444444444444444444444');
 ";
 
 struct Seeded {
@@ -182,8 +189,8 @@ fn chain_snapshot_binds_the_newest_stamp_and_membership_from_one_cut() {
     assert_eq!(snapshot.family(), ExchangeFamily::V3);
     assert_eq!(
         snapshot.newest_block(),
-        Some(300),
-        "the family stamp is the newest V3 exchange's, not one exchange's"
+        Some(100),
+        "the family anchor is the minimum per-pool V3 coverage"
     );
     assert_eq!(
         snapshot.pools(),
@@ -244,7 +251,7 @@ fn a_pool_snapshot_carries_its_own_update_block_never_the_family_stamp() {
         Some(300),
         "the ticks a pool holds decide its stamp, not the family's aggregate"
     );
-    assert_eq!(newest, Some(300));
+    assert_eq!(newest, Some(100));
     assert_eq!(
         pool_a.pool(),
         &PoolRef::v3(seeded.pool_a),
@@ -268,7 +275,8 @@ fn each_chain_door_is_one_cut_across_a_concurrent_writer_commit() {
                     "INSERT INTO liquidity_positions (id, pool_id, tick, liquidity_net, liquidity_gross)
                        VALUES (5, 11, 0, '250', '250');
                      UPDATE aerodrome_v3_pools SET liquidity_update_block = 900 WHERE pool_id = 11;
-                     UPDATE exchanges SET last_update_block = 900 WHERE id = 2;",
+                     UPDATE exchanges SET last_update_block = 900 WHERE id = 2;
+                     UPDATE pool_sync_cursors SET synced_through_block = 900 WHERE exchange_id IN (1, 2);",
                 )
                 .unwrap();
             let meta_after = session.chain_snapshot()?;
@@ -285,7 +293,7 @@ fn each_chain_door_is_one_cut_across_a_concurrent_writer_commit() {
         maps_before, maps_after,
         "nor the bulk maps, which carry their own chain identity"
     );
-    assert_eq!(meta_before.newest_block(), Some(300));
+    assert_eq!(meta_before.newest_block(), Some(100));
     assert_eq!(maps_before.liquidity_maps()[1].1.len(), 2);
 
     let fresh_meta = chain_of(&db, &scope);
@@ -471,7 +479,7 @@ fn the_metadata_door_never_executes_the_liquidity_scan() {
         .unwrap();
 
     let metadata = chain_of(&db, &scope);
-    assert_eq!(metadata.newest_block(), Some(300));
+    assert_eq!(metadata.newest_block(), Some(100));
     assert_eq!(
         metadata.pools(),
         [PoolKey::V3(seeded.pool_a), PoolKey::V3(seeded.pool_b)]
@@ -581,6 +589,13 @@ const TWO_CHAINS: &str = "
         (id, managed_pool_id, tick, liquidity_net, liquidity_gross) VALUES
         (1, 30, -240, '700', '700'),
         (2, 40, 240, '-700', '700');
+    INSERT INTO pool_sync_cursors
+        (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,
+         synced_through_block, synced_through_hash) VALUES
+        ('pool', 10, 1, 'ready', 100, '0x1111111111111111111111111111111111111111111111111111111111111111', 100, '0x1111111111111111111111111111111111111111111111111111111111111111'),
+        ('pool', 20, 3, 'ready', 700, '0x2222222222222222222222222222222222222222222222222222222222222222', 700, '0x2222222222222222222222222222222222222222222222222222222222222222'),
+        ('managed_pool', 30, 2, 'ready', 250, '0x3333333333333333333333333333333333333333333333333333333333333333', 250, '0x3333333333333333333333333333333333333333333333333333333333333333'),
+        ('managed_pool', 40, 4, 'ready', 800, '0x4444444444444444444444444444444444444444444444444444444444444444', 800, '0x4444444444444444444444444444444444444444444444444444444444444444');
 ";
 
 /// One pool address and one manager/hash pair, each stored on two chains.

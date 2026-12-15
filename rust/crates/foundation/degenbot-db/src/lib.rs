@@ -254,7 +254,9 @@ pub use pool_lifecycle::{
     PoolResetClear, PoolResetClearOutcome, PoolResetError,
 };
 pub use pool_updater::PoolUpdaterDb;
-pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition, UnsupportedPoolAddress};
+pub use read::{
+    ExchangeClocks, ExchangeFamily, FamilyAnchor, GraphEdition, UnsupportedPoolAddress,
+};
 pub use read_session::{
     AaveAccountSnapshot, AaveMarketSnapshot, AavePositionRead, AavePositionReader, ConnectorRoster,
     CursorError, CursorHashConflict, CursorPeek, CursorSource, ExchangeStatuses, FinalityEvidence,

@@ -765,12 +765,16 @@ scanning separately from per-pool coverage and is never a liquidity stamp;
 its coordinates are canonical-hash-verified and rewind only after canonical
 verification. `discovered_from_genesis` remains historical coverage evidence,
 and `pool_sync_migration_checkpoints` is the legacy migration table, not
-coordinator progress. Snapshot seed/bot resume consumers currently read
-`exchanges.last_update_block`; the schema/coordinator follow-up card migrates
-them to a conservative per-family minimum over per-pool coverage/snapshot
-coordinates. The forward-only pool follower and exchange-marker restart
-semantics retire at cutover (ADR-119 U10); shared Aave continuous machinery and
-shared transaction primitives stay.
+coordinator progress. Snapshot seed/bot resume consumers derive per-family
+three-state anchors (empty / proven minimum `synced_through_block` /
+unproven) over ready per-pool coverage and never read
+`exchanges.last_update_block`; an absent family contributes nothing, while any
+non-empty unproven family vetoes the seed (`S = None`) and the held cut
+bypasses all per-pool DB maps so the resume is a genuine chain cold start.
+Legacy exchange-marker columns remain reset metadata only. The forward-only
+pool follower and exchange-marker restart semantics retire at cutover
+(ADR-119 U10); shared Aave continuous machinery and shared transaction
+primitives stay.
 
 ## Dependencies
 

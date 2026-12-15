@@ -153,7 +153,7 @@ pub(crate) use connector::connector_roster_on;
 pub(crate) use construction::pool_construction_input_on;
 pub(crate) use exchange::exchange_statuses_on;
 pub(crate) use path_graph::path_graph_on;
-pub(crate) use pools::pool_snapshot_on;
+pub(crate) use pools::{held_pool_chain_unique_on_conn, held_pool_snapshot_on};
 pub(crate) use tokens::token_catalog_on;
 
 use std::marker::PhantomData;

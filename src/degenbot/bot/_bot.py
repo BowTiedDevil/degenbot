@@ -188,16 +188,17 @@ class Bot(AccountQueryMixin):
         if py_bot is None:
             self._py_bot = _Engine(self._chain_id)
 
-            # Eagerly load the V3+V4 DB snapshot into the
-            # core ``BotState`` at construction time (Shape 2). This makes the DB
-            # a construction-time property of the Bot — correct use is structural:
-            # the Bot is born with its snapshot or born cold-start, nothing in
-            # between. The core ``Bot::load_snapshot_from_db`` streams V3+V4 into
-            # the core ``SnapshotStore`` + records ``S = min(newest_update_block)``.
-            # ``None``/cold-start (no pools) is NOT an error. The DB snapshot is
-            # the sole S source on both real paths: the injected
-            # ``load_*_from_py`` seam is retired (P2b), so no separate
-            # file/memory snapshot path remains to load.
+            # Eagerly load the V3+V4 held DB cut into the core at construction
+            # time (Shape 2). The core derives ``S`` from ready per-pool cursor
+            # coverage: each family anchor is its minimum synced coverage, an
+            # absent family contributes nothing, and a non-empty unproven family
+            # vetoes the seed (``S = None``). With ``None`` the held cut bypasses
+            # its per-pool DB maps so the resume is a genuine chain cold start;
+            # legacy exchange markers are never consulted. ``None`` (no pools or
+            # an unproven snapshot) is NOT an error. The DB snapshot is the sole
+            # S source on both real paths: the injected ``load_*_from_py`` seam is
+            # retired (P2b), so no separate file/memory snapshot path remains to
+            # load.
             # The DB file may not exist yet (the Rust database owner creates it on first
             # write). A missing file is a cold-start: no snapshot pools to load,
             # `S = None`. The store stays empty; pool registration falls back to

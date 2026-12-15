@@ -65,10 +65,68 @@ def database(tmp_path: pathlib.Path) -> pathlib.Path:
 
     A read session takes shared maintenance participation, which creates a lock
     file beside the database, so the committed fixture itself is never touched.
+    The copy's Discovered cursors are stamped ready at the oracle's expected
+    newest-block values so the derived per-pool anchor matches the frozen
+    oracle without rewriting the committed fixture.
     """
     copy = tmp_path / DB_PATH.name
     shutil.copyfile(DB_PATH, copy)
+    expected = _expected()
+    marker = f"0x{'11' * 32}"
+    with sqlite_connection(copy) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             SELECT 'pool', p.id, p.exchange_id, 'ready', ?, ?, ?, ? \
+             FROM pools p JOIN exchanges e ON e.id = p.exchange_id WHERE e.chain_id = ?",
+            (
+                expected["v3_newest_block"],
+                marker,
+                expected["v3_newest_block"],
+                marker,
+                CHAIN,
+            ),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             SELECT 'managed_pool', mp.id, pm.exchange_id, 'ready', ?, ?, ?, ? \
+             FROM managed_pools mp \
+             JOIN pool_managers pm ON pm.id = mp.manager_id \
+             JOIN exchanges e ON e.id = pm.exchange_id WHERE e.chain_id = ?",
+            (
+                expected["v4_newest_block"],
+                marker,
+                expected["v4_newest_block"],
+                marker,
+                CHAIN,
+            ),
+        )
     return copy
+
+
+def _mark_pool_cursor_ready(
+    database_path: pathlib.Path,
+    *,
+    chain_id: int = CHAIN,
+    pool_address: str,
+    block: int,
+    synced_through: int | None = None,
+) -> None:
+    """Mark one V3 pool's per-pool cursor ready with complete coverage evidence."""
+    marker = f"0x{'22' * 32}"
+    synced = block if synced_through is None else synced_through
+    with sqlite_connection(database_path) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             SELECT 'pool', id, exchange_id, 'ready', ?, ?, ?, ? \
+             FROM pools WHERE address = ? AND chain = ?",
+            (block, marker, synced, marker, pool_address, chain_id),
+        )
 
 
 @pytest.fixture
@@ -272,8 +330,9 @@ SECOND_POOL_BLOCK = 5_000
 def two_pool_database(tmp_path: pathlib.Path) -> pathlib.Path:
     """Two V3 pools at different update blocks, landed as one backfill chunk.
 
-    The exchange marker is the chunk's terminal block: the rows and the range end
-    commit together, so the pool rows cannot outlive a refused chunk.
+    The fixture marks both per-pool cursors ready at the chunk's terminal synced
+    coverage after landing the rows, so the derived family anchor matches the
+    exchange terminal block.
     """
     database_path = tmp_path / "two_pools.sqlite3"
     exchange = seed_active_exchange(
@@ -306,6 +365,18 @@ def two_pool_database(tmp_path: pathlib.Path) -> pathlib.Path:
         pool_address=SECOND_POOL_ADDRESS,
         stamp=(SECOND_POOL_BLOCK, 0),
     )
+    _mark_pool_cursor_ready(
+        database_path,
+        pool_address=FIRST_POOL_ADDRESS,
+        block=FIRST_POOL_BLOCK,
+        synced_through=EXCHANGE_BLOCK,
+    )
+    _mark_pool_cursor_ready(
+        database_path,
+        pool_address=SECOND_POOL_ADDRESS,
+        block=SECOND_POOL_BLOCK,
+        synced_through=EXCHANGE_BLOCK,
+    )
     return database_path
 
 
@@ -317,7 +388,7 @@ class TestPerPoolUpdateBlock:
     ) -> None:
         with V3DatabaseSnapshot(chain_id=CHAIN, database_path=two_pool_database) as snapshot:
             assert snapshot.get_newest_block() == EXCHANGE_BLOCK, (
-                "the exchange's aggregate stamp is the one the old wrapper spread over every pool"
+                "the derived family anchor is the minimum ready per-pool synced coverage"
             )
             first = snapshot.get_liquidity_map(FIRST_POOL_ADDRESS)
             second = snapshot.get_liquidity_map(SECOND_POOL_ADDRESS)
@@ -400,6 +471,13 @@ class TestPerPoolUpdateBlock:
                 pool_address=FIRST_POOL_ADDRESS,
                 stamp=(stamp, 0),
             )
+            _mark_pool_cursor_ready(
+                database_path,
+                chain_id=chain,
+                pool_address=FIRST_POOL_ADDRESS,
+                block=factory_block,
+                synced_through=factory_block,
+            )
 
         mainnet = EngineSnapshot(chain_id=CHAIN, database_path=str(database_path), rpc_url=node.url)
         other = EngineSnapshot(
@@ -449,7 +527,9 @@ class TestPerPoolUpdateBlock:
         snapshot = engine.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
         assert snapshot is not None
         assert snapshot["update_block"] is None
-        assert engine.get_chain_snapshot_v3()["newest_block"] == EXCHANGE_BLOCK
+        assert engine.get_chain_snapshot_v3()["newest_block"] is None, (
+            "no ready per-pool cursor => the derived family anchor is None"
+        )
 
 
 # ── the one observation: acquired once, before the database opens ─────────

@@ -103,15 +103,13 @@ pub struct ExchangeSpec {
     /// `aerodrome_v3` (`getSwapFee(address)→uint24`) — their fees come from
     /// an on-chain call per pool rather than a constant or the event.
     pub rpc_fee_call: Option<RpcFeeCall>,
-    /// The persisted `exchanges.last_update_block` (the chunk loop's
-    /// restart cursor — `None` if no chunk has advanced this exchange yet).
-    /// the chunk loop's laggard-computation + the
-    /// `working_start_block` derivation read this; a restarted run resumes
-    /// exactly where the last committed chunk left off (restart-invariant).
+    /// Legacy `exchanges.last_update_block` metadata retained only for the
+    /// retiring forward chunk follower; it is never a snapshot-seed or resume
+    /// authority (the coordinator's per-pool `pool_sync_cursors` are the
+    /// liquidity progress truth).
     pub last_update_block: Option<i64>,
-    /// The stored cursor origin. Forward sync advances initialized exchanges;
-    /// an exchange with no marker or a `cold_boot` origin is refused toward
-    /// the pool update coordinator.
+    /// Legacy `exchanges.cursor_origin` metadata retained only for the
+    /// retiring forward chunk follower; not part of the derived resume state.
     pub cursor_origin: Option<String>,
 }
 

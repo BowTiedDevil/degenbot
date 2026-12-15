@@ -8,10 +8,10 @@ database source wiring (which routes through the Rust ``degenbot-db`` core
 crate) and its read surface.
 
 The database is seeded hermetically from python through the ``degenbot.db``
-write seam (exchange upsert -> last-update-block stamp -> pool rows ->
-liquidity events): no RPC, no fork, and no shipped database file. The first
-write op creates and migrates the schema at the given path; the block stamp
-satisfies the snapshot initializer's ``newest_block`` gate.
+write seam (exchange upsert -> pool chunk -> liquidity rows -> ready per-pool
+cursor): no RPC, no fork, and no shipped database file. The first write op
+creates and migrates the schema at the given path; the ready pool cursor
+supplies the derived ``newest_block`` anchor the snapshot initializer requires.
 """
 
 from collections.abc import Callable, Iterator
@@ -21,9 +21,13 @@ import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.constants import ZERO_ADDRESS
-from degenbot.db import db_advance_pool_cursor, db_apply_v3_pool_chunk
+from degenbot.db import db_apply_v3_pool_chunk
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot, UniswapV3LiquiditySnapshot
-from tests.helpers.database import seed_active_exchange, seed_liquidity_positions
+from tests.helpers.database import (
+    seed_active_exchange,
+    seed_liquidity_positions,
+    sqlite_connection,
+)
 from tests.helpers.fake_head_node import FakeHeadNode
 from tests.helpers.seam import V3PoolRowInput
 
@@ -33,6 +37,20 @@ TOKEN0_ADDRESS = get_checksum_address("0x420000000000000000000000000000000000000
 TOKEN1_ADDRESS = get_checksum_address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")
 FACTORY_ADDRESS = get_checksum_address("0x248ab47bdb8174285daca662ac4fc41e71660cc5")
 SEED_BLOCK = 1_000
+
+
+def _mark_pool_cursor_ready(database_path: Path, pool_address: str, block: int) -> None:
+    """Mark a seeded V3 pool ready at ``block`` with complete cursor evidence."""
+    marker = f"0x{'11' * 32}"
+    with sqlite_connection(database_path) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             SELECT 'pool', id, exchange_id, 'ready', ?, ?, ?, ? \
+             FROM pools WHERE address = ? AND chain = ?",
+            (block, marker, block, marker, pool_address, CHAIN_ID),
+        )
 
 
 def _seed_exchange(database_path: Path) -> int:
@@ -67,6 +85,7 @@ def _seed_pool(database_path: Path, exchange_id: int) -> None:
         pool_address=POOL_ADDRESS,
         stamp=(SEED_BLOCK, 0),
     )
+    _mark_pool_cursor_ready(database_path, POOL_ADDRESS, SEED_BLOCK)
 
 
 @pytest.fixture
@@ -78,15 +97,20 @@ def seeded_v3_database(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def empty_v3_database(tmp_path: Path) -> Path:
+    """A ready V3 snapshot with no liquidity rows (maps miss for any pool)."""
     database_path = tmp_path / "empty_v3.sqlite3"
     exchange_id = _seed_exchange(database_path)
-    db_advance_pool_cursor(
+    db_apply_v3_pool_chunk(
         database_path=str(database_path),
         chain_id=CHAIN_ID,
+        kind="uniswap_v3",
         exchange_id=exchange_id,
+        fee_denominator=10000,
         first_block=1,
         terminal_block=SEED_BLOCK,
+        rows=[V3PoolRowInput(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
     )
+    _mark_pool_cursor_ready(database_path, POOL_ADDRESS, SEED_BLOCK)
     return database_path
 
 

@@ -64,6 +64,11 @@ const SEEDED: &str = "
     INSERT INTO managed_pool_liquidity_positions
         (id, managed_pool_id, tick, liquidity_net, liquidity_gross) VALUES
         (1, 20, -240, '500', '500');
+    INSERT INTO pool_sync_cursors
+        (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,
+         synced_through_block, synced_through_hash) VALUES
+        ('pool', 10, 1, 'ready', 100, '0x1111111111111111111111111111111111111111111111111111111111111111', 100, '0x1111111111111111111111111111111111111111111111111111111111111111'),
+        ('managed_pool', 20, 1, 'ready', 100, '0x2222222222222222222222222222222222222222222222222222222222222222', 100, '0x2222222222222222222222222222222222222222222222222222222222222222');
 ";
 
 fn v3_pool() -> Address {
@@ -191,7 +196,7 @@ fn a_later_writer_commit_never_advances_the_frozen_cut() {
         .unwrap();
     writer
         .execute(
-            "UPDATE exchanges SET last_update_block = 110 WHERE id = 1",
+            "UPDATE pool_sync_cursors SET snapshot_block = 110, synced_through_block = 110 WHERE exchange_id = 1",
             [],
         )
         .unwrap();
@@ -521,7 +526,7 @@ fn a_released_cut_never_serves_a_later_writer_commit() {
         .unwrap();
     writer
         .execute_batch(
-            "UPDATE exchanges SET last_update_block = 110 WHERE id = 1;
+            "UPDATE pool_sync_cursors SET snapshot_block = 110, synced_through_block = 110 WHERE exchange_id = 1;
              INSERT INTO liquidity_positions (id, pool_id, tick, liquidity_net, liquidity_gross)
                  VALUES (3, 10, 60, '77', '77');
              INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals)
@@ -599,4 +604,305 @@ fn an_in_flight_read_finishes_before_the_commit() {
         .join()
         .unwrap()
         .expect("the commit runs once the read ends");
+}
+
+/// Seed the same V3 address, V4 manager, and V4 pool hash on chains 1 and 8453
+/// with distinct ticks. Each chain is either Proven (ready cursors) or
+/// Unproven (Discovered), and the insertion order can be reversed so an
+/// unordered LIMIT 1 lookup would be caught in both orders.
+fn seed_duplicate_identities(database: &Path, proven_chain: i64, reverse: bool) {
+    const V3_SAME: &str = "0x0000000000000000000000000000000000000010";
+    const V4_SAME: &str = "0x0000000000000000000000000000000000000020";
+    const V4_HASH: &str = "0x4444444444444444444444444444444444444444444444444444444444444444";
+
+    let chain_rows = |chain: i64,
+                      v3_ex: i64,
+                      v4_ex: i64,
+                      pool_id: i64,
+                      managed_id: i64,
+                      manager_id: i64,
+                      v3_gross: &str,
+                      v4_gross: &str,
+                      block: i64,
+                      hash: &str|
+     -> String {
+        let state = if chain == proven_chain {
+            "ready"
+        } else {
+            "discovered"
+        };
+        format!(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
+               ({v3_ex}, {chain}, 'uniswap_v3', 1, {block}, '0x00000000000000000000000000000000000000f1'),
+               ({v4_ex}, {chain}, 'uniswap_v4', 1, {block}, '0x00000000000000000000000000000000000000f2');
+             INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
+               ({pool_id}, '{V3_SAME}', {chain}, 'uniswap_v3', 1, 2, {v3_ex});
+             INSERT INTO uniswap_v3_pools
+               (pool_id, tick_spacing, liquidity_update_block, liquidity_update_log_index,
+                fee_token0, fee_token1, fee_denominator)
+               VALUES ({pool_id}, 10, {block}, 0, 500, 500, 1000000);
+             INSERT INTO liquidity_positions
+               (id, pool_id, tick, liquidity_net, liquidity_gross)
+               VALUES ({pool_id}, {pool_id}, 10, '{v3_gross}', '{v3_gross}');
+             INSERT INTO pool_managers (id, address, chain, kind, state_view, exchange_id) VALUES
+               ({manager_id}, '{V4_SAME}', {chain}, 'uniswap_v4', NULL, {v4_ex});
+             INSERT INTO managed_pools (id, kind, manager_id) VALUES
+               ({managed_id}, 'uniswap_v4', {manager_id});
+             INSERT INTO uniswap_v4_pools
+               (managed_pool_id, pool_hash, hooks, currency0_id, currency1_id,
+                fee_currency0, fee_currency1, fee_denominator, tick_spacing, liquidity_update_block)
+               VALUES ({managed_id}, '{V4_HASH}', '0x0000000000000000000000000000000000000000',
+                       1, 2, 500, 500, 1000000, 10, {block});
+             INSERT INTO managed_pool_liquidity_positions
+               (id, managed_pool_id, tick, liquidity_net, liquidity_gross)
+               VALUES ({managed_id}, {managed_id}, 10, '{v4_gross}', '{v4_gross}');
+             INSERT INTO pool_sync_cursors
+               (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,
+                synced_through_block, synced_through_hash) VALUES
+               ('pool', {pool_id}, {v3_ex}, '{state}', {block}, '{hash}', {block}, '{hash}'),
+               ('managed_pool', {managed_id}, {v4_ex}, '{state}', {block}, '{hash}', {block}, '{hash}');
+             "
+        )
+    };
+
+    let one = chain_rows(
+        1,
+        1,
+        2,
+        10,
+        30,
+        1,
+        "111",
+        "333",
+        100,
+        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let two = chain_rows(
+        CHAIN,
+        3,
+        4,
+        20,
+        31,
+        2,
+        "222",
+        "444",
+        200,
+        "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    );
+    let mut sql = String::from(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
+           (1, 1, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
+           (2, 1, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);",
+    );
+    if reverse {
+        sql.push_str(&two);
+        sql.push_str(&one);
+    } else {
+        sql.push_str(&one);
+        sql.push_str(&two);
+    }
+    seed(database, &sql);
+}
+
+#[test]
+fn duplicate_identity_admission_is_chain_specific_in_both_orders() {
+    use crate::read::{ExchangeFamily, FamilyAnchor};
+
+    let v3 =
+        Address::parse_checksummed("0x0000000000000000000000000000000000000010", None).unwrap();
+    let manager =
+        Address::parse_checksummed("0x0000000000000000000000000000000000000020", None).unwrap();
+    let hash = B256::from_slice(
+        &alloy::hex::decode("4444444444444444444444444444444444444444444444444444444444444444")
+            .unwrap(),
+    );
+    let v3_ref = PoolRef::v3(v3);
+    let v4_ref = PoolRef::v4(manager, hash);
+
+    for (proven_chain, reverse) in [(1_i64, false), (CHAIN, true)] {
+        let dir = TempDir::new().unwrap();
+        let database = write_database(dir.path());
+        seed_duplicate_identities(&database, proven_chain, reverse);
+
+        let (held, _state) = HeldRead::open_for_chain(&database, CHAIN).unwrap();
+        if proven_chain == CHAIN {
+            assert_eq!(
+                held.family_anchor(CHAIN, ExchangeFamily::V3).unwrap(),
+                FamilyAnchor::Proven(200)
+            );
+            assert_eq!(
+                held.family_anchor(CHAIN, ExchangeFamily::V4).unwrap(),
+                FamilyAnchor::Proven(200)
+            );
+            let v3_snapshot = held.pool_snapshot(&v3_ref).unwrap().expect("8453 V3 map");
+            assert_eq!(
+                v3_snapshot
+                    .liquidity()
+                    .tick_data
+                    .get(&10)
+                    .unwrap()
+                    .liquidity_gross
+                    .to::<u64>(),
+                222,
+                "the bound chain's own V3 ticks are returned, not chain 1's 111"
+            );
+            assert_eq!(v3_snapshot.update_block(), Some(200));
+            let v4_snapshot = held.pool_snapshot(&v4_ref).unwrap().expect("8453 V4 map");
+            assert_eq!(
+                v4_snapshot
+                    .liquidity()
+                    .tick_data
+                    .get(&10)
+                    .unwrap()
+                    .liquidity_gross
+                    .to::<u64>(),
+                444,
+                "the bound chain's own V4 ticks are returned, not chain 1's 333"
+            );
+            assert_eq!(v4_snapshot.update_block(), Some(200));
+            assert_eq!(
+                held.pool_snapshot_for_chain(1, &v3_ref).unwrap(),
+                None,
+                "a cut bound to 8453 refuses an explicit chain-1 map read"
+            );
+        } else {
+            assert_eq!(
+                held.family_anchor(CHAIN, ExchangeFamily::V3).unwrap(),
+                FamilyAnchor::Unproven
+            );
+            assert_eq!(
+                held.family_anchor(CHAIN, ExchangeFamily::V4).unwrap(),
+                FamilyAnchor::Unproven
+            );
+            assert_eq!(
+                held.pool_snapshot(&v3_ref).unwrap(),
+                None,
+                "the unproven bot chain bypasses V3 DB maps despite proven chain 1"
+            );
+            assert_eq!(
+                held.pool_snapshot(&v4_ref).unwrap(),
+                None,
+                "the unproven bot chain bypasses V4 DB maps despite proven chain 1"
+            );
+        }
+        held.close().unwrap();
+
+        let (chain_one, _state) = HeldRead::open_for_chain(&database, 1).unwrap();
+        if proven_chain == 1 {
+            assert_eq!(
+                chain_one
+                    .pool_snapshot(&v3_ref)
+                    .unwrap()
+                    .unwrap()
+                    .liquidity()
+                    .tick_data
+                    .get(&10)
+                    .unwrap()
+                    .liquidity_gross
+                    .to::<u64>(),
+                111
+            );
+            assert_eq!(
+                chain_one
+                    .pool_snapshot(&v4_ref)
+                    .unwrap()
+                    .unwrap()
+                    .liquidity()
+                    .tick_data
+                    .get(&10)
+                    .unwrap()
+                    .liquidity_gross
+                    .to::<u64>(),
+                333
+            );
+        } else {
+            assert_eq!(chain_one.pool_snapshot(&v3_ref).unwrap(), None);
+            assert_eq!(chain_one.pool_snapshot(&v4_ref).unwrap(), None);
+        }
+        chain_one.close().unwrap();
+
+        let (unbound, _state) = HeldRead::open(&database).unwrap();
+        assert_eq!(
+            unbound.pool_snapshot(&v3_ref).unwrap(),
+            None,
+            "an unbound cut refuses an identity present on two chains"
+        );
+        assert_eq!(unbound.pool_snapshot(&v4_ref).unwrap(), None);
+        unbound.close().unwrap();
+    }
+}
+
+#[test]
+fn held_pool_snapshots_reuse_cached_family_anchors_for_many_pools() {
+    use crate::read::{ExchangeFamily, FamilyAnchor};
+
+    const POOLS: i64 = 512;
+    let hash = format!("0x{}", "11".repeat(32));
+    let dir = TempDir::new().unwrap();
+    let database = write_database(dir.path());
+    let mut sql = String::from(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
+           (1, 8453, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
+           (2, 8453, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);
+         INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
+           (1, 8453, 'uniswap_v3', 1, 100, '0x00000000000000000000000000000000000000f1');",
+    );
+    for index in 1..=POOLS {
+        let pool_id = 100 + index;
+        let address = format!("0x{index:0>40}");
+        sql.push_str(&format!(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id)
+               VALUES ({pool_id}, '{address}', 8453, 'uniswap_v3', 1, 2, 1);
+             INSERT INTO uniswap_v3_pools
+               (pool_id, tick_spacing, liquidity_update_block, liquidity_update_log_index,
+                fee_token0, fee_token1, fee_denominator)
+               VALUES ({pool_id}, 10, 100, 0, 500, 500, 1000000);
+             INSERT INTO liquidity_positions
+               (id, pool_id, tick, liquidity_net, liquidity_gross)
+               VALUES ({pool_id}, {pool_id}, 10, '100', '100');
+             INSERT INTO pool_sync_cursors
+               (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,
+                synced_through_block, synced_through_hash)
+               VALUES ('pool', {pool_id}, 1, 'ready', 100, '{hash}', 100, '{hash}');
+             "
+        ));
+    }
+    seed(&database, &sql);
+
+    let (held, _state) = HeldRead::open_for_chain(&database, CHAIN).unwrap();
+    assert_eq!(held.anchor_computation_count(), 0);
+    for index in 1..=POOLS {
+        let address: Address = format!("0x{index:0>40}").parse().unwrap();
+        let snapshot = held
+            .pool_snapshot(&PoolRef::v3(address))
+            .unwrap()
+            .expect("ready pool map");
+        assert_eq!(
+            snapshot
+                .liquidity()
+                .tick_data
+                .get(&10)
+                .unwrap()
+                .liquidity_gross
+                .to::<u64>(),
+            100
+        );
+    }
+    assert_eq!(
+        held.anchor_computation_count(),
+        1,
+        "whole-chain family anchors are computed once for the cut, not once per pool"
+    );
+    assert_eq!(
+        held.family_anchor(CHAIN, ExchangeFamily::V3).unwrap(),
+        FamilyAnchor::Proven(100)
+    );
+    assert_eq!(
+        held.anchor_computation_count(),
+        1,
+        "subsequent anchor reads reuse the cached aggregate"
+    );
+    held.close().unwrap();
 }

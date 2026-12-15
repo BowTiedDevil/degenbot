@@ -733,14 +733,20 @@ impl PyBot {
     ///
     /// Called at Python `Bot.__init__` time when a DB path is configured
     /// (eager construction-time load). Opens the core's held read over
-    /// `db_path` and reads `S = min(fetch_newest_update_block(V3), V4)` inside
-    /// that one frozen cut. No tick rows are copied here: pool construction
-    /// resolves them per pool from a tracked holder of the same cut (the
-    /// tick-map assembly's Db arm), answering `Tracked` coverage on a hit.
+    /// `db_path` and reads `S = min(proven V3 family anchor, proven V4 family
+    /// anchor)` inside that one frozen cut. Each anchor is derived from ready
+    /// per-pool cursor coverage; an absent family contributes nothing, while a
+    /// non-empty unproven family vetoes the seed (`S = None`) and the held cut
+    /// bypasses all per-pool DB maps so the resume is a genuine chain cold
+    /// start. Legacy exchange markers are never consulted. No tick rows are
+    /// copied here: pool construction resolves them per pool from a tracked
+    /// holder of the same cut (the tick-map assembly's Db arm), answering
+    /// `Tracked` coverage on a hit only when the snapshot is fully proven.
     ///
-    /// `None`/cold-start (no pools) is NOT an error — the pump anchors on
-    /// `first_observed_block` at resume. Call exactly once, at construction:
-    /// the held read transaction and the snapshot seed block are armed here.
+    /// `None` (no pools or an unproven snapshot) is NOT an error — the pump
+    /// anchors on `first_observed_block` at resume. Call exactly once, at
+    /// construction: the held read transaction and the snapshot seed block are
+    /// armed here.
     ///
     /// # Errors
     /// `PyRuntimeError` on a DB open/read failure or a liquidity value
@@ -4449,6 +4455,23 @@ mod tests {
             );
             db.upsert_v3_liquidity_positions(pool_id, &tick_data)
                 .unwrap();
+            let exchange_id: i64 = db
+                .lock()
+                .query_row(
+                    "SELECT id FROM exchanges WHERE name = 'uniswap_v3' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let hash = format!("0x{}", "11".repeat(32));
+            db.lock()
+                .execute_batch(&format!(
+                    "INSERT INTO pool_sync_cursors \
+                     (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                      synced_through_block, synced_through_hash) \
+                     VALUES ('pool', {pool_id}, {exchange_id}, 'ready', 100, '{hash}', 100, '{hash}')"
+                ))
+                .unwrap();
         }
         // The writable connection is dropped here; the file persists.
 
@@ -4557,6 +4580,23 @@ mod tests {
                 },
             );
             db.upsert_v3_liquidity_positions(pool_id, &tick_data)
+                .unwrap();
+            let exchange_id: i64 = db
+                .lock()
+                .query_row(
+                    "SELECT id FROM exchanges WHERE name = 'uniswap_v3' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let hash = format!("0x{}", "11".repeat(32));
+            db.lock()
+                .execute_batch(&format!(
+                    "INSERT INTO pool_sync_cursors \
+                     (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                      synced_through_block, synced_through_hash) \
+                     VALUES ('pool', {pool_id}, {exchange_id}, 'ready', 100, '{hash}', 100, '{hash}')"
+                ))
                 .unwrap();
         }
         pyo3::Python::attach(|py| {
@@ -4678,13 +4718,26 @@ mod tests {
             let handle = py_bot
                 .db_handle()
                 .expect("a successful snapshot load must arm the cached DegenbotDb handle");
-            // Sanity: the holder is usable for a read — the snapshot seed
-            // block computed at load time is readable through the retained cut
-            // (proving the held transaction is not dropped).
-            assert!(
-                py_bot.snapshot_seed_block(py).is_some(),
-                "parity fixture must record a non-cold-start snapshot seed block"
+            // The parity fixture's per-pool cursors are Discovered, so the
+            // truthful derived seed is None even though the legacy exchange
+            // marker carries a block. The retained cut is still armed and
+            // readable (tokens are a non-map read).
+            assert_eq!(
+                py_bot.snapshot_seed_block(py),
+                None,
+                "Discovered cursors must yield a conservative None seed, ignoring legacy markers"
             );
+            let held = py_bot.db.lock();
+            assert!(
+                !held
+                    .as_ref()
+                    .expect("successful load retains the cut")
+                    .token_catalog(8453)
+                    .expect("retained cut still serves non-map reads")
+                    .is_empty(),
+                "the held cut stays armed after a None seed"
+            );
+            drop(held);
             // Two clones don't interfere — PyBot retains its own Arc.
             let _second = py_bot.db_handle();
             assert!(py_bot.db_handle().is_some());

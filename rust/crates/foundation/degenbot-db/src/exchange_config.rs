@@ -5,7 +5,8 @@
 //! row a pool-exchange scope names, flip its `active` flag, and register a V4
 //! `pool_managers` row — none of them moves a cursor position, starts a run, or
 //! records lifecycle. They are not casual either: an exchange row's
-//! `(last_update_block, cursor_origin)` pair IS the resume claim
+//! `(last_update_block, cursor_origin)` pair is legacy metadata for the retiring
+//! forward follower, not the coordinator resume claim (per-pool cursors are)
 //! [`crate::sync::pool_chunk`] validates every chunk against, so the writer
 //! that creates and activates an exchange decides whether its projection can
 //! resume at all.

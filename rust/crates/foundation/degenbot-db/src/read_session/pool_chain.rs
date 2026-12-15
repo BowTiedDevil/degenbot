@@ -159,7 +159,9 @@ impl PoolChainScope {
 /// Neither the maps nor a per-pool update stamp appears here. The maps are the
 /// bulky half and live in [`PoolChainLiquiditySnapshot`]; the per-pool stamp
 /// belongs to one pool's map, and [`PoolChainReadSession::pool_snapshot`] is the
-/// door that binds it. The aggregate's `newest_block` is the FAMILY clock the
+/// door that binds it. The aggregate's `newest_block` is the FAMILY conservative
+/// per-pool coverage anchor (minimum ready `synced_through_block`; legacy
+/// exchange-marker metadata is not read) the
 /// raw newest-block read reports, never a per-pool stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolChainSnapshot {
@@ -182,10 +184,10 @@ impl PoolChainSnapshot {
         self.family
     }
 
-    /// The newest `exchanges.last_update_block` across the family's
-    /// exchanges, or `None` when no exchange row carries one — the raw
-    /// newest-block read's own miss semantics (an empty set and a NULL stamp
-    /// both answer nothing).
+    /// The family's conservative cursor-derived coverage anchor (the minimum
+    /// ready `synced_through_block` when all relevant subjects are complete),
+    /// or `None` when the family is empty or unproven. Legacy exchange markers
+    /// are not read.
     #[must_use]
     pub const fn newest_block(&self) -> Option<i64> {
         self.newest_block

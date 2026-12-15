@@ -170,10 +170,14 @@ fn fixture_db_path() -> PathBuf {
 ///   b. construct a `Bot` for that chain,
 ///   c. call `Bot::load_snapshot_from_db(&snap, chain)` — pure Rust, reads `S`
 ///      inside the held tx (no `SnapshotStore` materialization)
-///      that emits `S = MIN(last_update_block)` over the V3/V4 `exchanges`
-///      rows for the chain (here `S = 12_340_000` = min(V3 `12_345_000`, V4
-///      `12_340_000`)); no tick dict ever crosses the FFI (the DB read is owned
-///      by `degenbot-db`/`degenbot-bot`).
+///      that derives `S` conservatively from the chain's per-pool
+///      `pool_sync_cursors` coverage (a family contributes its minimum
+///      `synced_through_block` only when every relevant pool cursor is `ready`
+///      with complete snapshot/synced evidence). The frozen parity fixture's
+///      cursors are all `discovered`, so the truthful seed is `None` — the
+///      legacy `exchanges.last_update_block` metadata is not a seed anchor.
+///      No tick dict ever crosses the FFI (the DB read is owned by
+///      `degenbot-db`/`degenbot-bot`).
 ///
 /// The remaining two steps — (d) `BlockPump::subscribe(...)` and
 /// (e) `pump.start_from_snapshot(state)` — close the S→W snapshot→WS
@@ -218,15 +222,13 @@ fn fixture_snapshot_seed_block() -> Option<u64> {
         .state_arc()
         .read_at(degenbot_substrate::state_lock::LockSite::Core)
         .snapshot_seed_block();
-    // Fixture DB has V3 ticks at chain 8453 (aerodrome_v3, last_update_block
-    // = 12_345_000) AND an empty V4 family (uniswap_v4 exchange row,
-    // last_update_block = 12_340_000) → S = MIN(V3, V4) = 12_340_000
-    // (the bot loads BOTH families and takes the min as the snapshot anchor
-    // so any participant pool's snapshot is honored).
+    // The parity fixture's per-pool cursors are Discovered (no snapshot or
+    // synced-through coverage), so neither family has a proven ready anchor:
+    // the conservative seed is None (cold start), never the legacy exchange
+    // marker values 12_345_000 / 12_340_000.
     assert_eq!(
-        seed_block,
-        Some(12_340_000),
-        "fixture DB at chain 8453 has V3+V4 exchanges → S = MIN(12345000, 12340000) = 12_340_000"
+        seed_block, None,
+        "discovered per-pool cursors yield no seed anchor; legacy markers are ignored"
     );
     // The seam's clocks and the held read's own typed seed door answer the same
     // number, because both read the one frozen cut.

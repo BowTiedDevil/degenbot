@@ -1,16 +1,17 @@
 //! `Bot::load_snapshot_from_db` seed-block tests. Relocated to the host
 //! crate: they drive `Bot` (the orchestrator facade, which stays here) over
 //! the substrate `BotState` (ADR-067). Fixture-skip + killswitch pin unchanged.
+//! Write-seeded coverage regressions live in `tests/snapshot_seed.rs` so this
+//! production `src` tree names no write-capable DB constructor (ADR-070).
 
 use crate::bot_core::Bot;
 use degenbot_substrate::state_lock::LockSite;
 
 /// `Bot::load_snapshot_from_db` against the parity
 /// fixture DB (`crates/foundation/degenbot-db/tests/fixtures/parity.db`) — opens a
-/// held read, wraps one tracked holder as `HeldTickMaps`, and records
-/// `S = min(newest_update_block(V3), V4)` read INSIDE the held cut. The
-/// `SnapshotStore` is NOT populated (the Store is retired; the held cut
-/// replaces it).
+/// held read, wraps one tracked holder as `HeldTickMaps`, and records the
+/// derived per-pool family seed read INSIDE the held cut. The `SnapshotStore`
+/// is NOT populated (the Store is retired; the held cut replaces it).
 #[test]
 fn load_snapshot_from_db_populates_store_and_seed_block() {
     use degenbot_db::snapshot::TickMapDb;
@@ -37,10 +38,9 @@ fn load_snapshot_from_db_populates_store_and_seed_block() {
 
     let state = bot.state_arc();
     let core = state.read_at(LockSite::Core);
-    // S = min(newest V3, newest V4). The parity fixture records both; the
-    // exact S is whatever the fixture DB carries (we assert it's Some and
-    // matches the per-family min computed independently inside the SAME
-    // held cut).
+    // S = min(proven V3 anchor, proven V4 anchor), or None when any family is
+    // unproven. The parity fixture's Discovered cursors yield None; assert the
+    // core matches the anchors computed independently inside the SAME cut.
     let v3 = seam
         .fetch_newest_update_block(8453, degenbot_db::read::ExchangeFamily::V3)
         .unwrap();
@@ -56,7 +56,7 @@ fn load_snapshot_from_db_populates_store_and_seed_block() {
     assert_eq!(
         core.snapshot_seed_block(),
         expected_s,
-        "snapshot_seed_block must be min(newest_update_block(V3), V4)"
+        "snapshot_seed_block must match the held cut's derived anchors"
     );
 
     drop(seam);

@@ -265,11 +265,14 @@ pub(crate) fn hex_string_to_pool_id(
 #[pymethods]
 impl PyArbEngine {
     /// The snapshot seed block `S` — set at `Bot.__init__` time by
-    /// `Bot::load_snapshot_from_db` for the DB path, OR via
+    /// `Bot::load_snapshot_from_db` from derived ready per-pool family anchors
+    /// for the DB path, OR via
     /// [`set_snapshot_seed_block`](Self::set_snapshot_seed_block) for the
     /// non-DB (file/memory) path (the core auto-backfill inside
     /// `BlockPump::start_from_snapshot` reads `S` from the shared
-    /// `BotState`). `None` = cold-start (no snapshot loaded).
+    /// `BotState`). `None` = cold start: no snapshot loaded OR a non-empty
+    /// unproven family vetoed the seed (in which case the held cut bypasses
+    /// DB tick maps so the resume is genuinely chain-based).
     #[getter]
     fn snapshot_seed_block(&self, py: Python<'_>) -> Option<u64> {
         // GIL hygiene: guards acquired inside the accessor's py.detach.

@@ -235,14 +235,16 @@ class DatabaseSnapshotBase[K]:
         }
 
     def get_newest_block(self) -> BlockNumber | None:
-        """Return newest block.
+        """Return the chain family's derived per-pool coverage anchor.
 
         Reads the cheap metadata aggregate afresh -- a snapshot read is one cut,
         and a cached aggregate would answer a later call from an earlier instant.
         It reads no liquidity row, so it never pays for the bulk scan.
 
         Returns:
-            The newest block number across all exchanges, or None if unavailable.
+            The minimum ready per-pool cursor synced-through block when every
+            family subject has complete coverage, or None for an empty/unproven
+            family (legacy exchange-wide markers are not consulted).
 
         """
         return cast(

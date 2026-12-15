@@ -83,6 +83,7 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,12 +98,12 @@ use crate::error::DbError;
 use crate::maintenance::ParticipantGuard;
 use crate::migrate::{ensure_schema_at_open, SchemaState};
 use crate::pragma::apply_open_pragmas;
-use crate::read::{exchange_clocks_on_conn, ExchangeClocks};
+use crate::read::{exchange_clocks_on_conn, ExchangeClocks, ExchangeFamily, FamilyAnchor};
 use crate::read_session::now_ms;
 use crate::read_session::{
-    exchange_statuses_on, path_graph_on, pool_construction_input_on, pool_snapshot_on,
-    token_catalog_on, ExchangeStatuses, Observation, Observe, PathGraph, Policy,
-    PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, TokenCatalog,
+    exchange_statuses_on, path_graph_on, pool_construction_input_on, token_catalog_on,
+    ExchangeStatuses, Observation, Observe, PathGraph, Policy, PoolConstructionInput, PoolRef,
+    PoolSnapshot, ReadError, TokenCatalog,
 };
 use crate::sync::identity::ProjectionId;
 use crate::sync::registry::RunRegistry;
@@ -174,9 +175,17 @@ pub struct HeldReadHolder<P: Policy> {
 struct Inner {
     connection: Mutex<Connection>,
     database: PathBuf,
+    /// The bot chain this cut was opened for. Pool-map admission and map/update
+    /// reads use this chain and never fall back to an address-only query.
+    expected_chain: Option<i64>,
+    /// The immutable per-chain family anchors computed once inside this frozen
+    /// cut and reused by every held pool-map admission read.
+    clocks_cache: Mutex<HashMap<i64, ExchangeClocks>>,
     participation: Mutex<Option<ParticipantGuard>>,
     holders: Mutex<Holders>,
     teardown: Mutex<()>,
+    #[cfg(test)]
+    anchor_computations: std::sync::atomic::AtomicUsize,
 }
 
 /// The holder book: whether the cut is still admitting readers, whether it has
@@ -249,6 +258,25 @@ impl<P: Policy> Drop for HeldReadHolder<P> {
     }
 }
 
+impl<P: Policy> HeldReadHolder<P> {
+    /// Serve a cached-read hit only while the cut is still open.
+    ///
+    /// The closed flag is read under the same holder mutex `close` uses to set
+    /// it before draining, so once a close starts no cached hit can return:
+    /// the caller gets [`ReadError::HeldReadClosed`] exactly like a live door.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::HeldReadClosed`] once a close has started.
+    pub fn with_open<T>(&self, read: impl FnOnce() -> T) -> Result<T, ReadError> {
+        let holders = self.inner.holders.lock();
+        if holders.closed {
+            return Err(ReadError::HeldReadClosed);
+        }
+        Ok(read())
+    }
+}
+
 impl Inner {
     fn close(&self, budget: Duration) -> Result<(), HeldReadCloseError> {
         let _teardown = self.teardown.lock();
@@ -318,7 +346,47 @@ impl Inner {
     }
 
     fn pool_snapshot(&self, pool: &PoolRef) -> Result<Option<PoolSnapshot>, ReadError> {
-        self.read(|connection| pool_snapshot_on(connection, pool))
+        self.pool_snapshot_scoped(self.expected_chain, pool)
+    }
+
+    fn pool_snapshot_for_chain(
+        &self,
+        chain_id: i64,
+        pool: &PoolRef,
+    ) -> Result<Option<PoolSnapshot>, ReadError> {
+        self.pool_snapshot_scoped(Some(chain_id), pool)
+    }
+
+    fn pool_snapshot_scoped(
+        &self,
+        requested_chain: Option<i64>,
+        pool: &PoolRef,
+    ) -> Result<Option<PoolSnapshot>, ReadError> {
+        let chain_id = match (self.expected_chain, requested_chain) {
+            (Some(expected), Some(requested)) if expected != requested => {
+                return self.read(|_| Ok(None));
+            }
+            (Some(expected), _) => expected,
+            (None, Some(requested)) => requested,
+            (None, None) => {
+                let Some(unique) = self.read(|connection| {
+                    Ok(crate::read_session::held_pool_chain_unique_on_conn(
+                        connection, pool,
+                    )?)
+                })?
+                else {
+                    return Ok(None);
+                };
+                unique
+            }
+        };
+        let clocks = self.exchange_clocks(chain_id)?;
+        if !clocks.snapshot_proven() {
+            return Ok(None);
+        }
+        self.read(|connection| {
+            crate::read_session::held_pool_snapshot_on(connection, chain_id, clocks, pool)
+        })
     }
 
     fn token_catalog(&self, chain_id: i64) -> Result<TokenCatalog, ReadError> {
@@ -335,7 +403,19 @@ impl Inner {
     }
 
     fn exchange_clocks(&self, chain_id: i64) -> Result<ExchangeClocks, ReadError> {
-        self.read(|connection| Ok(exchange_clocks_on_conn(connection, chain_id)?))
+        let connection = self.connection.lock();
+        if self.holders.lock().closed {
+            return Err(ReadError::HeldReadClosed);
+        }
+        if let Some(clocks) = self.clocks_cache.lock().get(&chain_id).copied() {
+            return Ok(clocks);
+        }
+        let clocks = exchange_clocks_on_conn(&connection, chain_id)?;
+        #[cfg(test)]
+        self.anchor_computations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.clocks_cache.lock().insert(chain_id, clocks);
+        Ok(clocks)
     }
 
     fn exchange_statuses(
@@ -391,7 +471,19 @@ impl HeldRead<Observe> {
     /// database's fence, [`DbError::Sqlite`] on a connection/PRAGMA/DDL failure,
     /// and [`DbError::UnrecognizedSchema`] for an unrecognized file.
     pub fn open(path: &Path) -> Result<(Self, SchemaState), DbError> {
-        Self::open_with(path)
+        Self::open_with(path, None)
+    }
+
+    /// Open the frozen cut bound to the bot's expected `chain_id`: every held
+    /// pool snapshot admits and reads maps/update clocks for that chain only,
+    /// so duplicate pool identities on another chain can neither drive
+    /// admission nor leak ticks.
+    ///
+    /// # Errors
+    ///
+    /// Same open errors as [`Self::open`].
+    pub fn open_for_chain(path: &Path, chain_id: i64) -> Result<(Self, SchemaState), DbError> {
+        Self::open_with(path, Some(chain_id))
     }
 
     /// Open the frozen cut over an in-memory database (tests, and a consumer
@@ -402,10 +494,10 @@ impl HeldRead<Observe> {
     ///
     /// [`DbError::Sqlite`] on a connection/PRAGMA/DDL failure.
     pub fn open_in_memory() -> Result<(Self, SchemaState), DbError> {
-        Self::open_with(Path::new(IN_MEMORY))
+        Self::open_with(Path::new(IN_MEMORY), None)
     }
 
-    fn open_with(path: &Path) -> Result<(Self, SchemaState), DbError> {
+    fn open_with(path: &Path, expected_chain: Option<i64>) -> Result<(Self, SchemaState), DbError> {
         let in_memory = path == Path::new(IN_MEMORY);
         let participant = if in_memory {
             None
@@ -423,6 +515,8 @@ impl HeldRead<Observe> {
                 inner: Arc::new(Inner {
                     connection: Mutex::new(connection),
                     database,
+                    expected_chain,
+                    clocks_cache: Mutex::new(HashMap::new()),
                     participation: Mutex::new(participant),
                     holders: Mutex::new(Holders {
                         closed: false,
@@ -430,6 +524,8 @@ impl HeldRead<Observe> {
                         held: 0,
                     }),
                     teardown: Mutex::new(()),
+                    #[cfg(test)]
+                    anchor_computations: std::sync::atomic::AtomicUsize::new(0),
                 }),
                 _policy: PhantomData,
             },
@@ -437,8 +533,9 @@ impl HeldRead<Observe> {
         ))
     }
 
-    /// Both exchange families' newest liquidity clocks, read inside this one
-    /// transaction — the coherent stamp pair the snapshot seed block spends.
+    /// Both exchange families' conservative per-pool coverage anchors, read
+    /// inside this one transaction — the coherent pair the snapshot seed block
+    /// spends; legacy exchange-marker metadata is not consulted.
     ///
     /// # Errors
     ///
@@ -447,24 +544,64 @@ impl HeldRead<Observe> {
         self.inner.exchange_clocks(chain_id)
     }
 
-    /// The snapshot seed block `S = min(newest_update_block(V3), V4)` this cut
-    /// froze, read inside this one transaction.
+    /// The full three-state family anchor for `chain_id` + `family`, read
+    /// inside this cut.
     ///
     /// # Errors
     ///
-    /// [`ReadError::Db`] when a query fails, or when a stored
-    /// `last_update_block` is negative (invalid DB state).
+    /// [`ReadError::Db`] when a query fails.
+    pub fn family_anchor(
+        &self,
+        chain_id: i64,
+        family: ExchangeFamily,
+    ) -> Result<FamilyAnchor, ReadError> {
+        Ok(self.inner.exchange_clocks(chain_id)?.anchor(family))
+    }
+
+    /// The snapshot seed block `S = min(proven V3, proven V4)` this cut froze,
+    /// derived from per-pool cursor coverage inside this one transaction (no
+    /// legacy exchange-marker read). An absent family contributes nothing; a
+    /// non-empty unproven family vetoes the seed (`None`), and this cut then
+    /// bypasses per-pool DB maps so the resume is a genuine chain cold start.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails, or when a stored per-pool coverage
+    /// block is negative (invalid DB state).
     pub fn snapshot_seed_block(&self, chain_id: i64) -> Result<Option<u64>, ReadError> {
         Ok(self.inner.exchange_clocks(chain_id)?.seed_block()?)
     }
 
-    /// One pool's coherent liquidity state, read inside this cut.
+    /// One pool's coherent liquidity state, read inside this cut for the
+    /// expected chain bound at open (or a unique chain for an unbound cut).
     ///
     /// # Errors
     ///
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn pool_snapshot(&self, pool: &PoolRef) -> Result<Option<PoolSnapshot>, ReadError> {
         self.inner.pool_snapshot(pool)
+    }
+
+    /// One pool's coherent liquidity state for an explicit chain. A cut bound
+    /// to a different chain refuses (`None`) rather than reading the other
+    /// chain's ticks.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    pub fn pool_snapshot_for_chain(
+        &self,
+        chain_id: i64,
+        pool: &PoolRef,
+    ) -> Result<Option<PoolSnapshot>, ReadError> {
+        self.inner.pool_snapshot_for_chain(chain_id, pool)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anchor_computation_count(&self) -> usize {
+        self.inner
+            .anchor_computations
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// One chain's coherent token catalog, read inside this cut.
@@ -582,13 +719,42 @@ impl HeldReadHolder<Observe> {
         self.inner.exchange_clocks(chain_id)
     }
 
-    /// One pool's coherent liquidity state, read inside the shared cut.
+    /// The full three-state family anchor for `chain_id` + `family`, read inside
+    /// the shared cut.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails.
+    pub fn family_anchor(
+        &self,
+        chain_id: i64,
+        family: ExchangeFamily,
+    ) -> Result<FamilyAnchor, ReadError> {
+        Ok(self.inner.exchange_clocks(chain_id)?.anchor(family))
+    }
+
+    /// One pool's coherent liquidity state, read inside the shared cut for the
+    /// expected chain bound at open (or a unique chain for an unbound cut).
     ///
     /// # Errors
     ///
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn pool_snapshot(&self, pool: &PoolRef) -> Result<Option<PoolSnapshot>, ReadError> {
         self.inner.pool_snapshot(pool)
+    }
+
+    /// One pool's coherent liquidity state for an explicit chain; a cut bound
+    /// to a different chain refuses (`None`).
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    pub fn pool_snapshot_for_chain(
+        &self,
+        chain_id: i64,
+        pool: &PoolRef,
+    ) -> Result<Option<PoolSnapshot>, ReadError> {
+        self.inner.pool_snapshot_for_chain(chain_id, pool)
     }
 
     /// One chain's coherent token catalog, read inside the shared cut.

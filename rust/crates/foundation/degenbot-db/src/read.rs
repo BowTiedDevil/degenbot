@@ -45,45 +45,124 @@ impl ExchangeFamily {
     }
 }
 
-/// Both exchange families' newest `exchanges.last_update_block`, read in one
-/// transaction: the coherent stamp pair a snapshot-seed decision and the
-/// per-family clock door both spend.
+/// One exchange family's per-pool cursor-derived snapshot anchor.
+///
+/// The three states are deliberately distinct: an absent family cannot anchor
+/// or veto a seed, while a non-empty family with any pending/incomplete subject
+/// makes the whole snapshot unproven (it must never be discarded as though the
+/// family were absent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FamilyAnchor {
+    /// No relevant managed subjects exist for this family on the chain.
+    #[default]
+    Empty,
+    /// Every relevant subject is `ready` with complete snapshot/synced
+    /// coordinates; carries the minimum `synced_through_block`.
+    Proven(i64),
+    /// The family has relevant subjects, but at least one is pending or lacks
+    /// complete snapshot/synced evidence.
+    Unproven,
+}
+
+impl FamilyAnchor {
+    /// The proven coverage block, or `None` for `Empty`/`Unproven`.
+    #[must_use]
+    pub const fn proven_block(self) -> Option<i64> {
+        match self {
+            Self::Proven(block) => Some(block),
+            Self::Empty | Self::Unproven => None,
+        }
+    }
+
+    /// Whether this is the non-empty but unproven state.
+    #[must_use]
+    pub const fn is_unproven(self) -> bool {
+        matches!(self, Self::Unproven)
+    }
+}
+
+/// Both exchange families' per-pool cursor anchors, read in one transaction:
+/// the coherent pair a snapshot-seed decision and the per-family clock door
+/// spend. Each family is represented as [`FamilyAnchor`] so an absent family
+/// is never conflated with a present-but-unproven family. Legacy
+/// `exchanges.last_update_block` metadata is never consulted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExchangeClocks {
-    /// The newest `last_update_block` across the chain's V3-family exchanges.
-    pub v3: Option<i64>,
-    /// The newest `last_update_block` across the chain's V4-family exchanges.
-    pub v4: Option<i64>,
+    /// The V3-family anchor.
+    pub v3: FamilyAnchor,
+    /// The V4-family anchor.
+    pub v4: FamilyAnchor,
 }
 
 impl ExchangeClocks {
-    /// The newest stamp of one family.
+    /// The anchor of one family.
     #[must_use]
-    pub const fn newest(&self, family: ExchangeFamily) -> Option<i64> {
+    pub const fn anchor(&self, family: ExchangeFamily) -> FamilyAnchor {
         match family {
             ExchangeFamily::V3 => self.v3,
             ExchangeFamily::V4 => self.v4,
         }
     }
 
-    /// The snapshot seed block `S = min(V3, V4)` these clocks admit.
+    /// The newest proven stamp of one family, or `None` when that family is
+    /// empty or unproven.
+    #[must_use]
+    pub const fn newest(&self, family: ExchangeFamily) -> Option<i64> {
+        self.anchor(family).proven_block()
+    }
+
+    /// Whether every non-empty family is proven. When false, the snapshot seed
+    /// is unusable and the held cut must not serve DB tick maps.
+    #[must_use]
+    pub const fn snapshot_proven(&self) -> bool {
+        !self.v3.is_unproven() && !self.v4.is_unproven()
+    }
+
+    /// The snapshot seed block `S = min(proven V3, proven V4)` these clocks
+    /// admit. An unproven non-empty family vetoes the seed: the result is
+    /// `None` (a genuine chain-based cold start once the held cut's maps are
+    /// bypassed), never the other family's seed.
     ///
     /// # Errors
     ///
-    /// [`DbError::Decode`] when a stamp is negative (invalid DB state).
+    /// [`DbError::Decode`] when a proven stamp is negative (invalid DB state).
     pub fn seed_block(&self) -> Result<Option<u64>, DbError> {
-        crate::snapshot::seed_block(self.v3, self.v4)
+        if !self.snapshot_proven() {
+            return Ok(None);
+        }
+        let newest = match (self.v3.proven_block(), self.v4.proven_block()) {
+            (Some(v3), Some(v4)) => Some(v3.min(v4)),
+            (Some(v3), None) => Some(v3),
+            (None, Some(v4)) => Some(v4),
+            (None, None) => None,
+        };
+        newest
+            .map(|block| {
+                u64::try_from(block).map_err(|_| DbError::Decode("negative block number".into()))
+            })
+            .transpose()
     }
 }
 
-/// One exchange's committed resume cursor: the `exchanges.name` slug and the
-/// `exchanges.last_update_block` cursor it will resume from.
+/// One active exchange's derived resume state from its per-pool cursors.
+///
+/// Legacy `exchanges.last_update_block` metadata is not consulted: a run
+/// resumes from the per-pool rows, so diagnostics report their truthful counts
+/// and coverage range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeResumeState {
     /// The `exchanges.name` slug.
     pub name: String,
-    /// The committed cursor; `None` when the exchange was never updated.
-    pub last_update_block: Option<i64>,
+    /// Relevant managed subjects registered for this exchange.
+    pub total: u64,
+    /// Subjects whose cursor is `ready`.
+    pub ready: u64,
+    /// Subjects not yet `ready` (`total - ready`).
+    pub pending: u64,
+    /// Minimum `synced_through_block` over ready subjects, when any exists.
+    pub min_synced_through: Option<i64>,
+    /// Maximum `synced_through_block` over ready subjects, when any exists.
+    pub max_synced_through: Option<i64>,
 }
 
 /// One chain-scoped pool family the backrun arm cannot type: the on-chain
@@ -512,15 +591,16 @@ impl DegenbotDb {
         Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
     }
 
-    /// Newest `exchanges.last_update_block` for the chain + family.
-    ///
-    /// Mirrors Python `DatabaseSnapshot.get_newest_block`: returns `None` if
-    /// no rows match OR any matching row has a NULL `last_update_block`,
-    /// else the maximum.
+    /// The conservative family coverage anchor for `chain` + `family`, derived
+    /// from per-pool cursors over that family's relevant managed subjects.
+    /// Returns `None` when the family has no managed subjects or any subject
+    /// is not `ready` with complete snapshot/coverage evidence; otherwise the
+    /// minimum `synced_through_block`. Legacy exchange markers are not read.
     ///
     /// # Errors
     ///
-    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on
+    /// a malformed/negative block value.
     pub fn fetch_newest_update_block(
         &self,
         chain: i64,
@@ -528,6 +608,24 @@ impl DegenbotDb {
     ) -> Result<Option<i64>, DbError> {
         let conn = self.lock();
         fetch_newest_update_block_on_conn(&conn, chain, family)
+    }
+
+    /// The full three-state family anchor for `chain` + `family`: [`FamilyAnchor::Empty`]
+    /// when no relevant subjects exist, [`FamilyAnchor::Proven`] with the
+    /// minimum ready `synced_through_block` when every subject is complete, or
+    /// [`FamilyAnchor::Unproven`] when any subject is pending/incomplete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on
+    /// a negative block value.
+    pub fn fetch_family_anchor(
+        &self,
+        chain: i64,
+        family: ExchangeFamily,
+    ) -> Result<FamilyAnchor, DbError> {
+        let conn = self.lock();
+        family_anchor_on_conn(&conn, chain, family)
     }
 
     /// All `liquidity_positions` for a V3 pool (ordered by tick).
@@ -620,13 +718,81 @@ impl DegenbotDb {
         chain_id: i64,
     ) -> Result<Vec<ExchangeResumeState>, DbError> {
         let mut stmt = conn.prepare(
-            "SELECT name, last_update_block FROM exchanges \
-             WHERE chain_id = ?1 AND active = 1 ORDER BY name",
+            "SELECT e.name, COUNT(sub.subject_id), \
+                    COALESCE(SUM(CASE WHEN sub.state = 'ready' \
+                                      AND sub.synced_through_block IS NOT NULL \
+                                 THEN 1 ELSE 0 END), 0), \
+                    MIN(CASE WHEN sub.state = 'ready' \
+                              AND sub.synced_through_block IS NOT NULL \
+                         THEN sub.synced_through_block ELSE NULL END), \
+                    MAX(CASE WHEN sub.state = 'ready' \
+                              AND sub.synced_through_block IS NOT NULL \
+                         THEN sub.synced_through_block ELSE NULL END) \
+             FROM exchanges e \
+             LEFT JOIN ( \
+                 SELECT p.exchange_id AS exchange_id, p.id AS subject_id, \
+                        c.state AS state, \
+                        c.synced_through_block AS synced_through_block \
+                 FROM pools p \
+                 LEFT JOIN pool_sync_cursors c \
+                   ON c.subject_kind = 'pool' AND c.subject_id = p.id \
+                  AND c.exchange_id = p.exchange_id \
+                 UNION ALL \
+                 SELECT pm.exchange_id, mp.id, c.state, c.synced_through_block \
+                 FROM managed_pools mp \
+                 JOIN pool_managers pm ON pm.id = mp.manager_id \
+                 LEFT JOIN pool_sync_cursors c \
+                   ON c.subject_kind = 'managed_pool' AND c.subject_id = mp.id \
+                  AND c.exchange_id = pm.exchange_id \
+             ) sub ON sub.exchange_id = e.id \
+             WHERE e.chain_id = ?1 AND e.active = 1 \
+             GROUP BY e.id, e.name ORDER BY e.name",
         )?;
         let rows = stmt.query_map(rusqlite::params![chain_id], |row| {
+            let total: i64 = row.get(1)?;
+            let ready: i64 = row.get(2)?;
+            let min_synced_through: Option<i64> = row.get(3)?;
+            let max_synced_through: Option<i64> = row.get(4)?;
+            for value in [
+                Some(total),
+                Some(ready),
+                min_synced_through,
+                max_synced_through,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if value < 0 {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Integer,
+                        Box::new(DbError::Decode(format!(
+                            "negative derived resume value {value}"
+                        ))),
+                    ));
+                }
+            }
+            let total = u64::try_from(total).map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Integer,
+                    Box::new(DbError::Decode(format!("total {total} is not a count"))),
+                )
+            })?;
+            let ready = u64::try_from(ready).map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Integer,
+                    Box::new(DbError::Decode(format!("ready {ready} is not a count"))),
+                )
+            })?;
             Ok(ExchangeResumeState {
                 name: row.get(0)?,
-                last_update_block: row.get(1)?,
+                total,
+                ready,
+                pending: total.saturating_sub(ready),
+                min_synced_through,
+                max_synced_through,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
@@ -738,52 +904,123 @@ pub(crate) fn fetch_unsupported_pool_addresses_on_conn(
     Ok(out)
 }
 
-/// `fetch_newest_update_block` body taking a borrowed `&Connection` (works on
-/// either a freshly-locked `DegenbotDb` connection or a held read's
-/// transaction — see `crate::snapshot::TickMapDb`).
+/// The truthful family anchor for `chain` + `family`, reading
+/// `pool_sync_cursors` over the family's relevant managed subjects (never the
+/// legacy exchange marker): `Empty` when there are no subjects, `Proven(block)`
+/// when every subject is `ready` with complete snapshot/synced evidence, and
+/// `Unproven` otherwise.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlite`] on a query failure.
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// negative block value.
+pub(crate) fn family_anchor_on_conn(
+    conn: &rusqlite::Connection,
+    chain: i64,
+    family: ExchangeFamily,
+) -> Result<FamilyAnchor, DbError> {
+    let sql = match family {
+        ExchangeFamily::V3 => format!(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN c.state = 'ready' \
+                                      AND c.snapshot_block IS NOT NULL \
+                                      AND c.snapshot_hash IS NOT NULL \
+                                      AND c.synced_through_block IS NOT NULL \
+                                      AND c.synced_through_hash IS NOT NULL \
+                                      AND c.synced_through_block >= c.snapshot_block \
+                                 THEN 1 ELSE 0 END), 0), \
+                    MIN(CASE WHEN c.state = 'ready' \
+                              AND c.snapshot_block IS NOT NULL \
+                              AND c.snapshot_hash IS NOT NULL \
+                              AND c.synced_through_block IS NOT NULL \
+                              AND c.synced_through_hash IS NOT NULL \
+                              AND c.synced_through_block >= c.snapshot_block \
+                         THEN c.synced_through_block ELSE NULL END) \
+             FROM {POOLS} p \
+             JOIN {EXCHANGES} e ON e.id = p.exchange_id \
+             LEFT JOIN pool_sync_cursors c \
+               ON c.subject_kind = 'pool' AND c.subject_id = p.id \
+              AND c.exchange_id = e.id \
+             WHERE e.chain_id = ?1 AND e.name LIKE ?2 ESCAPE '\\' \
+               AND p.kind IN ('uniswap_v3', 'sushiswap_v3', 'pancakeswap_v3', 'aerodrome_v3')"
+        ),
+        ExchangeFamily::V4 => format!(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN c.state = 'ready' \
+                                      AND c.snapshot_block IS NOT NULL \
+                                      AND c.snapshot_hash IS NOT NULL \
+                                      AND c.synced_through_block IS NOT NULL \
+                                      AND c.synced_through_hash IS NOT NULL \
+                                      AND c.synced_through_block >= c.snapshot_block \
+                                 THEN 1 ELSE 0 END), 0), \
+                    MIN(CASE WHEN c.state = 'ready' \
+                              AND c.snapshot_block IS NOT NULL \
+                              AND c.snapshot_hash IS NOT NULL \
+                              AND c.synced_through_block IS NOT NULL \
+                              AND c.synced_through_hash IS NOT NULL \
+                              AND c.synced_through_block >= c.snapshot_block \
+                         THEN c.synced_through_block ELSE NULL END) \
+             FROM {MANAGED_POOLS} mp \
+             JOIN {POOL_MANAGERS} pm ON pm.id = mp.manager_id \
+             JOIN {EXCHANGES} e ON e.id = pm.exchange_id \
+             LEFT JOIN pool_sync_cursors c \
+               ON c.subject_kind = 'managed_pool' AND c.subject_id = mp.id \
+              AND c.exchange_id = e.id \
+             WHERE e.chain_id = ?1 AND e.name LIKE ?2 ESCAPE '\\' \
+               AND mp.kind = 'uniswap_v4'"
+        ),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let (total, covered, min): (i64, i64, Option<i64>) = stmt
+        .query_row(rusqlite::params![chain, family.suffix()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if total == 0 {
+        return Ok(FamilyAnchor::Empty);
+    }
+    if covered != total {
+        return Ok(FamilyAnchor::Unproven);
+    }
+    match min {
+        Some(block) if block >= 0 => Ok(FamilyAnchor::Proven(block)),
+        Some(block) => Err(DbError::Decode(format!(
+            "negative derived block number {block}"
+        ))),
+        None => Ok(FamilyAnchor::Unproven),
+    }
+}
+
+/// The `Option`-shaped legacy view of [`family_anchor_on_conn`]: `Some` only
+/// for a proven family, `None` for empty or unproven. Seed composition uses
+/// the three-state anchors so it can veto an unproven family.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// negative block value.
 pub(crate) fn fetch_newest_update_block_on_conn(
     conn: &rusqlite::Connection,
     chain: i64,
     family: ExchangeFamily,
 ) -> Result<Option<i64>, DbError> {
-    // NULLIF trick: if any matching row has NULL last_update_block, the
-    // `MIN(last_update_block)` over the set is NULL, so we return None
-    // (matching Python's `if None in last_update_blocks: return None`).
-    let mut stmt = conn.prepare(&format!(
-        "SELECT MAX(last_update_block), MIN(last_update_block) \
-         FROM {EXCHANGES} \
-         WHERE chain_id = ?1 AND name LIKE ?2 ESCAPE '\\'"
-    ))?;
-    let (mx, mn): (Option<i64>, Option<i64>) =
-        stmt.query_row(rusqlite::params![chain, family.suffix()], |row| {
-            Ok::<_, rusqlite::Error>((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?;
-    match (mx, mn) {
-        // Python returns None if the set is empty OR any row has NULL
-        // last_update_block (an empty set → MAX/MIN are both NULL).
-        (_, None) => Ok(None),
-        (mx, _) => Ok(mx),
-    }
+    Ok(family_anchor_on_conn(conn, chain, family)?.proven_block())
 }
 
-/// Both exchange families' newest `last_update_block`, read from one connection
-/// in one transaction — the coherent value a snapshot-seed decision spends, so a
-/// caller cannot pair a V3 stamp from one cut with a V4 stamp from another.
+/// Both exchange families' cursor anchors, read from one connection in one
+/// transaction — the coherent pair a snapshot-seed decision spends, so a caller
+/// cannot pair a V3 anchor from one cut with a V4 anchor from another.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sqlite`] on a query failure.
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// negative block value.
 pub(crate) fn exchange_clocks_on_conn(
     conn: &rusqlite::Connection,
     chain: i64,
 ) -> Result<ExchangeClocks, DbError> {
     Ok(ExchangeClocks {
-        v3: fetch_newest_update_block_on_conn(conn, chain, ExchangeFamily::V3)?,
-        v4: fetch_newest_update_block_on_conn(conn, chain, ExchangeFamily::V4)?,
+        v3: family_anchor_on_conn(conn, chain, ExchangeFamily::V3)?,
+        v4: family_anchor_on_conn(conn, chain, ExchangeFamily::V4)?,
     })
 }
 
@@ -1016,6 +1253,125 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "the scan is chain-scoped"
+        );
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod derived_anchor_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn family_anchor_is_ready_per_pool_minimum_and_ignores_legacy_markers() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("derived-seed.db");
+        crate::ops::create_new_database(&path).unwrap();
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        db.lock()
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
+                   (1, 1, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
+                   (2, 1, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);
+                 INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
+                   (1, 1, 'uniswap_v3', 1, 9999, '0x00000000000000000000000000000000000000f1'),
+                   (2, 1, 'uniswap_v4', 1, 8888, '0x00000000000000000000000000000000000000f2');
+                 INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
+                   (10, '0x00000000000000000000000000000000000000a1', 1, 'uniswap_v3', 1, 2, 1),
+                   (11, '0x00000000000000000000000000000000000000a2', 1, 'uniswap_v3', 1, 2, 1),
+                   (12, '0x00000000000000000000000000000000000000a3', 1, 'uniswap_v2', 1, 2, 1);
+                 INSERT INTO pool_managers (id, address, chain, kind, exchange_id) VALUES
+                   (1, '0x00000000000000000000000000000000000000b1', 1, 'uniswap_v4', 2);
+                 INSERT INTO managed_pools (id, kind, manager_id) VALUES
+                   (20, 'uniswap_v4', 1);
+                 INSERT INTO pool_sync_cursors
+                   (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,
+                    synced_through_block, synced_through_hash) VALUES
+                   ('pool', 10, 1, 'ready', 100, '0x1111111111111111111111111111111111111111111111111111111111111111', 300, '0x1111111111111111111111111111111111111111111111111111111111111111'),
+                   ('pool', 11, 1, 'ready', 150, '0x2222222222222222222222222222222222222222222222222222222222222222', 400, '0x2222222222222222222222222222222222222222222222222222222222222222'),
+                   ('managed_pool', 20, 2, 'ready', 250, '0x3333333333333333333333333333333333333333333333333333333333333333', 250, '0x3333333333333333333333333333333333333333333333333333333333333333');",
+            )
+            .unwrap();
+        assert_eq!(
+            db.fetch_newest_update_block(1, ExchangeFamily::V3).unwrap(),
+            Some(300),
+            "V3 anchor is min synced coverage over ready V3 pools, ignoring V2 and marker 9999"
+        );
+        assert_eq!(
+            db.fetch_newest_update_block(1, ExchangeFamily::V4).unwrap(),
+            Some(250),
+            "V4 anchor is min synced coverage over ready managed pools, ignoring marker 8888"
+        );
+        let conn = db.lock();
+        assert_eq!(
+            exchange_clocks_on_conn(&conn, 1)
+                .unwrap()
+                .seed_block()
+                .unwrap(),
+            Some(250)
+        );
+        let resume = DegenbotDb::fetch_exchange_resume_states_on_conn(&conn, 1).unwrap();
+        drop(conn);
+        assert_eq!(resume.len(), 2);
+        assert_eq!(resume[0].name, "uniswap_v3");
+        assert_eq!(
+            (resume[0].total, resume[0].ready, resume[0].pending),
+            (3, 2, 1)
+        );
+        assert_eq!(resume[0].min_synced_through, Some(300));
+        assert_eq!(resume[0].max_synced_through, Some(400));
+
+        db.lock()
+            .execute_batch(
+                "UPDATE pool_sync_cursors SET state = 'discovered' WHERE subject_kind = 'pool' AND subject_id = 11;",
+            )
+            .unwrap();
+        assert_eq!(
+            db.fetch_newest_update_block(1, ExchangeFamily::V3).unwrap(),
+            None,
+            "any pending subject makes the V3 family unproven"
+        );
+        {
+            let conn = db.lock();
+            let clocks = exchange_clocks_on_conn(&conn, 1).unwrap();
+            assert_eq!(clocks.v3, FamilyAnchor::Unproven);
+            assert_eq!(clocks.v4, FamilyAnchor::Proven(250));
+            assert_eq!(
+                clocks.seed_block().unwrap(),
+                None,
+                "an unproven V3 family vetoes the proven V4 seed instead of using 250"
+            );
+            assert!(!clocks.snapshot_proven());
+        }
+
+        db.lock()
+            .execute_batch(
+                "UPDATE pool_sync_cursors SET state = 'discovered' WHERE subject_kind = 'managed_pool';",
+            )
+            .unwrap();
+        {
+            let conn = db.lock();
+            let clocks = exchange_clocks_on_conn(&conn, 1).unwrap();
+            assert_eq!(clocks.v3, FamilyAnchor::Unproven);
+            assert_eq!(clocks.v4, FamilyAnchor::Unproven);
+            assert_eq!(
+                clocks.seed_block().unwrap(),
+                None,
+                "pending in both families yields the conservative cold start None"
+            );
+        }
+        assert_eq!(
+            db.fetch_newest_update_block(77, ExchangeFamily::V4)
+                .unwrap(),
+            None,
+            "an empty chain has no family anchor"
+        );
+        assert_eq!(
+            db.fetch_family_anchor(77, ExchangeFamily::V4).unwrap(),
+            FamilyAnchor::Empty,
+            "an absent family is distinct from an unproven one"
         );
     }
 }

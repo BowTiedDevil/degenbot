@@ -456,18 +456,24 @@ fn stream_liquidity_maps_empty_chain_no_callbacks() {
 }
 
 #[test]
-fn fetch_newest_update_block_matches_python() {
+fn fetch_newest_update_block_derives_from_per_pool_cursors_not_legacy_markers() {
     let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
+    // The frozen parity fixture still carries legacy exchange-marker metadata
+    // (v3_newest_block/v4_newest_block) but its per-pool cursors are only
+    // Discovered: a truthful derived anchor is None, never the stale marker.
+    let _ = (exp.v3_newest_block, exp.v4_newest_block);
     assert_eq!(
         db.fetch_newest_update_block(exp.chain_id, ExchangeFamily::V3)
             .unwrap(),
-        exp.v3_newest_block,
+        None,
+        "legacy V3 exchange marker is not a per-pool seed anchor"
     );
     assert_eq!(
         db.fetch_newest_update_block(exp.chain_id, ExchangeFamily::V4)
             .unwrap(),
-        exp.v4_newest_block,
+        None,
+        "legacy V4 exchange marker is not a per-pool seed anchor"
     );
 }
 

@@ -195,6 +195,14 @@ def test_assemble_v3_tracked_snapshot_without_chain_transport_refused(tmp_path):
             "(id, pool_id, tick, liquidity_net, liquidity_gross) "
             "VALUES (1, 1, 20, '100', '100')",
         )
+        marker = "0x" + "11" * 32
+        conn.execute(
+            "INSERT INTO pool_sync_cursors "
+            "(subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, "
+            "synced_through_block, synced_through_hash) "
+            "VALUES ('pool', 1, 1, 'ready', 100, ?, 100, ?)",
+            [marker, marker],
+        )
         conn.commit()
     finally:
         conn.close()

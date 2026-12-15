@@ -46,7 +46,37 @@ impl SeededDb {
     }
 
     /// The tick-map seam over one tracked holder of this fixture's frozen cut.
+    ///
+    /// Pools the test seeded without any cursor row are treated as a ready
+    /// snapshot fixture here; a test that wants an unproven subject seeds (or
+    /// updates) its own cursor before asking for the seam.
     pub(crate) fn tick_maps(&self) -> TickMaps {
+        let hash = format!("0x{}", "11".repeat(32));
+        {
+            let conn = self.writer.lock();
+            conn.execute_batch(&format!(
+                "INSERT INTO pool_sync_cursors \
+                   (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                    synced_through_block, synced_through_hash) \
+                 SELECT 'pool', p.id, p.exchange_id, 'ready', 100, '{hash}', 100, '{hash}' \
+                 FROM pools p \
+                 WHERE p.kind IN ('uniswap_v3', 'sushiswap_v3', 'pancakeswap_v3', 'aerodrome_v3') \
+                   AND NOT EXISTS (SELECT 1 FROM pool_sync_cursors c \
+                                   WHERE c.subject_kind = 'pool' AND c.subject_id = p.id \
+                                     AND c.exchange_id = p.exchange_id); \
+                 INSERT INTO pool_sync_cursors \
+                   (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                    synced_through_block, synced_through_hash) \
+                 SELECT 'managed_pool', mp.id, pm.exchange_id, 'ready', 100, '{hash}', 100, '{hash}' \
+                 FROM managed_pools mp \
+                 JOIN pool_managers pm ON pm.id = mp.manager_id \
+                 WHERE mp.kind = 'uniswap_v4' \
+                   AND NOT EXISTS (SELECT 1 FROM pool_sync_cursors c \
+                                   WHERE c.subject_kind = 'managed_pool' AND c.subject_id = mp.id \
+                                     AND c.exchange_id = pm.exchange_id);"
+            ))
+            .unwrap();
+        }
         let (held, _state) = HeldRead::open(&self.path).unwrap();
         let seam = HeldTickMaps::new(held.acquire().expect("an open cut admits holders"));
         TickMaps { seam, _held: held }

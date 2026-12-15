@@ -916,12 +916,13 @@ impl<'db> PoolUpdaterDb<'db> {
         )
     }
 
-    /// The chain's active exchanges' committed resume cursors, read through
-    /// this handle in ONE read transaction.
+    /// The chain's active exchanges' derived resume states, read through this
+    /// handle in ONE read transaction.
     ///
-    /// This is the operator-facing snapshot a failed run leaves: the committed
-    /// `exchanges.last_update_block` of every active exchange on `chain_id`,
-    /// ordered by name, with a `None` cursor for an exchange never updated.
+    /// This is the operator-facing snapshot a failed run leaves: per active
+    /// exchange on `chain_id` (ordered by name), the derived per-pool counts
+    /// and minimum/maximum synced-through coverage from `pool_sync_cursors`;
+    /// legacy exchange-marker metadata is not consulted.
     ///
     /// # Errors
     ///
@@ -2073,9 +2074,9 @@ mod tests {
         );
     }
 
-    /// The resume snapshot is the operator-facing cursor read: only this
-    /// chain's ACTIVE rows, ordered by name, with a never-updated exchange
-    /// keeping its `None` cursor.
+    /// The resume snapshot is derived from per-pool cursors: only this chain's
+    /// ACTIVE rows, ordered by name, reporting truthful counts and coverage
+    /// while legacy exchange markers are ignored.
     #[test]
     fn exchange_resume_cursors_answer_the_chains_active_rows_ordered_by_name() {
         let dir = tempfile::tempdir().unwrap();
@@ -2098,10 +2099,45 @@ mod tests {
             db.set_exchange_active(exchange.id, true).unwrap();
         }
         assert!(!inactive.active);
-        db.set_exchange_last_update_block(CHAIN, uniswap_v3.id, 1_000)
+        db.set_exchange_last_update_block(CHAIN, uniswap_v3.id, 5_000)
+            .unwrap();
+        db.set_exchange_last_update_block(CHAIN, sushiswap_v2.id, 9_999)
             .unwrap();
         db.set_exchange_last_update_block(CHAIN + 1, foreign.id, 7)
             .unwrap();
+        {
+            let conn = db.lock();
+            conn.execute_batch(
+                "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
+                    (1, 1, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
+                    (2, 1, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (1, ?1, 1, 'uniswap_v3', 1, 2, ?2), (2, ?3, 1, 'sushiswap_v2', 1, 2, ?4)",
+                rusqlite::params![
+                    Address::repeat_byte(0xa1).to_checksum(None),
+                    uniswap_v3.id,
+                    Address::repeat_byte(0xa2).to_checksum(None),
+                    sushiswap_v2.id
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pool_sync_cursors \
+                 (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                  synced_through_block, synced_through_hash) \
+                 VALUES ('pool', 1, ?1, 'ready', 1000, ?2, 1000, ?2), \
+                        ('pool', 2, ?3, 'discovered', NULL, NULL, NULL, NULL)",
+                rusqlite::params![
+                    uniswap_v3.id,
+                    B256::repeat_byte(0x11).to_string(),
+                    sushiswap_v2.id
+                ],
+            )
+            .unwrap();
+        }
         drop(db);
 
         let (handle, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
@@ -2115,11 +2151,19 @@ mod tests {
             vec!["sushiswap_v2", "uniswap_v3"],
             "only the chain's active rows, ordered by name"
         );
+        assert_eq!(cursors[0].total, 1);
+        assert_eq!(cursors[0].ready, 0);
+        assert_eq!(cursors[0].pending, 1);
+        assert_eq!(cursors[0].min_synced_through, None);
+        assert_eq!(cursors[1].total, 1);
+        assert_eq!(cursors[1].ready, 1);
+        assert_eq!(cursors[1].pending, 0);
         assert_eq!(
-            cursors[0].last_update_block, None,
-            "a never-updated exchange keeps its None cursor"
+            cursors[1].min_synced_through,
+            Some(1_000),
+            "per-pool coverage is reported instead of legacy marker 5000"
         );
-        assert_eq!(cursors[1].last_update_block, Some(1_000));
+        assert_eq!(cursors[1].max_synced_through, Some(1_000));
         assert_eq!(handle.exchange_resume_cursors(CHAIN + 2).unwrap(), []);
     }
 

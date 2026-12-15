@@ -262,10 +262,15 @@ impl Bot {
     /// one tracked holder of a held read's frozen cut). The driver shell goes
     /// through [`Self::load_snapshot_from_held_read`] instead.
     ///
-    /// Records `S = min(fetch_newest_update_block(V3), V4)`. `None` for a
-    /// family with no pools / NULL `last_update_block`; if BOTH families are
-    /// `None`, `S` is `None` (cold-start path — the pump anchors on
-    /// `first_observed_block`, no snapshot gap to backfill).
+    /// Records `S = min(proven V3 family anchor, proven V4 family anchor)`.
+    /// Each family anchor is the minimum `synced_through_block` over its
+    /// relevant pool subjects only when every subject is `ready` with complete
+    /// snapshot/synced evidence. An absent family contributes nothing; a
+    /// non-empty unproven family vetoes the seed (`S = None`), never yielding
+    /// the other family's block. With `S = None`, the held cut also bypasses
+    /// its per-pool DB maps so the resume is a genuine chain cold start (no
+    /// skipped snapshot-to-WS gap over stale liquidity). Legacy exchange-marker
+    /// metadata is never consulted.
     ///
     /// # Errors
     ///
@@ -280,10 +285,10 @@ impl Bot {
         let chain = Self::snapshot_chain(chain_id)?;
         let clocks = degenbot_db::ExchangeClocks {
             v3: db
-                .fetch_newest_update_block(chain, degenbot_db::read::ExchangeFamily::V3)
+                .fetch_family_anchor(chain, degenbot_db::read::ExchangeFamily::V3)
                 .map_err(|err| Self::snapshot_db_read_failed(&err))?,
             v4: db
-                .fetch_newest_update_block(chain, degenbot_db::read::ExchangeFamily::V4)
+                .fetch_family_anchor(chain, degenbot_db::read::ExchangeFamily::V4)
                 .map_err(|err| Self::snapshot_db_read_failed(&err))?,
         };
         let seed = clocks
@@ -318,7 +323,7 @@ impl Bot {
     }
 
     /// The chain id as the DB's signed column, or the out-of-range refusal.
-    fn snapshot_chain(chain_id: u64) -> Result<i64, RefusalKind> {
+    pub(crate) fn snapshot_chain(chain_id: u64) -> Result<i64, RefusalKind> {
         i64::try_from(chain_id)
             .map_err(|_| Self::snapshot_out_of_range(&format!("chain_id {chain_id} exceeds i64")))
     }

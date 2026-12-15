@@ -19,7 +19,7 @@ use rusqlite::Connection;
 
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
-use crate::read::ExchangeFamily;
+use crate::read::{ExchangeFamily, FamilyAnchor};
 use crate::rows::decode::{decode_address, decode_i128_net, decode_u256};
 use crate::schema::table::is_v3_kind;
 
@@ -776,8 +776,9 @@ fn v4_update_block_on_conn(
 /// handle implements it: the raw per-call and held-transaction implementations
 /// were retired at M1.8a.
 ///
-/// `fetch_newest_update_block` is included so the snapshot-seed block `S` reads
-/// through the same seam as the per-pool data (so `S` matches the data).
+/// `fetch_family_anchor` is included so the snapshot-seed block `S` reads
+/// through the same seam as the per-pool data (so `S` matches the data);
+/// `fetch_newest_update_block` remains the legacy `Option` projection.
 pub trait TickMapDb: Send + Sync {
     /// The V3 [`LiquidityMap`] for `pool_address` (mirrors
     /// `DatabaseSnapshot.get_liquidity_map`).
@@ -796,7 +797,14 @@ pub trait TickMapDb: Send + Sync {
         pool_id_hash: B256,
     ) -> Result<Option<LiquidityMap>, DbError>;
 
-    /// Newest `exchanges.last_update_block` for the chain + family.
+    /// The conservative family coverage anchor for the chain + family,
+    /// derived from per-pool ready cursors (minimum `synced_through_block`
+    /// over the family's relevant managed subjects; `None` when empty or any
+    /// subject is pending/unproven). Legacy exchange markers are not read.
+    ///
+    /// Prefer [`Self::fetch_family_anchor`] when the caller must distinguish an
+    /// absent family from a non-empty unproven family; this `Option` door stays
+    /// for existing callers and maps both non-proven states to `None`.
     ///
     /// # Errors
     /// [`DbError::Sqlite`] on a query failure.
@@ -805,6 +813,28 @@ pub trait TickMapDb: Send + Sync {
         chain: i64,
         family: ExchangeFamily,
     ) -> Result<Option<i64>, DbError>;
+
+    /// The three-state family anchor over the same readiness evidence.
+    ///
+    /// The default is conservative: a legacy `Option` `None` can mean either
+    /// an absent family or a non-empty unproven family, so it is reported as
+    /// [`FamilyAnchor::Unproven`] (vetoing the seed) rather than
+    /// [`FamilyAnchor::Empty`]. Implementations that can distinguish an empty
+    /// family must override this method and return
+    /// [`FamilyAnchor::Empty`]/`Proven`/`Unproven` explicitly. Production
+    /// `HeldTickMaps` overrides it with the exact three-state cursor query.
+    ///
+    /// # Errors
+    /// [`DbError::Sqlite`] on a query failure.
+    fn fetch_family_anchor(
+        &self,
+        chain: i64,
+        family: ExchangeFamily,
+    ) -> Result<FamilyAnchor, DbError> {
+        Ok(self
+            .fetch_newest_update_block(chain, family)?
+            .map_or(FamilyAnchor::Unproven, FamilyAnchor::Proven))
+    }
 
     /// The V3 pool's `liquidity_update_block` (the block its DB liquidity map
     /// is exact at). Used as the authoritative liquidity clock of a DB-seeded
@@ -826,19 +856,16 @@ pub trait TickMapDb: Send + Sync {
     ) -> Result<Option<i64>, DbError>;
 }
 
-/// The snapshot seed block `S = min(newest_update_block(V3), newest_update_block(V4))`
-/// over a chain's two exchange families, ignoring a family with no stamp.
-/// `None` when neither family carries one (the cold-start path).
-///
-/// The one clamp every seed reader shares: the typed held read's
-/// [`crate::held_read::HeldRead::snapshot_seed_block`] door and the
-/// `TickMapDb` seam a tick-map consumer reads its clocks through.
+/// The legacy `Option`-shaped seed helper: `S = min(v3, v4)` treating `None`
+/// as a family that contributes nothing. Production seed composition uses
+/// [`crate::ExchangeClocks::seed_block`], which distinguishes an empty family
+/// from a non-empty unproven one and vetoes the whole seed on unproven.
 ///
 /// # Errors
 ///
-/// [`DbError::Decode`] when a `last_update_block` is negative — `SQLite`
-/// stores block numbers as signed `i64` while on-chain block numbers are
-/// non-negative, so a negative stamp is invalid DB state.
+/// [`DbError::Decode`] when a stamp is negative — `SQLite` stores block
+/// numbers as signed `i64` while on-chain block numbers are non-negative, so
+/// a negative stamp is invalid DB state.
 pub fn seed_block(v3: Option<i64>, v4: Option<i64>) -> Result<Option<u64>, DbError> {
     let newest = match (v3, v4) {
         (Some(v3), Some(v4)) => Some(v3.min(v4)),

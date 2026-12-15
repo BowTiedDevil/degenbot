@@ -4,9 +4,10 @@
 //!
 //! A pool projection's substrate is the exchange row itself: the
 //! `(chain_id, name, factory, deployer)` identity a run fetches `PoolCreated` events
-//! from, the V4 `pool_managers` row it reads pool ids through, and the
-//! `(last_update_block, cursor_origin)` cursor triple its resume resolution
-//! validates. A reset is those same facts over a purged exchange — structurally
+//! from, the V4 `pool_managers` row it reads pool ids through, and its
+//! per-pool `pool_sync_cursors` rows (the coordinator's liquidity progress
+//! truth); legacy `(last_update_block, cursor_origin)` columns are reset as
+//! cold-boot metadata only and never seed or resume the coordinator. A reset is those same facts over a purged exchange — structurally
 //! identical to a freshly activated one — which is why the purge and the
 //! activation seed are composed inside ONE transaction here instead of in a
 //! caller.
@@ -771,6 +772,8 @@ mod tests {
             "pool_exchange_continuous_frames",
             "pool_exchange_continuous_checkpoints",
             "exchange_scan_frontiers",
+            "pool_sync_cursors",
+            "pool_sync_event_receipts",
         ] {
             dump.push((
                 table.to_string(),
@@ -815,7 +818,7 @@ mod tests {
         )
         .unwrap();
         populate_evidence(&conn, exchange_id);
-        commit_cursor(&conn, exchange_id, WARM);
+        commit_cursor(&conn, exchange_id, "pool", pool_id, WARM);
     }
 
     /// One V4 managed pool with its tick map for `exchange_id`'s manager.
@@ -859,7 +862,7 @@ mod tests {
         )
         .unwrap();
         populate_evidence(&conn, exchange_id);
-        commit_cursor(&conn, exchange_id, WARM);
+        commit_cursor(&conn, exchange_id, "managed_pool", managed_pool_id, WARM);
     }
 
     fn insert_tokens(conn: &Connection) {
@@ -909,11 +912,33 @@ mod tests {
         .unwrap();
     }
 
-    fn commit_cursor(conn: &Connection, exchange_id: i64, height: i64) {
+    fn commit_cursor(
+        conn: &Connection,
+        exchange_id: i64,
+        subject_kind: &str,
+        subject_id: i64,
+        height: i64,
+    ) {
         conn.execute(
             "UPDATE exchanges SET last_update_block = ?2, cursor_origin = 'forward' \
              WHERE id = ?1",
             params![exchange_id, height],
+        )
+        .unwrap();
+        let hash = format!("0x{}", "11".repeat(32));
+        conn.execute(
+            "INSERT INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             VALUES (?1, ?2, ?3, 'ready', ?4, ?5, ?4, ?5)",
+            params![subject_kind, subject_id, exchange_id, height, hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_event_receipts \
+             (exchange_id, subject_kind, subject_id, block_number, log_index) \
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            params![exchange_id, subject_kind, subject_id, height],
         )
         .unwrap();
     }
@@ -1118,6 +1143,24 @@ mod tests {
                 params![v3]
             ),
             0
+        );
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_cursors WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            0,
+            "the target exchange's cursor rows are physically gone"
+        );
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_event_receipts WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            0,
+            "the target exchange's event receipt rows are physically gone"
         );
 
         assert_eq!(
@@ -1394,22 +1437,147 @@ mod tests {
 
         let (handle, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
         let cursors = handle.exchange_resume_cursors(CHAIN).unwrap();
-        let by_name = |name: &str| {
-            cursors
-                .iter()
-                .find(|cursor| cursor.name == name)
-                .unwrap()
-                .last_update_block
-        };
+        let by_name = |name: &str| cursors.iter().find(|cursor| cursor.name == name).unwrap();
+        let reset_row = by_name(V3_NAME);
         assert_eq!(
-            by_name(V3_NAME),
-            None,
-            "the reset exchange resumes from the bootstrap, claiming no position"
+            reset_row.total, 0,
+            "the reset exchange has no registry subjects left"
+        );
+        assert_eq!(reset_row.min_synced_through, None);
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_cursors WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            0,
+            "direct query: the reset exchange has no cursor rows left"
         );
         assert_eq!(
-            by_name(V4_NAME),
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_event_receipts WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            0,
+            "direct query: the reset exchange has no receipt rows left"
+        );
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_cursors WHERE exchange_id = ?1",
+                params![_v4]
+            ),
+            1,
+            "the sibling exchange's cursor row is preserved"
+        );
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_event_receipts WHERE exchange_id = ?1",
+                params![_v4]
+            ),
+            1,
+            "the sibling exchange's receipt row is preserved"
+        );
+        let sibling = by_name(V4_NAME);
+        assert_eq!(sibling.total, 1);
+        assert_eq!(sibling.ready, 1);
+        assert_eq!(sibling.pending, 0);
+        assert_eq!(
+            sibling.min_synced_through,
             Some(WARM),
-            "the other exchange's committed cursor is untouched"
+            "the other exchange's per-pool coverage is untouched"
+        );
+    }
+
+    /// Direct-evidence proof (B18-S2): reset removes the target exchange's
+    /// physical cursor and event-receipt rows, preserves the sibling's rows
+    /// byte-identically, and the dry-run plan counts both removals.
+    #[test]
+    fn reset_purges_target_cursors_and_receipts_and_plan_counts_them() {
+        let dir = TempDir::new().unwrap();
+        let (path, v3, v4) = two_exchange_database(dir.path());
+        let sibling_cursors = rows(
+            &path,
+            "SELECT * FROM pool_sync_cursors WHERE exchange_id = ?1 ORDER BY rowid",
+            params![v4],
+        );
+        let sibling_receipts = rows(
+            &path,
+            "SELECT * FROM pool_sync_event_receipts WHERE exchange_id = ?1 ORDER BY rowid",
+            params![v4],
+        );
+        assert_eq!(sibling_cursors.len(), 1, "sibling cursor row seeded");
+        assert_eq!(sibling_receipts.len(), 1, "sibling receipt row seeded");
+        let sibling_projection_before = projection_of(&path, v4);
+        let before = whole_database(&path);
+
+        let writer = PoolLifecycleWriter::open(&path).unwrap();
+        let plan = writer.plan(v3).unwrap();
+        let counts = plan.counts().to_vec();
+        drop(writer);
+        assert_eq!(
+            whole_database(&path),
+            before,
+            "the dry-run preview writes nothing"
+        );
+        for table in ["pool_sync_cursors", "pool_sync_event_receipts"] {
+            assert!(
+                counts
+                    .iter()
+                    .any(|count| count.table == table && count.rows == 1),
+                "the dry-run counts the target {table} row: {counts:?}"
+            );
+        }
+
+        let writer = PoolLifecycleWriter::open(&path).unwrap();
+        let reset = writer
+            .reset(v3, &seed(V3_NAME), &clear_request(&path, v3, None))
+            .unwrap();
+        drop(writer);
+        assert_eq!(counts, reset.removed);
+        for table in ["pool_sync_cursors", "pool_sync_event_receipts"] {
+            assert!(
+                reset
+                    .removed
+                    .iter()
+                    .any(|count| count.table == table && count.rows == 1),
+                "the reset removed exactly the target {table} row: {:?}",
+                reset.removed
+            );
+            assert_eq!(
+                row_count(
+                    &path,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE exchange_id = ?1"),
+                    params![v3]
+                ),
+                0,
+                "direct query: target {table} rows are gone"
+            );
+        }
+        assert_eq!(
+            rows(
+                &path,
+                "SELECT * FROM pool_sync_cursors WHERE exchange_id = ?1 ORDER BY rowid",
+                params![v4]
+            ),
+            sibling_cursors,
+            "the sibling cursor row is byte-identical"
+        );
+        assert_eq!(
+            rows(
+                &path,
+                "SELECT * FROM pool_sync_event_receipts WHERE exchange_id = ?1 ORDER BY rowid",
+                params![v4]
+            ),
+            sibling_receipts,
+            "the sibling receipt row is byte-identical"
+        );
+        assert_eq!(
+            projection_of(&path, v4),
+            sibling_projection_before,
+            "the whole sibling projection, including cursor and receipt rows, is byte-identical"
         );
     }
 

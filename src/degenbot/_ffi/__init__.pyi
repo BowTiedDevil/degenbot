@@ -659,11 +659,14 @@ class ArbitrageEngine:
     def snapshot_seed_block(self, /) -> int | None:
         """
         The snapshot seed block `S` — set at `Bot.__init__` time by
-        `Bot::load_snapshot_from_db` for the DB path, OR via
+        `Bot::load_snapshot_from_db` from derived ready per-pool family anchors
+        for the DB path, OR via
         [`set_snapshot_seed_block`](Self::set_snapshot_seed_block) for the
         non-DB (file/memory) path (the core auto-backfill inside
         `BlockPump::start_from_snapshot` reads `S` from the shared
-        `BotState`). `None` = cold-start (no snapshot loaded).
+        `BotState`). `None` = cold start: no snapshot loaded OR a non-empty
+        unproven family vetoed the seed (in which case the held cut bypasses
+        DB tick maps so the resume is genuinely chain-based).
         """
     @snapshot_seed_block.setter
     def snapshot_seed_block(self, /, block: SupportsIndex | None) -> None:
@@ -1405,14 +1408,20 @@ class Bot:
 
         Called at Python `Bot.__init__` time when a DB path is configured
         (eager construction-time load). Opens the core's held read over
-        `db_path` and reads `S = min(fetch_newest_update_block(V3), V4)` inside
-        that one frozen cut. No tick rows are copied here: pool construction
-        resolves them per pool from a tracked holder of the same cut (the
-        tick-map assembly's Db arm), answering `Tracked` coverage on a hit.
+        `db_path` and reads `S = min(proven V3 family anchor, proven V4 family
+        anchor)` inside that one frozen cut. Each anchor is derived from ready
+        per-pool cursor coverage; an absent family contributes nothing, while a
+        non-empty unproven family vetoes the seed (`S = None`) and the held cut
+        bypasses all per-pool DB maps so the resume is a genuine chain cold
+        start. Legacy exchange markers are never consulted. No tick rows are
+        copied here: pool construction resolves them per pool from a tracked
+        holder of the same cut (the tick-map assembly's Db arm), answering
+        `Tracked` coverage on a hit only when the snapshot is fully proven.
 
-        `None`/cold-start (no pools) is NOT an error — the pump anchors on
-        `first_observed_block` at resume. Call exactly once, at construction:
-        the held read transaction and the snapshot seed block are armed here.
+        `None` (no pools or an unproven snapshot) is NOT an error — the pump
+        anchors on `first_observed_block` at resume. Call exactly once, at
+        construction: the held read transaction and the snapshot seed block are
+        armed here.
 
         # Errors
         `PyRuntimeError` on a DB open/read failure or a liquidity value

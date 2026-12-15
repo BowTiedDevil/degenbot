@@ -14,9 +14,9 @@ use degenbot_config::ConfigError;
 use degenbot_db::sync::{PendingAction, StopReason, SyncError, TerminalDisposition};
 use degenbot_db::DbError;
 
-/// One exchange's committed resume state, snapshotted read-only from the
-/// operator database's `exchanges.last_update_block` cursor column by the pool
-/// updater's diagnostic handle.
+/// One active exchange's resume state, derived read-only from its per-pool
+/// cursor rows (counts and synced-through coverage) by the pool updater's
+/// diagnostic handle; legacy exchange-marker metadata is not consulted.
 pub use degenbot_db::read::ExchangeResumeState;
 use degenbot_pool_updater::{PoolSyncError as PoolRunError, RunError as PoolDriverError};
 use degenbot_rpc::block_target::BlockTargetError;
@@ -177,9 +177,9 @@ impl PoolUpdateFailure {
                 || error_text.starts_with("rpc error: Request timeout: "))
     }
 
-    /// The per-exchange resume lines: which exchanges are current, which are
-    /// behind, and which were never updated — the outstanding work a rerun
-    /// picks up from the recorded cursors.
+    /// The per-exchange resume lines: derived per-pool counts and synced-through
+    /// coverage classify each active exchange as current, behind, or lacking any
+    /// ready per-pool coverage — the outstanding work a rerun picks up.
     fn resume_lines(&self) -> Vec<String> {
         let Some(rows) = &self.resume else {
             return vec![
@@ -200,10 +200,25 @@ impl PoolUpdateFailure {
             .to_block
             .map_or(i64::MAX, |to| i64::try_from(to).unwrap_or(i64::MAX));
         for row in rows {
-            match row.last_update_block {
-                None => never_updated.push(row.name.clone()),
-                Some(block) if block >= to => current.push(row.name.clone()),
-                Some(block) => behind.push(format!("{} (block {block})", row.name)),
+            if row.total == 0 || row.ready == 0 {
+                never_updated.push(format!(
+                    "{} ({} pool(s) pending, no ready coverage)",
+                    row.name, row.pending
+                ));
+            } else if row.pending == 0 && row.min_synced_through.is_some_and(|block| block >= to) {
+                let coverage = row.min_synced_through.unwrap_or_default();
+                current.push(format!(
+                    "{} (coverage {coverage}, {} pool(s) ready)",
+                    row.name, row.ready
+                ));
+            } else {
+                let coverage = row
+                    .min_synced_through
+                    .map_or_else(|| String::from("unknown"), |block| block.to_string());
+                behind.push(format!(
+                    "{} (minimum coverage {coverage}, {} of {} pool(s) pending)",
+                    row.name, row.pending, row.total
+                ));
             }
         }
         let mut lines = Vec::new();
@@ -215,12 +230,15 @@ impl PoolUpdateFailure {
         }
         if !behind.is_empty() {
             lines.push(format!(
-                "  behind (last committed block): {}",
+                "  behind (derived per-pool coverage): {}",
                 behind.join(", ")
             ));
         }
         if !never_updated.is_empty() {
-            lines.push(format!("  never updated: {}", never_updated.join(", ")));
+            lines.push(format!(
+                "  never updated or without ready coverage: {}",
+                never_updated.join(", ")
+            ));
         }
         lines
     }

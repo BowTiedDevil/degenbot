@@ -59,8 +59,9 @@ impl Bot {
         db_path: &str,
         chain_id: u64,
     ) -> Result<HeldRead<Observe>, SnapshotOpenError> {
-        let (held, _schema) =
-            HeldRead::open(&std::path::PathBuf::from(db_path)).map_err(SnapshotOpenError::Open)?;
+        let chain = Self::snapshot_chain(chain_id).map_err(SnapshotOpenError::Load)?;
+        let (held, _schema) = HeldRead::open_for_chain(&std::path::PathBuf::from(db_path), chain)
+            .map_err(SnapshotOpenError::Open)?;
         self.load_snapshot_from_held_read(&held, chain_id)
             .map_err(SnapshotOpenError::Load)?;
         Ok(held)
@@ -145,12 +146,11 @@ mod tests {
         assert_eq!(
             bot.snapshot_seed_block(),
             expected_s,
-            "S must be the frozen cut's min(newest_update_block(V3), V4)"
+            "S must be the frozen cut's derived per-pool family seed"
         );
         assert_eq!(
-            expected_s,
-            Some(12_340_000),
-            "S is the parity fixture's older family stamp (min of V3/V4)"
+            expected_s, None,
+            "the parity fixture's cursors are Discovered, so the truthful derived seed is None rather than the legacy marker"
         );
         held.close().expect("the sole holder releases the cut");
         std::fs::remove_file(&fixture).expect("the temp copy is removable");

@@ -18,22 +18,21 @@
 //! a chain, so an address-only lookup could answer with another chain's
 //! identically spelled pool.
 //!
-//! The one body that stays address-only is [`pool_snapshot_on`], the
-//! database-scoped [`crate::held_read::HeldRead`] boot cut's: that cut carries a
-//! database, not a chain, so the chain a pool read would resolve against is not
-//! part of what it claims.
+//! The database-scoped [`crate::held_read::HeldRead`] boot cut carries an
+//! expected chain when a bot opens it; its pool snapshots are admitted and
+//! resolved through that chain, never an address-only lookup. An unbound cut
+//! resolves a unique chain only and refuses ambiguous duplicate identities.
 
 use alloy::primitives::{Address, B256};
 use rusqlite::Connection;
 
+use crate::error::DbError;
 use crate::read_session::error::ScopeError;
 use crate::read_session::{Observe, ReadError, ReadSession};
 use crate::snapshot::{
-    fetch_liquidity_map_for_chain_on_conn, fetch_liquidity_map_on_conn,
-    fetch_liquidity_map_v4_for_chain_on_conn, fetch_liquidity_map_v4_on_conn,
-    fetch_liquidity_update_block_for_chain_on_conn, fetch_liquidity_update_block_on_conn,
-    fetch_liquidity_update_block_v4_for_chain_on_conn, fetch_liquidity_update_block_v4_on_conn,
-    LiquidityMap, PoolKey,
+    fetch_liquidity_map_for_chain_on_conn, fetch_liquidity_map_v4_for_chain_on_conn,
+    fetch_liquidity_update_block_for_chain_on_conn,
+    fetch_liquidity_update_block_v4_for_chain_on_conn, LiquidityMap, PoolKey,
 };
 use crate::sync::identity::ProjectionFamily;
 
@@ -156,39 +155,72 @@ fn scope_chain(session: &ReadSession<'_, Observe>) -> Result<i64, ReadError> {
     Err(ScopeError::UnsupportedFamily { family }.into())
 }
 
-/// The address-only `PoolSnapshot` body the database-scoped
-/// [`crate::held_read::HeldRead`] boot cut runs: its cut is a database, and the
-/// chain-scoped sessions run [`pool_snapshot_for_chain_on_conn`].
+/// The held-cut `PoolSnapshot` body: admits a pool's map only when the
+/// expected chain's non-empty exchange families are all cursor-proven, then
+/// reads BOTH the map and its update stamp through the chain-scoped body. A
+/// duplicate identity on another chain can neither drive admission nor supply
+/// ticks.
 ///
 /// # Errors
 ///
-/// [`ReadError::Db`] when a query fails or a stored column does not decode.
-pub(crate) fn pool_snapshot_on(
+/// [`ReadError::Db`] when a map query fails.
+pub(crate) fn held_pool_snapshot_on(
     connection: &Connection,
+    chain_id: i64,
+    clocks: crate::read::ExchangeClocks,
     pool: &PoolRef,
 ) -> Result<Option<PoolSnapshot>, ReadError> {
-    let liquidity = match pool {
-        PoolRef::V3(address) => fetch_liquidity_map_on_conn(connection, *address)?,
-        PoolRef::V4 {
-            pool_manager,
-            pool_hash,
-        } => fetch_liquidity_map_v4_on_conn(connection, *pool_manager, *pool_hash)?,
-    };
-    let Some(liquidity) = liquidity else {
+    if !clocks.snapshot_proven() {
         return Ok(None);
-    };
-    let update_block = match pool {
-        PoolRef::V3(address) => fetch_liquidity_update_block_on_conn(connection, *address)?,
+    }
+    pool_snapshot_for_chain_on_conn(connection, chain_id, pool)
+}
+
+/// The unique chain owning `pool` when a held cut was opened without an expected
+/// chain. A pool identity present on more than one chain is ambiguous and
+/// answers `None` rather than guessing by row order.
+///
+/// # Errors
+///
+/// [`DbError::Sqlite`] on a query failure.
+pub(crate) fn held_pool_chain_unique_on_conn(
+    connection: &Connection,
+    pool: &PoolRef,
+) -> Result<Option<i64>, DbError> {
+    let chains: Vec<i64> = match pool {
+        PoolRef::V3(address) => {
+            let address = address.to_checksum(None);
+            let mut stmt = connection.prepare(
+                "SELECT DISTINCT p.chain FROM pools p \
+                 WHERE p.address = ?1 \
+                   AND p.kind IN ('uniswap_v3', 'sushiswap_v3', 'pancakeswap_v3', 'aerodrome_v3')",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![address], |row| row.get::<_, i64>(0))?;
+            rows.collect::<Result<_, _>>()?
+        }
         PoolRef::V4 {
             pool_manager,
             pool_hash,
-        } => fetch_liquidity_update_block_v4_on_conn(connection, *pool_manager, *pool_hash)?,
+        } => {
+            let manager = pool_manager.to_checksum(None);
+            let hash_hex = format!("{pool_hash}");
+            let mut stmt = connection.prepare(
+                "SELECT DISTINCT pm.chain \
+                 FROM uniswap_v4_pools v4 \
+                 JOIN managed_pools mp ON mp.id = v4.managed_pool_id \
+                 JOIN pool_managers pm ON pm.id = mp.manager_id \
+                 WHERE v4.pool_hash = ?1 AND pm.address = ?2 AND mp.kind = 'uniswap_v4'",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![hash_hex, manager], |row| {
+                row.get::<_, i64>(0)
+            })?;
+            rows.collect::<Result<_, _>>()?
+        }
     };
-    Ok(Some(PoolSnapshot {
-        pool: pool.clone(),
-        update_block,
-        liquidity,
-    }))
+    match chains.as_slice() {
+        [chain] => Ok(Some(*chain)),
+        _ => Ok(None),
+    }
 }
 
 /// The chain-scoped `PoolSnapshot` body the chain-family session runs: both

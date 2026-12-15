@@ -11,14 +11,19 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from degenbot.db import db_advance_pool_cursor, db_upgrade_database
+from degenbot.checksum_cache import get_checksum_address
+from degenbot.db import db_apply_v3_pool_chunk, db_upgrade_database
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
-from tests.helpers.database import seed_active_exchange
+from tests.helpers.database import seed_active_exchange, sqlite_connection
 from tests.helpers.fake_head_node import FakeHeadNode
+from tests.helpers.seam import V3PoolRowInput
 
 CHAIN = 1
 EXCHANGE_BLOCK = 18_000_000
+POOL_ADDRESS = get_checksum_address("0x" + "11" * 20)
+TOKEN0_ADDRESS = get_checksum_address("0x" + "22" * 20)
+TOKEN1_ADDRESS = get_checksum_address("0x" + "33" * 20)
 
 
 @pytest.fixture
@@ -38,11 +43,10 @@ def governed(governed_holder: Callable[[dict[str, str]], None], node: FakeHeadNo
 
 
 def _create_database_with_exchange(db_path: pathlib.Path) -> None:
-    """Create the exchange and advance its cursor to ``EXCHANGE_BLOCK``.
+    """Create one ready V3 snapshot anchored at ``EXCHANGE_BLOCK``.
 
-    The advance is an empty backfill chunk: the range carried no pool rows, and
-    the exchange still moves to the range end through the same capability a run
-    with rows uses.
+    A per-pool ready cursor is the truthful derived ``newest_block`` source;
+    the exchange marker alone no longer supplies a snapshot anchor.
     """
     db_upgrade_database(str(db_path))
     exchange_id = seed_active_exchange(
@@ -51,13 +55,34 @@ def _create_database_with_exchange(db_path: pathlib.Path) -> None:
         name="uniswap_v3",
         factory="0x1F98431c8aD98523631AE4a59f267346ea31F984",
     ).id
-    db_advance_pool_cursor(
+    db_apply_v3_pool_chunk(
         database_path=str(db_path),
         chain_id=CHAIN,
+        kind="uniswap_v3",
         exchange_id=exchange_id,
+        fee_denominator=10000,
         first_block=1,
         terminal_block=EXCHANGE_BLOCK,
+        rows=[
+            V3PoolRowInput(
+                POOL_ADDRESS,
+                TOKEN0_ADDRESS,
+                TOKEN1_ADDRESS,
+                3000,
+                60,
+            )
+        ],
     )
+    marker = f"0x{'44' * 32}"
+    with sqlite_connection(db_path) as connection:
+        connection.execute(
+            "INSERT OR REPLACE INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             SELECT 'pool', id, exchange_id, 'ready', ?, ?, ?, ? \
+             FROM pools WHERE address = ? AND chain = ?",
+            (EXCHANGE_BLOCK, marker, EXCHANGE_BLOCK, marker, POOL_ADDRESS, CHAIN),
+        )
 
 
 class TestV3DatabaseSnapshotExplicitPath:
