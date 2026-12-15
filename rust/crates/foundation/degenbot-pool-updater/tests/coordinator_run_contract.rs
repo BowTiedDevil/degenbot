@@ -9,6 +9,7 @@
 mod common;
 
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use common::bootstrap_node::{StubNode, StubPool, StubState};
@@ -624,6 +625,72 @@ fn a_v3_run_covers_the_family_and_pins_its_tick_map_read() {
         pins.iter().any(|pin| *pin == Some(90)),
         "the tick-map read was pinned: {pins:?}"
     );
+}
+
+/// A canonical V3 factory exposes no `allPoolsLength()` enumerator: its
+/// enumeration call reverts. The run must still build its census from the
+/// committed V3 rows and complete, rather than failing at factory enumeration.
+#[test]
+fn a_v3_run_uses_committed_rows_when_factory_has_no_enumerator() {
+    let (_dir, path, exchange_id) = seeded_v3();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![v3_stub_pool()]);
+    state.honor_log_address_filter = true;
+    state.non_enumerating_factories = vec![FACTORY];
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &v3_spec(exchange_id),
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.stop,
+            RunStop::Complete,
+            "a non-enumerating V3 factory falls back to the committed-row census"
+        );
+        assert_eq!(report.view.total(), 1);
+        assert_eq!(report.reconciliation_overshoot, 0);
+    }
+    assert_eq!(
+        coverages(&path),
+        vec![(1, Some(90), Some(90))],
+        "the committed V3 pool snapshotted and covered its pin"
+    );
+}
+
+/// The continuous-follow assembly path takes the same no-enumerator fallback:
+/// preparing a V3 session over a canonical reverting factory must not fail at
+/// factory census.
+#[test]
+fn a_v3_follow_session_uses_committed_rows_when_factory_has_no_enumerator() {
+    let (_dir, path, exchange_id) = seeded_v3();
+    let mut state = StubState::new(CHAIN as u64, 88, vec![v3_stub_pool()]);
+    state.honor_log_address_filter = true;
+    state.non_enumerating_factories = vec![FACTORY];
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(true);
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_forever(
+            &updater,
+            provider(&stub),
+            &v3_spec(exchange_id),
+            &cancel,
+            plan(),
+            Duration::from_millis(1),
+        )
+        .unwrap()
+    };
+    assert_eq!(report.stop, RunStop::Cancelled);
+    assert_eq!(report.view.total(), 1);
 }
 
 /// B6-SC1 (2) — the V4 arm runs through `run_exchange_sync`: the managed-pool
@@ -2577,6 +2644,11 @@ fn forever_family_preparation_error_terminalizes_and_releases_fence() {
         let projection = v2_projection(&path, exchange_id);
         let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
         state.factory_deployments.push((FACTORY, 100));
+        if family == PoolFamily::V3 {
+            // V3 now falls back on an enumeration revert; force a non-revert
+            // RPC failure so the family-preparation error path is still exercised.
+            state.pruned_state_below = Some(90);
+        }
         let stub = StubNode::spawn(state);
         let mut exchange_spec = spec(exchange_id);
         exchange_spec.family = family;

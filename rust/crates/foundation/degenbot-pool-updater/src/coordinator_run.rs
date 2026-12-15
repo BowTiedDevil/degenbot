@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
+use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::pool_updater::V4PoolBootstrapState;
 use degenbot_db::sync::pool_sync::ScanFrontier;
@@ -1686,6 +1687,56 @@ fn factory_census(
         exchange_id: exchange.id,
         reason: format!("the factory enumeration failed: {error}"),
     })?;
+    scope_factory_census(db, exchange, addresses)
+}
+
+/// The V3 census: probe the factory's enumerator, or fall back to the committed
+/// V3 rows when the factory has none.
+///
+/// Canonical V3 factories expose only `getPool(token0, token1, fee)`; their
+/// enumeration selectors revert. Falling back to committed rows keeps the run
+/// alive over log discovery, with the same no-enumerator completeness shape as
+/// V4 (committed rows plus durable scan coverage and no factory candidates).
+fn v3_factory_census(
+    db: &PoolUpdaterDb<'_>,
+    exchange: &ExchangeSpec,
+    provider: &AlloyProvider,
+) -> Result<(Vec<(i64, Address)>, Vec<Address>), CoordinatorRunError> {
+    let head = bridged_block_on(provider.get_block_number()).map_err(|error| {
+        CoordinatorRunError::Census {
+            exchange_id: exchange.id,
+            reason: format!("the head read failed: {error}"),
+        }
+    })?;
+    match bridged_block_on(enumerate_factory_pools(
+        provider,
+        exchange.factory,
+        FactoryEnumerator::AllPools,
+        Some(head),
+    )) {
+        Ok(addresses) => scope_factory_census(db, exchange, addresses),
+        Err(ProviderError::ExecutionReverted { .. }) => {
+            let identities = db
+                .v3_pool_identities_for_exchange(exchange.chain_id, exchange.id, &exchange.name)
+                .map_err(|error| CoordinatorRunError::Census {
+                    exchange_id: exchange.id,
+                    reason: format!("reading the committed V3 pool census failed: {error}"),
+                })?;
+            Ok((identities, Vec::new()))
+        }
+        Err(error) => Err(CoordinatorRunError::Census {
+            exchange_id: exchange.id,
+            reason: format!("the factory enumeration failed: {error}"),
+        }),
+    }
+}
+
+/// Scope-correct a factory-enumerated address list against the committed rows.
+fn scope_factory_census(
+    db: &PoolUpdaterDb<'_>,
+    exchange: &ExchangeSpec,
+    addresses: Vec<Address>,
+) -> Result<(Vec<(i64, Address)>, Vec<Address>), CoordinatorRunError> {
     // Scope-corrected: an address whose committed row belongs to ANOTHER exchange
     // or family is not a candidate for this run and must not inflate the
     // reconciliation count, or a shared factory leaves this exchange
@@ -1738,8 +1789,7 @@ fn prepare_v3_fenced<'db, 'ctx>(
 where
     'db: 'ctx,
 {
-    let (census, candidates) =
-        factory_census(db, exchange, &provider, FactoryEnumerator::AllPools)?;
+    let (census, candidates) = v3_factory_census(db, exchange, &provider)?;
     let known: Vec<PoolSubject> = census
         .iter()
         .map(|(pool_id, _)| PoolSubject::Pool { id: *pool_id })
@@ -1805,8 +1855,7 @@ fn run_v3<'db>(
     plan: V4SnapshotReadPlan,
     fence: &CoordinatorFence<'db>,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
-    let (census, candidates) =
-        factory_census(db, exchange, &provider, FactoryEnumerator::AllPools)?;
+    let (census, candidates) = v3_factory_census(db, exchange, &provider)?;
     let known: Vec<PoolSubject> = census
         .iter()
         .map(|(pool_id, _)| PoolSubject::Pool { id: *pool_id })

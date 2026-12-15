@@ -498,6 +498,33 @@ impl<'db> PoolUpdaterDb<'db> {
         DegenbotDb::fetch_v3_pool_addresses_on_conn(&conn, chain_id)
     }
 
+    /// Every committed V3 `(pools.id, address)` row for one exchange on
+    /// `chain_id`, in id order, read through this handle.
+    ///
+    /// # Errors
+    ///
+    /// See [`DegenbotDb::fetch_v3_pool_identities_for_exchange_on_conn`].
+    pub fn v3_pool_identities_for_exchange(
+        &self,
+        chain_id: i64,
+        exchange_id: i64,
+        kind: &str,
+    ) -> Result<Vec<(i64, Address)>, DbError> {
+        if self
+            .verification_scope
+            .is_some_and(|scope| !scope.include_v3)
+        {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection.lock();
+        DegenbotDb::fetch_v3_pool_identities_for_exchange_on_conn(
+            &conn,
+            chain_id,
+            exchange_id,
+            kind,
+        )
+    }
+
     /// The V3 pool's updater state, read through this handle.
     ///
     /// # Errors

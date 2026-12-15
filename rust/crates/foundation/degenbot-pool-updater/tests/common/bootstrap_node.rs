@@ -131,6 +131,9 @@ pub struct StubState {
     pub advance: bool,
     /// Factory deployment heights; enumeration calls before one revert.
     pub factory_deployments: Vec<(Address, u64)>,
+    /// Factories that expose no pool enumerator at all: their enumeration
+    /// selectors revert at every height (the canonical V3 shape).
+    pub non_enumerating_factories: Vec<Address>,
     pub pools: Vec<StubPool>,
     /// Pool addresses whose state this stub still serves but whose factory
     /// enumeration omits them: a created pool the factory's census never lists.
@@ -202,6 +205,7 @@ impl StubState {
             finalized: ceils,
             advance: false,
             factory_deployments: Vec::new(),
+            non_enumerating_factories: Vec::new(),
             pools,
             omitted_from_enumeration: Vec::new(),
             v4_pools: Vec::new(),
@@ -1207,9 +1211,10 @@ fn dispatch(
         || sel == selector("allPairs(uint256)")
         || sel == selector("allPools(uint256)");
     if enumeration
-        && state.factory_deployments.iter().any(|(factory, deployed)| {
-            *factory == target && block.is_none_or(|block| block < *deployed)
-        })
+        && (state.non_enumerating_factories.contains(&target)
+            || state.factory_deployments.iter().any(|(factory, deployed)| {
+                *factory == target && block.is_none_or(|block| block < *deployed)
+            }))
     {
         return (false, Vec::new());
     }

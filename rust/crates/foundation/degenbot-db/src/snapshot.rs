@@ -344,6 +344,33 @@ impl DegenbotDb {
         Ok(out)
     }
 
+    /// Every committed V3 `(pools.id, address)` row for one exchange and kind
+    /// on `chain_id`, in id order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`]
+    /// on a malformed address column.
+    pub(crate) fn fetch_v3_pool_identities_for_exchange_on_conn(
+        conn: &rusqlite::Connection,
+        chain_id: i64,
+        exchange_id: i64,
+        kind: &str,
+    ) -> Result<Vec<(i64, alloy::primitives::Address)>, DbError> {
+        let mut stmt = conn.prepare(
+            "SELECT id, address FROM pools WHERE chain = ?1 AND exchange_id = ?2 AND kind = ?3 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![chain_id, exchange_id, kind], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, addr_s) = row?;
+            out.push((id, decode_address(&addr_s)?));
+        }
+        Ok(out)
+    }
+
     /// All V4 `pool_hash` hex strings for a chain (mirrors Python
     /// `DatabaseSnapshot.get_pools` V4 — `select(UniswapV4PoolTable.pool_hash)`).
     ///
