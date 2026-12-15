@@ -6,16 +6,13 @@ import sqlite3
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
     ExchangeActivationSeed,
     ExchangeConfigWriter,
     ExchangeRow,
-    db_apply_v2_pool_chunk,
-    db_apply_v3_pool_chunk,
-    db_apply_v4_pool_chunk,
     db_upgrade_database,
 )
-from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -46,12 +43,12 @@ def seed_active_exchange(
 
     Creation states the bootstrap origin and no position, and activation accepts
     that pair: the exchange is resumable from block 1 by construction, so the
-    first chunk a fixture lands needs no direct cursor write. The row comes from
+    first coordinator run needs no direct cursor write. The row comes from
     ``upsert_exchange`` — the independent pre-registration door, and the one that
-    answers with the ``ExchangeRow`` callers here hydrate request objects with —
-    while the flag moves through the atomic ``activate``. The capability's hold
-    is released before returning, because a later maintenance operation in the
-    same process is refused while it lives. Returns the activated row.
+    answers with the ``ExchangeRow`` callers here hydrate objects with — while
+    the flag moves through the atomic ``activate``. The capability's hold is
+    released before returning, because a later maintenance operation in the same
+    process is refused while it lives. Returns the activated row.
     """
     writer = ExchangeConfigWriter(str(database_path))
     exchange = writer.upsert_exchange(
@@ -67,6 +64,50 @@ def seed_active_exchange(
     return exchange
 
 
+def _get_or_create_token(connection: sqlite3.Connection, chain_id: int, address: str) -> int:
+    """Resolve one token row id in the fixture database without touching cursors."""
+    address = get_checksum_address(address)
+    row = connection.execute(
+        "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ? COLLATE NOCASE",
+        (chain_id, address),
+    ).fetchone()
+    if row is not None:
+        return int(row[0])
+    inserted = connection.execute(
+        "INSERT INTO erc20_tokens (chain, address) VALUES (?, ?) RETURNING id",
+        (chain_id, address),
+    ).fetchone()
+    return int(inserted[0])
+
+
+def _get_or_create_pool(
+    connection: sqlite3.Connection,
+    *,
+    chain_id: int,
+    kind: str,
+    exchange_id: int,
+    pool_address: str,
+    token0_address: str,
+    token1_address: str,
+) -> int:
+    """Resolve one V2/V3 base ``pools`` row id without touching exchange markers."""
+    pool_address = get_checksum_address(pool_address)
+    token0_id = _get_or_create_token(connection, chain_id, token0_address)
+    token1_id = _get_or_create_token(connection, chain_id, token1_address)
+    row = connection.execute(
+        "SELECT id FROM pools WHERE chain = ? AND address = ? COLLATE NOCASE",
+        (chain_id, pool_address),
+    ).fetchone()
+    if row is not None:
+        return int(row[0])
+    inserted = connection.execute(
+        "INSERT INTO pools (address, chain, kind, token0_id, token1_id, exchange_id) "
+        "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+        (pool_address, chain_id, kind, token0_id, token1_id, exchange_id),
+    ).fetchone()
+    return int(inserted[0])
+
+
 def seed_v2_topology(
     database_path: Path,
     pools: Sequence[tuple[str, str, str]],
@@ -77,34 +118,53 @@ def seed_v2_topology(
     fee_token1: int = 3,
     fee_denominator: int = 1000,
     kind: str = "uniswap_v2",
-    terminal_block: int = 1,
+    stable: bool = False,
+    factory: str = ZERO_ADDRESS,
 ) -> None:
-    """Create a Rust-owned database and write a V2 topology as one backfill chunk.
+    """Seed V2 token/pool rows for tests without an exchange-marker write.
 
-    The rows and the exchange's range end land together: `terminal_block` is the
-    marker the chunk advances to.
+    The fixture writes the same read-model tables the coordinator's apply
+    produces, but leaves the legacy exchange marker metadata at its activation
+    cold-boot state; no Python path advances pool liquidity markers.
     """
     db_upgrade_database(str(database_path))
-    exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
-    db_apply_v2_pool_chunk(
-        database_path=str(database_path),
+    exchange_id = seed_active_exchange(
+        database_path,
         chain_id=chain_id,
-        kind=kind,
-        exchange_id=exchange_id,
-        fee_denominator=fee_denominator,
-        first_block=1,
-        terminal_block=terminal_block,
-        rows=[
-            V2PoolRowInput(
-                address=pool_address,
+        name=exchange_name,
+        factory=factory,
+    ).id
+    detail_table = f"{kind}_pools"
+    with sqlite_connection(database_path) as connection:
+        for pool_address, token0, token1 in pools:
+            pool_id = _get_or_create_pool(
+                connection,
+                chain_id=chain_id,
+                kind=kind,
+                exchange_id=exchange_id,
+                pool_address=pool_address,
                 token0_address=token0,
                 token1_address=token1,
-                fee_token0=fee_token0,
-                fee_token1=fee_token1,
             )
-            for pool_address, token0, token1 in pools
-        ],
-    )
+            if kind == "aerodrome_v2":
+                connection.execute(
+                    f"INSERT INTO {detail_table} "  # ruff: ignore[hardcoded-sql-expression] -- internal fixture table selected from fixed kind map; no user input
+                    "(pool_id, fee_token0, fee_token1, fee_denominator, stable) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(pool_id) DO UPDATE SET fee_token0 = excluded.fee_token0, "
+                    "fee_token1 = excluded.fee_token1, fee_denominator = excluded.fee_denominator, "
+                    "stable = excluded.stable",
+                    (pool_id, fee_token0, fee_token1, fee_denominator, int(stable)),
+                )
+            else:
+                connection.execute(
+                    f"INSERT INTO {detail_table} "  # ruff: ignore[hardcoded-sql-expression] -- internal fixture table selected from fixed kind map; no user input
+                    "(pool_id, fee_token0, fee_token1, fee_denominator) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(pool_id) DO UPDATE SET fee_token0 = excluded.fee_token0, "
+                    "fee_token1 = excluded.fee_token1, fee_denominator = excluded.fee_denominator",
+                    (pool_id, fee_token0, fee_token1, fee_denominator),
+                )
 
 
 def seed_v3_topology(
@@ -115,36 +175,42 @@ def seed_v3_topology(
     exchange_name: str = "uniswap_v3",
     fee_denominator: int = 1_000_000,
     kind: str = "uniswap_v3",
-    terminal_block: int = 1,
+    factory: str = ZERO_ADDRESS,
 ) -> None:
-    """Write a V3 topology as one backfill chunk into a database.
+    """Seed V3 token/pool rows for tests without an exchange-marker write.
 
     ``pools`` rows are ``(address, token0, token1, fee, tick_spacing)``.
-    ``db_upgrade_database`` runs first, so a caller may compose a mixed
-    V2 + V3 + V4 topology by chaining the ``seed_*_topology`` helpers; each
-    helper's chunk advances its own exchange to ``terminal_block``.
+    Callers may compose mixed V2 + V3 + V4 fixtures; each helper writes rows
+    only and leaves exchange-marker metadata at activation cold-boot state.
     """
     db_upgrade_database(str(database_path))
-    exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
-    db_apply_v3_pool_chunk(
-        database_path=str(database_path),
+    exchange_id = seed_active_exchange(
+        database_path,
         chain_id=chain_id,
-        kind=kind,
-        exchange_id=exchange_id,
-        fee_denominator=fee_denominator,
-        first_block=1,
-        terminal_block=terminal_block,
-        rows=[
-            V3PoolRowInput(
-                address=pool_address,
+        name=exchange_name,
+        factory=factory,
+    ).id
+    detail_table = f"{kind}_pools"
+    with sqlite_connection(database_path) as connection:
+        for pool_address, token0, token1, fee, tick_spacing in pools:
+            pool_id = _get_or_create_pool(
+                connection,
+                chain_id=chain_id,
+                kind=kind,
+                exchange_id=exchange_id,
+                pool_address=pool_address,
                 token0_address=token0,
                 token1_address=token1,
-                fee=fee,
-                tick_spacing=tick_spacing,
             )
-            for pool_address, token0, token1, fee, tick_spacing in pools
-        ],
-    )
+            connection.execute(
+                f"INSERT INTO {detail_table} "  # ruff: ignore[hardcoded-sql-expression] -- internal fixture table selected from fixed kind map; no user input
+                "(pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(pool_id) DO UPDATE SET tick_spacing = excluded.tick_spacing, "
+                "fee_token0 = excluded.fee_token0, fee_token1 = excluded.fee_token1, "
+                "fee_denominator = excluded.fee_denominator",
+                (pool_id, tick_spacing, fee, fee, fee_denominator),
+            )
 
 
 def seed_v4_topology(
@@ -155,47 +221,74 @@ def seed_v4_topology(
     chain_id: int = 1,
     exchange_name: str = "uniswap_v4",
     fee_denominator: int = 1_000_000,
-    terminal_block: int = 1,
 ) -> None:
-    """Write a V4 topology as one backfill chunk into a database.
+    """Seed V4 manager/managed-pool rows for tests without a marker write.
 
-    ``pools`` rows are ``(pool_hash, currency0, currency1, hooks, fee)``. A
-    ``PoolManager`` row is created for ``pool_manager_address`` first (the V4
-    chunk resolves the manager by ``(chain, address)`` and takes its scope's
-    exchange id explicitly). ``db_upgrade_database`` runs first, so the V4 helper
-    composes with the V2/V3 helpers for a mixed topology.
+    ``pools`` rows are ``(pool_hash, currency0, currency1, hooks, fee)``. The
+    ``PoolManager`` registration still goes through ``ExchangeConfigWriter``;
+    the managed pool and detail rows are written directly as read-model
+    fixtures and never advance exchange liquidity markers.
     """
     db_upgrade_database(str(database_path))
-    exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
+    exchange_id = seed_active_exchange(
+        database_path,
+        chain_id=chain_id,
+        name=exchange_name,
+    ).id
+    manager_address = get_checksum_address(pool_manager_address)
     writer = ExchangeConfigWriter(str(database_path))
     writer.upsert_pool_manager(
-        address=pool_manager_address,
+        address=manager_address,
         chain=chain_id,
         kind="uniswap_v4",
         state_view=None,
         exchange_id=exchange_id,
     )
     del writer
-    db_apply_v4_pool_chunk(
-        database_path=str(database_path),
-        chain_id=chain_id,
-        exchange_id=exchange_id,
-        pool_manager_address=pool_manager_address,
-        fee_denominator=fee_denominator,
-        first_block=1,
-        terminal_block=terminal_block,
-        rows=[
-            V4PoolRowInput(
-                pool_hash=pool_hash,
-                hooks=hooks,
-                currency0_address=currency0,
-                currency1_address=currency1,
-                fee=fee,
-                tick_spacing=60,
+    with sqlite_connection(database_path) as connection:
+        manager_row = connection.execute(
+            "SELECT id FROM pool_managers WHERE chain = ? AND address = ? COLLATE NOCASE",
+            (chain_id, manager_address),
+        ).fetchone()
+        manager_id = int(manager_row[0])
+        for pool_hash, currency0, currency1, hooks, fee in pools:
+            currency0_id = _get_or_create_token(connection, chain_id, currency0)
+            currency1_id = _get_or_create_token(connection, chain_id, currency1)
+            hooks_address = get_checksum_address(hooks)
+            managed_id = int(
+                connection.execute(
+                    "INSERT INTO managed_pools (kind, manager_id) VALUES ('uniswap_v4', ?) "
+                    "RETURNING id",
+                    (manager_id,),
+                ).fetchone()[0]
             )
-            for pool_hash, currency0, currency1, hooks, fee in pools
-        ],
-    )
+            canonical_hash = pool_hash.lower()
+            connection.execute(
+                "INSERT INTO managed_pool_identities (managed_pool_id, manager_id, pool_hash) "
+                "VALUES (?, ?, ?) ON CONFLICT(managed_pool_id) DO UPDATE SET "
+                "manager_id = excluded.manager_id, pool_hash = excluded.pool_hash",
+                (managed_id, manager_id, canonical_hash),
+            )
+            connection.execute(
+                "INSERT INTO uniswap_v4_pools (managed_pool_id, pool_hash, hooks, currency0_id, "
+                "currency1_id, fee_currency0, fee_currency1, fee_denominator, tick_spacing) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 60) "
+                "ON CONFLICT(managed_pool_id) DO UPDATE SET pool_hash = excluded.pool_hash, "
+                "hooks = excluded.hooks, currency0_id = excluded.currency0_id, "
+                "currency1_id = excluded.currency1_id, fee_currency0 = excluded.fee_currency0, "
+                "fee_currency1 = excluded.fee_currency1, "
+                "fee_denominator = excluded.fee_denominator, tick_spacing = excluded.tick_spacing",
+                (
+                    managed_id,
+                    canonical_hash,
+                    hooks_address,
+                    currency0_id,
+                    currency1_id,
+                    fee,
+                    fee,
+                    fee_denominator,
+                ),
+            )
 
 
 def seed_liquidity_positions(

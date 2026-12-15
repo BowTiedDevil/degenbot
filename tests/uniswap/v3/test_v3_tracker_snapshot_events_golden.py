@@ -54,9 +54,12 @@ from degenbot.arbitrage.engine_registry import ArbitrageEngine
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.fork import AnvilFork, ForkLaunchConfig
 from degenbot.uniswap.v3_liquidity_pool import UniswapV3Pool
-from degenbot.updater.pool_updater_configs import (
-    UNISWAP_V3_BURN_EVENT_HASH,
-    UNISWAP_V3_MINT_EVENT_HASH,
+
+UNISWAP_V3_MINT_EVENT_HASH = bytes.fromhex(
+    "7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde",
+)
+UNISWAP_V3_BURN_EVENT_HASH = bytes.fromhex(
+    "0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c",
 )
 
 # RPC URI is overridable via tests.env (see TEST_ETHEREUM_HISTORY_NODE_URIS);
@@ -343,10 +346,9 @@ def _record_cassette(fork: AnvilFork) -> None:
 def _fetch_pool_liquidity_events(fork: AnvilFork) -> list[dict[str, Any]]:
     """Fetch + decode the pool's Mint/Burn events between the two pinned blocks.
 
-    Uses the sanctioned decode from the updater
-    (`degenbot.updater.pool_updater_configs`): ticks come from the indexed
-    topics, the liquidity delta from the event's own `uint128` amount word
-    (negated for Burn).
+    Uses the sanctioned topic decode: ticks come from the indexed topics, the
+    liquidity delta from the event's own `uint128` amount word (negated for
+    Burn).
     """
     logs = _fetch_logs(
         fork,

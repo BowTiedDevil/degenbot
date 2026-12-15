@@ -19,14 +19,11 @@ import pytest
 
 from degenbot.bot import Bot
 from degenbot.checksum_cache import get_checksum_address
-from degenbot.db import db_apply_v2_pool_chunk, db_upgrade_database
 from degenbot.discovery import V4_POOL_ID_OFFSET, PoolRef, pools_for_tokens
 from degenbot.pathfinding import PoolKind
-from degenbot.updater import V2PoolRowInput
 from tests.fakes.pools import FakeSessionPool
 from tests.helpers.bot_factory import offline_provider
 from tests.helpers.database import (
-    seed_active_exchange,
     seed_liquidity_positions,
     seed_v2_topology,
     seed_v3_topology,
@@ -252,26 +249,16 @@ def test_pools_for_tokens_reports_the_aerodrome_stable_flag(tmp_path: pathlib.Pa
     token1 = get_checksum_address("0x" + "89" * 20)
     pool = get_checksum_address("0x" + "8a" * 20)
     db_path = tmp_path / "aerodrome.db"
-    db_upgrade_database(str(db_path))
-    exchange_id = seed_active_exchange(db_path, chain_id=CHAIN_ID, name="aerodrome_v2").id
-    db_apply_v2_pool_chunk(
-        database_path=str(db_path),
+    seed_v2_topology(
+        db_path,
+        [(pool, token0, token1)],
         chain_id=CHAIN_ID,
-        kind="aerodrome_v2",
-        exchange_id=exchange_id,
+        exchange_name="aerodrome_v2",
+        fee_token0=0,
+        fee_token1=0,
         fee_denominator=10_000,
-        first_block=1,
-        terminal_block=1,
-        rows=[
-            V2PoolRowInput(
-                address=pool,
-                token0_address=token0,
-                token1_address=token1,
-                fee_token0=0,
-                fee_token1=0,
-                stable=True,
-            ),
-        ],
+        kind="aerodrome_v2",
+        stable=True,
     )
 
     refs = pools_for_tokens(db_path, CHAIN_ID, token0, token1)

@@ -6,19 +6,20 @@ from __future__ import annotations
 import json
 import pathlib
 import sqlite3
+import sys
 from contextlib import closing
 
 from degenbot.checksum_cache import get_checksum_address
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from fixture_seed import insert_v2_pool, insert_v3_pool, insert_v4_pool
 from degenbot.db import (
     ExchangeActivationSeed,
     ExchangeConfigWriter,
-    db_apply_v2_pool_chunk,
-    db_apply_v3_pool_chunk,
-    db_apply_v4_pool_chunk,
     db_upgrade_database,
 )
 from degenbot.pathfinding import PoolKind, build_path_graph
-from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
 
 FIXTURE_DIR = pathlib.Path(__file__).resolve().parent
 DB_PATH = FIXTURE_DIR / "pathfinding.db"
@@ -57,65 +58,76 @@ def _build_db() -> None:
     for suffix in ("", "-wal", "-shm"):
         DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
     db_upgrade_database(str(DB_PATH))
-    exchanges = {}
-    for name, factory, block in (
-        ("uniswap_v2", V2_FACTORY, 10_000_000),
-        ("uniswap_v3", V3_FACTORY, 11_000_000),
-        ("uniswap_v4", V4_FACTORY, 12_000_000),
-    ):
-        exchanges[name] = (_seed_exchange(name, factory), block)
-
-    db_apply_v2_pool_chunk(
-        str(DB_PATH),
-        CHAIN,
-        "uniswap_v2",
-        exchanges["uniswap_v2"][0],
-        10_000,
-        1,
-        exchanges["uniswap_v2"][1],
-        [
-            V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000001"), WETH, USDC, 30, 30),
-            V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000002"), WETH, USDT, 30, 30),
-            V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000003"), USDC, DAI, 30, 30),
-            V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000004"), WETH, DEAD, 30, 30),
-        ],
-    )
-    db_apply_v3_pool_chunk(
-        str(DB_PATH),
-        CHAIN,
-        "uniswap_v3",
-        exchanges["uniswap_v3"][0],
-        1000,
-        1,
-        exchanges["uniswap_v3"][1],
-        [
-            V3PoolRowInput(_addr("0xBbBb000000000000000000000000000000000005"), USDC, DAI, 3, 60),
-            V3PoolRowInput(_addr("0xBbBb000000000000000000000000000000000006"), USDT, DAI, 3, 60),
-            V3PoolRowInput(_addr("0xBbBb000000000000000000000000000000000007"), WETH, USDC, 3, 100),
-        ],
-    )
+    exchanges = {
+        name: _seed_exchange(name, factory)
+        for name, factory in (
+            ("uniswap_v2", V2_FACTORY),
+            ("uniswap_v3", V3_FACTORY),
+            ("uniswap_v4", V4_FACTORY),
+        )
+    }
     writer = ExchangeConfigWriter(str(DB_PATH))
-    writer.upsert_pool_manager(
+    manager = writer.upsert_pool_manager(
         address=V4_MANAGER,
         chain=CHAIN,
         kind="uniswap_v4",
         state_view=_addr("0x0000000000000000000000000000000000000001"),
-        exchange_id=exchanges["uniswap_v4"][0],
+        exchange_id=exchanges["uniswap_v4"],
     )
     del writer
-    db_apply_v4_pool_chunk(
-        str(DB_PATH),
-        CHAIN,
-        exchanges["uniswap_v4"][0],
-        V4_MANAGER,
-        1000,
-        1,
-        exchanges["uniswap_v4"][1],
-        [
-            V4PoolRowInput("0x" + "11" * 32, ZERO, WETH, USDC, 3, 60),
-            V4PoolRowInput("0x" + "22" * 32, ZERO, USDT, DAI, 3, 60),
-        ],
-    )
+    with closing(sqlite3.connect(DB_PATH)) as connection:
+        for pool_address, token0, token1 in (
+            (_addr("0xAaAa000000000000000000000000000000000001"), WETH, USDC),
+            (_addr("0xAaAa000000000000000000000000000000000002"), WETH, USDT),
+            (_addr("0xAaAa000000000000000000000000000000000003"), USDC, DAI),
+            (_addr("0xAaAa000000000000000000000000000000000004"), WETH, DEAD),
+        ):
+            insert_v2_pool(
+                connection,
+                chain_id=CHAIN,
+                exchange_id=exchanges["uniswap_v2"],
+                kind="uniswap_v2",
+                address=pool_address,
+                token0=token0,
+                token1=token1,
+                fee_token0=30,
+                fee_token1=30,
+                fee_denominator=10_000,
+            )
+        for pool_address, token0, token1, tick_spacing in (
+            (_addr("0xBbBb000000000000000000000000000000000005"), USDC, DAI, 60),
+            (_addr("0xBbBb000000000000000000000000000000000006"), USDT, DAI, 60),
+            (_addr("0xBbBb000000000000000000000000000000000007"), WETH, USDC, 100),
+        ):
+            insert_v3_pool(
+                connection,
+                chain_id=CHAIN,
+                exchange_id=exchanges["uniswap_v3"],
+                kind="uniswap_v3",
+                address=pool_address,
+                token0=token0,
+                token1=token1,
+                fee=3,
+                tick_spacing=tick_spacing,
+                fee_denominator=1000,
+            )
+        for pool_hash, token0, token1 in (
+            ("0x" + "11" * 32, WETH, USDC),
+            ("0x" + "22" * 32, USDT, DAI),
+        ):
+            insert_v4_pool(
+                connection,
+                chain_id=CHAIN,
+                manager_id=manager.id,
+                pool_hash=pool_hash,
+                hooks=ZERO,
+                currency0=token0,
+                currency1=token1,
+                fee=3,
+                fee_denominator=1000,
+                tick_spacing=60,
+            )
+        connection.commit()
 
 
 def _dump_oracle() -> dict:

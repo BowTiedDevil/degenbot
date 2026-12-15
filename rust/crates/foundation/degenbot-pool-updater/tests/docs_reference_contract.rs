@@ -52,6 +52,15 @@ const RETIRED_PLACEHOLDERS: &[&str] = &[
     "liquidity-map verify pyfunctions",
     "cooperative cancel never reaches this map",
     "run RETURNS its report with",
+    "db_advance_pool_cursor",
+    "db_apply_v2_pool_chunk",
+    "db_apply_v3_pool_chunk",
+    "db_apply_v4_pool_chunk",
+    "pool_updater_configs",
+    "PoolChunkWriter",
+    "V2PoolRowInput",
+    "V3PoolRowInput",
+    "V4PoolRowInput",
 ];
 
 const OBSOLETE_MARKER_CLAIMS: &[&str] = &[
@@ -113,7 +122,11 @@ fn scanned_files(root: &Path) -> Vec<PathBuf> {
         "rust/crates/facade/degenbot/Cargo.toml",
         "rust/crates/shells/degenbot-cli-core/src/pool.rs",
         "rust/crates/shells/degenbot-python/src/pool/mod.rs",
+        "rust/crates/shells/degenbot-python/src/db/mod.rs",
+        "src/degenbot/db/__init__.py",
+        "src/degenbot/updater/__init__.py",
         "src/degenbot/_ffi/pool.pyi",
+        "src/degenbot/_ffi/db.pyi",
         "rust/tools/fixture-tools/Cargo.toml",
     ] {
         files.push(root.join(relative));

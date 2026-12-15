@@ -129,8 +129,8 @@ from degenbot._ffi.concentrated_liquidity_math import (
 )
 from degenbot._ffi.curve_dy import DyCalculationInputs, calculate_dy
 
-# db: the schema migration entry and the row inputs a writer test builds.
-from degenbot._ffi.db import V3PoolRowInput, db_upgrade_database
+# db: the schema migration entry.
+from degenbot._ffi.db import db_upgrade_database
 
 # deployments / dex_identity: the resolver statics and the identity record.
 from degenbot._ffi.deployments import (
@@ -244,7 +244,6 @@ __all__ = [
     "UnconfiguredStrategyError",
     "UnknownStrategyError",
     "UnsupportedPath",
-    "V3PoolRowInput",
     "VerificationRpcError",
     "abi_encode_call",
     "activate_aave_market",

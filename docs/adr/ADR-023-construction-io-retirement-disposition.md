@@ -61,9 +61,9 @@ directions. The three records no remaining consumer needed (`PoolKindRow`,
 `LiquidityPositionRow`, `InitializationMapRow`) were deleted with their `PyBotIo`
 methods. The four that are still the DB read shape (`LiquidityPoolRow`,
 `ExchangeRow`, `PoolManagerRow`, `Erc20TokenRow`) stay as the FFI face of the
-core-owned records, because live Python consumers (`builders/type_resolution.py`,
-`builders/erc20_builder.py`, `updater/pool_updater_configs.py`) read their
-fields — deleting them would change DB read behaviour, not retire a mirror.
+core-owned records, because live Python consumers (`builders/type_resolution.py`
+and `builders/erc20_builder.py`) read their fields — deleting them would
+change DB read behaviour, not retire a mirror.
 
 ### D3 — Delete the inlined `self.alloy` RPC duplication; keep the `alloy_provider()` accessor.
 

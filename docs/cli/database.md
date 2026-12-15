@@ -611,67 +611,23 @@ The observation comes from the shell's `ChainObservationAdapter`, gated by the
 binding's `rpc` feature: one production adapter observes the chain for every read
 family, and a build without `rpc` raises instead of fabricating a head.
 
-### Pool creation writes one atomic chunk per request
+### Pool progress is coordinator-only
 
-A pool-creation request IS one pool chunk: the rows its
-`PoolCreated` batch decoded and the range end the request names are written in
-ONE transaction, through the same `PoolChunkWriter` capability the native
-pool updater drives (ADR-111 D3/D4, ADR-112 D5/D6). The rows and the exchange's
-`last_update_block` therefore commit or roll back together — a refused batch
-leaves neither a partial topology nor an advanced cursor for the next run to
-skip.
+Python exposes no pool-creation chunk, exchange-marker advance, or liquidity-map
+write door. Pool discovery and liquidity progress are written only by the Rust
+``degenbot-pool-updater`` coordinator (``run_exchange_sync`` /
+``run_exchange_forever``) behind ``degenbot pool update``. Its progress truth is
+per-pool ``pool_sync_cursors``, ``pool_sync_event_receipts``, and
+``exchange_scan_frontiers``; legacy ``exchanges`` marker fields
+(``last_update_block``, ``last_update_block_hash``, ``cursor_origin``) are
+metadata only and never snapshot-seed, completion, or resume authority.
 
-| Door | Chunk |
-| --- | --- |
-| `db_apply_v2_pool_chunk(path, chain_id, kind, exchange_id, fee_denominator, first_block, terminal_block, rows)` | the V2 rows plus the exchange cursor at `terminal_block` |
-| `db_apply_v3_pool_chunk(...)` | the same for a V3 family, with `tick_spacing` and the fee columns |
-| `db_apply_v4_pool_chunk(path, chain_id, exchange_id, pool_manager_address, fee_denominator, first_block, terminal_block, rows)` | the `managed_pools`/`uniswap_v4_pools` rows plus the cursor; the scope is the explicit `exchange_id`, never inferred from the manager address |
-| `db_advance_pool_cursor(path, chain_id, exchange_id, first_block, terminal_block)` | an EMPTY chunk: a range that produced no pool still advances the exchange to the range end |
-
-An empty event batch is not a no-op. `degenbot.updater.pool_updater_configs`
-calls `db_advance_pool_cursor` for it, because the request's range has been
-processed whether or not it created a pool; returning without advancing would
-leave the exchange re-scanning the same range forever while every later chunk
-was refused as a gap.
-
-```python
-from degenbot.db import db_advance_pool_cursor, db_apply_v3_pool_chunk
-
-db_apply_v3_pool_chunk(
-    database_path=str(path),
-    chain_id=chain_id,
-    kind="uniswap_v3",
-    exchange_id=exchange_id,
-    fee_denominator=1_000_000,
-    first_block=1_000,
-    terminal_block=1_099,
-    rows=rows,
-)
-```
-
-Every door acquires that exchange's `PoolExchange` fence and admits one run,
-commits the chunk, and records the run's terminal outcome before releasing the
-fence: `target_complete` on success, `internal_failure` (carrying the refusal's
-own text) on any post-acquisition failure. Nothing can acquire the exchange
-while a chunk is in flight, and no run is left active. A failed chunk blocks the
-next acquisition until the record is cleared (`degenbot database clear-updater`,
-ADR-112 D10) — that is the point: a failure is an operator-visible state, not a
-silent retry loop.
-
-Chunk evidence is validated forward from the exchange's own claim before any
-write. A fresh exchange that has processed nothing claims no position and starts
-at block 1; a stored `forward` marker — the pre-unification vocabulary — is
-adopted at the stored marker plus one, and the run states `continuous` from then
-on (ADR-111 D7); a row whose `cursor_origin` is `unknown` — an ambiguous or
-pre-cutover row — is refused with `an administrative reset is required` rather
-than guessed at. Ranges must continue at the stored marker plus one, so a
-replayed or overlapping range is refused as `does not advance past the stored
-cursor`, and a chunk whose terminal sits below its first block is refused
-before the apply.
-
-There is no standalone stamp and no raw pool-upsert door beside these: a cursor
-can only move as part of a chunk, and a chunk's rows can only land with its
-cursor.
+The surviving Python database write surface is configuration and maintenance:
+``ExchangeConfigWriter`` owns exchange activation/deactivation and pool-manager
+registration under the shared maintenance fence, while ``db_upgrade_database``,
+``db_backup_database``, ``db_compact_database``, and ``db_heal_database`` cover
+schema and file maintenance. Python tests seed read-model topology rows as
+fixtures and leave exchange markers at their activation cold-boot state.
 
 ### Exchange and pool-manager configuration is one capability
 

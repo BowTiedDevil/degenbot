@@ -50,16 +50,14 @@ the token catalog, the graph edition, an exchange row by id or name, a pool row 
 its one transaction, and one owned observation-backed `DatabaseChainReader` is their only Python
 consumer — the seven free raw-read functions retired with no shims. An exchange id that names a
 row on another chain answers none, and pathfinding resolves both the boundary ids and the native
-sentinels from one token catalog. M1.7g converted Python pool creation and cursor advancement to
-D5's atomic chunk: one `run_pool_chunk` door acquires one exchange scope's fence and run, commits
-the caller's rows with that exchange's cursor in one transaction, and records the run's terminal
-outcome before the fence is released — `target_complete` on success and `internal_failure`
-carrying the refusal's own text on any post-acquisition failure, with both errors retained when the
-terminal record itself fails. The four raw pool-write PyO3 functions are retired: the doors are
-`db_apply_v2_pool_chunk` / `db_apply_v3_pool_chunk` / `db_apply_v4_pool_chunk` (the V4 scope is
-an explicit `exchange_id`, never inferred from a manager address) and `db_advance_pool_cursor`
-for a range that produced no rows, so no cursor can move outside a chunk and no rows can land
-without one. M1.7h made exchange and pool-manager configuration D9's shared-participation
+sentinels from one token catalog. M1.7g briefly moved Python pool creation and cursor advancement to D5's atomic
+chunk. The boundary-20 hard cutover (MEAAEV) retired that Python marker-writing
+surface: the pool coordinator (``run_exchange_sync`` / ``run_exchange_forever``)
+is the sole pool writer, per-pool ``pool_sync_cursors`` plus
+``pool_sync_event_receipts`` and ``exchange_scan_frontiers`` are the progress
+truth, legacy ``exchanges`` markers are metadata only, and no Python pool-chunk,
+exchange-marker, row-input, or pool-run entry remains. M1.7h made exchange and
+pool-manager configuration D9's shared-participation
 capability: `ExchangeConfigWriter` owns one write handle and the shared maintenance hold for its
 lifetime (exclusive maintenance is refused while it lives and it is refused while one runs),
 writes each operation in one transaction, creates a new exchange `cold_boot`/no-marker/inactive,
@@ -121,8 +119,8 @@ then commits. The value has no constructor, no connection or transaction accesso
 text: its typed methods are the V2/V3/V4 creation upserts, the two reads the apply keys its writes
 with (a pool row by address and a V4 pool's update state), and the V3/V4 delta pair (compute
 against committed state, persist the event-touched delta). The pool driver's relational half is now
-`apply_chunk_relations` over that value and the four Python chunk doors write only through it, so no
-production apply path calls `upsert_v2_pools_on_conn`, `upsert_v3_pools_on_conn`,
+`apply_chunk_relations` over that value; the Python chunk doors that briefly
+consumed it were retired at hard cutover, so no production apply path calls `upsert_v2_pools_on_conn`, `upsert_v3_pools_on_conn`,
 `upsert_v4_pools_on_conn`, `compute_v3/v4_liquidity_delta_on_conn`, or
 `persist_v3/v4_liquidity_delta_on_conn` directly. The SQL bodies, their statement order, the fence
 and registry ordering, the single-transaction rollback, the cursor-last write, the committed

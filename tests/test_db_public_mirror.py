@@ -13,11 +13,6 @@ from tests.helpers.seam import Erc20TokenRow
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DB_STUB = REPO_ROOT / "src" / "degenbot" / "_ffi" / "db.pyi"
 ROOT_STUB = REPO_ROOT / "src" / "degenbot" / "_ffi" / "__init__.pyi"
-UPDATER_OWNED = frozenset({
-    "V2PoolRowInput",
-    "V3PoolRowInput",
-    "V4PoolRowInput",
-})
 
 
 def _stub_exports(path: Path) -> set[str]:
@@ -40,19 +35,15 @@ def test_public_db_mirror_matches_authoritative_stub() -> None:
     mirrored = set(public_db.__all__)
     stubbed = _stub_exports(DB_STUB)
 
-    assert mirrored - {"Erc20TokenRow"} == stubbed - UPDATER_OWNED
-    assert mirrored.isdisjoint(UPDATER_OWNED)
+    assert mirrored - {"Erc20TokenRow"} == stubbed
     assert "Erc20TokenRow" not in stubbed
     assert "Erc20TokenRow" in _stub_exports(ROOT_STUB)
 
 
-def test_updater_owns_pool_update_types_excluded_from_public_db() -> None:
-    updater_exports = set(public_updater.__all__)
-
-    assert updater_exports >= UPDATER_OWNED
-    assert UPDATER_OWNED.isdisjoint(public_db.__all__)
-    for name in UPDATER_OWNED:
-        assert getattr(public_updater, name) is getattr(FFI.db, name)
+def test_updater_exports_only_retained_verification_and_cancel() -> None:
+    assert set(public_updater.__all__) == {"CancelHandle", "verify_liquidity_map"}
+    assert public_updater.CancelHandle is FFI.cancel.CancelHandle
+    assert public_updater.verify_liquidity_map is FFI.pool.verify_liquidity_map
 
 
 def test_public_db_mirror_keeps_ffi_symbol_identity() -> None:

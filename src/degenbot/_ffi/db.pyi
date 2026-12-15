@@ -18,8 +18,6 @@ entry.
 
 from typing import Any, SupportsIndex, final
 
-from _typeshed import SupportsGetItem
-
 __all__ = [
     "CollateralPositionData",
     "DatabaseChainReader",
@@ -36,14 +34,7 @@ __all__ = [
     "PoolManagerRegistration",
     "PoolManagerRow",
     "UserPositionSummary",
-    "V2PoolRowInput",
-    "V3PoolRowInput",
-    "V4PoolRowInput",
     "analyze_aave_user_position",
-    "db_advance_pool_cursor",
-    "db_apply_v2_pool_chunk",
-    "db_apply_v3_pool_chunk",
-    "db_apply_v4_pool_chunk",
     "db_backup_database",
     "db_compact_database",
     "db_heal_database",
@@ -679,74 +670,6 @@ class UserPositionSummary:
         The user's checksummed address.
         """
 
-@final
-class V2PoolRowInput:
-    """
-    One V2 pool-row to upsert — the Python constructor surface over
-    [`degenbot_db::V2PoolRowInput`]: the `(address, token0_address,
-    token1_address, fee_token0, fee_token1, stable)` tuple. The Python
-    `update_v2_pools` shell decodes the `PoolCreated` event + builds these
-    records; the `Rust` core get-or-create's the tokens + inserts the
-    polymorphic base `pools` row + the subclass detail row. `stable` is `None`
-    for all V2 families except `Aerodrome` (the sole V2 subclass with a
-    `stable` column).
-
-    The pyclass IS the core row (a newtype over it), so the core struct is the
-    one place the field list is declared and this seam cannot drift from it.
-    The constructor is the only place a Python hex string becomes an [`Address`]
-    ([`parse_address`] rejects a malformed address AT CONSTRUCTION with
-    `ValueError`, instead of per-field at upsert time).
-    """
-    def __new__(
-        cls,
-        /,
-        address: str,
-        token0_address: str,
-        token1_address: str,
-        fee_token0: SupportsIndex,
-        fee_token1: SupportsIndex,
-        stable: bool | None = None,
-    ) -> V2PoolRowInput: ...
-
-@final
-class V3PoolRowInput:
-    """
-    One V3 pool-row to upsert — the Python constructor surface over
-    [`degenbot_db::V3PoolRowInput`], same newtype shape as
-    [`PyV2PoolRowInput`].
-    """
-    def __new__(
-        cls,
-        /,
-        address: str,
-        token0_address: str,
-        token1_address: str,
-        fee: SupportsIndex,
-        tick_spacing: SupportsIndex,
-    ) -> V3PoolRowInput: ...
-
-@final
-class V4PoolRowInput:
-    """
-    One V4 pool-row to upsert — the Python constructor surface over
-    [`degenbot_db::V4PoolRowInput`], same newtype shape as
-    [`PyV2PoolRowInput`]. `pool_hash` stays the core's `0x`-prefixed hex
-    `String`: the `uniswap_v4_pools.pool_hash` column is a hex `VARCHAR`, not a
-    blob, and the graph's V4 lookup hands the same string to `PathStep.hash`.
-    The `pool_id` / `manager_id` is resolved inside the `Rust` core from the
-    passed `pool_manager_address` (one `SELECT` per batch).
-    """
-    def __new__(
-        cls,
-        /,
-        pool_hash: str,
-        hooks: str,
-        currency0_address: str,
-        currency1_address: str,
-        fee: SupportsIndex,
-        tick_spacing: SupportsIndex,
-    ) -> V4PoolRowInput: ...
-
 def analyze_aave_user_position(
     user: Any,
     collateral_positions: list,
@@ -786,95 +709,6 @@ def analyze_aave_user_position(
             computation overflow, or a position carrying value whose asset has no
             oracle price — an unpriced leg refuses the whole summary, so no
             health factor is ever reported from a unit price.
-    """
-
-def db_advance_pool_cursor(
-    database_path: str,
-    chain_id: SupportsIndex,
-    exchange_id: SupportsIndex,
-    first_block: SupportsIndex,
-    terminal_block: SupportsIndex,
-) -> None:
-    """
-    `degenbot._ffi.db.db_advance_pool_cursor(database_path, chain_id, exchange_id,
-    first_block, terminal_block) -> None`
-
-    Advance one exchange's cursor to `terminal_block` through an EMPTY chunk: the
-    range the request covered produced no rows, and the exchange still moves to
-    the range end in the transaction an apply would have used. This is the one
-    door a run without pool-creation events has, replacing the standalone stamp
-    that could land without a chunk.
-    """
-
-def db_apply_v2_pool_chunk(
-    database_path: str,
-    chain_id: SupportsIndex,
-    kind: str,
-    exchange_id: SupportsIndex,
-    fee_denominator: SupportsIndex,
-    first_block: SupportsIndex,
-    terminal_block: SupportsIndex,
-    rows: SupportsGetItem[int, V2PoolRowInput],
-) -> None:
-    """
-    `degenbot._ffi.db.db_apply_v2_pool_chunk(database_path, chain_id, kind,
-    exchange_id, fee_denominator, first_block, terminal_block, rows) -> None`
-
-    Decode a batch of V2 pool rows into the exchange's next forward chunk: the
-    core get-or-creates the two `erc20_tokens` per row, inserts the polymorphic
-    `pools` row (kind) plus the subclass detail row, and advances
-    `exchanges.last_update_block` to `terminal_block` in the SAME transaction.
-
-    Raises `ValueError` when `kind` is not a known V2 family discriminator, when
-    the address uniqueness constraint refuses a row, when either block height is
-    negative, or when the chunk's run refuses the claim (an unknown cursor origin
-    needs an administrative reset; a range at or below the stored marker is
-    already advanced). A refused chunk rolls back every row and leaves the
-    exchange's cursor where it was.
-    """
-
-def db_apply_v3_pool_chunk(
-    database_path: str,
-    chain_id: SupportsIndex,
-    kind: str,
-    exchange_id: SupportsIndex,
-    fee_denominator: SupportsIndex,
-    first_block: SupportsIndex,
-    terminal_block: SupportsIndex,
-    rows: SupportsGetItem[int, V3PoolRowInput],
-) -> None:
-    """
-    `degenbot._ffi.db.db_apply_v3_pool_chunk(database_path, chain_id, kind,
-    exchange_id, fee_denominator, first_block, terminal_block, rows) -> None`
-
-    The V3 sibling of [`db_apply_v2_pool_chunk`]: the subclass detail row carries
-    `tick_spacing` plus the fee columns (`liquidity_update_block` /
-    `liquidity_update_log_index` stay `NULL` until the liquidity updater stamps
-    them), and the exchange cursor advances to `terminal_block` in the same
-    transaction.
-    """
-
-def db_apply_v4_pool_chunk(
-    database_path: str,
-    chain_id: SupportsIndex,
-    exchange_id: SupportsIndex,
-    pool_manager_address: str,
-    fee_denominator: SupportsIndex,
-    first_block: SupportsIndex,
-    terminal_block: SupportsIndex,
-    rows: SupportsGetItem[int, V4PoolRowInput],
-) -> None:
-    """
-    `degenbot._ffi.db.db_apply_v4_pool_chunk(database_path, chain_id, exchange_id,
-    pool_manager_address, fee_denominator, first_block, terminal_block, rows) ->
-    None`
-
-    The V4 sibling: the core resolves the `pool_managers` row from
-    `(chain_id, pool_manager_address)` and inserts the `managed_pools` base plus
-    the `uniswap_v4_pools` detail row per `(pool_hash, hooks, currency0,
-    currency1, fee, tick_spacing)`. The scope is `exchange_id`, stated by the
-    caller — never inferred from the manager address — and the exchange cursor
-    advances to `terminal_block` in the same transaction.
     """
 
 def db_backup_database(src: str, dst: str) -> None:
@@ -976,14 +810,7 @@ __all__ = [
     "PoolManagerRegistration",
     "PoolManagerRow",
     "UserPositionSummary",
-    "V2PoolRowInput",
-    "V3PoolRowInput",
-    "V4PoolRowInput",
     "analyze_aave_user_position",
-    "db_advance_pool_cursor",
-    "db_apply_v2_pool_chunk",
-    "db_apply_v3_pool_chunk",
-    "db_apply_v4_pool_chunk",
     "db_backup_database",
     "db_compact_database",
     "db_heal_database",

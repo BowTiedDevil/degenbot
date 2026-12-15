@@ -17,11 +17,11 @@ core crate; the ``db_`` prefix is retained on the submodule names (unlike
 the math submodules which dropped their prefix) because ``db_`` is a clear
 functional namespace marker for the ~45 database operations.
 
-Pool creation and cursor advancement reach the database as ONE atomic pool
-chunk per request (``db_apply_v*_pool_chunk`` / ``db_advance_pool_cursor``):
-the rows a ``PoolCreated`` batch decoded and the range end it reached commit or
-roll back together, through the same ``PoolChunkWriter`` capability the
-native pool updater uses (ADR-111 D3/D4, ADR-112 D5/D6).
+Pool progress is coordinator-only: the Rust ``degenbot-pool-updater``
+coordinator (driven from Rust/CLI) owns discovery and per-pool cursor/coverage/
+receipt/scan-frontier writes. No Python pool-chunk, exchange-marker, or
+pool-run write door remains; Python fixtures seed read-only topology rows
+directly and never advance exchange liquidity markers.
 
 Exchange and pool-manager configuration goes through ``ExchangeConfigWriter``,
 the one participant-guarded write capability over those rows: it owns its database
@@ -58,10 +58,6 @@ from degenbot._ffi.db import (
     PoolManagerRow,
     UserPositionSummary,
     analyze_aave_user_position,
-    db_advance_pool_cursor,
-    db_apply_v2_pool_chunk,
-    db_apply_v3_pool_chunk,
-    db_apply_v4_pool_chunk,
     db_backup_database,
     db_compact_database,
     db_heal_database,
@@ -88,10 +84,6 @@ __all__ = [
     "PoolManagerRow",
     "UserPositionSummary",
     "analyze_aave_user_position",
-    "db_advance_pool_cursor",
-    "db_apply_v2_pool_chunk",
-    "db_apply_v3_pool_chunk",
-    "db_apply_v4_pool_chunk",
     "db_backup_database",
     "db_compact_database",
     "db_heal_database",

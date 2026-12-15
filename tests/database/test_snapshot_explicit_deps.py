@@ -12,12 +12,10 @@ from collections.abc import Callable, Iterator
 import pytest
 
 from degenbot.checksum_cache import get_checksum_address
-from degenbot.db import db_apply_v3_pool_chunk, db_upgrade_database
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
-from tests.helpers.database import seed_active_exchange, sqlite_connection
+from tests.helpers.database import seed_v3_topology, sqlite_connection
 from tests.helpers.fake_head_node import FakeHeadNode
-from tests.helpers.seam import V3PoolRowInput
 
 CHAIN = 1
 EXCHANGE_BLOCK = 18_000_000
@@ -48,30 +46,13 @@ def _create_database_with_exchange(db_path: pathlib.Path) -> None:
     A per-pool ready cursor is the truthful derived ``newest_block`` source;
     the exchange marker alone no longer supplies a snapshot anchor.
     """
-    db_upgrade_database(str(db_path))
-    exchange_id = seed_active_exchange(
+    seed_v3_topology(
         db_path,
+        [(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
         chain_id=CHAIN,
-        name="uniswap_v3",
-        factory="0x1F98431c8aD98523631AE4a59f267346ea31F984",
-    ).id
-    db_apply_v3_pool_chunk(
-        database_path=str(db_path),
-        chain_id=CHAIN,
-        kind="uniswap_v3",
-        exchange_id=exchange_id,
+        exchange_name="uniswap_v3",
         fee_denominator=10000,
-        first_block=1,
-        terminal_block=EXCHANGE_BLOCK,
-        rows=[
-            V3PoolRowInput(
-                POOL_ADDRESS,
-                TOKEN0_ADDRESS,
-                TOKEN1_ADDRESS,
-                3000,
-                60,
-            )
-        ],
+        factory="0x1F98431c8aD98523631AE4a59f267346ea31F984",
     )
     marker = f"0x{'44' * 32}"
     with sqlite_connection(db_path) as connection:

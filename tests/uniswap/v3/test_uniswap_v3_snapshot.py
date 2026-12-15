@@ -7,11 +7,11 @@ drain-on-read / merge / event semantics are pinned hermetically by
 database source wiring (which routes through the Rust ``degenbot-db`` core
 crate) and its read surface.
 
-The database is seeded hermetically from python through the ``degenbot.db``
-write seam (exchange upsert -> pool chunk -> liquidity rows -> ready per-pool
-cursor): no RPC, no fork, and no shipped database file. The first write op
-creates and migrates the schema at the given path; the ready pool cursor
-supplies the derived ``newest_block`` anchor the snapshot initializer requires.
+The database is seeded hermetically as marker-free read-model fixtures from
+python (activated exchange -> token/pool rows -> liquidity rows -> ready
+per-pool cursor): no RPC, no fork, and no shipped database file, and no Python
+path writes exchange liquidity markers. The ready pool cursor supplies the
+derived ``newest_block`` anchor the snapshot initializer requires.
 """
 
 from collections.abc import Callable, Iterator
@@ -21,15 +21,13 @@ import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.constants import ZERO_ADDRESS
-from degenbot.db import db_apply_v3_pool_chunk
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot, UniswapV3LiquiditySnapshot
 from tests.helpers.database import (
-    seed_active_exchange,
     seed_liquidity_positions,
+    seed_v3_topology,
     sqlite_connection,
 )
 from tests.helpers.fake_head_node import FakeHeadNode
-from tests.helpers.seam import V3PoolRowInput
 
 CHAIN_ID = 8453
 POOL_ADDRESS = get_checksum_address("0xe13514aacc27a3dfd2ae0db6ada4ef7658c1e435")
@@ -53,27 +51,15 @@ def _mark_pool_cursor_ready(database_path: Path, pool_address: str, block: int) 
         )
 
 
-def _seed_exchange(database_path: Path) -> int:
-    """Create the schema at the path and an activated cold-boot exchange row."""
-    return seed_active_exchange(
+def _seed_pool(database_path: Path) -> None:
+    """Seed one V3 pool row without an exchange-marker write, at ``SEED_BLOCK``."""
+    seed_v3_topology(
         database_path,
+        [(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
         chain_id=CHAIN_ID,
-        name="uniswap_v3",
-        factory=FACTORY_ADDRESS,
-    ).id
-
-
-def _seed_pool(database_path: Path, exchange_id: int) -> None:
-    """Land one V3 pool row as the exchange's first chunk, at ``SEED_BLOCK``."""
-    db_apply_v3_pool_chunk(
-        database_path=str(database_path),
-        chain_id=CHAIN_ID,
-        kind="uniswap_v3",
-        exchange_id=exchange_id,
+        exchange_name="uniswap_v3",
         fee_denominator=10000,
-        first_block=1,
-        terminal_block=SEED_BLOCK,
-        rows=[V3PoolRowInput(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+        factory=FACTORY_ADDRESS,
     )
     # One in-range position (-120..120, 10**18): the two boundary ticks the
     # seeded map carries (gross = the position's liquidity, net = the signed
@@ -91,7 +77,7 @@ def _seed_pool(database_path: Path, exchange_id: int) -> None:
 @pytest.fixture
 def seeded_v3_database(tmp_path: Path) -> Path:
     database_path = tmp_path / "seeded_v3.sqlite3"
-    _seed_pool(database_path, _seed_exchange(database_path))
+    _seed_pool(database_path)
     return database_path
 
 
@@ -99,16 +85,13 @@ def seeded_v3_database(tmp_path: Path) -> Path:
 def empty_v3_database(tmp_path: Path) -> Path:
     """A ready V3 snapshot with no liquidity rows (maps miss for any pool)."""
     database_path = tmp_path / "empty_v3.sqlite3"
-    exchange_id = _seed_exchange(database_path)
-    db_apply_v3_pool_chunk(
-        database_path=str(database_path),
+    seed_v3_topology(
+        database_path,
+        [(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
         chain_id=CHAIN_ID,
-        kind="uniswap_v3",
-        exchange_id=exchange_id,
+        exchange_name="uniswap_v3",
         fee_denominator=10000,
-        first_block=1,
-        terminal_block=SEED_BLOCK,
-        rows=[V3PoolRowInput(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+        factory=FACTORY_ADDRESS,
     )
     _mark_pool_cursor_ready(database_path, POOL_ADDRESS, SEED_BLOCK)
     return database_path

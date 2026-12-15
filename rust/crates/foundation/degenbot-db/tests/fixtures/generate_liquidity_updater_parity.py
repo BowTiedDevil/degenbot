@@ -22,18 +22,20 @@ import json
 import pathlib
 import shutil
 import sqlite3
+import sys
 from contextlib import closing
 
 from degenbot.checksum_cache import get_checksum_address
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from fixture_seed import insert_v3_pool, insert_v4_pool
 from degenbot.db import (
     ExchangeActivationSeed,
     ExchangeConfigWriter,
-    db_apply_v3_pool_chunk,
-    db_apply_v4_pool_chunk,
     db_upgrade_database,
 )
 from degenbot.types.chain import ChecksummedAddress
-from degenbot.updater import V3PoolRowInput, V4PoolRowInput
 
 FIXTURE_DIR = pathlib.Path(__file__).resolve().parent
 CHAIN = 1
@@ -76,28 +78,19 @@ def _build_v3(path: pathlib.Path) -> None:
     path.unlink(missing_ok=True)
     db_upgrade_database(str(path))
     exchange_id = _seed_exchange(path, "uniswap_v3", V3_FACTORY)
-    db_apply_v3_pool_chunk(
-        str(path),
-        CHAIN,
-        "uniswap_v3",
-        exchange_id,
-        1_000_000,
-        1,
-        1,
-        [
-            V3PoolRowInput(
-                V3_POOL_ADDRESS,
-                get_checksum_address("0x" + "1" * 40),
-                get_checksum_address("0x" + "2" * 40),
-                0,
-                TICK_SPACING,
-            )
-        ],
-    )
     with closing(sqlite3.connect(path)) as connection:
-        pool_id = connection.execute(
-            "SELECT id FROM pools WHERE address = ?", (V3_POOL_ADDRESS,)
-        ).fetchone()[0]
+        pool_id = insert_v3_pool(
+            connection,
+            chain_id=CHAIN,
+            exchange_id=exchange_id,
+            kind="uniswap_v3",
+            address=V3_POOL_ADDRESS,
+            token0=get_checksum_address("0x" + "1" * 40),
+            token1=get_checksum_address("0x" + "2" * 40),
+            fee=0,
+            tick_spacing=TICK_SPACING,
+            fee_denominator=1_000_000,
+        )
         connection.executemany(
             "INSERT INTO liquidity_positions (pool_id, tick, liquidity_net, liquidity_gross) VALUES (?, ?, ?, ?)",
             [(pool_id, tick, str(net), str(gross)) for tick, net, gross in SEED_TICKS],
@@ -111,7 +104,7 @@ def _build_v4(path: pathlib.Path) -> None:
     db_upgrade_database(str(path))
     exchange_id = _seed_exchange(path, "uniswap_v4", V4_POOL_MANAGER_ADDRESS)
     writer = ExchangeConfigWriter(str(path))
-    writer.upsert_pool_manager(
+    manager = writer.upsert_pool_manager(
         address=V4_POOL_MANAGER_ADDRESS,
         chain=CHAIN,
         kind="uniswap_v4",
@@ -119,29 +112,19 @@ def _build_v4(path: pathlib.Path) -> None:
         exchange_id=exchange_id,
     )
     del writer
-    db_apply_v4_pool_chunk(
-        str(path),
-        CHAIN,
-        exchange_id,
-        V4_POOL_MANAGER_ADDRESS,
-        1_000_000,
-        1,
-        1,
-        [
-            V4PoolRowInput(
-                V4_POOL_HASH,
-                V4_HOOKS,
-                get_checksum_address("0x" + "1" * 40),
-                get_checksum_address("0x" + "2" * 40),
-                0,
-                TICK_SPACING,
-            )
-        ],
-    )
     with closing(sqlite3.connect(path)) as connection:
-        managed_id = connection.execute("SELECT managed_pool_id FROM uniswap_v4_pools").fetchone()[
-            0
-        ]
+        managed_id = insert_v4_pool(
+            connection,
+            chain_id=CHAIN,
+            manager_id=manager.id,
+            pool_hash=V4_POOL_HASH,
+            hooks=V4_HOOKS,
+            currency0=get_checksum_address("0x" + "1" * 40),
+            currency1=get_checksum_address("0x" + "2" * 40),
+            fee=0,
+            fee_denominator=1_000_000,
+            tick_spacing=TICK_SPACING,
+        )
         connection.executemany(
             "INSERT INTO managed_pool_liquidity_positions (managed_pool_id, tick, liquidity_net, liquidity_gross) VALUES (?, ?, ?, ?)",
             [(managed_id, tick, str(net), str(gross)) for tick, net, gross in SEED_TICKS],

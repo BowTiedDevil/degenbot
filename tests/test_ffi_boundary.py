@@ -115,6 +115,7 @@ SURFACE_WALK_TESTS: frozenset[str] = frozenset(
         "tests/ffi/test_ffi_registration_surface.py",
         "tests/ffi/test_pyclass_module_annotation.py",
         "tests/pool_handle/test_structural_cutover.py",
+        "tests/database/test_python_pool_marker_retirement.py",
         "tests/test_db_public_mirror.py",
     },
 )

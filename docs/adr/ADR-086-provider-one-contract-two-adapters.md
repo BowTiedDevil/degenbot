@@ -71,8 +71,8 @@ surface module), not the existence of two trees.
   with shared logic in the surface module; the parity test forces the pair
   to grow in lockstep.
 - The property deletion breaks `provider.chain_id` / `provider.block_number`
-  readers; in-tree sites flip to `get_*()` (`bot/_bot.py`,
-  `updater/pool_updater_configs.py`, the package docstring examples).
+  readers; in-tree sites flip to `get_*()` (`bot/_bot.py` and the package
+  docstring examples).
 - Rust-level pair parity (`AlloyProvider` vs `AsyncAlloyProvider` stub
   agreement) is explicitly deferred — the same agreement one tier down, a
   separate change.

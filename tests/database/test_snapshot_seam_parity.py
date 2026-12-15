@@ -24,16 +24,14 @@ import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import DatabaseSnapshot as EngineSnapshot
-from degenbot.db import db_apply_v3_pool_chunk
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
 from tests.helpers.database import (
-    seed_active_exchange,
     seed_liquidity_positions,
+    seed_v3_topology,
     sqlite_connection,
 )
 from tests.helpers.fake_head_node import FakeHeadNode
-from tests.helpers.seam import V3PoolRowInput
 
 FIXTURE_DIR = pathlib.Path("rust/crates/foundation/degenbot-db/tests/fixtures")
 DB_PATH = FIXTURE_DIR / "parity.db"
@@ -335,21 +333,16 @@ def two_pool_database(tmp_path: pathlib.Path) -> pathlib.Path:
     exchange terminal block.
     """
     database_path = tmp_path / "two_pools.sqlite3"
-    exchange = seed_active_exchange(
-        database_path, chain_id=CHAIN, name="uniswap_v3", factory=FACTORY_ADDRESS
-    )
-    db_apply_v3_pool_chunk(
-        database_path=str(database_path),
-        chain_id=CHAIN,
-        kind="uniswap_v3",
-        exchange_id=exchange.id,
-        fee_denominator=10000,
-        first_block=1,
-        terminal_block=EXCHANGE_BLOCK,
-        rows=[
-            V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
-            V3PoolRowInput(SECOND_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
+    seed_v3_topology(
+        database_path,
+        [
+            (FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
+            (SECOND_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
         ],
+        chain_id=CHAIN,
+        exchange_name="uniswap_v3",
+        fee_denominator=10000,
+        factory=FACTORY_ADDRESS,
     )
     seed_liquidity_positions(
         database_path,
@@ -451,18 +444,13 @@ class TestPerPoolUpdateBlock:
             (CHAIN, 100, 1_000, [(-120, 10**18, 10**18), (120, -(10**18), 10**18)]),
             (other_chain, 700, 5_000, [(-60, 10**17, 10**17), (60, -(10**17), 10**17)]),
         ):
-            exchange = seed_active_exchange(
-                database_path, chain_id=chain, name="uniswap_v3", factory=FACTORY_ADDRESS
-            )
-            db_apply_v3_pool_chunk(
-                database_path=str(database_path),
+            seed_v3_topology(
+                database_path,
+                [(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
                 chain_id=chain,
-                kind="uniswap_v3",
-                exchange_id=exchange.id,
+                exchange_name="uniswap_v3",
                 fee_denominator=10000,
-                first_block=1,
-                terminal_block=factory_block,
-                rows=[V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+                factory=FACTORY_ADDRESS,
             )
             seed_liquidity_positions(
                 database_path,
@@ -502,18 +490,13 @@ class TestPerPoolUpdateBlock:
     ) -> None:
         """A pool whose own row carries no stamp reports None, never a global block."""
         database_path = tmp_path / "unstamped.sqlite3"
-        exchange = seed_active_exchange(
-            database_path, chain_id=CHAIN, name="uniswap_v3", factory=FACTORY_ADDRESS
-        )
-        db_apply_v3_pool_chunk(
-            database_path=str(database_path),
+        seed_v3_topology(
+            database_path,
+            [(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
             chain_id=CHAIN,
-            kind="uniswap_v3",
-            exchange_id=exchange.id,
+            exchange_name="uniswap_v3",
             fee_denominator=10000,
-            first_block=1,
-            terminal_block=EXCHANGE_BLOCK,
-            rows=[V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+            factory=FACTORY_ADDRESS,
         )
         seed_liquidity_positions(
             database_path,

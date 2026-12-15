@@ -6,20 +6,26 @@ from __future__ import annotations
 import json
 import pathlib
 import sqlite3
+import sys
 from contextlib import closing
 from typing import Any
 
 from degenbot.checksum_cache import get_checksum_address
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from fixture_seed import (
+    insert_v3_pool,
+    insert_v4_pool,
+    mark_pool_cursor_ready,
+)
 from degenbot.db import (
     ExchangeActivationSeed,
     ExchangeConfigWriter,
-    db_apply_v3_pool_chunk,
-    db_apply_v4_pool_chunk,
     db_upgrade_database,
 )
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
-from degenbot.updater import V3PoolRowInput, V4PoolRowInput
 
 FIXTURE_DIR = pathlib.Path(__file__).resolve().parent
 DB_PATH = FIXTURE_DIR / "parity.db"
@@ -56,7 +62,7 @@ def _build_db() -> None:
     exchange_v3 = _seed_exchange("aerodrome_v3", V3_FACTORY)
     exchange_v4 = _seed_exchange("uniswap_v4", V4_FACTORY)
     writer = ExchangeConfigWriter(str(DB_PATH))
-    writer.upsert_pool_manager(
+    manager = writer.upsert_pool_manager(
         address=V4_MANAGER,
         chain=CHAIN,
         kind="uniswap_v4",
@@ -64,27 +70,45 @@ def _build_db() -> None:
         exchange_id=exchange_v4,
     )
     del writer
-    db_apply_v3_pool_chunk(
-        str(DB_PATH),
-        CHAIN,
-        "uniswap_v3",
-        exchange_v3,
-        1000,
-        1,
-        12_345_000,
-        [V3PoolRowInput(V3_ADDRESS, V3_TOKEN0, V3_TOKEN1, 3, 60)],
-    )
-    db_apply_v4_pool_chunk(
-        str(DB_PATH),
-        CHAIN,
-        exchange_v4,
-        V4_MANAGER,
-        1_000_000,
-        1,
-        12_340_000,
-        [V4PoolRowInput(V4_HASH, "0x" + "00" * 20, V3_TOKEN0, V4_TOKEN1, 0, 60)],
-    )
     with closing(sqlite3.connect(DB_PATH)) as connection:
+        v3_id = insert_v3_pool(
+            connection,
+            chain_id=CHAIN,
+            exchange_id=exchange_v3,
+            kind="uniswap_v3",
+            address=V3_ADDRESS,
+            token0=V3_TOKEN0,
+            token1=V3_TOKEN1,
+            fee=3,
+            tick_spacing=60,
+            fee_denominator=1000,
+        )
+        managed_id = insert_v4_pool(
+            connection,
+            chain_id=CHAIN,
+            manager_id=manager.id,
+            pool_hash=V4_HASH,
+            hooks="0x" + "00" * 20,
+            currency0=V3_TOKEN0,
+            currency1=V4_TOKEN1,
+            fee=0,
+            fee_denominator=1_000_000,
+            tick_spacing=60,
+        )
+        mark_pool_cursor_ready(
+            connection,
+            exchange_id=exchange_v3,
+            subject_kind="pool",
+            subject_id=v3_id,
+            block=12_345_000,
+        )
+        mark_pool_cursor_ready(
+            connection,
+            exchange_id=exchange_v4,
+            subject_kind="managed_pool",
+            subject_id=managed_id,
+            block=12_340_000,
+        )
         connection.executemany(
             "UPDATE erc20_tokens SET name = ?, symbol = ?, decimals = ? WHERE address = ?",
             [
@@ -93,9 +117,6 @@ def _build_db() -> None:
                 ("USD Coin", "USDC", 6, V4_TOKEN1),
             ],
         )
-        v3_id = connection.execute(
-            "SELECT id FROM pools WHERE address = ?", (V3_ADDRESS,)
-        ).fetchone()[0]
         connection.executemany(
             "INSERT INTO liquidity_positions (pool_id, tick, liquidity_net, liquidity_gross) "
             "VALUES (?, ?, ?, ?)",
@@ -137,7 +158,7 @@ def _jsonable(snap: dict | None) -> dict[str, Any] | None:
     if snap is None:
         return None
     return {
-        "tick_bitmap": {str(k): {"bitmap": str(v.bitmap)} for k, v in snap["tick_bitmap"].items()},
+        "tick_bitmap": sorted(int(word) for word in snap["tick_bitmap"]),
         "tick_data": {
             str(k): {
                 "liquidity_gross": str(v.liquidity_gross),
