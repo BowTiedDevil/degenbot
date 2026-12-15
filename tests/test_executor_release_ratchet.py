@@ -540,3 +540,15 @@ def test_grandfathered_alias_covers_the_complete_artifact_set(tmp_path: Path) ->
 
     assert result.returncode == 2, result.stderr + result.stdout
     assert "method_identifiers" in result.stderr
+
+
+def test_unhashable_schema_version_is_a_controlled_gate_error(tmp_path: Path) -> None:
+    add_package(tmp_path, 2)
+    generate(tmp_path)
+    base_index = tmp_path / "base-index.json"
+    base_index.write_text(json.dumps({"schema_version": [], "packages": []}))
+
+    result = run_gate(tmp_path, base_index)
+
+    assert result.returncode == 2, result.stderr + result.stdout
+    assert "unsupported schema_version" in result.stderr

@@ -273,7 +273,7 @@ def check_candidate_identity(staging: Path) -> int:
     No designator rule here: a candidate is verified while absent from the
     ledger and before any designation switch.
     """
-    admission = _admission()
+    _admission()
     record = json.loads((staging / "build.json").read_text(encoding="utf-8"))
     return _compile_vs_use(
         record,

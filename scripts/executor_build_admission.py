@@ -28,9 +28,9 @@ import importlib.metadata
 import json
 import platform
 import shutil
-import warnings
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- operator gate command, caller-supplied
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +112,7 @@ def identity_record() -> dict[str, Any]:
 def _source_closure(release_dir: Path) -> str:
     digest = hashlib.sha256()
     inputs = sorted(
-        path for path in release_dir.rglob("*") if path.is_file() and path.suffix in (".vy", ".vyi")
+        path for path in release_dir.rglob("*") if path.is_file() and path.suffix in {".vy", ".vyi"}
     )
     if not inputs:
         raise AdmissionError(f"no Vyper sources under {release_dir}")
@@ -143,7 +143,7 @@ def compile_source(source: Path) -> dict[str, str]:
             settings=Settings(),
         )
     error_map = compiled["source_map_runtime"].get("error_map", {})
-    artifacts = {
+    return {
         "cmd_executor.abi.json": json.dumps(compiled["abi"], indent=0).encode(),
         "cmd_executor.creation.hex": compiled["bytecode"].removeprefix("0x").strip().encode(),
         "cmd_executor.error_map.json": json.dumps(error_map, indent=0).encode(),
@@ -158,7 +158,6 @@ def compile_source(source: Path) -> dict[str, str]:
         .strip()
         .encode(),
     }
-    return artifacts
 
 
 def reproduced(release_dir: Path) -> dict[str, str]:
@@ -172,7 +171,7 @@ def reproduced(release_dir: Path) -> dict[str, str]:
 
 
 def _declared_paths(
-    args: argparse.Namespace, release_dir: Path, suffix: str, alias: bool
+    args: argparse.Namespace, release_dir: Path, suffix: str, *, alias: bool
 ) -> list[str]:
     root = Path(args.root).resolve()
     if alias:
@@ -185,7 +184,7 @@ def _declared_paths(
 
 
 def _build_record(
-    args: argparse.Namespace, release_dir: Path, alias: bool
+    args: argparse.Namespace, release_dir: Path, *, alias: bool
 ) -> tuple[dict[str, Any], dict[str, str]]:
     identity = identity_record()
     if args.expect is not None and args.expect != identity["toolchain_sha256"]:
@@ -198,7 +197,7 @@ def _build_record(
     ordinal = int(release_dir.name.removeprefix("v"))
     release_id = f"cmd_executor/{ordinal}"
     artifacts = reproduced(release_dir)
-    files = _declared_paths(args, release_dir, digest[:16], alias)
+    files = _declared_paths(args, release_dir, digest[:16], alias=alias)
     record: dict[str, Any] = {
         "build_id": f"{release_id}@{digest[:16]}",
         "release_id": release_id,
@@ -262,7 +261,8 @@ def cmd_designate(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     expected = build_id = args.build_id
     if "@" not in build_id:
-        raise AdmissionError("designate requires a full build id (cmd_executor/N@<key>)")
+        msg = "designate requires a full build id (cmd_executor/N@<key>)"
+        raise AdmissionError(msg)
     try:
         index = json.loads((root / REPO_RELEASES / "index.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -301,7 +301,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
 def cmd_stage(args: argparse.Namespace) -> int:
     release_dir = Path(args.release_dir).resolve()
     alias = args.alias_artifacts is not None
-    record, artifacts = _build_record(args, release_dir, alias)
+    record, artifacts = _build_record(args, release_dir, alias=alias)
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
@@ -357,6 +357,20 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _install_append(*, staging_dir: Path, target: Path, record: dict[str, Any], root: Path) -> None:
+    shutil.copyfile(staging_dir / "build.json", target / "build.json")
+    if not record.get("grandfathered_alias"):
+        shutil.copytree(staging_dir / "artifacts", target / "artifacts")
+    ratchet = Path(__file__).resolve().parent / "executor_release_ratchet.py"
+    generated = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- one explicit argv
+        [sys.executable, str(ratchet), "generate", "--root", str(root)],
+        check=False,
+    )
+    if generated.returncode != 0:
+        msg = "release index regeneration failed; nothing was appended"
+        raise AdmissionError(msg)
+
+
 def cmd_append(args: argparse.Namespace) -> int:
     release_dir = Path(args.release_dir).resolve()
     record, _ = _verify(args)
@@ -380,16 +394,7 @@ def cmd_append(args: argparse.Namespace) -> int:
     staging_dir = Path(args.staging).resolve()
     target.mkdir(parents=True)
     try:
-        shutil.copyfile(staging_dir / "build.json", target / "build.json")
-        if not record.get("grandfathered_alias"):
-            shutil.copytree(staging_dir / "artifacts", target / "artifacts")
-        ratchet = Path(__file__).resolve().parent / "executor_release_ratchet.py"
-        generated = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] -- one explicit argv
-            [sys.executable, str(ratchet), "generate", "--root", str(root)],
-            check=False,
-        )
-        if generated.returncode != 0:
-            raise AdmissionError("release index regeneration failed; nothing was appended")
+        _install_append(staging_dir=staging_dir, target=target, record=record, root=root)
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
@@ -412,11 +417,11 @@ def main() -> int:
     parser.add_argument("--gate")
 
     args = parser.parse_args()
-    if args.command in ("stage", "verify", "append") and args.release_dir is None:
+    if args.command in {"stage", "verify", "append"} and args.release_dir is None:
         parser.error(f"{args.command} requires --release-dir")
     if args.command == "stage" and args.out is None:
         parser.error("stage requires --out")
-    if args.command in ("verify", "append") and args.staging is None:
+    if args.command in {"verify", "append"} and args.staging is None:
         parser.error(f"{args.command} requires --staging")
     if args.command == "designate" and args.build_id is None:
         parser.error("designate requires --build-id")

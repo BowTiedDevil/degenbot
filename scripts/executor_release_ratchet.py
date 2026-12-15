@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import operator
 import os
 import re
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- git plumbing, fixed argv
@@ -300,7 +301,7 @@ def build_index(root: Path) -> dict[str, Any]:
                 )
             build_owners[descriptor_relative] = build["build_id"]
 
-    builds.sort(key=lambda build: build["build_id"])
+    builds.sort(key=operator.itemgetter("build_id"))
     return {"schema_version": SCHEMA_VERSION, "packages": packages, "builds": builds}
 
 
@@ -310,8 +311,9 @@ def validate_index(payload: Any, origin: str) -> dict[str, Any]:
         or set(payload) == {"schema_version", "packages", "builds"}
     ):
         raise GateError(f"{origin}: expected schema_version, packages, and optionally builds")
-    if payload["schema_version"] not in (1, SCHEMA_VERSION):
-        raise GateError(f"{origin}: unsupported schema_version {payload['schema_version']!r}")
+    schema_version = payload["schema_version"]
+    if isinstance(schema_version, (list, dict)) or schema_version not in {1, SCHEMA_VERSION}:
+        raise GateError(f"{origin}: unsupported schema_version {schema_version!r}")
     packages = payload["packages"]
     if not isinstance(packages, list) or not packages:
         raise GateError(f"{origin}: packages must be a non-empty list")
