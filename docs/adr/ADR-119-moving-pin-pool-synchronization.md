@@ -1,6 +1,6 @@
 # ADR-119: Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator
 
-**Status: proposed (design; implementation tracked by epic `ITMPEG`).** Pool
+**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091).** Pool
 bootstrap and catch-up against a pruned node use fresh explicit pins per
 snapshot batch and authoritative per-pool sync cursors, sequenced by one
 coordinator. A fixed exchange-wide pin is retired as the bootstrap mechanism:

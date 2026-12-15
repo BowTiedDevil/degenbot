@@ -590,21 +590,30 @@ impl<'db> PoolUpdaterDb<'db> {
             &format!("{V4_BOOTSTRAP_ROWS} WHERE manager.chain = ?1"),
             [chain_id],
         )?;
-        let mut states = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let state = Self::decode_v4_bootstrap_row(row)?;
-            let manager = state.manager;
-            let pool_hash = state.key.pool_hash.clone();
-            let pool_id = pool_hash.parse::<B256>().map_err(|error| {
-                DbError::Decode(format!("invalid V4 pool hash {pool_hash}: {error}"))
-            })?;
-            if states.insert((manager, pool_id), state).is_some() {
-                return Err(DbError::Decode(format!(
-                    "V4 pool {pool_hash} at PoolManager {manager} has duplicate rows on chain {chain_id}"
-                )));
-            }
-        }
-        Ok(states)
+        Self::decode_v4_bootstrap_states(rows, chain_id)
+    }
+
+    /// Load the committed V4 rows of ONE manager once, keyed by
+    /// `(PoolManager, PoolId)`. Coordinator runs scope their census to the
+    /// exchange's configured manager, so they never decode another manager's
+    /// rows on the chain.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when a row cannot be read, or [`DbError::Decode`] when
+    /// an exact duplicate, address, fee, hash, or stamp is malformed.
+    pub fn v4_pool_bootstrap_states_for_manager(
+        &self,
+        chain_id: i64,
+        manager: Address,
+    ) -> Result<HashMap<(Address, B256), V4PoolBootstrapState>, DbError> {
+        let conn = self.connection.lock();
+        let rows = Self::read_v4_bootstrap_rows(
+            &conn,
+            &format!("{V4_BOOTSTRAP_ROWS} WHERE manager.chain = ?1 AND manager.address = ?2"),
+            rusqlite::params![chain_id, manager.to_checksum(None)],
+        )?;
+        Self::decode_v4_bootstrap_states(rows, chain_id)
     }
 
     /// Read ONE V4 row by chain, `PoolManager`, and pool id, including its complete
@@ -664,6 +673,59 @@ impl<'db> PoolUpdaterDb<'db> {
             )));
         }
         rows.pop().map(Self::decode_v4_bootstrap_row).transpose()
+    }
+
+    /// Read ONE committed V4 row by chain, `PoolManager`, and managed-pool id.
+    /// This is the indexed single-row lookup used for newly committed pools and
+    /// per-pool marker refreshes; it never scans the chain's other V4 rows.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the row cannot be read, or [`DbError::Decode`]
+    /// when the row's exact duplicate, address, fee, hash, or stamp is malformed.
+    pub fn v4_pool_bootstrap_state_for_managed_pool(
+        &self,
+        chain_id: i64,
+        manager: Address,
+        managed_pool_id: i64,
+    ) -> Result<Option<V4PoolBootstrapState>, DbError> {
+        let conn = self.connection.lock();
+        let mut rows = Self::read_v4_bootstrap_rows(
+            &conn,
+            &format!(
+                "{V4_BOOTSTRAP_ROWS} WHERE manager.chain = ?1 AND manager.address = ?2 \
+                 AND managed.id = ?3"
+            ),
+            rusqlite::params![chain_id, manager.to_checksum(None), managed_pool_id],
+        )?;
+        if rows.len() > 1 {
+            return Err(DbError::Decode(format!(
+                "managed V4 pool {managed_pool_id} at PoolManager {manager} has {} duplicate rows on chain {chain_id}",
+                rows.len()
+            )));
+        }
+        rows.pop().map(Self::decode_v4_bootstrap_row).transpose()
+    }
+
+    fn decode_v4_bootstrap_states(
+        rows: Vec<V4BootstrapRow>,
+        chain_id: i64,
+    ) -> Result<HashMap<(Address, B256), V4PoolBootstrapState>, DbError> {
+        let mut states = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let state = Self::decode_v4_bootstrap_row(row)?;
+            let manager = state.manager;
+            let pool_hash = state.key.pool_hash.clone();
+            let pool_id = pool_hash.parse::<B256>().map_err(|error| {
+                DbError::Decode(format!("invalid V4 pool hash {pool_hash}: {error}"))
+            })?;
+            if states.insert((manager, pool_id), state).is_some() {
+                return Err(DbError::Decode(format!(
+                    "V4 pool {pool_hash} at PoolManager {manager} has duplicate rows on chain {chain_id}"
+                )));
+            }
+        }
+        Ok(states)
     }
 
     fn read_v4_bootstrap_rows(
@@ -945,6 +1007,52 @@ impl<'db> PoolUpdaterDb<'db> {
     ) -> Result<Vec<PoolSyncCursor>, PoolSyncError> {
         let connection = self.lock();
         crate::sync::pool_sync::all_cursors_on(&connection, exchange_id)
+    }
+
+    /// Read the cursors of the named subjects that are registered for
+    /// `exchange_id` in one exchange-scoped scan (ADR-119). Subjects with no
+    /// registered row are omitted; the result is ordered as stored.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_cursors_among(
+        &self,
+        exchange_id: i64,
+        subjects: &[PoolSubject],
+    ) -> Result<Vec<PoolSyncCursor>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::cursors_among_on(&connection, exchange_id, subjects)
+    }
+
+    /// Every durable receipt position for one exchange, ordered by subject
+    /// and position. Used by the coordinator's scan-level receipt cache.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the
+    /// underlying SQLite failure.
+    pub fn pool_sync_receipt_positions(
+        &self,
+        exchange_id: i64,
+    ) -> Result<Vec<(PoolSubject, u64, u64)>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::all_receipt_positions_on(&connection, exchange_id)
+    }
+
+    /// The family rows owned by `exchange_id` as sorted id lists: `pools.id`
+    /// and `managed_pools.id`. Used by the coordinator's receipt-subject cache.
+    ///
+    /// # Errors
+    ///
+    /// The underlying SQLite failure.
+    pub fn pool_sync_exchange_subject_ids(
+        &self,
+        exchange_id: i64,
+    ) -> Result<(Vec<i64>, Vec<i64>), PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::exchange_subject_ids_on(&connection, exchange_id)
     }
 
     /// Every registered subject for one exchange, in the same stable order.

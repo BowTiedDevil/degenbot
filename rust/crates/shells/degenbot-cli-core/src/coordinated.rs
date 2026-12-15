@@ -26,11 +26,22 @@ use crate::report::{CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome, C
 ///
 /// A batch is the atomic unit of ADR-119 D2: every pool in it is read at one
 /// coordinate and committed with that coordinate, so the width trades pin
-/// freshness against round trips rather than being an operator knob.
-pub const COORDINATED_BATCH_SIZE: usize = 64;
+/// freshness against round trips rather than being an operator knob. The
+/// shared production width fits a live ~80k-pool discovery backlog inside the
+/// coordinator's 256-step budget (~10 snapshot steps; ~12 for a 95k backlog)
+/// while one batch's reads stay inside the pin-age budget and commit
+/// frequently enough for live iteration.
+pub const COORDINATED_BATCH_SIZE: usize =
+    degenbot_pool_updater::coordinator_run::DEFAULT_SNAPSHOT_BATCH_SIZE;
 
-/// How many of one batch's snapshot reads may be in flight at once.
-pub const COORDINATED_MAX_IN_FLIGHT: usize = 16;
+/// How many of one batch's snapshot read requests may be in flight at once.
+///
+/// 8 is the safe bound for the local Base node's `eth_call` execution budget:
+/// 64 concurrent 16k-slot extsload envelopes saturated the node into 30s RPC
+/// timeouts while `eth_blockNumber` stayed fast. The bitmap/tick wave budgets
+/// still scale with this bound, so each 8,192-pool batch runs two 8-envelope
+/// waves rather than serializing one envelope at a time.
+pub const COORDINATED_MAX_IN_FLIGHT: usize = 8;
 
 /// One exchange's coordinated run, named for the report.
 struct ExchangeRun {

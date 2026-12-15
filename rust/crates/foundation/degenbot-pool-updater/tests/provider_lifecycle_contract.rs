@@ -218,7 +218,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> PathBuf {
         .unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+        "UPDATE exchanges SET active = 1, last_update_block = 0, cursor_origin = 'forward' WHERE id = ?1",
         [exchange.id],
     )
     .unwrap();

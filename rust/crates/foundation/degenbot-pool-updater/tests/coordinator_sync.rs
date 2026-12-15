@@ -583,6 +583,11 @@ struct Faults {
     /// Refuse one hash read at this block, modelling a transient node error
     /// during pin verification.
     hash_read_at: Option<u64>,
+    /// Refuse the next shared event scan, modelling a transport/cap error.
+    scan_error: Option<AdapterError>,
+    /// Return the alternate hash on the second canonical lookup at this block,
+    /// modelling a reorg between bounded-through derivation and verification.
+    hash_switch_after: Option<(u64, B256)>,
 }
 
 /// A scripted chain: queued canonical heads, hash overrides for reorgs,
@@ -607,6 +612,7 @@ struct FakeAdapter {
     /// name blocks that no longer exist.
     strict_heads: bool,
     hash_queries: Vec<u64>,
+    scan_throughs: Vec<BlockCoordinate>,
     read_pins: Vec<BlockCoordinate>,
     applied: Vec<(PoolSubject, u64, u64, u64)>,
     persisted: Vec<(PoolSubject, BlockCoordinate, u64)>,
@@ -625,6 +631,7 @@ impl FakeAdapter {
             rows: FamilyRows::default(),
             strict_heads: false,
             hash_queries: Vec::new(),
+            scan_throughs: Vec::new(),
             read_pins: Vec::new(),
             applied: Vec::new(),
             persisted: Vec::new(),
@@ -659,6 +666,16 @@ impl PoolSyncAdapter for FakeAdapter {
                 "transient hash read failure at block {block_number}"
             )));
         }
+        if let Some((switch_block, alternate)) = self.faults.hash_switch_after {
+            let calls = self
+                .hash_queries
+                .iter()
+                .filter(|block| **block == switch_block)
+                .count();
+            if block_number == switch_block && calls >= 2 {
+                return Ok(alternate);
+            }
+        }
         if self.strict_heads && block_number > self.last_head.block_number() {
             return Err(AdapterError::Other(format!(
                 "no canonical hash for block {block_number} above the head {}",
@@ -677,6 +694,10 @@ impl PoolSyncAdapter for FakeAdapter {
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<ScanReceipt<u64>, AdapterError> {
+        if let Some(error) = self.faults.scan_error.take() {
+            return Err(error);
+        }
+        self.scan_throughs.push(through);
         Ok(ScanReceipt::new(
             self.events
                 .iter()
@@ -1140,6 +1161,131 @@ fn reorg_orphaned_pool_resnapshots_while_canonical_sibling_is_untouched() {
     );
     assert_eq!(coordinator.store().cursor(a).snapshot(), Some(coord(110)));
     assert_eq!(coordinator.adapter().persisted, vec![(a, coord(110), 110)]);
+}
+
+/// LG5YFP: millions of legacy cursors share the same snapshot/coverage
+/// coordinates. The reorg scan must ask the chain for a block hash once per
+/// unique block, not once per cursor, while still inspecting every cursor.
+#[test]
+fn many_cursors_sharing_coordinates_share_one_canonical_hash_lookup_per_block() {
+    let subjects: Vec<PoolSubject> = (1..=250).map(pool).collect();
+    let adapter = FakeAdapter::new(&[120]);
+    let store = FakeStore::seeded(
+        subjects
+            .iter()
+            .map(|subject| {
+                StoredCursor::new(
+                    *subject,
+                    PoolSyncState::CatchingUp,
+                    Some(coord(100)),
+                    Some(coord(90)),
+                )
+            })
+            .collect(),
+    );
+    let mut coordinator = coordinator(adapter, store, 16, &subjects);
+
+    assert_eq!(
+        coordinator.step().expect("step"),
+        StepOutcome::CaughtUpOnly { head: coord(120) }
+    );
+
+    let queries = &coordinator.adapter().hash_queries;
+    assert_eq!(
+        queries.iter().filter(|block| **block == 100).count(),
+        1,
+        "the shared snapshot block is read once: {queries:?}"
+    );
+    assert_eq!(
+        queries.iter().filter(|block| **block == 90).count(),
+        1,
+        "the shared coverage block is read once: {queries:?}"
+    );
+    assert_eq!(
+        queries.iter().filter(|block| **block == 120).count(),
+        1,
+        "the catch-up head is still verified once: {queries:?}"
+    );
+    assert_eq!(queries.len(), 3, "one lookup per unique block: {queries:?}");
+}
+
+/// LG5YFP: deduping by block must still compare each block's own canonical
+/// hash; a differing hash orphans only the cursors on that block.
+#[test]
+fn a_differing_hash_on_one_shared_block_orphans_only_that_groups_cursors() {
+    let group_a: Vec<PoolSubject> = (1..=60).map(pool).collect();
+    let group_b: Vec<PoolSubject> = (61..=120).map(pool).collect();
+    let mut adapter = FakeAdapter::new(&[120, 120]);
+    adapter.hash_overrides.insert(90, B256::repeat_byte(0xEE));
+    let mut cursors: Vec<StoredCursor> = group_a
+        .iter()
+        .map(|subject| {
+            StoredCursor::new(
+                *subject,
+                PoolSyncState::CatchingUp,
+                Some(coord(100)),
+                Some(coord(90)),
+            )
+        })
+        .collect();
+    cursors.extend(group_b.iter().map(|subject| {
+        StoredCursor::new(
+            *subject,
+            PoolSyncState::CatchingUp,
+            Some(coord(100)),
+            Some(coord(95)),
+        )
+    }));
+    let store = FakeStore::seeded(cursors);
+    let all: Vec<PoolSubject> = group_a.iter().chain(&group_b).copied().collect();
+    let mut coordinator = coordinator(adapter, store, 16, &all);
+
+    coordinator.step().expect("step");
+
+    assert!(coordinator.trace().iter().any(|entry| matches!(
+        entry,
+        CoordinatorTrace::PoolsMarkedResnapshotRequired {
+            reason: ResnapshotReason::OrphanedHash,
+            subjects,
+        } if subjects == &group_a
+    )));
+    let queries = &coordinator.adapter().hash_queries;
+    assert_eq!(queries.iter().filter(|block| **block == 90).count(), 1);
+    assert_eq!(queries.iter().filter(|block| **block == 95).count(), 1);
+    assert_eq!(queries.iter().filter(|block| **block == 100).count(), 1);
+}
+
+/// HOJWVZ: an ordinary scan transport/cap error (not the typed
+/// `EventRangeUnavailable` refusal) propagates without mass-marking live
+/// cursors for resnapshot.
+#[test]
+fn a_scan_transport_error_does_not_mark_live_cursors_for_resnapshot() {
+    let (a, b) = (pool(1), pool(2));
+    let mut adapter = FakeAdapter::new(&[110]);
+    adapter.faults.scan_error = Some(AdapterError::Other(
+        "the V4 event scan failed: RPC error: -32602 - query exceeds max results 20000".to_string(),
+    ));
+    let store = FakeStore::seeded(vec![snapshotted(a, 100), snapshotted(b, 100)]);
+    let mut coordinator = coordinator(adapter, store, 16, &[a, b]);
+
+    let error = coordinator.step().expect_err("the scan error propagates");
+    assert!(matches!(
+        error,
+        CoordinatorError::Adapter(AdapterError::Other(_))
+    ));
+    for subject in [a, b] {
+        let cursor = coordinator.store().cursor(subject);
+        assert_eq!(cursor.state(), PoolSyncState::CatchingUp);
+        assert_eq!(cursor.snapshot(), Some(coord(100)));
+        assert_eq!(cursor.synced_through(), Some(coord(100)));
+    }
+    assert!(
+        !coordinator.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolsMarkedResnapshotRequired { .. }
+        )),
+        "a transport/cap error must not resnapshot live pools"
+    );
 }
 
 /// ADR-119 D2/D10 at the interface: every snapshot subcall the
@@ -2022,6 +2168,259 @@ fn a_discovery_without_a_creation_row_is_refused_like_the_real_door() {
 
 /// A zero batch limit is refused at construction, never preserved as
 /// a silent no-op.
+/// LG5YFP/RYSCU2: a live ~80k-pool discovery backlog fits inside the production
+/// 8,192-pool batch plan (10 snapshot steps) and the coordinator's 256-step
+/// budget instead of returning an honest `StepBudget` short of completion.
+#[test]
+fn an_eighty_thousand_pool_backlog_completes_within_the_production_step_budget() {
+    const BACKLOG: usize = 80_000;
+    const BACKLOG_SUBJECTS: i64 = 80_000;
+    const BACKLOG_VIEW: u64 = 80_000;
+    let subjects: Vec<PoolSubject> = (1..=BACKLOG_SUBJECTS).map(pool).collect();
+    let cursors: Vec<StoredCursor> = subjects
+        .iter()
+        .map(|subject| StoredCursor::new(*subject, PoolSyncState::Discovered, None, None))
+        .collect();
+    let batch_size = degenbot_pool_updater::coordinator_run::DEFAULT_SNAPSHOT_BATCH_SIZE;
+    let max_steps = degenbot_pool_updater::coordinator_run::MAX_STEPS;
+    let expected_steps = BACKLOG.div_ceil(batch_size);
+    assert!(
+        expected_steps <= max_steps,
+        "production batch size must fit the backlog in {max_steps} steps: {expected_steps} needed"
+    );
+    // Two heads per step: the catch-up head and the snapshot pin.
+    let heads = vec![110_u64; expected_steps * 2];
+    let adapter = FakeAdapter::new(&heads);
+    let store = FakeStore::seeded(cursors);
+    let mut coordinator = coordinator(adapter, store, batch_size, &subjects);
+
+    let view = coordinator
+        .run_until_complete(max_steps)
+        .expect("the full backlog completes within the step budget");
+
+    assert_eq!(view.total(), BACKLOG_VIEW);
+    assert_eq!(view.ready(), BACKLOG_VIEW);
+    assert_eq!(view.pending_count(), 0);
+    assert_eq!(view.min_synced_through(), Some(coord(110)));
+    assert_eq!(
+        coordinator.adapter().persisted.len(),
+        BACKLOG,
+        "every backlog pool was snapshotted at the pin"
+    );
+}
+
+/// SCPDXK: a live catch-up larger than one chunk commits 100k blocks at a
+/// time, advances exact canonical coverage, keeps CatchingUp until the final
+/// chunk reaches the selected head, and does not re-apply lookback duplicates.
+#[test]
+fn bounded_catch_up_chunks_commit_canonical_coverage_and_reach_ready() {
+    assert_eq!(degenbot_pool_updater::CATCH_UP_SCAN_CHUNK_BLOCKS, 100_000);
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[250_000]);
+    adapter.events = vec![
+        FakeAdapter::event(subject, 50_000, 1, 1),
+        FakeAdapter::event(subject, 100_000, 1, 2),
+        FakeAdapter::event(subject, 100_001, 1, 3),
+        FakeAdapter::event(subject, 249_000, 1, 4),
+    ];
+    let store = FakeStore::seeded(vec![snapshotted(subject, 0)]);
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+    // First bounded chunk: 0 -> 100_000, atomic coverage + receipt commit.
+    assert!(matches!(
+        coordinator.step().expect("chunk 1"),
+        StepOutcome::CaughtUpOnly { .. }
+    ));
+    assert_eq!(coordinator.adapter().scan_throughs, vec![coord(100_000)]);
+    let cursor = coordinator.store().cursor(subject);
+    assert_eq!(cursor.snapshot(), Some(coord(0)));
+    assert_eq!(cursor.synced_through(), Some(coord(100_000)));
+    assert_eq!(cursor.state(), PoolSyncState::CatchingUp);
+    assert_eq!(
+        coordinator.adapter().applied,
+        vec![(subject, 50_000, 1, 1), (subject, 100_000, 1, 2)]
+    );
+    assert!(coordinator.adapter().read_pins.is_empty());
+
+    // Second bounded chunk: 100_000 -> 200_000; lookback redelivery of the
+    // boundary event is skipped by its retained receipt, and the pruned
+    // 50_000 receipt is skipped as unverifiable rather than re-applied.
+    assert!(matches!(
+        coordinator.step().expect("chunk 2"),
+        StepOutcome::CaughtUpOnly { .. }
+    ));
+    assert_eq!(
+        coordinator.adapter().scan_throughs,
+        vec![coord(100_000), coord(200_000)]
+    );
+    let cursor = coordinator.store().cursor(subject);
+    assert_eq!(cursor.synced_through(), Some(coord(200_000)));
+    assert_eq!(cursor.state(), PoolSyncState::CatchingUp);
+    assert_eq!(
+        coordinator.adapter().applied,
+        vec![
+            (subject, 50_000, 1, 1),
+            (subject, 100_000, 1, 2),
+            (subject, 100_001, 1, 3),
+        ]
+    );
+
+    // Final chunk reaches the selected fresh head: coverage becomes Ready.
+    assert_eq!(
+        coordinator.step().expect("final chunk"),
+        StepOutcome::CaughtUpOnly {
+            head: coord(250_000)
+        }
+    );
+    assert_eq!(
+        coordinator.adapter().scan_throughs,
+        vec![coord(100_000), coord(200_000), coord(250_000)]
+    );
+    let cursor = coordinator.store().cursor(subject);
+    assert_eq!(cursor.synced_through(), Some(coord(250_000)));
+    assert_eq!(cursor.state(), PoolSyncState::Ready);
+    assert_eq!(
+        coordinator.adapter().applied,
+        vec![
+            (subject, 50_000, 1, 1),
+            (subject, 100_000, 1, 2),
+            (subject, 100_001, 1, 3),
+            (subject, 249_000, 1, 4),
+        ]
+    );
+}
+
+/// SCPDXK: snapshotting is skipped while bounded catch-up is incomplete; the
+/// pending batch runs only once the final chunk reaches the fresh head.
+#[test]
+fn snapshot_batch_waits_until_bounded_catch_up_reaches_the_head() {
+    let live = pool(1);
+    let pending = pool(2);
+    let adapter = FakeAdapter::new(&[250_000]);
+    let store = FakeStore::seeded(vec![
+        snapshotted(live, 0),
+        StoredCursor::new(pending, PoolSyncState::Discovered, None, None),
+    ]);
+    let mut coordinator = coordinator(adapter, store, 16, &[live, pending]);
+
+    for expected_through in [100_000_u64, 200_000_u64] {
+        assert!(matches!(
+            coordinator.step().expect("incomplete catch-up step"),
+            StepOutcome::CaughtUpOnly { .. }
+        ));
+        assert_eq!(
+            coordinator.store().cursor(live).synced_through(),
+            Some(coord(expected_through))
+        );
+        assert_eq!(
+            coordinator.store().cursor(pending).state(),
+            PoolSyncState::Discovered,
+            "no snapshot begins while catch-up is incomplete"
+        );
+        assert!(coordinator.adapter().read_pins.is_empty());
+        assert!(coordinator.adapter().persisted.is_empty());
+    }
+
+    assert!(matches!(
+        coordinator.step().expect("complete catch-up step"),
+        StepOutcome::Snapshotted { .. }
+    ));
+    assert_eq!(coordinator.adapter().read_pins, vec![coord(250_000)]);
+    assert_eq!(
+        coordinator.store().cursor(pending).state(),
+        PoolSyncState::CatchingUp
+    );
+    assert_eq!(
+        coordinator.store().cursor(live).state(),
+        PoolSyncState::Ready
+    );
+}
+
+/// SCPDXK: a bounded through whose canonical hash changes between derivation
+/// and verification refuses the commit without advancing or invalidating any
+/// live cursor.
+#[test]
+fn a_noncanonical_bounded_through_refuses_commit_without_invalidation() {
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[150_000]);
+    adapter.events = vec![FakeAdapter::event(subject, 50_000, 1, 1)];
+    adapter.faults.hash_switch_after = Some((100_000, B256::repeat_byte(0xDD)));
+    let store = FakeStore::seeded(vec![snapshotted(subject, 0)]);
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+    assert!(matches!(
+        coordinator
+            .step()
+            .expect("noncanonical bounded through is a scoped refusal"),
+        StepOutcome::CaughtUpOnly { .. }
+    ));
+    let cursor = coordinator.store().cursor(subject);
+    assert_eq!(cursor.snapshot(), Some(coord(0)));
+    assert_eq!(cursor.synced_through(), Some(coord(0)));
+    assert_eq!(cursor.state(), PoolSyncState::CatchingUp);
+    assert!(coordinator.adapter().applied.is_empty());
+    assert!(coordinator.adapter().read_pins.is_empty());
+    assert!(
+        coordinator.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::CatchUpHeadUnverified { head }
+                if head.block_number() == 100_000
+                    && head.block_hash() == hash_for(100_000)
+        )),
+        "the bounded through verification refusal is traced"
+    );
+    assert!(
+        !coordinator.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolsMarkedResnapshotRequired { .. }
+        )),
+        "a noncanonical through must not invalidate live cursors"
+    );
+}
+
+/// SCPDXK: after one bounded chunk commits, a fresh coordinator constructed
+/// from the durable store resumes at the advanced floor and never re-applies
+/// the earlier chunk's events.
+#[test]
+fn bounded_catch_up_resumes_from_a_committed_chunk_without_reapplying() {
+    let subject = pool(1);
+    let events = vec![
+        FakeAdapter::event(subject, 50_000, 1, 1),
+        FakeAdapter::event(subject, 150_000, 1, 2),
+        FakeAdapter::event(subject, 249_000, 1, 3),
+    ];
+    let mut first_adapter = FakeAdapter::new(&[250_000]);
+    first_adapter.events = events.clone();
+    let store = FakeStore::seeded(vec![snapshotted(subject, 0)]);
+    let mut first = coordinator(first_adapter, store, 16, &[subject]);
+    first.step().expect("first chunk commits");
+    assert_eq!(
+        first.store().cursor(subject).synced_through(),
+        Some(coord(100_000))
+    );
+    let (_, durable_store) = first.into_parts();
+
+    let mut second_adapter = FakeAdapter::new(&[250_000]);
+    second_adapter.events = events;
+    let mut second = coordinator(second_adapter, durable_store, 16, &[subject]);
+    second.step().expect("resumed chunk commits");
+    assert_eq!(
+        second.store().cursor(subject).synced_through(),
+        Some(coord(200_000))
+    );
+    assert_eq!(
+        second.adapter().applied,
+        vec![(subject, 150_000, 1, 2)],
+        "the restarted coordinator skips the prior lookback duplicate and applies only new events"
+    );
+    second.step().expect("final chunk commits");
+    assert_eq!(
+        second.store().cursor(subject).synced_through(),
+        Some(coord(250_000))
+    );
+    assert_eq!(second.store().cursor(subject).state(), PoolSyncState::Ready);
+}
+
 #[test]
 fn zero_batch_limit_is_refused_at_construction() {
     let result = PoolSyncCoordinator::new(

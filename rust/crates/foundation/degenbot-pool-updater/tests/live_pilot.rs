@@ -47,9 +47,8 @@ use degenbot_db::sync::PoolSubject;
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::coordinator::PoolSyncCoordinator;
 use degenbot_pool_updater::{
-    drive_assembled, set_v4_snapshot_read_concurrency, v4_snapshot_read_concurrency,
-    DbPoolSyncStore, ExchangeSpec, PoolFamily, RunContext, V2AdapterSpec, V2PoolAdapter,
-    V4SnapshotReadPlan,
+    drive_assembled, DbPoolSyncStore, ExchangeSpec, PoolFamily, RunContext, V2AdapterSpec,
+    V2PoolAdapter, V4SnapshotReadPlan,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -430,50 +429,6 @@ fn live_pilot_sampled_state_matches_an_independent_read() {
         .query_row("SELECT COUNT(*) FROM managed_pools", [], |row| row.get(0))
         .unwrap();
     println!("PILOT leg3 managed_pools={managed} (full-bitmap leg needs a V4 pool set)");
-}
-
-/// Leg 4 -- the measurement: the same bounded sync at two read concurrencies. The
-/// pilot reports both numbers and does not conclude which is better.
-#[test]
-#[ignore = "live pilot: needs the declared TEST_ETHEREUM_HEAD_NODE_URIS endpoint"]
-fn live_pilot_measures_two_read_concurrencies() {
-    let provider = provider();
-    let head = tip(&provider);
-    let ceiling = head.saturating_sub(PILOT_BLOCKS_BELOW_TIP);
-    let mut results = Vec::new();
-    // Four samples, alternating settings, so the SPREAD is visible in one run. No
-    // ranking is computed: two samples already reversed direction between runs.
-    for concurrency in [64_usize, 8_usize, 64_usize, 8_usize] {
-        set_v4_snapshot_read_concurrency(concurrency);
-        let (_dir, path, exchange_id) = seeded();
-        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
-        let db = PoolUpdaterDb::borrow_fixture(fixture.handle());
-        let exchange = spec(exchange_id);
-        let (elapsed, _) = bounded_run(&db, &provider, &exchange, ceiling);
-        let reached: Vec<i64> = cursors(&path).into_iter().map(|(id, _, _, _)| id).collect();
-        println!(
-            "PILOT leg4 concurrency={concurrency} lanes={} elapsed_ms={elapsed} cursors={}",
-            v4_snapshot_read_concurrency().get(),
-            reached.len()
-        );
-        results.push((concurrency, elapsed, reached));
-    }
-    // The knob is process-wide: restore the default so a later leg is not measured at
-    // this pilot's setting.
-    set_v4_snapshot_read_concurrency(0);
-    println!("PILOT leg4 results={results:?} (report only: one run cannot rank two settings)");
-    // A COVERAGE claim per setting: every pool the pilot NAMED was reached. Discovery
-    // may name more pools than the pilot handed the adapter, so an equality of counts
-    // would be the "every conflated with exactly" defect again.
-    for (concurrency, _, reached) in &results {
-        for (index, pair) in PILOT_PAIRS.iter().enumerate() {
-            let id = i64::try_from(index).unwrap() + 1;
-            assert!(
-                reached.contains(&id),
-                "setting {concurrency} reached the named pilot pool {pair:?} (id {id})"
-            );
-        }
-    }
 }
 
 mod offline {

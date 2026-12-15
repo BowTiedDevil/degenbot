@@ -10,6 +10,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy::primitives::Address;
 use common::bootstrap_node::{
@@ -173,9 +174,22 @@ fn step(
     family: Family,
     batch_limit: usize,
 ) -> Result<StepOutcome, degenbot_pool_updater::CoordinatorError> {
+    step_with_retry_budget(path, stub, exchange_id, family, batch_limit, None)
+}
+
+/// One coordinator step for either family, with an explicit provider retry
+/// budget (a test lane can force `RetryBudgetExhausted` quickly).
+fn step_with_retry_budget(
+    path: &std::path::Path,
+    stub: &StubNode,
+    exchange_id: i64,
+    family: Family,
+    batch_limit: usize,
+    retry_budget: Option<Duration>,
+) -> Result<StepOutcome, degenbot_pool_updater::CoordinatorError> {
     let (fixture, _state) = FixtureDb::open_for_writes(path).unwrap();
     let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
-    let provider = provider(stub);
+    let provider = provider(stub).with_retry_budget(retry_budget);
     let store = DbPoolSyncStore::new(&updater, exchange_id);
     let known = [PoolSubject::Pool { id: 1 }];
     let outcome = match family {
@@ -360,6 +374,92 @@ fn crash_after_the_snapshot_resumes_from_cursors_for_both_families() {
             "{family:?}: the snapshot pin is not restated"
         );
         assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+    }
+}
+
+/// B14-C1: HTTP 503 is an ordinary scan failure for both address-keyed
+/// families; it must not mark live cursors resnapshot or delete receipts.
+#[test]
+fn http_503_scan_failure_keeps_family_cursors_and_receipts() {
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id, stub) = pinned(family);
+        {
+            let mut state = stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            let log = match family {
+                Family::V2 => v2_sync_log(pair(), 1_500, 2_500, 95, 1),
+                Family::V3 => v3_mint_log(pair(), Address::repeat_byte(0x11), -60, 60, 500, 95, 1),
+            };
+            state.logs.push(log);
+        }
+        step(&path, &stub, exchange_id, family, 1).unwrap();
+        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(
+            cursor(&path),
+            (String::from("ready"), Some(90), Some(100)),
+            "{family:?}"
+        );
+
+        {
+            let mut state = stub.state();
+            state.latest = 105;
+            state.finalized = 103;
+            state.log_http_503 = true;
+        }
+        let error = step(&path, &stub, exchange_id, family, 1)
+            .expect_err("{family:?}: HTTP 503 propagates as a scan failure");
+        assert!(
+            !error.to_string().contains("event range unavailable"),
+            "{family:?}: HTTP 503 must not classify EventRangeUnavailable: {error}"
+        );
+        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(
+            cursor(&path),
+            (String::from("ready"), Some(90), Some(100)),
+            "{family:?}: a transport failure invalidates no cursor"
+        );
+    }
+}
+
+/// B14-C1: retry exhaustion from repeated HTTP 503s is likewise an ordinary
+/// scan failure for both address-keyed families.
+#[test]
+fn retry_budget_exhaustion_keeps_family_cursors_and_receipts() {
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id, stub) = pinned(family);
+        {
+            let mut state = stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            let log = match family {
+                Family::V2 => v2_sync_log(pair(), 1_500, 2_500, 95, 1),
+                Family::V3 => v3_mint_log(pair(), Address::repeat_byte(0x11), -60, 60, 500, 95, 1),
+            };
+            state.logs.push(log);
+        }
+        step(&path, &stub, exchange_id, family, 1).unwrap();
+        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+
+        {
+            let mut state = stub.state();
+            state.latest = 105;
+            state.finalized = 103;
+            state.log_http_503 = true;
+        }
+        let error =
+            step_with_retry_budget(&path, &stub, exchange_id, family, 1, Some(Duration::ZERO))
+                .expect_err("{family:?}: retry exhaustion propagates as a scan failure");
+        assert!(
+            !error.to_string().contains("event range unavailable"),
+            "{family:?}: retry exhaustion must not classify EventRangeUnavailable: {error}"
+        );
+        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(
+            cursor(&path),
+            (String::from("ready"), Some(90), Some(100)),
+            "{family:?}: retry exhaustion invalidates no cursor"
+        );
     }
 }
 

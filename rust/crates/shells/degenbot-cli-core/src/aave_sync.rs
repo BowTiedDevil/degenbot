@@ -554,32 +554,10 @@ mod tests {
         ));
     }
 
-    /// The pool door's verdict for the same run, stated through its own report.
-    fn pool_verdict(outcome: StopReason, stop: RunStop) -> bool {
-        matches!(
-            crate::pool::pool_update_report(
-                degenbot_pool_updater::PoolSyncReport {
-                    chain_id: 1,
-                    from_block: 100,
-                    to_block: 101,
-                    deferred_above: None,
-                    committed_through: Some(101),
-                    chunks_committed: 1,
-                    total_pools_written: 0,
-                    total_liquidity_applies: 0,
-                    outcome,
-                },
-                stop,
-                None,
-            ),
-            crate::report::PoolReport::UpdateCancelled { .. }
-        )
-    }
-
-    /// Every door renders the one projection, so a capped run cannot read
+    /// Both doors render the one projection, so a capped run cannot read
     /// cancelled at one seam and completed at another.
     #[test]
-    fn a_capped_aave_run_reports_one_verdict_through_every_door() {
+    fn a_capped_aave_run_reports_one_verdict_through_both_doors() {
         use degenbot_pool_updater::RunTerminal;
 
         for outcome in [
@@ -594,13 +572,11 @@ mod tests {
                 outcome_of(&ended(outcome), stop),
                 AaveUpdateOutcome::Cancelled { .. }
             );
-            let pool = pool_verdict(outcome, stop);
             let terminal = matches!(RunTerminal::of(stop), RunTerminal::Cancelled);
             assert_eq!(
-                (aave, pool, terminal),
-                (aave, aave, aave),
-                "{outcome:?}: the aave door, the pool door, and the terminal report \
-                 state one verdict"
+                (aave, terminal),
+                (aave, aave),
+                "{outcome:?}: the aave door and the terminal report state one verdict"
             );
         }
     }

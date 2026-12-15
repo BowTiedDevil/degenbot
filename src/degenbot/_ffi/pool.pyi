@@ -26,10 +26,6 @@ def run_pool_update(
     verify_all_interval: SupportsIndex | None = None,
     verify_all_at_completion: bool = False,
     max_block_range: SupportsIndex = 10000,
-    registry_manifest: str | None = None,
-    v4_replay: bool = False,
-    v4_archive_node: str | None = None,
-    v4_replay_scan_limit: SupportsIndex | None = None,
 ) -> dict:
     """
     `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,
@@ -75,14 +71,11 @@ def run_pool_update(
     A `dict` `{status, chain_id, from_block, to_block, committed_through,
     chunks_committed, total_pools_written, total_liquidity_applies}`.
 
-    status is completed when the run reached to_block, cancelled only
-    when the cancel flag was set at a chunk boundary, and stopped when a
-    v4-replay bootstrap stopped at its batch limit or left pools
-    unprocessed (no marker written) — mirroring the CLI core's
-    administrative-stop verdict, never completed. A
-    cancelled run RETURNS its dict carrying the committed progress
-    (`committed_through` is the last durable chunk end, `0` when nothing
-    committed) — cancellation is a terminal outcome, not an error.
+    status is completed when the run reached to_block, and cancelled only when
+    the cancel flag was set at a chunk boundary. A cancelled run RETURNS its
+    dict carrying the committed progress (`committed_through` is the last durable
+    chunk end, `0` when nothing committed) — cancellation is a terminal outcome,
+    not an error.
 
     # Raises
 

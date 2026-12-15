@@ -14,6 +14,7 @@ status is the discriminator rather than an absent key.
 
 from __future__ import annotations
 
+import sqlite3
 from typing import TYPE_CHECKING
 
 from degenbot.db import ExchangeActivationSeed, ExchangeConfigWriter, db_upgrade_database
@@ -30,7 +31,7 @@ UNROUTABLE_RPC = "http://127.0.0.1:1"
 
 
 def _db_with_pending_work(path: pathlib.Path) -> pathlib.Path:
-    """A migrated DB holding one ACTIVE `uniswap_v3` exchange behind the target."""
+    """A migrated DB holding one ACTIVE, initialized V3 exchange behind the target."""
     db_upgrade_database(str(path))
     writer = ExchangeConfigWriter(str(path))
     writer.activate(
@@ -42,6 +43,18 @@ def _db_with_pending_work(path: pathlib.Path) -> pathlib.Path:
         )
     )
     del writer
+    # The forward engine only advances initialized exchanges; a cold-exchange
+    # run deliberately fails loudly instead of bootstrapping here.
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "UPDATE exchanges SET last_update_block = 1, cursor_origin = 'continuous' "
+            "WHERE chain_id = ? AND name = 'uniswap_v3'",
+            (CHAIN_ID,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return path
 
 

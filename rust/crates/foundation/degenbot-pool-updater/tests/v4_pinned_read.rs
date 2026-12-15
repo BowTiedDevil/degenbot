@@ -12,6 +12,8 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use alloy::primitives::{keccak256, Address, B256, U128, U256};
 use common::bootstrap_node::{block_hash, StubNode, StubState, StubV4Pool};
@@ -134,6 +136,8 @@ struct ScriptedEvents {
     events: Vec<PoolSyncEvent<ScriptedDelta>>,
     applied: Vec<(i64, u64, u64)>,
     scanned_from: Option<u64>,
+    identity_lookups: Arc<AtomicUsize>,
+    fallback_identities: HashMap<i64, V4ReadIdentity>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +153,11 @@ impl V4EventHalf for ScriptedEvents {
 
     fn scanned_from(&self) -> Option<u64> {
         self.scanned_from
+    }
+
+    fn identity_for(&self, managed_pool_id: i64) -> Option<V4ReadIdentity> {
+        self.identity_lookups.fetch_add(1, Ordering::Relaxed);
+        self.fallback_identities.get(&managed_pool_id).cloned()
     }
 
     fn scan_events(
@@ -319,6 +328,7 @@ fn a_cadence_longer_than_the_pin_age_budget_is_refused() {
         DEFAULT_PIN_AGE_BUDGET_BLOCKS
     );
     assert_eq!(bounded.cadence_blocks(), 1);
+    assert_eq!(bounded.max_in_flight().get(), 8);
     assert!(bounded.pin_within_budget(pin(90), pin(90)));
     assert!(bounded.pin_within_budget(pin(0), pin(DEFAULT_PIN_AGE_BUDGET_BLOCKS)));
     assert!(!bounded.pin_within_budget(pin(0), pin(DEFAULT_PIN_AGE_BUDGET_BLOCKS + 1)));
@@ -911,5 +921,47 @@ fn a_custom_event_halves_scanned_interval_flows_through_the_adapter() {
         adapter.scanned_from(),
         Some(70),
         "the adapter reports the minimum successful scan lower bound"
+    );
+}
+
+/// KTAQGL: a newly discovered pool's identity is resolved through the event
+/// half once and then cached in V4ChainAdapter, so repeated snapshot batches
+/// never re-query the database for the same managed-pool id.
+#[test]
+fn v4_chain_adapter_caches_a_resolved_new_pool_identity() {
+    let keys = [(1_i64, key(0x02))];
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.v4_pools = vec![stub_pool(key(0x02), vec![(-120, 20, -20), (120, 20, 20)])];
+    let stub = StubNode::spawn(state);
+    let ids = identities(&keys);
+    let mut events = ScriptedEvents::default();
+    for identity in &ids {
+        events
+            .fallback_identities
+            .insert(identity.managed_pool_id(), identity.clone());
+    }
+    let lookups = Arc::clone(&events.identity_lookups);
+    let mut adapter = V4ChainAdapter::new(
+        provider(&stub),
+        CHAIN as u64,
+        plan(4, 64),
+        Vec::new(),
+        events,
+    )
+    .unwrap();
+
+    let first = adapter.read_snapshot(pin(90), &[MANAGED_ONE]).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        lookups.load(Ordering::Relaxed),
+        1,
+        "the first batch resolves the new identity through the event half"
+    );
+    let second = adapter.read_snapshot(pin(90), &[MANAGED_ONE]).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        lookups.load(Ordering::Relaxed),
+        1,
+        "the second batch uses the adapter's cached identity"
     );
 }

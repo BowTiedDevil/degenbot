@@ -611,17 +611,6 @@ fn sync_disposition(err: &SyncError) -> Option<TerminalDisposition> {
     }
 }
 
-/// The supervisor disposition a failed pool run carries, when the failure IS the
-/// coordination substrate's refusal rather than a pipeline error.
-fn pool_failure_disposition(err: &PoolRunError) -> Option<TerminalDisposition> {
-    match err {
-        PoolRunError::Sync(sync) | PoolRunError::Run(PoolDriverError::Sync(sync)) => {
-            sync_disposition(sync)
-        }
-        _ => None,
-    }
-}
-
 /// The ONE terminal-disposition → exit-code table (ADR-112 D7/D11). A failure
 /// and a completed report both route through it, so no surface can disagree with
 /// the disposition its own record carries.
@@ -651,7 +640,7 @@ impl CliError {
             }
             Self::OperatorActionPending { .. } => Some(TerminalDisposition::OperatorActionRequired),
             Self::Sync(err) => sync_disposition(err),
-            Self::PoolUpdate(failure) => pool_failure_disposition(&failure.error),
+            Self::PoolUpdate(_) => None,
             Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),
             Self::AaveSync { reason, .. } => Some(reason.disposition()),
             Self::BootRefused(_)
@@ -706,64 +695,6 @@ mod tests {
     use degenbot_db::DbError;
 
     #[test]
-    fn non_connection_failure_names_endpoint_chain_range_and_error() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow(
-                "chunk row".to_string(),
-            ))),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 8453,
-            from_block: Some(26_055_206),
-            to_block: Some(26_059_263),
-            resume: None,
-        };
-        let message = failure.message();
-        assert!(message.contains("http://reth.local:8545"), "{message}");
-        assert!(message.contains("8453"), "{message}");
-        assert!(message.contains("blocks 26055206-26059263"), "{message}");
-        assert!(
-            message.contains("required row not found: chunk row"),
-            "{message}"
-        );
-        assert!(!message.contains("dropped mid-run"), "{message}");
-    }
-
-    #[test]
-    fn resume_groups_render_current_behind_and_never_updated() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 8453,
-            from_block: Some(1),
-            to_block: Some(100),
-            resume: Some(vec![
-                ExchangeResumeState {
-                    name: "uniswap_v2".to_string(),
-                    last_update_block: Some(100),
-                },
-                ExchangeResumeState {
-                    name: "uniswap_v3".to_string(),
-                    last_update_block: Some(50),
-                },
-                ExchangeResumeState {
-                    name: "uniswap_v4".to_string(),
-                    last_update_block: None,
-                },
-            ]),
-        };
-        let message = failure.message();
-        assert!(
-            message.contains("current at the requested target: uniswap_v2"),
-            "{message}"
-        );
-        assert!(
-            message.contains("behind (last committed block): uniswap_v3 (block 50)"),
-            "{message}"
-        );
-        assert!(message.contains("never updated: uniswap_v4"), "{message}");
-    }
-
-    #[test]
     fn a_changed_record_is_the_one_retryable_refusal() {
         let err = CliError::Sync(SyncError::RecordChanged {
             projection: "aave-market:1".to_string(),
@@ -782,24 +713,6 @@ mod tests {
             std::error::Error::source(&err).is_some(),
             "the substrate refusal is the failure's source"
         );
-    }
-
-    #[test]
-    fn a_pool_run_s_held_fence_keeps_the_retryable_class() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Sync(SyncError::MarketHeld {
-                projection: "pool-exchange:1".to_string(),
-                lock_path: "/tmp/pool-exchange-1.lock".to_string(),
-            }),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 8453,
-            from_block: Some(1),
-            to_block: Some(100),
-            resume: None,
-        };
-        let err = CliError::PoolUpdate(Box::new(failure));
-        assert_eq!(ExitCode::from(&err), ExitCode::TempFail);
-        assert_eq!(ExitCode::from(&err).code(), 75);
     }
 
     #[test]
@@ -971,42 +884,6 @@ mod tests {
             )),
             ExitCode::Unavailable,
             "the writer wrapper does not stop a lost fence's class"
-        );
-    }
-
-    #[test]
-    fn an_unavailable_snapshot_is_said_so() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 8453,
-            from_block: Some(1),
-            to_block: Some(100),
-            resume: None,
-        };
-        assert!(failure
-            .message()
-            .contains("exchange cursor state unavailable"),);
-    }
-
-    #[test]
-    fn an_unreadable_resume_read_leaves_the_start_block_unknown() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 8453,
-            from_block: None,
-            to_block: Some(100),
-            resume: None,
-        };
-        let message = failure.message();
-        assert!(
-            message.contains("advancing blocks an unknown start to 100"),
-            "an unread resume read must not render the requested stop as the start: {message}"
-        );
-        assert!(
-            message.contains("exchange cursor state unavailable"),
-            "{message}"
         );
     }
 }

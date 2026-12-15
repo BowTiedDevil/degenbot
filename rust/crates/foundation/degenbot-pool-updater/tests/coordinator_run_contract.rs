@@ -14,6 +14,7 @@ use alloy::primitives::{Address, B256};
 use common::bootstrap_node::{StubNode, StubPool, StubState};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
+use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
     assemble_v2_run, drive_assembled, run_exchange_sync, CoordinatorRunReport, ExchangeSpec,
@@ -675,6 +676,56 @@ fn a_v4_run_covers_the_family_and_commits_its_managed_pool() {
         cursor,
         (String::from("ready"), Some(90)),
         "the run caught the managed pool up to its target"
+    );
+}
+
+/// KTAQGL: a coordinator V4 run loads the manager's committed rows ONCE at
+/// startup; its catch-up scan and snapshot step reuse that identity set rather
+/// than reloading the V4 registry from the database.
+#[test]
+fn a_v4_run_loads_committed_rows_once() {
+    let (_dir, path, exchange_id) = seeded_v4();
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    state.v4_pools = vec![v4_stub_pool()];
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &v4_spec(exchange_id),
+        None,
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert!(
+        report.is_complete(),
+        "the V4 run completes: {:?}",
+        report.stop
+    );
+    let reads: Vec<String> = ledger
+        .records()
+        .unwrap()
+        .into_iter()
+        .map(|record| record.normalized_sql)
+        .filter(|sql| {
+            sql.contains("FROM uniswap_v4_pools v4")
+                && sql.contains("JOIN managed_pools managed")
+                && sql.contains("JOIN pool_managers manager")
+        })
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "one manager-scoped committed-row load per run: {reads:?}"
+    );
+    assert!(
+        reads[0].contains("manager.address = ?"),
+        "startup load is bounded to this exchange's manager: {}",
+        reads[0]
     );
 }
 

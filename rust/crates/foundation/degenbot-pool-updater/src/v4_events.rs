@@ -47,13 +47,14 @@
 //! rule holds for reads. The scan is the one adapter call the coordinator makes
 //! outside that transaction, so it loads every map a chunk's applies will need.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::discovery::V4PoolRowInput;
+use degenbot_db::pool_updater::V4PoolBootstrapState;
 use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncError};
 use degenbot_db::{BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_math::concentrated_liquidity::liquidity_map::{
@@ -70,15 +71,16 @@ use crate::fetch::fetch_v4_state_change_logs;
 use crate::v4_batch::apply_v4_delta;
 use crate::v4_read::{V4EventHalf, V4ReadIdentity};
 
-/// The answer fragments a node states when the log range it was asked for is no
-/// longer available: the D9 case that makes the snapshotted pools resnapshot.
+/// Explicit historical log-range refusals a node states on the wire. Transport
+/// failures, timeouts, rate limits, and retry budgets never match these, even
+/// when their own text quotes a historical phrase.
 const UNAVAILABLE_RANGE_MARKERS: [&str; 6] = [
-    "block range",
-    "range is too large",
-    "exceeds max",
-    "missing trie",
-    "not available",
-    "pruned",
+    "block range is not available",
+    "block range not available",
+    "log range is not available",
+    "logs pruned",
+    "missing trie node",
+    "state has been pruned",
 ];
 
 /// The V4 pool id in the form the database stores it (canonical lowercase
@@ -341,6 +343,24 @@ pub enum V4EventPayload {
     Observed(V4Observed),
 }
 
+/// One decoded `Initialize`: either its identity is already known, or naming
+/// is deferred to the scan's single batch transaction.
+enum DecodedCreation {
+    Event(PoolSyncEvent<V4EventPayload>),
+    Deferred { pool_id: B256, key: V4PoolKey },
+}
+
+/// One scanned log, with a new creation deferred until the scan's single
+/// naming transaction assigns its managed-pool id.
+enum ScanItem {
+    Event(PoolSyncEvent<V4EventPayload>),
+    DeferredCreation {
+        pool_id: B256,
+        key: V4PoolKey,
+        position: (u64, u64),
+    },
+}
+
 /// The V4 event half over one exchange's `PoolManager`.
 ///
 /// Construct it with the store handle the coordinator's cursors live in and a
@@ -354,9 +374,17 @@ pub struct V4PoolEvents<'db> {
     chain_id: i64,
     manager: Address,
     fee_denominator: i64,
-    identities: BTreeMap<B256, V4ReadIdentity>,
-    /// The committed family marker each pool's row held when this scan read it:
-    /// the fence a fold's write is checked against at apply time (B3-C5).
+    /// Committed identities for this exchange's manager, loaded ONCE at startup
+    /// and extended only when a creation candidate is verified present in the
+    /// database.
+    identities: HashMap<B256, V4ReadIdentity>,
+    /// Creations named during scans that are not yet verified as committed rows.
+    /// A rolled-back creation stays only here and never becomes committed
+    /// evidence until a single-row DB check finds its detail row.
+    candidates: HashMap<B256, V4ReadIdentity>,
+    /// The committed family marker each movement pool's row held when its tick
+    /// map was loaded this scan: the fence a fold's write is checked against at
+    /// apply time (B3-C5).
     markers: BTreeMap<i64, Option<BlockLog>>,
     /// The fold cache of ONE scan: the tick map each chunk folds onto, cleared
     /// and re-read at every scan. A rolled-back chunk therefore cannot leave a
@@ -390,7 +418,49 @@ impl<'db> V4PoolEvents<'db> {
         fee_denominator: i64,
         max_blocks_per_request: u64,
     ) -> Result<Self, AdapterError> {
-        let mut events = Self {
+        let states = db
+            .v4_pool_bootstrap_states_for_manager(chain_id, manager)
+            .map_err(|error| {
+                AdapterError::Other(format!("reading V4 pool rows failed: {error}"))
+            })?;
+        Self::from_manager_states(
+            db,
+            provider,
+            exchange_id,
+            chain_id,
+            manager,
+            fee_denominator,
+            max_blocks_per_request,
+            &states,
+        )
+    }
+
+    /// Build the event half from an already-loaded manager-scoped committed-row
+    /// map, so coordinator assembly and the event half share ONE startup load.
+    pub(crate) fn from_manager_states(
+        db: &'db PoolUpdaterDb<'db>,
+        provider: Arc<AlloyProvider>,
+        exchange_id: i64,
+        chain_id: i64,
+        manager: Address,
+        fee_denominator: i64,
+        max_blocks_per_request: u64,
+        states: &HashMap<(Address, B256), V4PoolBootstrapState>,
+    ) -> Result<Self, AdapterError> {
+        let mut identities = HashMap::with_capacity(states.len());
+        for ((row_manager, pool_id), state) in states {
+            if *row_manager != manager {
+                continue;
+            }
+            let Some(key) = key_from_row(&state.key) else {
+                continue;
+            };
+            identities.insert(
+                *pool_id,
+                V4ReadIdentity::new(state.state.pool_id, *row_manager, key, *pool_id),
+            );
+        }
+        Ok(Self {
             db,
             fetcher: LogFetcher::new(Arc::clone(&provider), max_blocks_per_request),
             provider,
@@ -398,13 +468,12 @@ impl<'db> V4PoolEvents<'db> {
             chain_id,
             manager,
             fee_denominator,
-            identities: BTreeMap::new(),
+            identities,
+            candidates: HashMap::new(),
             markers: BTreeMap::new(),
             maps: BTreeMap::new(),
             scanned_from: None,
-        };
-        events.learn_rows()?;
-        Ok(events)
+        })
     }
 
     /// The provider the shared log scan reads through (the snapshot half shares
@@ -426,43 +495,64 @@ impl<'db> V4PoolEvents<'db> {
         self.maps.get(&managed_pool_id)
     }
 
-    /// Rebuild the registry and the marker fence from the COMMITTED rows.
-    ///
-    /// The rows are the authority on which pools this exchange knows, so a pool
-    /// whose creation committed in an earlier chunk is caught up without waiting
-    /// for another `Initialize` delivery. The rebuild is total, not additive: a
-    /// speculative identity or marker this instance never committed cannot
-    /// survive into the next scan (B3-C2), and a rollback leaves the instance in
-    /// exactly the state the database is in.
-    fn learn_rows(&mut self) -> Result<usize, AdapterError> {
-        self.identities.clear();
-        self.markers.clear();
-        let rows = self
-            .db
-            .v4_pool_bootstrap_states(self.chain_id)
-            .map_err(|error| {
-                AdapterError::Other(format!("reading V4 pool rows failed: {error}"))
-            })?;
-        let mut learned = 0;
-        for ((manager, pool_id), state) in rows {
-            if manager != self.manager {
-                continue;
-            }
-            let Some(key) = key_from_row(&state.key) else {
+    /// Verify each creation candidate against the database by its indexed
+    /// single row and promote only rows that are actually committed. A rolled
+    /// back creation stays a candidate (so retry still reports
+    /// `row_exists == false`); a committed duplicate `Initialize` is promoted
+    /// and reports `row_exists == true` (B3-C2).
+    fn reconcile_candidates(&mut self) -> Result<(), AdapterError> {
+        if self.candidates.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<(B256, V4ReadIdentity)> = self
+            .candidates
+            .iter()
+            .map(|(pool_id, identity)| (*pool_id, identity.clone()))
+            .collect();
+        for (pool_id, candidate) in candidates {
+            let managed_pool_id = candidate.managed_pool_id();
+            let state = self
+                .db
+                .v4_pool_bootstrap_state_for_managed_pool(
+                    self.chain_id,
+                    self.manager,
+                    managed_pool_id,
+                )
+                .map_err(|error| {
+                    AdapterError::Other(format!(
+                        "verifying committed V4 pool {managed_pool_id} failed: {error}"
+                    ))
+                })?;
+            let Some(state) = state else {
                 continue;
             };
-            let identity = V4ReadIdentity::new(state.state.pool_id, manager, key, pool_id);
-            self.markers
-                .insert(state.state.pool_id, state.state.last_update);
-            if self.identities.insert(pool_id, identity).is_none() {
-                learned += 1;
+            let Some(key) = key_from_row(&state.key) else {
+                return Err(AdapterError::Other(format!(
+                    "committed V4 pool {managed_pool_id} has a malformed key"
+                )));
+            };
+            let committed_pool_id = state.key.pool_hash.parse::<B256>().map_err(|error| {
+                AdapterError::Other(format!(
+                    "committed V4 pool {managed_pool_id} has an invalid pool hash: {error}"
+                ))
+            })?;
+            if committed_pool_id != pool_id {
+                return Err(AdapterError::Other(format!(
+                    "committed V4 pool {managed_pool_id} states hash {committed_pool_id}, expected {pool_id}"
+                )));
             }
+            self.identities.insert(
+                pool_id,
+                V4ReadIdentity::new(managed_pool_id, self.manager, key, pool_id),
+            );
+            self.candidates.remove(&pool_id);
         }
-        Ok(learned)
+        Ok(())
     }
 
-    /// The committed identity of `pool_id`, when this scan's rebuild found one.
-    /// A miss means the pool has no family row: only a creation may name it.
+    /// The committed identity of `pool_id`, when this scan's verified map has
+    /// one. A miss means the pool has no committed family row: only a creation
+    /// may name it.
     fn resolve(&self, pool_id: B256) -> Option<V4ReadIdentity> {
         self.identities.get(&pool_id).cloned()
     }
@@ -473,16 +563,28 @@ impl<'db> V4PoolEvents<'db> {
     /// The door resolves on the pool identity record, so the id is stated
     /// truthfully BEFORE the detail row exists and a duplicate `Initialize`
     /// answers the same id with `created == false` (ADR-119 D6).
-    fn name_creation_row(&self, pool_hash: &str) -> Result<(i64, bool), AdapterError> {
+    /// Name every new creation of one scan inside ONE transaction: the
+    /// per-Initialize door remains idempotent and commits the base row before
+    /// any detail write (IN5VQV/B3-C2), but its transaction overhead is paid
+    /// once per scan rather than once per discovered pool.
+    fn name_creation_rows(&self, pool_hashes: &[String]) -> Result<Vec<(i64, bool)>, AdapterError> {
+        if pool_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
         let manager = self.manager.to_checksum(None);
         self.db
-            .pool_sync_transaction::<(i64, bool), PoolSyncError>(self.exchange_id, |tx| {
-                let named = degenbot_db::sync::pool_sync_family::find_or_create_v4_managed_pool(
-                    tx.connection(),
-                    self.chain_id,
-                    &manager,
-                    pool_hash,
-                )?;
+            .pool_sync_transaction::<Vec<(i64, bool)>, PoolSyncError>(self.exchange_id, |tx| {
+                let mut named = Vec::with_capacity(pool_hashes.len());
+                for pool_hash in pool_hashes {
+                    named.push(
+                        degenbot_db::sync::pool_sync_family::find_or_create_v4_managed_pool(
+                            tx.connection(),
+                            self.chain_id,
+                            &manager,
+                            pool_hash,
+                        )?,
+                    );
+                }
                 Ok(named)
             })
             .map_err(|error| {
@@ -511,6 +613,11 @@ impl<'db> V4PoolEvents<'db> {
     /// Load the tick map a chunk's fold starts from: the pool's committed rows at
     /// its own coverage coordinate, stamped at the end of that block.
     ///
+    /// The committed marker is refreshed for this touched pool at the same time
+    /// (one indexed single-row read), so the marker fence is evidence about the
+    /// map this scan actually loaded — never a whole-table snapshot reused
+    /// across scans or surviving a rolled-back chunk.
+    ///
     /// A map restored with a stamp is at the head, and [`LiquidityMap`] admits
     /// both feeders there, so the fold's ordering refusal is the coverage floor:
     /// a movement that does not strictly postdate the coverage it is applied at
@@ -524,6 +631,18 @@ impl<'db> V4PoolEvents<'db> {
         if self.maps.contains_key(&managed_pool_id) {
             return Ok(());
         }
+        let committed = self
+            .db
+            .v4_pool_bootstrap_state_for_managed_pool(self.chain_id, self.manager, managed_pool_id)
+            .map_err(|error| {
+                AdapterError::Other(format!(
+                    "reading managed pool {managed_pool_id}'s committed marker failed: {error}"
+                ))
+            })?;
+        self.markers.insert(
+            managed_pool_id,
+            committed.and_then(|state| state.state.last_update),
+        );
         let tick_data = self
             .db
             .v4_liquidity_map(managed_pool_id, floor_block)
@@ -619,13 +738,15 @@ impl<'db> V4PoolEvents<'db> {
     ///   skipped as "not an event" (B3-C4).
     /// - A pool id this exchange does not manage is skipped: it belongs to
     ///   another exchange's registry, or to another manager entirely.
+    #[expect(clippy::too_many_lines)]
     fn scan(
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<ScanReceipt<V4EventPayload>, AdapterError> {
         self.maps.clear();
-        self.learn_rows()?;
+        self.markers.clear();
+        self.reconcile_candidates()?;
         // Genesis is INSIDE the interval when the scan starts at the chain start:
         // `after_block == 0` means the window reaches block 0, and skipping it would
         // silently omit a creation at genesis.
@@ -647,8 +768,10 @@ impl<'db> V4PoolEvents<'db> {
         ))
         .map_err(|error| classify_scan(&error))?;
         let floors = self.coverage_floors()?;
-        let mut events = Vec::with_capacity(logs.len());
+        let mut items: Vec<ScanItem> = Vec::with_capacity(logs.len());
         let mut pending_creations: BTreeMap<B256, V4ReadIdentity> = BTreeMap::new();
+        let mut unnamed_seen: BTreeSet<B256> = BTreeSet::new();
+        let mut unnamed_order: Vec<(B256, V4PoolKey)> = Vec::new();
         for log in logs {
             if log.address() != self.manager {
                 continue;
@@ -681,15 +804,71 @@ impl<'db> V4PoolEvents<'db> {
             let Some(position) = log_position(&log) else {
                 return Err(missing_position(kind, &log));
             };
-            let event = match kind {
+            match kind {
                 V4ScannedKind::Initialize => {
-                    self.decode_creation(&log, position, &mut pending_creations)?
+                    if let Some(creation) = self.decode_creation(
+                        &log,
+                        position,
+                        &mut pending_creations,
+                        &mut unnamed_seen,
+                        &mut unnamed_order,
+                    )? {
+                        match creation {
+                            DecodedCreation::Event(event) => items.push(ScanItem::Event(event)),
+                            DecodedCreation::Deferred { pool_id, key } => {
+                                items.push(ScanItem::DeferredCreation {
+                                    pool_id,
+                                    key,
+                                    position,
+                                });
+                            }
+                        }
+                    }
                 }
-                V4ScannedKind::ModifyLiquidity => self.decode_movement(&log, position, &floors)?,
-                V4ScannedKind::Swap => self.decode_swap(&log, position)?,
-            };
-            if let Some(event) = event {
-                events.push(event);
+                V4ScannedKind::ModifyLiquidity => {
+                    if let Some(event) = self.decode_movement(&log, position, &floors)? {
+                        items.push(ScanItem::Event(event));
+                    }
+                }
+                V4ScannedKind::Swap => {
+                    if let Some(event) = self.decode_swap(&log, position)? {
+                        items.push(ScanItem::Event(event));
+                    }
+                }
+            }
+        }
+        let mut named_by_pool: BTreeMap<B256, V4ReadIdentity> = BTreeMap::new();
+        if !unnamed_order.is_empty() {
+            let hashes: Vec<String> = unnamed_order
+                .iter()
+                .map(|(pool_id, _)| pool_hash_text(*pool_id))
+                .collect();
+            let named = self.name_creation_rows(&hashes)?;
+            for ((pool_id, key), (managed_pool_id, _created)) in unnamed_order.iter().zip(named) {
+                let identity =
+                    V4ReadIdentity::new(managed_pool_id, self.manager, key.clone(), *pool_id);
+                self.candidates.insert(*pool_id, identity.clone());
+                pending_creations.insert(*pool_id, identity.clone());
+                named_by_pool.insert(*pool_id, identity);
+            }
+        }
+        let mut events = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                ScanItem::Event(event) => events.push(event),
+                ScanItem::DeferredCreation {
+                    pool_id,
+                    key,
+                    position,
+                } => {
+                    let identity = named_by_pool.get(&pool_id).cloned().ok_or_else(|| {
+                        AdapterError::Other(format!(
+                            "the deferred creation {} lost its named identity",
+                            pool_hash_text(pool_id)
+                        ))
+                    })?;
+                    events.push(self.creation_event(identity, key, pool_id, false, position));
+                }
             }
         }
         self.record_scanned_from(after_block);
@@ -714,7 +893,9 @@ impl<'db> V4PoolEvents<'db> {
         log: &alloy::rpc::types::Log,
         position: (u64, u64),
         pending: &mut BTreeMap<B256, V4ReadIdentity>,
-    ) -> Result<Option<PoolSyncEvent<V4EventPayload>>, AdapterError> {
+        unnamed_seen: &mut BTreeSet<B256>,
+        unnamed_order: &mut Vec<(B256, V4PoolKey)>,
+    ) -> Result<Option<DecodedCreation>, AdapterError> {
         let (block_number, log_index) = position;
         let Some(decoded) = degenbot_decoders::pool_created_decoder::decode_v4_initialize_log(log)
         else {
@@ -734,17 +915,52 @@ impl<'db> V4PoolEvents<'db> {
                 "V4 Initialize at ({block_number}, {log_index}) states pool id {pool_id} but its key hashes to {derived}"
             )));
         }
-        let identity = if let Some(pending) = pending.get(&pool_id) {
-            pending.clone()
-        } else if let Some(committed) = self.resolve(pool_id) {
-            committed
-        } else {
-            let (id, _created) = self.name_creation_row(&pool_hash_text(pool_id))?;
-            let named = V4ReadIdentity::new(id, self.manager, key.clone(), pool_id);
-            pending.insert(pool_id, named.clone());
-            named
-        };
-        let row_exists = self.identities.contains_key(&pool_id);
+        if let Some(pending) = pending.get(&pool_id) {
+            let identity = pending.clone();
+            let event = self.creation_event(
+                identity,
+                key,
+                pool_id,
+                self.identities.contains_key(&pool_id),
+                position,
+            );
+            return Ok(Some(DecodedCreation::Event(event)));
+        }
+        if let Some(committed) = self.resolve(pool_id) {
+            let event = self.creation_event(
+                committed,
+                key,
+                pool_id,
+                self.identities.contains_key(&pool_id),
+                position,
+            );
+            return Ok(Some(DecodedCreation::Event(event)));
+        }
+        if let Some(candidate) = self.candidates.get(&pool_id) {
+            let identity = candidate.clone();
+            let event = self.creation_event(
+                identity,
+                key,
+                pool_id,
+                self.identities.contains_key(&pool_id),
+                position,
+            );
+            return Ok(Some(DecodedCreation::Event(event)));
+        }
+        if unnamed_seen.insert(pool_id) {
+            unnamed_order.push((pool_id, key.clone()));
+        }
+        Ok(Some(DecodedCreation::Deferred { pool_id, key }))
+    }
+
+    fn creation_event(
+        &self,
+        identity: V4ReadIdentity,
+        key: V4PoolKey,
+        pool_id: B256,
+        row_exists: bool,
+        position: (u64, u64),
+    ) -> PoolSyncEvent<V4EventPayload> {
         let subject = PoolSubject::ManagedPool {
             id: identity.managed_pool_id(),
         };
@@ -756,21 +972,19 @@ impl<'db> V4PoolEvents<'db> {
             fee: i64::from(key.fee),
             tick_spacing: i64::from(key.tick_spacing),
         };
-        Ok(Some(
-            PoolSyncEvent::new(
-                subject,
-                block_number,
-                log_index,
-                V4EventPayload::Creation(Box::new(V4Creation {
-                    manager: self.manager,
-                    row,
-                    fee_denominator: self.fee_denominator,
-                    row_exists,
-                    identity,
-                })),
-            )
-            .with_discovery(subject),
-        ))
+        PoolSyncEvent::new(
+            subject,
+            position.0,
+            position.1,
+            V4EventPayload::Creation(Box::new(V4Creation {
+                manager: self.manager,
+                row,
+                fee_denominator: self.fee_denominator,
+                row_exists,
+                identity,
+            })),
+        )
+        .with_discovery(subject)
     }
 
     /// One decoded `ModifyLiquidity`: the fold's movement when the pool is live,
@@ -894,11 +1108,11 @@ impl<'db> V4PoolEvents<'db> {
                 .map_err(|error| {
                     AdapterError::Other(format!("the V4 creation detail write refused: {error}"))
                 })?;
-                // The identity is published by the NEXT scan's rebuild from
-                // committed rows, never from here: this apply runs inside the
-                // coordinator's transaction, and a rolled-back row must not
-                // leave a cache entry that makes a retry skip the row write
-                // (B3-C2).
+                // The identity is promoted by the NEXT scan's candidate
+                // reconciliation after the committed detail row is verified,
+                // never from here: this apply runs inside the coordinator's
+                // transaction, and a rolled-back row must not leave a cache
+                // entry that makes a retry skip the row write (B3-C2).
                 Ok(())
             }
             V4EventPayload::Liquidity(movement) => {
@@ -977,21 +1191,21 @@ impl V4EventHalf for V4PoolEvents<'_> {
     }
 
     fn identity_for(&self, managed_pool_id: i64) -> Option<V4ReadIdentity> {
-        if let Some(identity) = self
-            .identities
-            .values()
-            .find(|identity| identity.managed_pool_id() == managed_pool_id)
-        {
-            return Some(identity.clone());
+        let state = self
+            .db
+            .v4_pool_bootstrap_state_for_managed_pool(self.chain_id, self.manager, managed_pool_id)
+            .ok()??;
+        if state.manager != self.manager || state.state.pool_id != managed_pool_id {
+            return None;
         }
-        let rows = self.db.v4_pool_bootstrap_states(self.chain_id).ok()?;
-        rows.into_iter().find_map(|((manager, pool_id), state)| {
-            if manager != self.manager || state.state.pool_id != managed_pool_id {
-                return None;
-            }
-            let key = key_from_row(&state.key)?;
-            Some(V4ReadIdentity::new(managed_pool_id, manager, key, pool_id))
-        })
+        let key = key_from_row(&state.key)?;
+        let pool_id = state.key.pool_hash.parse::<B256>().ok()?;
+        Some(V4ReadIdentity::new(
+            managed_pool_id,
+            self.manager,
+            key,
+            pool_id,
+        ))
     }
 }
 
@@ -1004,7 +1218,13 @@ fn classify_scan(error: &ProviderError) -> AdapterError {
     if matches!(error, ProviderError::InvalidBlockRange { .. }) {
         return AdapterError::EventRangeUnavailable;
     }
-    let text = error.to_string().to_ascii_lowercase();
+    // Only a JSON-RPC answer can state a historical-range refusal. Transport,
+    // timeout, rate-limit, and retry-budget failures keep their own vocabulary
+    // even when their text quotes a historical phrase.
+    let ProviderError::RpcError { message, .. } = error else {
+        return AdapterError::Other(format!("the V4 event scan failed: {error}"));
+    };
+    let text = message.to_ascii_lowercase();
     if UNAVAILABLE_RANGE_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
@@ -1047,5 +1267,75 @@ mod tests {
         assert!(V4PoolEvents::validate_bounds(60, -120, 90).is_err());
         assert!(V4PoolEvents::validate_bounds(60, 120, 120).is_err());
         assert!(V4PoolEvents::validate_bounds(60, 120, -120).is_err());
+    }
+
+    /// LG5YFP/HOJWVZ: a node result-cap error must stay an ordinary scan
+    /// failure so the coordinator never mass-resnapshots live pools for a
+    /// request the `LogFetcher` can split.
+    #[test]
+    fn result_cap_errors_are_not_event_range_unavailable() {
+        for message in [
+            "query exceeds max results 20000, retry with the range 100-1499",
+            "query returned more than 20000 results",
+            "too many results",
+            "response size exceeds limit",
+            "block range is too large",
+            "range is too large",
+        ] {
+            let error = ProviderError::RpcError {
+                code: -32_602,
+                message: message.to_string(),
+            };
+            assert!(
+                matches!(classify_scan(&error), AdapterError::Other(_)),
+                "result-cap error must not classify EventRangeUnavailable: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_retry_exhaustion_failures_are_not_event_range_unavailable() {
+        for error in [
+            ProviderError::ConnectionFailed {
+                message: "HTTP 503 Service Unavailable".to_string(),
+            },
+            ProviderError::Timeout {
+                message: "eth_getLogs timed out".to_string(),
+            },
+            ProviderError::RateLimited {
+                message: "rate limited".to_string(),
+            },
+            ProviderError::RetryBudgetExhausted {
+                attempt: 3,
+                elapsed_ms: 100,
+                budget_ms: 100,
+                last_error: "block range is not available; logs pruned".to_string(),
+            },
+        ] {
+            assert!(
+                matches!(classify_scan(&error), AdapterError::Other(_)),
+                "transport/retry failure must not classify EventRangeUnavailable: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn true_unavailable_range_errors_stay_event_range_unavailable() {
+        for message in [
+            "block range is not available; logs pruned",
+            "requested block range not available",
+            "missing trie node deadbeef",
+            "state has been pruned",
+            "logs pruned behind the requested range",
+        ] {
+            let error = ProviderError::RpcError {
+                code: -32_000,
+                message: message.to_string(),
+            };
+            assert!(
+                matches!(classify_scan(&error), AdapterError::EventRangeUnavailable),
+                "true unavailable range must stay typed: {message}"
+            );
+        }
     }
 }

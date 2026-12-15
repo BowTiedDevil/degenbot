@@ -15,10 +15,6 @@
 //! creation) and the workspace's one [`LiquidityDelta`] (for liquidity), so the
 //! chunk loop never touches raw `alloy::Log`s itself.
 //!
-//! The `run_pool_update_with_registry`, `run_pool_sync_with_registry`, and
-//! `run_pool_bootstrap_with_registry` entry points accept verified schema-v1
-//! V3 factory registries and schema-v2 V4 PoolManager registries.
-//!
 //! The `PoolCreated` decoders themselves live in `degenbot-decoders`
 //! (`pool_created_decoder`) — pure alloy-only leaves (this crate wraps them;
 //! it does not re-implement decode logic). The decoder-struct →
@@ -32,38 +28,31 @@
 
 pub mod backfill;
 pub mod boot_gap;
-pub mod bootstrap;
 pub mod coordinator;
 pub mod coordinator_run;
 pub mod family_sync;
 pub mod fetch;
 pub mod migration;
 pub mod migration_runner;
-pub mod registry;
 pub mod run;
 pub mod spec;
 pub mod v4_batch;
 pub mod v4_events;
 pub mod v4_read;
-pub mod v4_replay;
-pub mod v4_replay_verify;
 pub mod verify;
 
-pub use backfill::{
-    run_pool_sync, run_pool_sync_with_registry, PoolSyncError, PoolSyncReport, PoolSyncSpec,
-    POOL_SYNC_FAMILY,
-};
+/// How many blocks one live catch-up scan/commit chunk spans.
+pub const CATCH_UP_SCAN_CHUNK_BLOCKS: u64 = crate::coordinator::CATCH_UP_SCAN_CHUNK_BLOCKS;
+/// The production snapshot batch width for a coordinated exchange run.
+pub const DEFAULT_SNAPSHOT_BATCH_SIZE: usize = crate::coordinator_run::DEFAULT_SNAPSHOT_BATCH_SIZE;
+/// The maximum serialized steps one coordinated run may spend.
+pub const MAX_STEPS: usize = crate::coordinator_run::MAX_STEPS;
+
+pub use backfill::{run_pool_sync, PoolSyncError, PoolSyncReport, PoolSyncSpec, POOL_SYNC_FAMILY};
 pub use boot_gap::{
     BootClocks, BootGapDisposition, BootGapInflation, BootGapPolicy, BootGapReading,
     BootGapRefusal, FamilyClock, OverrideSource, BOOT_GAP_OVERRIDE_ENV, BOOT_GAP_OVERRIDE_FLAG,
     DEFAULT_MAX_BOOT_GAP,
-};
-pub use bootstrap::{
-    run_pool_bootstrap, run_pool_bootstrap_with_registry, set_v4_snapshot_read_concurrency,
-    v4_snapshot_read_concurrency, BootstrapBatch, BootstrapEnumeration, BootstrapError,
-    BootstrapExchangeReport, BootstrapSink, BootstrapStop, EnumerationBoundary,
-    NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec, BOOTSTRAP_BATCH_SIZE,
-    POOL_BOOTSTRAP_FAMILY,
 };
 pub use coordinator::{
     AbortReason, AdapterError, CoordinatorError, CoordinatorTrace, CoverageAdvance,
@@ -88,15 +77,11 @@ pub use fetch::{
     fetch_v4_liquidity_logs_grouped, fetch_v4_state_change_logs, group_v4_liquidity_logs,
     AlloyLiquidityLogSource, DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
-pub use registry::{
-    DiscoveredIdentitySet, DiscoveredPool, DiscoveredPoolIdentity, DiscoveredPoolSet,
-    DiscoveredPoolSets, RegistryError,
-};
 pub use run::{
-    apply_chunk_relations, map_pool_creation, run_pool_update, run_pool_update_with_registry,
-    ChunkInputs, ChunkProgress, ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap,
-    PoolCreationToWrite, PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal,
-    UpdateReport, V4PoolIdentity,
+    apply_chunk_relations, map_pool_creation, run_pool_update, ChunkInputs, ChunkProgress,
+    ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap, PoolCreationToWrite,
+    PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal, UpdateReport,
+    V4PoolIdentity,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};

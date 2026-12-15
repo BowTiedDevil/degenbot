@@ -66,7 +66,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,22 +87,7 @@ use crate::backfill::PoolSyncReport;
 use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence, PoolMapDivergence};
 
 use crate::fetch::{resolve_aerodrome_fee, DecodedPoolCreated};
-use crate::registry::DiscoveredReplayWindow;
 use crate::spec::ExchangeSpec;
-#[cfg(test)]
-use crate::v4_replay::RefusalCause;
-use crate::v4_replay::{
-    verify_range_digests, ProviderLogTransport, RatePacer, ReplayLogFuture, ReplayLogTransport,
-    V4ReplayDigestError, V4ReplayReport, V4ReplayScanError, V4ReplaySpec, INVALID_FILTER_CODE,
-    SCAN_LIMIT_MESSAGE,
-};
-use degenbot_db::v4_replay_sidecar::{
-    v4_replay_sidecar_path, BlockRange, RangeCheckpoint, ReplayIdentity, ReplayStatus,
-    V4ReplayError, V4ReplaySidecar,
-};
-use degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC;
-use degenbot_rpc::provider::LogRangeOutcome;
-use std::sync::atomic::AtomicUsize;
 
 /// The cadence for the chunk loop's operator-facing progress line. A short
 /// time-throttle keeps a long backfill's console output readable while still
@@ -165,14 +150,6 @@ pub struct ChunkProgress {
 pub trait ProgressSink: Send + Sync {
     /// Report a chunk's outcome. Called once per chunk (chunk boundary).
     fn report_chunk(&self, progress: &ChunkProgress);
-
-    /// Report replay verification counts. Defaulted for sinks that only render
-    /// committed chunks; the verifier passes the real cancel flag regardless.
-    fn report_replay_verification(
-        &self,
-        _progress: &crate::v4_replay_verify::V4ReplayVerifyProgress,
-    ) {
-    }
 }
 
 /// A no-op [`ProgressSink`] — silent runs (the default for `run_pool_update`
@@ -996,10 +973,9 @@ pub enum RunTerminal {
     /// The `cancel` flag was set at a chunk boundary. The committed chunks
     /// stay durable; no further chunk's writes were started.
     Cancelled,
-    /// The run stopped before completion for an administrative reason (a
-    /// bootstrap batch limit, or pools left unprocessed with no marker):
-    /// neither completion nor an operator cancel. Committed work stays
-    /// durable; a rerun resumes it.
+    /// The run stopped before completion for an administrative reason (for
+    /// example a max-chunks cap): neither completion nor an operator cancel.
+    /// Committed work stays durable; a rerun resumes it.
     Stopped,
 }
 
@@ -1079,8 +1055,8 @@ impl std::fmt::Display for ResetDoor {
                 write!(
                     formatter,
                     "the pool reset door for chain {chain_id} — one exchange at a time \
-                     (exchanges [{}]); it purges that exchange's committed map and the next run \
-                     takes the cold-boot path",
+                     (exchanges [{}]); it purges that exchange's committed map, and the \
+                     exchange must be cold-started again through the pool update coordinator",
                     named.join(", ")
                 )
             }
@@ -1133,9 +1109,18 @@ pub enum RunError {
         /// The disaster door that owns the decision.
         reset: ResetDoor,
     },
-    /// A V2 cold-start snapshot could not initialize at the run's target.
-    #[error("snapshot initialization: {0}")]
-    Bootstrap(#[from] crate::bootstrap::BootstrapError),
+    /// An active exchange has never been initialized. The forward chunk loop
+    /// advances initialized exchanges only; cold startup belongs to the pool
+    /// update coordinator.
+    #[error(
+        "exchange {exchange_id} ({name}) is not initialized: run the pool update coordinator to cold-start it before the forward sync"
+    )]
+    ColdBootRequired {
+        /// The exchange that still needs a coordinator cold boot.
+        exchange_id: i64,
+        /// The exchange's configured name.
+        name: String,
+    },
     /// The run's target was refused (ADR-111 D2): a target above the observed
     /// ceiling, an endpoint that cannot answer `finalized`, a failed
     /// `finalized` observation, or a malformed tag. No fallback target exists.
@@ -1152,56 +1137,6 @@ pub enum RunError {
     Chain(#[from] ChainEvidenceError),
 }
 
-/// A V4 replay update's refusal/failure, kept separate from [`RunError`] so
-/// the forward engine's error taxonomy stays closed. Every message is
-/// endpoint-free: the archive URL is never stored or rendered.
-#[derive(Debug, thiserror::Error)]
-pub enum V4ReplayRunError {
-    /// The request was refused before any scan or bootstrap ran (missing
-    /// validated V4 manifest window, several managers, a target below the
-    /// registry pin, or no file-backed main database).
-    #[error("v4 replay refused: {0}")]
-    ReplayRefusal(String),
-    /// The replay sidecar refused a create/open/read.
-    #[error("v4 replay sidecar: {0}")]
-    ReplaySidecar(#[from] V4ReplayError),
-    /// The archive scan stopped loudly; committed ranges stay durable and
-    /// the offending range stays uncovered for the next run.
-    #[error("v4 replay scan: {0}")]
-    ReplayScan(#[from] crate::v4_replay::V4ReplayScanError),
-    /// The post-scan sampled digest audit refused: a refetched range did
-    /// not reproduce its stored digest or log count (or could not be
-    /// refetched at all), so no bootstrap ran on unaudited ranges.
-    #[error("v4 replay digest audit: {0}")]
-    ReplayDigest(#[from] V4ReplayDigestError),
-    /// A database read/write failed.
-    #[error("database error: {0}")]
-    Db(#[from] degenbot_db::DbError),
-    /// The bootstrap at the pin failed.
-    #[error("snapshot initialization: {0}")]
-    Bootstrap(#[from] crate::bootstrap::BootstrapError),
-    /// The forward continuation (or another composed entry) failed.
-    #[error("{0}")]
-    Run(#[from] RunError),
-}
-
-impl V4ReplayRunError {
-    /// Fold this error into the forward engine's [`RunError`] for shells that
-    /// render one failure type: refusals and replay faults become a typed
-    /// invalid-params failure carrying only the endpoint-free message.
-    #[must_use]
-    pub fn into_run_error(self) -> RunError {
-        match self {
-            Self::Run(error) => error,
-            Self::Bootstrap(error) => RunError::Bootstrap(error),
-            Self::Db(error) => RunError::Db(error),
-            other => RunError::Provider(ProviderError::InvalidParams {
-                message: other.to_string(),
-            }),
-        }
-    }
-}
-
 /// The driver's refusal as this crate's error type: the target, coordination,
 /// and chain classes keep their own variants, and a shared-pipeline failure
 /// stays the failure it already was.
@@ -1209,7 +1144,9 @@ impl From<crate::backfill::PoolSyncError> for RunError {
     fn from(error: crate::backfill::PoolSyncError) -> Self {
         use crate::backfill::PoolSyncError;
         match error {
-            PoolSyncError::Bootstrap(error) => Self::Bootstrap(error),
+            PoolSyncError::ColdBootRequired { exchange_id, name } => {
+                Self::ColdBootRequired { exchange_id, name }
+            }
             PoolSyncError::Target(error) => Self::Target(error),
             PoolSyncError::Sync(error) => Self::Sync(error),
             PoolSyncError::Chain(error) => Self::Chain(error),
@@ -1277,42 +1214,6 @@ pub fn run_pool_update(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
-    run_pool_update_with_registry(
-        db,
-        chain_id,
-        to_block,
-        chunk_size,
-        max_block_range,
-        provider,
-        cancel,
-        progress,
-        verify_all_interval,
-        verify_all_at_completion,
-        &crate::registry::DiscoveredPoolSets::default(),
-    )
-}
-
-/// The provider-injected update entry with externally discovered registries
-/// available to non-enumerable V3 factories and V4 PoolManagers (schema v2).
-///
-/// # Errors
-///
-/// Returns the same driver, coordination, RPC, verification, and database
-/// errors as [`run_pool_update`].
-#[expect(clippy::too_many_arguments)]
-pub fn run_pool_update_with_registry(
-    db: &PoolUpdaterDb<'_>,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    provider: AlloyProvider,
-    cancel: Arc<AtomicBool>,
-    progress: Arc<dyn ProgressSink>,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-    registry: &crate::registry::DiscoveredPoolSets,
-) -> Result<UpdateReport, RunError> {
     let spec = crate::backfill::PoolSyncSpec {
         chain_id,
         stopping: to_block.map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
@@ -1328,623 +1229,9 @@ pub fn run_pool_update_with_registry(
         poll_ms: 0,
         checkpoint_cadence: 0,
     };
-    let report = crate::backfill::run_pool_sync_with_registry(db, spec, registry)?;
+    let report = crate::backfill::run_pool_sync(db, spec)?;
     let stop = RunStop::of(report.outcome);
     Ok(update_report(report, stop))
-}
-
-/// Default replay sidecar byte cap for a freshly created sidecar: 200 GiB.
-/// An existing sidecar keeps the cap it was created with (the stored cap is
-/// the better config and is never rewritten on open).
-pub const V4_REPLAY_DEFAULT_SIDECAR_CAP_BYTES: u64 = 200 * 1024 * 1024 * 1024;
-
-/// Default replay scan workers (the scanner's production posture).
-pub const V4_REPLAY_DEFAULT_WORKERS: usize = crate::v4_replay::DEFAULT_WORKERS;
-
-/// Default replay scan request rate (the scanner's production posture).
-pub const V4_REPLAY_DEFAULT_REQUESTS_PER_SECOND: u32 = crate::v4_replay::MAX_REQUESTS_PER_SECOND;
-
-/// Options for [`run_pool_update_with_v4_replay`]: the archive endpoint the
-/// scan reads `ModifyLiquidity` logs from, plus the scanner/bootstrap bounds.
-/// The archive provider is only ever used for replay logs; every other read
-/// of the run stays on the pruned provider. No URL is stored or logged.
-pub struct V4ReplayOptions {
-    /// The archive-capable endpoint provider used only for replay logs.
-    pub archive_provider: AlloyProvider,
-    /// Scan workers; `0` selects the default (4, hard-capped by the scanner).
-    pub workers: usize,
-    /// Global scan requests/second; `None` is unpaced (scripted/offline).
-    pub max_requests_per_second: Option<u32>,
-    /// First scan tile width in blocks; `0` selects the scanner default.
-    pub initial_tile_blocks: u64,
-    /// Bounded-soak scan limit: stop issuing archive requests after this
-    /// many requests and report the sidecar incomplete without running the
-    /// bootstrap. `None` scans to completion.
-    pub scan_range_limit: Option<usize>,
-    /// Byte cap for a freshly created sidecar (200 GiB by default).
-    pub max_sidecar_bytes: u64,
-    /// Bootstrap batch size (pools per writer transaction); `0` selects
-    /// [`crate::bootstrap::BOOTSTRAP_BATCH_SIZE`].
-    pub batch_size: usize,
-}
-
-impl V4ReplayOptions {
-    /// The production posture: 4 workers, 5 requests/second, 200 GiB cap.
-    #[must_use]
-    pub fn new(archive_provider: AlloyProvider) -> Self {
-        Self {
-            archive_provider,
-            workers: V4_REPLAY_DEFAULT_WORKERS,
-            max_requests_per_second: Some(V4_REPLAY_DEFAULT_REQUESTS_PER_SECOND),
-            initial_tile_blocks: 0,
-            scan_range_limit: None,
-            max_sidecar_bytes: V4_REPLAY_DEFAULT_SIDECAR_CAP_BYTES,
-            batch_size: 0,
-        }
-    }
-}
-
-/// What a replay update run did: the scan, the bootstrap, and the forward
-/// continuation past the pin (when the run named a later target).
-#[derive(Debug)]
-pub enum V4ReplayRunOutcome {
-    /// The sidecar completed (or already was complete), verification and
-    /// bootstrap ran at the pin, and any forward target past the pin was
-    /// adopted. `bootstrap` is `None` only when the V4 exchange marker
-    /// already stood at the pin, so there was nothing left to bootstrap.
-    Bootstrapped {
-        /// The scan this run performed; `None` when the sidecar was already
-        /// complete and scanning was skipped.
-        scan: Option<V4ReplayReport>,
-        /// The bootstrap report, when a bootstrap ran.
-        bootstrap: Option<crate::bootstrap::PoolBootstrapReport>,
-        /// The forward update past the pin, when the target named one.
-        forward: Option<UpdateReport>,
-    },
-    /// A bounded scan stopped before completion: the sidecar holds the
-    /// committed ranges, the gaps remain for the next run, and no bootstrap
-    /// writer was acquired or batch committed.
-    ScanIncomplete {
-        /// First block of the replay window.
-        from_block: u64,
-        /// Pinned last block of the replay window.
-        pin_block: u64,
-        /// Ranges the sidecar holds in total after the bounded stop.
-        committed_ranges: usize,
-        /// Uncovered intervals remaining in the pinned window.
-        gaps: usize,
-        /// The stop was the run's cooperative cancel (one SIGINT), not the
-        /// bounded scan limit.
-        cancelled: bool,
-    },
-}
-
-/// Derive the replay sidecar identity from a validated manifest window and
-/// target: `coverage.fromBlock` (preserved on the registry setters) is both
-/// the deploy and from block, the manifest target block/hash is the pin, and
-/// the chain/PoolManager/topic come from the run, the registry key, and the
-/// decoder leaf respectively. No second deployment input is asked for.
-///
-/// # Errors
-///
-/// [`V4ReplayRunError::ReplayRefusal`] for an unrepresentable chain id,
-/// [`RunError::ReplaySidecar`] for inverted identity bounds.
-pub fn v4_replay_identity(
-    chain_id: i64,
-    manager: Address,
-    window: DiscoveredReplayWindow,
-    target_block: u64,
-    target_hash: B256,
-) -> Result<ReplayIdentity, V4ReplayRunError> {
-    let chain = u64::try_from(chain_id).map_err(|_| {
-        V4ReplayRunError::ReplayRefusal(format!(
-            "chain id {chain_id} cannot name a V4 replay identity"
-        ))
-    })?;
-    Ok(ReplayIdentity::new(
-        chain,
-        manager,
-        V4_MODIFY_LIQUIDITY_TOPIC,
-        window.from_block,
-        window.from_block,
-        target_block,
-        target_hash,
-    )?)
-}
-
-/// A scan transport bounded by a request count: past the limit it answers a
-/// non-retryable fault (no URL, no server text) so the scanner stops loudly
-/// with the current claim uncovered, and the caller reports the sidecar
-/// incomplete instead of entering the bootstrap.
-/// Past the limit the bounded transport answers the scanner module's
-/// explicit scan-limit fault ([`SCAN_LIMIT_MESSAGE`] at
-/// [`INVALID_FILTER_CODE`]); `is_scan_limit_refusal` identifies exactly
-/// that pair, so the two spellings can never drift apart.
-/// Scan-liveness cadence: one progress report per this many issued requests.
-const REPLAY_SCAN_PROGRESS_EVERY_REQUESTS: usize = 64;
-
-struct BoundedReplayTransport {
-    inner: Arc<dyn ReplayLogTransport>,
-    limit: Option<usize>,
-    issued: AtomicUsize,
-    chain_id: i64,
-    progress: Arc<dyn ProgressSink>,
-}
-
-impl ReplayLogTransport for BoundedReplayTransport {
-    fn fetch_modify_liquidity_logs(&self, range: BlockRange) -> ReplayLogFuture<'_> {
-        let issued = self
-            .issued
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        if issued % REPLAY_SCAN_PROGRESS_EVERY_REQUESTS == 0 {
-            // Liveness only: the scanner commits ranges in the sidecar after
-            // this fetch returns, so this reports requests issued and the
-            // range being fetched, never a fabricated commit.
-            self.progress.report_chunk(&ChunkProgress {
-                chain_id: self.chain_id,
-                chunk_start: range.start,
-                chunk_end: range.end,
-                pools_written: 0,
-                liquidity_apply_count: 0,
-                committed: false,
-                is_final: false,
-                fetch_time: Duration::ZERO,
-                decode_compute_time: Duration::ZERO,
-                verify_time: Duration::ZERO,
-                apply_time: Duration::ZERO,
-                write_lock_hold_time: Duration::ZERO,
-            });
-        }
-        if let Some(limit) = self.limit {
-            if issued > limit {
-                return Box::pin(async {
-                    LogRangeOutcome::RpcFault {
-                        code: INVALID_FILTER_CODE,
-                        message: SCAN_LIMIT_MESSAGE.to_owned(),
-                    }
-                });
-            }
-        }
-        self.inner.fetch_modify_liquidity_logs(range)
-    }
-}
-
-/// Forward bootstrap/verifier progress (committed batches, with pool and
-/// liquidity-map counts) to the run's chunk-progress sink, so a shell that
-/// installs a real sink observes the replay bootstrap leg instead of silence.
-/// Enumeration legs carry no block range, so they stay unreported here; the
-/// verifier pre-phase completion line is emitted by the bootstrap itself.
-struct BootstrapProgressBridge {
-    inner: Arc<dyn ProgressSink>,
-}
-
-struct ReplayScanProgressBridge {
-    chain_id: i64,
-    inner: Arc<dyn ProgressSink>,
-}
-
-impl crate::v4_replay::V4ReplayProgressSink for ReplayScanProgressBridge {
-    fn range_committed(&self, checkpoint: &degenbot_db::v4_replay_sidecar::RangeCheckpoint) {
-        self.inner.report_chunk(&ChunkProgress {
-            chain_id: self.chain_id,
-            chunk_start: checkpoint.range_start,
-            chunk_end: checkpoint.range_end,
-            pools_written: 0,
-            liquidity_apply_count: 0,
-            committed: true,
-            is_final: false,
-            fetch_time: Duration::ZERO,
-            decode_compute_time: Duration::ZERO,
-            verify_time: Duration::ZERO,
-            apply_time: Duration::ZERO,
-            write_lock_hold_time: Duration::ZERO,
-        });
-    }
-}
-
-impl crate::bootstrap::BootstrapSink for BootstrapProgressBridge {
-    fn report_replay_verification(
-        &self,
-        progress: &crate::v4_replay_verify::V4ReplayVerifyProgress,
-    ) {
-        self.inner.report_replay_verification(progress);
-    }
-
-    fn report_batch(&self, batch: &crate::bootstrap::BootstrapBatch) {
-        self.inner.report_chunk(&ChunkProgress {
-            chain_id: batch.chain_id,
-            chunk_start: batch.block,
-            chunk_end: batch.block,
-            pools_written: batch.pools_committed,
-            liquidity_apply_count: batch.liquidity_maps_committed,
-            committed: true,
-            is_final: batch.pools_remaining == 0,
-            fetch_time: Duration::ZERO,
-            decode_compute_time: Duration::ZERO,
-            verify_time: Duration::ZERO,
-            apply_time: Duration::ZERO,
-            write_lock_hold_time: Duration::ZERO,
-        });
-    }
-}
-
-/// Whether a scan error is the bounded transport's own scan-limit refusal:
-/// the only error shape that becomes a ScanIncomplete outcome. Every other
-/// (genuine) scan error propagates even if the limit also tripped, so the
-/// operator sees the real failure first.
-fn is_scan_limit_refusal(error: &V4ReplayScanError) -> bool {
-    crate::v4_replay::is_scan_limit_refusal(error)
-}
-
-/// Outcome of the post-scan digest audit: either the whole sample verified
-/// against the stored checkpoints, or the run's cancel flag rose at a sample
-/// boundary and the audit stopped without a verdict on the remaining ranges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DigestAuditOutcome {
-    /// Every sampled range refetched to its stored digest and log count.
-    Verified {
-        /// Ranges audited.
-        ranges_verified: u64,
-        /// Logs re-validated across the sample.
-        logs_verified: u64,
-    },
-    /// Cancel rose before a sample range was fetched; no bootstrap may run.
-    Cancelled,
-}
-
-/// Cap on the post-scan digest-audit sample: at most this many committed
-/// ranges are refetched per run, whatever the window size.
-const DIGEST_AUDIT_SAMPLE_MAX: usize = 20;
-/// Slots of the digest-audit sample reserved for the highest-log ranges;
-/// the remaining slots spread deterministically over the remaining ranges.
-const DIGEST_AUDIT_HIGHEST_LOG: usize = 10;
-
-/// Choose the bounded digest-audit sample from committed checkpoints:
-/// every range when there are at most DIGEST_AUDIT_SAMPLE_MAX, else the
-/// DIGEST_AUDIT_HIGHEST_LOG highest-log ranges (ties by range order) plus
-/// an evenly spread selection over the remaining ranges, endpoints
-/// included. The result is in range order and duplicate-free, and because
-/// it reads the sidecar's full checkpoint list it covers ranges committed
-/// by resumed runs as well as ranges this run scanned.
-fn digest_audit_sample(checkpoints: &[RangeCheckpoint]) -> Vec<BlockRange> {
-    let mut ordered: Vec<&RangeCheckpoint> = checkpoints.iter().collect();
-    ordered.sort_by_key(|checkpoint| (checkpoint.range_start, checkpoint.range_end));
-    let to_range = |checkpoint: &RangeCheckpoint| BlockRange {
-        start: checkpoint.range_start,
-        end: checkpoint.range_end,
-    };
-    if ordered.len() <= DIGEST_AUDIT_SAMPLE_MAX {
-        return ordered.into_iter().map(to_range).collect();
-    }
-    let mut by_logs: Vec<usize> = (0..ordered.len()).collect();
-    by_logs.sort_by(|&left, &right| {
-        ordered[right].logs.cmp(&ordered[left].logs).then_with(|| {
-            (ordered[left].range_start, ordered[left].range_end)
-                .cmp(&(ordered[right].range_start, ordered[right].range_end))
-        })
-    });
-    let mut chosen = vec![false; ordered.len()];
-    for &index in by_logs.iter().take(DIGEST_AUDIT_HIGHEST_LOG) {
-        chosen[index] = true;
-    }
-    let spread_slots = DIGEST_AUDIT_SAMPLE_MAX - DIGEST_AUDIT_HIGHEST_LOG;
-    let candidates: Vec<usize> = (0..ordered.len()).filter(|index| !chosen[*index]).collect();
-    if spread_slots == 1 {
-        chosen[candidates[candidates.len() / 2]] = true;
-    } else {
-        for slot in 0..spread_slots {
-            let position = slot * (candidates.len() - 1) / (spread_slots - 1);
-            chosen[candidates[position]] = true;
-        }
-    }
-    ordered
-        .iter()
-        .zip(chosen.iter())
-        .filter(|(_, keep)| **keep)
-        .map(|(checkpoint, _)| to_range(checkpoint))
-        .collect()
-}
-
-/// Audit the sampled committed ranges against their stored digests through
-/// the given transport (the same archive-log transport the scan used),
-/// pacing refetches at the scan's request rate and honouring cancel at
-/// every sample boundary. Any digest or log-count mismatch, missing
-/// checkpoint, or failed refetch propagates as the typed audit refusal;
-/// a cancel returns DigestAuditOutcome::Cancelled instead, so the caller
-/// can report the cancelled run without ever entering the bootstrap.
-async fn audit_sampled_range_digests(
-    sidecar: &V4ReplaySidecar,
-    transport: Arc<dyn ReplayLogTransport>,
-    sample: &[BlockRange],
-    cancel: &AtomicBool,
-    max_requests_per_second: Option<u32>,
-) -> Result<DigestAuditOutcome, V4ReplayDigestError> {
-    let mut pacer = match max_requests_per_second {
-        Some(requests_per_second) => RatePacer::enforced(requests_per_second),
-        None => RatePacer::unpaced(),
-    };
-    let epoch = Instant::now();
-    let mut ranges_verified = 0_u64;
-    let mut logs_verified = 0_u64;
-    for range in sample {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(DigestAuditOutcome::Cancelled);
-        }
-        let now_nanos = u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let wait = pacer.reserve(now_nanos);
-        if wait > 0 {
-            tokio::time::sleep(Duration::from_nanos(wait)).await;
-            if cancel.load(Ordering::Acquire) {
-                return Ok(DigestAuditOutcome::Cancelled);
-            }
-        }
-        let report =
-            verify_range_digests(sidecar, Arc::clone(&transport), std::slice::from_ref(range))
-                .await?;
-        ranges_verified += report.ranges_verified;
-        logs_verified += report.logs_verified;
-    }
-    Ok(DigestAuditOutcome::Verified {
-        ranges_verified,
-        logs_verified,
-    })
-}
-
-/// Run a `pool update` whose V4 cold bootstrap is sourced from an archive
-/// `ModifyLiquidity` replay instead of the bitmap reader (the default).
-///
-/// The sidecar lives at `v4_replay_sidecar_path(main_db)`: created under the
-/// manifest-derived identity when absent, opened and identity-checked when
-/// present (a mismatch is refused, never reset). While its status is not
-/// complete the archive scan runs to completion (or to the bounded soak
-/// limit, which reports [`V4ReplayRunOutcome::ScanIncomplete`] without
-/// acquiring the bootstrap writer); a complete sidecar skips scanning and
-/// goes straight to verification/bootstrap. The bootstrap pins the
-/// sidecar/registry target block explicitly, so a newer finalized ceiling
-/// can never trigger the replay `RunBlock` refusal. A target past the pin
-/// then continues forward through the ordinary update engine.
-///
-/// # Errors
-///
-/// [`V4ReplayRunError::ReplayRefusal`] before any scan when the registry names no
-/// (or several) V4 replay windows, the target sits below the pin, or the
-/// database has no file to derive the sidecar path from; otherwise the
-/// sidecar, scan, bootstrap, and forward refusals of the composed entries.
-/// No error string carries the archive endpoint.
-#[expect(clippy::too_many_arguments)]
-pub fn run_pool_update_with_v4_replay(
-    db: &PoolUpdaterDb<'_>,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    provider: AlloyProvider,
-    options: V4ReplayOptions,
-    cancel: Arc<AtomicBool>,
-    progress: Arc<dyn ProgressSink>,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-    registry: &crate::registry::DiscoveredPoolSets,
-) -> Result<V4ReplayRunOutcome, V4ReplayRunError> {
-    let (manager, window) = match registry.v4_replay_windows().as_slice() {
-        [(manager, window)] => (*manager, *window),
-        [] => {
-            return Err(V4ReplayRunError::ReplayRefusal(
-                "v4 replay requires a validated V4 registry manifest stating a coverage window; supply --registry-manifest".to_owned(),
-            ));
-        }
-        windows => {
-            return Err(V4ReplayRunError::ReplayRefusal(format!(
-                "v4 replay names exactly one PoolManager per run; the manifest windows cover {} managers",
-                windows.len()
-            )));
-        }
-    };
-    let identities = registry.identities_for_factory(manager).ok_or_else(|| {
-        V4ReplayRunError::ReplayRefusal(format!(
-            "v4 replay registry window for PoolManager {manager} carries no identity set"
-        ))
-    })?;
-    let pin_block = identities.target_block;
-    let pin_hash = identities.target_hash;
-    if let Some(to) = to_block {
-        if to < pin_block {
-            return Err(V4ReplayRunError::ReplayRefusal(format!(
-                "the update target {to} sits below the registry pin {pin_block}; a replay bootstraps at its pin"
-            )));
-        }
-    }
-    // Cheap registry-vs-window sweep BEFORE the sidecar is opened or any
-    // archive byte is fetched: a pool created before the window, a duplicate
-    // identity, or out-of-domain spacing fails here, not after a full scan.
-    registry
-        .validate_v4_replay_window(manager, window)
-        .map_err(|error| {
-            V4ReplayRunError::ReplayRefusal(format!(
-                "v4 replay registry refused before any scan or sidecar open: {error}"
-            ))
-        })?;
-    let identity = v4_replay_identity(chain_id, manager, window, pin_block, pin_hash)?;
-    let main_db = db.main_database_file().ok_or_else(|| {
-        V4ReplayRunError::ReplayRefusal(
-            "v4 replay needs a file-backed main database to derive the sidecar path".to_owned(),
-        )
-    })?;
-    let sidecar_path = v4_replay_sidecar_path(main_db);
-    let mut sidecar = match std::fs::metadata(&sidecar_path) {
-        Ok(meta) if meta.len() > 0 => V4ReplaySidecar::open(&sidecar_path, &identity)?,
-        _ => V4ReplaySidecar::create(&sidecar_path, identity.clone(), options.max_sidecar_bytes)?,
-    };
-    let mut scan_report = None;
-    // The one archive-log transport for this run: the scan reaches it
-    // through the bounded wrapper below, and the post-scan digest audit
-    // refetches through it directly (the scan limit bounds scanning
-    // only, never the audit's bounded sample).
-    let audit_transport: Arc<dyn ReplayLogTransport> = Arc::new(ProviderLogTransport::new(
-        options.archive_provider.clone(),
-        manager,
-        V4_MODIFY_LIQUIDITY_TOPIC,
-    ));
-    if sidecar.meta()?.status != ReplayStatus::Complete {
-        let transport = Arc::new(BoundedReplayTransport {
-            inner: Arc::clone(&audit_transport),
-            limit: options.scan_range_limit,
-            issued: AtomicUsize::new(0),
-            chain_id,
-            progress: Arc::clone(&progress),
-        });
-        let mut spec = V4ReplaySpec::new(identity);
-        if options.workers != 0 {
-            spec.workers = options.workers;
-        }
-        spec.max_requests_per_second = options.max_requests_per_second;
-        if options.initial_tile_blocks != 0 {
-            spec.initial_tile_blocks = options.initial_tile_blocks;
-        }
-        // The run's cooperative cancel threads into the scan: one SIGINT
-        // stops scheduling new ranges at the next boundary, in-flight
-        // commits land, and the sidecar stays `scanning` for resume.
-        let scanned = degenbot_core::runtime::get_runtime().block_on(
-            crate::v4_replay::run_v4_replay_scan_with_cancel_and_progress(
-                &mut sidecar,
-                transport,
-                &spec,
-                &cancel,
-                Arc::new(ReplayScanProgressBridge {
-                    chain_id,
-                    inner: Arc::clone(&progress),
-                }),
-            ),
-        );
-        match scanned {
-            Ok(report) if report.cancelled => {
-                let coverage = sidecar.coverage()?;
-                return Ok(V4ReplayRunOutcome::ScanIncomplete {
-                    from_block: window.from_block,
-                    pin_block,
-                    committed_ranges: coverage.ranges.len(),
-                    gaps: coverage.gaps.len(),
-                    cancelled: true,
-                });
-            }
-            Ok(report) => scan_report = Some(report),
-            Err(error) if is_scan_limit_refusal(&error) => {
-                let coverage = sidecar.coverage()?;
-                return Ok(V4ReplayRunOutcome::ScanIncomplete {
-                    from_block: window.from_block,
-                    pin_block,
-                    committed_ranges: coverage.ranges.len(),
-                    gaps: coverage.gaps.len(),
-                    cancelled: false,
-                });
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if sidecar.meta()?.status != ReplayStatus::Complete {
-        return Err(V4ReplayRunError::ReplayRefusal(format!(
-            "v4 replay sidecar is not complete after the scan (status {}); rerun to resume",
-            sidecar.meta()?.status.as_str()
-        )));
-    }
-    // Post-scan digest audit (R1): before any bootstrap writer or batch,
-    // refetch a bounded deterministic sample of the committed ranges -
-    // highest-log ranges plus a spread, resumed ranges included because the
-    // sample reads every checkpoint in the sidecar - and recompute their
-    // stored digests. A mismatch propagates and blocks the bootstrap; a
-    // cancel at a sample boundary reports the cancelled run instead. This
-    // also runs when the sidecar was already complete at entry (the scan
-    // was skipped above), so a stored digest is never left unread forever.
-    {
-        let checkpoints = sidecar.ranges()?;
-        let sample = digest_audit_sample(&checkpoints);
-        let audit = degenbot_core::runtime::get_runtime().block_on(audit_sampled_range_digests(
-            &sidecar,
-            Arc::clone(&audit_transport),
-            &sample,
-            &cancel,
-            options.max_requests_per_second,
-        ));
-        match audit {
-            Ok(DigestAuditOutcome::Verified { .. }) => {}
-            Ok(DigestAuditOutcome::Cancelled) => {
-                let coverage = sidecar.coverage()?;
-                return Ok(V4ReplayRunOutcome::ScanIncomplete {
-                    from_block: window.from_block,
-                    pin_block,
-                    committed_ranges: coverage.ranges.len(),
-                    gaps: coverage.gaps.len(),
-                    cancelled: true,
-                });
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let already_bootstrapped = {
-        let specs = crate::spec::load_active_exchange_specs(db, chain_id)?;
-        let v4: Vec<&ExchangeSpec> = specs
-            .iter()
-            .filter(|spec| spec.family == crate::fetch::PoolFamily::V4 && spec.factory == manager)
-            .collect();
-        !v4.is_empty()
-            && v4.iter().all(|spec| {
-                spec.last_update_block
-                    .is_some_and(|marker| marker >= i64::try_from(pin_block).unwrap_or(i64::MAX))
-            })
-    };
-    let bootstrap = if already_bootstrapped {
-        None
-    } else {
-        let batch_size = if options.batch_size == 0 {
-            crate::bootstrap::BOOTSTRAP_BATCH_SIZE
-        } else {
-            options.batch_size
-        };
-        let report = crate::bootstrap::run_pool_bootstrap_with_registry_and_source(
-            db,
-            crate::bootstrap::PoolBootstrapSpec {
-                chain_id,
-                block: Some(pin_block),
-                batch_size,
-                max_batches: None,
-                cancel: Arc::clone(&cancel),
-                progress: Arc::new(BootstrapProgressBridge {
-                    inner: Arc::clone(&progress),
-                }) as Arc<dyn crate::bootstrap::BootstrapSink>,
-                provider: provider.clone(),
-                now_ms: acquisition_ms(),
-            },
-            registry,
-            crate::bootstrap::V4TickSource::Replay(&sidecar),
-        )?;
-        Some(report)
-    };
-    let bootstrapped = bootstrap
-        .as_ref()
-        .is_none_or(|report| report.outcome == crate::bootstrap::BootstrapStop::Complete);
-    let forward = if bootstrapped && to_block != Some(pin_block) {
-        Some(run_pool_update_with_registry(
-            db,
-            chain_id,
-            to_block,
-            chunk_size,
-            max_block_range,
-            provider,
-            cancel,
-            progress,
-            verify_all_interval,
-            verify_all_at_completion,
-            registry,
-        )?)
-    } else {
-        None
-    };
-    Ok(V4ReplayRunOutcome::Bootstrapped {
-        scan: scan_report,
-        bootstrap,
-        forward,
-    })
 }
 
 /// The report shape the provider-injected entry points carry, stated from one
@@ -2067,340 +1354,6 @@ mod tests {
             }
             other => panic!("expected Verification, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn only_the_explicit_scan_limit_refusal_becomes_an_incomplete_scan() {
-        let limit = V4ReplayScanError::RangeRefused {
-            range_start: 0,
-            range_end: 9,
-            cause: RefusalCause::RpcFault {
-                code: INVALID_FILTER_CODE,
-                message: SCAN_LIMIT_MESSAGE.to_owned(),
-            },
-        };
-        assert!(is_scan_limit_refusal(&limit));
-        let genuine = V4ReplayScanError::RangeRefused {
-            range_start: 0,
-            range_end: 9,
-            cause: RefusalCause::RpcFault {
-                code: INVALID_FILTER_CODE,
-                message: "some other refusal".to_owned(),
-            },
-        };
-        assert!(
-            !is_scan_limit_refusal(&genuine),
-            "a genuine fault at the same code is not the scan limit"
-        );
-        let other_code = V4ReplayScanError::RangeRefused {
-            range_start: 0,
-            range_end: 9,
-            cause: RefusalCause::RpcFault {
-                code: -32_600,
-                message: SCAN_LIMIT_MESSAGE.to_owned(),
-            },
-        };
-        assert!(
-            !is_scan_limit_refusal(&other_code),
-            "the limit message at another code is not the limit refusal"
-        );
-        assert!(!is_scan_limit_refusal(&V4ReplayScanError::InvalidSpec(
-            "bad spec".to_owned()
-        )));
-    }
-
-    #[test]
-    fn bootstrap_batches_bridge_to_committed_chunk_progress() {
-        let sink = Arc::new(RecordedChunks::default());
-        let bridge = BootstrapProgressBridge {
-            inner: sink.clone() as Arc<dyn ProgressSink>,
-        };
-        crate::bootstrap::BootstrapSink::report_batch(
-            &bridge,
-            &crate::bootstrap::BootstrapBatch {
-                chain_id: 8453,
-                block: 4242,
-                pools_committed: 7,
-                pools_committed_total: 9,
-                liquidity_maps_committed: 11,
-                batches_committed: 2,
-                pools_remaining: 0,
-                elapsed: Duration::ZERO,
-            },
-        );
-        let seen = sink.0.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert!(seen[0].committed, "a committed batch is committed progress");
-        assert!(seen[0].is_final, "no pools remaining is the final batch");
-        assert_eq!(seen[0].pools_written, 7);
-        assert_eq!(seen[0].liquidity_apply_count, 11);
-        assert_eq!(seen[0].chunk_end, 4242);
-    }
-
-    /// A progress sink recording only replay-verification reports: the
-    /// forwarding half of BootstrapProgressBridge needs its own witness
-    /// because RecordedChunks captures chunk reports only.
-    #[derive(Default)]
-    struct RecordedVerifications(
-        std::sync::Mutex<Vec<crate::v4_replay_verify::V4ReplayVerifyProgress>>,
-    );
-
-    impl ProgressSink for RecordedVerifications {
-        fn report_chunk(&self, _progress: &ChunkProgress) {}
-
-        fn report_replay_verification(
-            &self,
-            progress: &crate::v4_replay_verify::V4ReplayVerifyProgress,
-        ) {
-            self.0.lock().unwrap().push(*progress);
-        }
-    }
-
-    /// R6: the bootstrap bridge forwards replay-verification progress to
-    /// the installed run ProgressSink verbatim, so a shell rendering
-    /// verification counts sees them through the run-level wiring.
-    #[test]
-    fn bootstrap_replay_verification_bridges_to_the_installed_progress_sink() {
-        let sink = Arc::new(RecordedVerifications::default());
-        let bridge = BootstrapProgressBridge {
-            inner: sink.clone() as Arc<dyn ProgressSink>,
-        };
-        let progress = crate::v4_replay_verify::V4ReplayVerifyProgress {
-            scalars_read: 3,
-            pools_total: 10,
-            pools_verified: 2,
-            deltas_visited: 1_234,
-            bitmap_samples_completed: 1,
-            bitmap_samples_total: 5,
-        };
-        crate::bootstrap::BootstrapSink::report_replay_verification(&bridge, &progress);
-        assert_eq!(
-            *sink.0.lock().unwrap(),
-            vec![progress],
-            "the installed sink receives the exact verification snapshot"
-        );
-    }
-
-    /// One committed-range checkpoint for sample-selection tests.
-    fn audit_checkpoint(range_start: u64, range_end: u64, logs: u64) -> RangeCheckpoint {
-        RangeCheckpoint {
-            range_start,
-            range_end,
-            logs,
-            digest: B256::ZERO,
-            bytes: 0,
-            requests: 1,
-            retries: 0,
-            completed_at: 0,
-        }
-    }
-
-    /// R1 sample shape: with more ranges than the cap, the sample holds
-    /// exactly the cap, in range order without duplicates, including the
-    /// highest-log ranges and the spread's endpoints (so ranges committed
-    /// by earlier resumed runs are sampled too, not only this run's).
-    #[test]
-    fn digest_audit_sample_covers_highest_logs_and_a_spread_within_the_cap() {
-        let checkpoints: Vec<RangeCheckpoint> = (0..40_u64)
-            .map(|index| audit_checkpoint(index * 10, index * 10 + 9, index))
-            .collect();
-        let sample = digest_audit_sample(&checkpoints);
-        assert_eq!(sample.len(), DIGEST_AUDIT_SAMPLE_MAX);
-        let starts: Vec<u64> = sample.iter().map(|range| range.start).collect();
-        let mut sorted = starts.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(starts, sorted, "range order, no duplicates: {starts:?}");
-        for index in 30..40_u64 {
-            assert!(
-                sample
-                    .iter()
-                    .any(|range| range.start == index * 10 && range.end == index * 10 + 9),
-                "highest-log range {index} is sampled"
-            );
-        }
-        assert_eq!(
-            sample.first(),
-            Some(&BlockRange { start: 0, end: 9 }),
-            "the spread reaches the first committed range"
-        );
-        assert!(
-            sample.iter().any(|range| range.start < 300),
-            "early (resumed-run) ranges are sampled, not only the tail: {sample:?}"
-        );
-    }
-
-    /// Below the cap every committed range is sampled, in range order.
-    #[test]
-    fn digest_audit_sample_keeps_every_range_below_the_cap() {
-        let checkpoints = vec![
-            audit_checkpoint(20, 29, 5),
-            audit_checkpoint(0, 9, 1),
-            audit_checkpoint(10, 19, 9),
-        ];
-        assert_eq!(
-            digest_audit_sample(&checkpoints),
-            vec![
-                BlockRange { start: 0, end: 9 },
-                BlockRange { start: 10, end: 19 },
-                BlockRange { start: 20, end: 29 },
-            ]
-        );
-    }
-
-    /// A refetch transport answering an empty log set and counting calls.
-    struct EmptyRefetchTransport {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl ReplayLogTransport for EmptyRefetchTransport {
-        fn fetch_modify_liquidity_logs(&self, _range: BlockRange) -> ReplayLogFuture<'_> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { LogRangeOutcome::Logs(Vec::new()) })
-        }
-    }
-
-    /// An in-memory sidecar holding one empty committed range (0..=49)
-    /// under the given stored digest.
-    fn digest_audit_sidecar(stored_digest: B256) -> V4ReplaySidecar {
-        let manager = Address::repeat_byte(0x49);
-        let identity = ReplayIdentity::new(
-            8453,
-            manager,
-            V4_MODIFY_LIQUIDITY_TOPIC,
-            0,
-            0,
-            99,
-            B256::repeat_byte(0x77),
-        )
-        .unwrap();
-        let mut sidecar = V4ReplaySidecar::open_in_memory(identity, 1 << 30).unwrap();
-        sidecar
-            .commit_range(degenbot_db::v4_replay_sidecar::RangeCommit {
-                range_start: 0,
-                range_end: 49,
-                logs: 0,
-                digest: stored_digest,
-                bytes: 0,
-                requests: 1,
-                retries: 0,
-                deltas: Vec::new(),
-            })
-            .unwrap();
-        sidecar
-    }
-
-    /// R1: a stored digest the refetch cannot reproduce propagates out of
-    /// the audit helper as the typed mismatch (the run entry maps it to
-    /// V4ReplayRunError::ReplayDigest and never bootstraps); the matching
-    /// digest verifies; a preset cancel stops before any fetch.
-    #[tokio::test]
-    async fn digest_audit_propagates_mismatch_verifies_match_and_honours_cancel() {
-        let range = BlockRange { start: 0, end: 49 };
-        let manager = Address::repeat_byte(0x49);
-        let matching = crate::v4_replay::aggregate_range_logs(manager, range, &[])
-            .unwrap()
-            .digest;
-
-        let sidecar = digest_audit_sidecar(matching);
-        let transport = Arc::new(EmptyRefetchTransport {
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let verified = audit_sampled_range_digests(
-            &sidecar,
-            transport.clone(),
-            std::slice::from_ref(&range),
-            &AtomicBool::new(false),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            verified,
-            DigestAuditOutcome::Verified {
-                ranges_verified: 1,
-                logs_verified: 0,
-            }
-        );
-        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
-
-        let sidecar = digest_audit_sidecar(B256::repeat_byte(0xAB));
-        let transport = Arc::new(EmptyRefetchTransport {
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let error = audit_sampled_range_digests(
-            &sidecar,
-            transport,
-            std::slice::from_ref(&range),
-            &AtomicBool::new(false),
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                V4ReplayDigestError::DigestMismatch {
-                    range_start: 0,
-                    range_end: 49,
-                    ..
-                }
-            ),
-            "a diverged refetch is the typed mismatch, got {error:?}"
-        );
-
-        let transport = Arc::new(EmptyRefetchTransport {
-            calls: Arc::new(AtomicUsize::new(0)),
-        });
-        let cancelled = audit_sampled_range_digests(
-            &sidecar,
-            transport.clone(),
-            std::slice::from_ref(&range),
-            &AtomicBool::new(true),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(cancelled, DigestAuditOutcome::Cancelled);
-        assert_eq!(
-            transport.calls.load(Ordering::SeqCst),
-            0,
-            "a cancelled audit issues no refetch"
-        );
-    }
-
-    #[test]
-    fn replay_identity_derives_from_the_manifest_window_and_pin() {
-        let window = crate::registry::DiscoveredReplayWindow {
-            deployment_block: 7,
-            from_block: 42,
-        };
-        let identity = v4_replay_identity(
-            8453,
-            Address::repeat_byte(0x44),
-            window,
-            102,
-            B256::repeat_byte(0x05),
-        )
-        .expect("the manifest window derives a replay identity");
-        assert_eq!(identity.chain_id, 8453);
-        assert_eq!(identity.manager, Address::repeat_byte(0x44));
-        assert_eq!(identity.topic0, V4_MODIFY_LIQUIDITY_TOPIC);
-        assert_eq!(identity.deploy_block, 42, "coverage.fromBlock is deploy");
-        assert_eq!(identity.from_block, 42, "coverage.fromBlock is from");
-        assert_eq!(identity.pin_block, 102);
-        assert_eq!(identity.pin_hash, B256::repeat_byte(0x05));
-        let refused = v4_replay_identity(
-            -1,
-            Address::repeat_byte(0x44),
-            window,
-            102,
-            B256::repeat_byte(0x05),
-        );
-        assert!(
-            matches!(refused, Err(V4ReplayRunError::ReplayRefusal(_))),
-            "a negative chain id is a replay refusal, not a panic: {refused:?}"
-        );
     }
 
     /// The ledger's capture session is ONE process-global slot: the two
@@ -2862,8 +1815,8 @@ mod tests {
         })
     }
 
-    /// A temp DB with one ACTIVE `uniswap_v3` exchange claiming the cold-boot
-    /// cursor: no position yet, so the run starts at block 1.
+    /// A temp DB with one ACTIVE `uniswap_v3` exchange initialized at the
+    /// forward marker 0, so the run starts at block 1.
     fn seed_active_v3(path: &Path) {
         let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
         let exchange = db
@@ -2871,7 +1824,7 @@ mod tests {
             .unwrap();
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute(
-            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            "UPDATE exchanges SET active = 1, last_update_block = 0, cursor_origin = 'forward' WHERE id = ?1",
             [exchange.id],
         )
         .unwrap();
@@ -3150,6 +2103,10 @@ mod tests {
             sink.0.lock().unwrap().is_empty(),
             "no chunk progress is reported, so no completion signal can fire",
         );
-        assert_eq!(persisted_marker(&path), None);
+        assert_eq!(
+            persisted_marker(&path),
+            Some(0),
+            "the initialized marker stays exactly where it was"
+        );
     }
 }

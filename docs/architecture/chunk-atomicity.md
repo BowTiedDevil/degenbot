@@ -32,22 +32,22 @@ The chunk loop calls `_on_conn` on its OWNED connection rather than re-locking: 
 
 ADR-070 binding #2: every READ connection opened by `degenbot-db` sets `query_only=on`. Writers use `open_for_writes` / `open_in_memory_for_writes` — the same pragmas and schema sequence, without `query_only`. A write attempted on a read-only handle fails at the SQLite layer (`attempt to write a readonly database`), surfaced as a typed error, rather than being half-supported.
 
-### The transaction boundary: compute and verify OUTSIDE it
+### The transaction boundary: read and compute OUTSIDE it
 
-The per-pool `O(map)` compute and the pre-commit verify RPC run BEFORE the chunk transaction opens. Zero RPC round trips — and none of the planned pools' map `SELECT`s — sit between `transaction()` open and commit/drop:
+In the forward chunk engine (`run_pool_sync`), the per-pool `O(map)` compute and the pre-commit verify RPC run BEFORE the chunk transaction opens. The coordinator (`run_exchange_sync`) completes each snapshot or bounded catch-up scan before its atomic commit and canonical-verifies the selected head/pin before committing. Under both engines, zero RPC round trips — and none of the planned pools' map `SELECT`s — sit between `transaction()` open and commit/drop:
 
 1. The read pass computes each in-scope pool's map from the COMMITTED database state, and the apply persists that plan's delta. One derivation per pool, so the gated artifact IS the persisted artifact. A chunk-new pool's plan carries the sentinel `pool_id` 0 (no row existed at plan time) and the apply keys it to the id its own upsert assigned inside the transaction.
 2. The caller's cursor compare-and-swap rides the same transaction (`degenbot_db::sync::PoolChunkTx`), so a cursor that moved under the chunk refuses the whole commit instead of stamping a stale range.
 
-### The pre-commit gate is unconditional
+### The forward engine's pre-commit gate is unconditional
 
-Every chunk's planned maps are compared against on-chain truth BEFORE its transaction opens. There is no switch that skips it. The market-wide interval/completion policies (`verify_all_*`) are ADDITIONAL checks over the whole in-scope market, never a substitute for the per-chunk gate.
+In the forward chunk engine (`run_pool_sync`), every chunk's planned maps are compared against on-chain truth BEFORE its transaction opens. There is no switch that skips it. The market-wide interval/completion policies (`verify_all_*`) are ADDITIONAL checks over the whole in-scope market, never a substitute for the per-chunk gate.
 
-A verification RED never opens the transaction. The observable contract is a triple, and the verification-gate probes assert exactly this triple: the typed verification error is raised, **ZERO rows are written**, and **the cursor is unadvanced**.
+A verification RED never opens the transaction. The observable contract is a triple, and the verification-gate probes assert exactly this triple: the typed verification error is raised, **ZERO rows are written**, and **the cursor is unadvanced**. The coordinator (`pool update`) does not run this planned-map gate and refuses `--verify-all`; it verifies the canonical head/pin before each snapshot or catch-up commit and derives completeness from per-pool cursors. `pool verify` remains the post-run spot check for a coordinator run.
 
 ## Per-family notes
 
-**Pool updater.** The chunk loop itself is the unified pool engine (`crate::backfill::run_pool_sync`), which owns the exchange fences, the stored-cursor classification, the stopping policy's authoritative observation, and the one transaction per chunk. The shared chunk machinery owns what that driver composes: the decoded chunk inputs, the per-pool planned maps, the relational apply, the read pass, and the pre-commit verify. The provider-injected entry point (`run_pool_update`) states one `PoolSyncSpec` over the run's own write handle and maps the driver's report onto the update report.
+**Pool updater.** Two validated engines commit through the one-transaction contract: the coordinator (`run_exchange_sync` / `PoolSyncCoordinator`, behind `pool update`) commits each snapshot batch or bounded catch-up scan chunk (`CATCH_UP_SCAN_CHUNK_BLOCKS = 100_000` blocks) atomically at one verified coordinate, with per-pool snapshot/synced-through cursors and receipts; the retained forward chunk loop (`crate::backfill::run_pool_sync`, behind `pool sync` and Python `run_pool_update`) owns the exchange fences, stored-cursor classification, the stopping policy's authoritative observation, and the one transaction per chunk for already-initialized exchanges. The shared chunk machinery owns the decoded chunk inputs, per-pool planned maps, relational apply, read pass, and pre-commit verify used by the forward engine. The provider-injected `run_pool_update` states one `PoolSyncSpec` over the run's own write handle for that forward engine; cold start belongs to the coordinator, and the forward engine refuses an uninitialized exchange with `ColdBootRequired` instead of bootstrapping it.
 
 **Aave.** The chunk's projection writes travel through `updater::apply_canonical_deltas` over the chunk's `degenbot_db::sync::AaveChunkApply` — a typed surface over the one transaction the catch-up or continuous chunk opened. Identity rows the projections need are interned synchronously by the chunk seed inside that same transaction, so a rollback removes them with the rest of the chunk.
 
@@ -57,7 +57,7 @@ A verification RED never opens the transaction. The observable contract is a tri
 |---|---|
 | A chunk commits whole or not at all; a mid-chunk failure rolls everything back | `degenbot-pool-updater` tests `chunk_atomicity_contract.rs` |
 | At most one writer connection exists per chunk (the two-writer hazard cannot return) | `degenbot-pool-updater` tests `no_duplicate_writer_contract.rs` |
-| A verification red writes zero rows and leaves the cursor unadvanced | the verification-gate probes in the pool-updater and Aave suites |
+| A forward-engine verification red writes zero rows and leaves the cursor unadvanced | the verification-gate probes in the pool-updater and Aave suites |
 | The relational apply's `_on_conn`/`&self` pair cannot drift | the generated-form tests beside `conn_writer!` in `degenbot-db` |
 
 ## Owner

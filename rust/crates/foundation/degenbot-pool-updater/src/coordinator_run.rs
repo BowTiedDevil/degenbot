@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::Address;
 use degenbot_core::runtime::bridged_block_on;
+use degenbot_db::pool_updater::V4PoolBootstrapState;
 use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::factory_enumeration::{enumerate_factory_pools, FactoryEnumerator};
 use degenbot_rpc::provider::AlloyProvider;
+use hashbrown::HashMap;
 use thiserror::Error;
 
 use crate::coordinator::{
@@ -35,11 +37,22 @@ use crate::v4_events::key_from_row;
 use crate::v4_events::V4PoolEvents;
 use crate::v4_read::{V4ChainAdapter, V4ReadIdentity, V4SnapshotReadPlan};
 
-/// How many blocks one log request may cover.
-const MAX_BLOCKS_PER_REQUEST: u64 = 10_000;
+/// How many blocks one log request may cover. The Base node caps
+/// `eth_getLogs` at 20,000 results; 2,000 blocks of dense V4 manager logs
+/// stay under that cap.
+const MAX_BLOCKS_PER_REQUEST: u64 = 2_000;
 
 /// How many serialized steps one run may spend before it reports the budget.
-const MAX_STEPS: usize = 256;
+pub const MAX_STEPS: usize = 256;
+
+/// The production snapshot batch width for a coordinated exchange run.
+///
+/// 8,192 pools gives bounded, more frequent snapshot commits: a 95k-pool live
+/// backlog takes ~12 snapshot batches (80k takes 10), leaving the 65 bounded
+/// 100k-block catch-up chunks plus snapshot batches well inside the 256-step
+/// run budget. Each batch's bitmap waves stream up to the full in-flight bound
+/// inside the 1,024-block pin-age budget.
+pub const DEFAULT_SNAPSHOT_BATCH_SIZE: usize = 8_192;
 
 /// Why a coordinator-driven run refused or failed.
 #[derive(Debug, Error)]
@@ -230,14 +243,17 @@ fn run_v4(
             exchange_id: exchange.id,
             chain_id: exchange.chain_id,
         })?;
-    let identities = v4_census(db, exchange.chain_id, manager)?;
+    // ONE manager-scoped committed-row load feeds both the census and the
+    // event half; later agent steps never reload the chain's V4 table.
+    let states = db.v4_pool_bootstrap_states_for_manager(exchange.chain_id, manager)?;
+    let identities = v4_census(&states, manager)?;
     let known: Vec<PoolSubject> = identities
         .iter()
         .map(|identity| PoolSubject::ManagedPool {
             id: identity.managed_pool_id(),
         })
         .collect();
-    let events = V4PoolEvents::new(
+    let events = V4PoolEvents::from_manager_states(
         db,
         Arc::new(provider.clone()),
         exchange.id,
@@ -245,6 +261,7 @@ fn run_v4(
         manager,
         exchange.fee_denominator,
         MAX_BLOCKS_PER_REQUEST,
+        &states,
     )
     .map_err(|error| CoordinatorRunError::MalformedPool {
         managed_pool_id: 0,
@@ -312,14 +329,17 @@ pub fn assemble_v4_run<'a>(
             exchange_id: exchange.id,
             chain_id: exchange.chain_id,
         })?;
-    let identities = v4_census(db, exchange.chain_id, manager)?;
+    // ONE manager-scoped committed-row load feeds both the census and the
+    // event half; later agent steps never reload the chain's V4 table.
+    let states = db.v4_pool_bootstrap_states_for_manager(exchange.chain_id, manager)?;
+    let identities = v4_census(&states, manager)?;
     let known: Vec<PoolSubject> = identities
         .iter()
         .map(|identity| PoolSubject::ManagedPool {
             id: identity.managed_pool_id(),
         })
         .collect();
-    let events = V4PoolEvents::new(
+    let events = V4PoolEvents::from_manager_states(
         db,
         Arc::new(provider.clone()),
         exchange.id,
@@ -327,6 +347,7 @@ pub fn assemble_v4_run<'a>(
         manager,
         exchange.fee_denominator,
         MAX_BLOCKS_PER_REQUEST,
+        &states,
     )
     .map_err(|error| CoordinatorRunError::MalformedPool {
         managed_pool_id: 0,
@@ -566,16 +587,15 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
         unreconciled,
     })
 }
-/// The exchange's committed V4 pools as read identities (the census).
+/// The exchange's committed V4 pools as read identities, projected from the
+/// one manager-scoped committed-row load the run already owns.
 fn v4_census(
-    db: &PoolUpdaterDb<'_>,
-    chain_id: i64,
+    rows: &HashMap<(Address, alloy::primitives::B256), V4PoolBootstrapState>,
     manager: Address,
 ) -> Result<Vec<V4ReadIdentity>, CoordinatorRunError> {
-    let rows = db.v4_pool_bootstrap_states(chain_id)?;
     let mut identities = Vec::with_capacity(rows.len());
     for ((row_manager, pool_id), state) in rows {
-        if row_manager != manager {
+        if *row_manager != manager {
             continue;
         }
         let key = key_from_row(&state.key).ok_or(CoordinatorRunError::MalformedPool {
@@ -584,9 +604,9 @@ fn v4_census(
         })?;
         identities.push(V4ReadIdentity::new(
             state.state.pool_id,
-            row_manager,
+            *row_manager,
             key,
-            pool_id,
+            *pool_id,
         ));
     }
     Ok(identities)

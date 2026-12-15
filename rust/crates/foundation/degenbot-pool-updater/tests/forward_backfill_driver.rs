@@ -25,10 +25,10 @@ use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::sync::{
-    ChunkRefusal, CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RunRecord,
-    RunRegistry, StagedClaim, StagedState, StopReason, SyncError, TerminalDisposition,
+    CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RunRecord, RunRegistry,
+    StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::{PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput};
+use degenbot_db::{PoolUpdaterDb, V2PoolRowInput};
 use degenbot_pool_updater::{
     run_pool_sync, LiquidityDivergence, NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec,
     RunError,
@@ -737,7 +737,7 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
     let fixture = Fixture::create("finalized-null.db");
     let first = fixture.add_exchange("uniswap_v2", V2_FACTORY);
     let second = fixture.add_exchange("sushiswap_v2", Address::repeat_byte(0xf2));
-    fixture.set_cursor(first, None, "cold_boot");
+    fixture.set_cursor(first, Some(0), "forward");
     fixture.set_cursor(second, Some(41), "forward");
     let stub = StubNode::spawn(
         Head {
@@ -756,11 +756,18 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
         ),
         "a null finalized answer has no fallback target, got {error:?}"
     );
-    for exchange in [first, second] {
-        assert!(
-            fixture.record(exchange).is_none(),
-            "cold initialization observes finality before acquiring a writer"
+    for (exchange, expected_cursor) in [
+        (first, (Some(0), Some("forward".to_string()))),
+        (second, (Some(41), Some("forward".to_string()))),
+    ] {
+        let record = fixture
+            .record(exchange)
+            .expect("the target refusal records its terminal state for every scope");
+        assert_eq!(
+            record.stop_reason,
+            Some(StopReason::FinalizedObservationFailed)
         );
+        assert_eq!(fixture.cursor_row(exchange), expected_cursor);
     }
     assert_eq!(
         stub.count("eth_getLogs"),
@@ -770,30 +777,28 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
 }
 
 #[test]
-fn a_cold_boot_scope_begins_at_block_one() {
-    let fixture = Fixture::create("cold-boot.db");
+fn an_uninitialized_cold_boot_scope_is_refused_with_the_coordinator_boundary() {
+    let fixture = Fixture::create("cold-boot-boundary.db");
     let exchange = fixture.add_exchange("uniswap_v3", V2_FACTORY);
     fixture.set_cursor(exchange, None, "cold_boot");
     let stub = StubNode::spawn(head(), Vec::new());
 
-    let report = run(&fixture, &stub, numeric(5), 5).unwrap();
+    let error = run(&fixture, &stub, numeric(5), 5).unwrap_err();
 
-    assert_eq!(report.from_block, 1);
-    assert_eq!(report.to_block, 5);
-    assert_eq!(report.chunks_committed, 1);
-    assert_eq!(report.committed_through, Some(5));
-    assert_eq!(report.outcome, StopReason::TargetComplete);
+    let PoolSyncError::ColdBootRequired { exchange_id, name } = error else {
+        panic!("cold boot must remain a typed boundary refusal, got {error:?}");
+    };
+    assert_eq!(exchange_id, exchange);
+    assert_eq!(name, "uniswap_v3");
     assert_eq!(
         fixture.cursor_row(exchange),
-        (Some(5), Some("continuous".to_string())),
-        "the first chunk advances the marker and records the unified lifecycle's origin"
+        (None, Some("cold_boot".to_string())),
+        "the refusal moves no marker"
     );
-    let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.cursor, Some(5));
-    assert_eq!(record.cursor_origin, Some(CursorOrigin::Continuous));
-    assert_eq!(record.lifecycle, Lifecycle::Stopped);
-    assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
-    assert_eq!(record.disposition, TerminalDisposition::Clean);
+    assert!(
+        fixture.record(exchange).is_none(),
+        "the refusal writes no registry row"
+    );
 }
 
 #[test]
@@ -844,7 +849,7 @@ fn the_run_binds_its_chain_once_before_any_chunk() {
 fn an_endpoint_on_another_chain_is_refused_before_any_chunk_evidence() {
     let fixture = Fixture::create("cross-chain.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
+    fixture.set_cursor(exchange, Some(0), "forward");
     let stub = StubNode::spawn_on(2, head(), vec![pair_created_log(1)]);
 
     let error = run(&fixture, &stub, numeric(10), 5).unwrap_err();
@@ -867,13 +872,13 @@ fn an_endpoint_on_another_chain_is_refused_before_any_chunk_evidence() {
     );
     assert_eq!(
         fixture.cursor_row(exchange),
-        (None, Some("cold_boot".to_string())),
+        (Some(0), Some("forward".to_string())),
         "a refused binding writes no cursor"
     );
-    assert!(
-        fixture.record(exchange).is_none(),
-        "cold initialization binds before acquiring a writer"
-    );
+    let record = fixture
+        .record(exchange)
+        .expect("the chain refusal records its terminal state");
+    assert_eq!(record.stop_reason, Some(StopReason::ObservationUnavailable));
 }
 
 #[test]
@@ -999,7 +1004,7 @@ fn a_scope_held_by_another_writer_refuses_the_run_before_any_write() {
 fn a_cancelled_run_stops_before_its_first_chunk() {
     let fixture = Fixture::create("cancelled.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
+    fixture.set_cursor(exchange, Some(0), "forward");
     let stub = StubNode::spawn(head(), Vec::new());
     let mut cancelled = spec(&stub, numeric(50), 10);
     cancelled.cancel = Arc::new(AtomicBool::new(true));
@@ -1018,7 +1023,7 @@ fn a_cancelled_run_stops_before_its_first_chunk() {
     assert_eq!(record.disposition, TerminalDisposition::Clean);
     assert_eq!(
         fixture.cursor_row(exchange),
-        (None, Some("cold_boot".to_string()))
+        (Some(0), Some("forward".to_string()))
     );
 }
 
@@ -1047,10 +1052,7 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     fixture.set_cursor(exchange, Some(0), "forward");
     // The pool this chunk's creation log names is already held by ANOTHER exchange, which the
     // run's target leaves with no chunk to owe. The base upsert's `(address, chain)`
-    // uniqueness is then the apply's own refusal - the failure shape this test rolls back. The
-    // row the RUNNING exchange itself holds is no longer this shape: R2-Q-01's staged-state
-    // gate refuses that one before the transaction opens
-    // (`pool_bootstrap::boot_r1_06_ordinary_sync_refuses_bootstrap_staged_rows`).
+    // uniqueness is then the apply's own refusal - the failure shape this test rolls back.
     let other = fixture.add_exchange("sushiswap_v2", V2_FACTORY);
     fixture.set_cursor(other, Some(10), "forward");
     fixture
@@ -1095,52 +1097,10 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
 }
 
 #[test]
-fn v3_bootstrap_staged_row_keeps_its_original_typed_refusal() {
-    let fixture = Fixture::create("v3-staged-row-regression.db");
-    let exchange = fixture.add_exchange("uniswap_v3", V3_FACTORY);
-    fixture
-        .db
-        .upsert_v3_pools(
-            CHAIN,
-            "uniswap_v3",
-            exchange,
-            1_000_000,
-            &[V3PoolRowInput {
-                address: V3_POOL,
-                token0_address: TOKEN0,
-                token1_address: TOKEN1,
-                fee: 500,
-                tick_spacing: i64::from(TICK_SPACING),
-            }],
-        )
-        .unwrap();
-    let stub = StubNode::spawn(head(), vec![v3_pool_created_log()]);
-
-    let error = run(&fixture, &stub, numeric(5), 5).unwrap_err();
-
-    let PoolSyncError::Sync(SyncError::Refused { refusal, .. }) = error else {
-        panic!("V3 staged state must remain a typed chunk refusal, got {error:?}");
-    };
-    assert_eq!(
-        refusal,
-        ChunkRefusal::BootstrapStaged {
-            pool: V3_POOL,
-            staged: StagedState::Row,
-            claim: StagedClaim::Marker(0),
-        }
-    );
-    assert_eq!(
-        fixture.cursor_row(exchange),
-        (Some(0), Some("forward".to_string())),
-        "the V3 refusal moved no marker"
-    );
-}
-
-#[test]
 fn a_verification_divergence_refuses_the_chunk_and_moves_nothing() {
     let fixture = Fixture::create("verification-red.db");
     let exchange = fixture.add_exchange("uniswap_v3", V3_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
+    fixture.set_cursor(exchange, Some(0), "forward");
     assert!(
         fixture.record(exchange).is_none(),
         "the mirror starts absent"
@@ -1196,12 +1156,12 @@ fn a_verification_divergence_refuses_the_chunk_and_moves_nothing() {
     );
     assert_eq!(
         fixture.cursor_row(exchange),
-        (None, Some("cold_boot".to_string())),
+        (Some(0), Some("forward".to_string())),
         "no exchange cursor moved"
     );
     let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.cursor, None, "the registry mirror never advanced");
-    assert_eq!(record.cursor_origin, Some(CursorOrigin::ColdBoot));
+    assert_eq!(record.cursor, Some(0), "the registry mirror never advanced");
+    assert_eq!(record.cursor_origin, Some(CursorOrigin::Forward));
     assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
     assert_eq!(
         record.lifecycle,
@@ -1242,7 +1202,7 @@ fn a_malformed_marker_fails_closed_as_a_reset() {
 fn an_unknown_origin_fails_closed_before_any_chain_observation() {
     let fixture = Fixture::create("unknown-origin.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "unknown");
+    fixture.set_cursor(exchange, Some(0), "unknown");
     let stub = StubNode::spawn(head(), Vec::new());
 
     let error = run(&fixture, &stub, numeric(10), 5).unwrap_err();

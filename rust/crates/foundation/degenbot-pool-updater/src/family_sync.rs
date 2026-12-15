@@ -52,8 +52,10 @@ use crate::coordinator::{AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanRecei
 use crate::v4_events::end_of_block;
 use crate::v4_read::PinnedLane;
 
-/// How many blocks one log request may cover.
-const MAX_BLOCKS_PER_REQUEST: u64 = 10_000;
+/// How many blocks one log request may cover. The Base node caps
+/// `eth_getLogs` at 20,000 results; 2,000 blocks of dense manager logs stay
+/// under that cap.
+const MAX_BLOCKS_PER_REQUEST: u64 = 2_000;
 
 /// The concurrent-read bound one batch's snapshot reads are scheduled with.
 const MAX_READS_IN_FLIGHT: NonZeroUsize = match NonZeroUsize::new(16) {
@@ -61,15 +63,16 @@ const MAX_READS_IN_FLIGHT: NonZeroUsize = match NonZeroUsize::new(16) {
     None => NonZeroUsize::MIN,
 };
 
-/// The answer fragments a node states when the log range it was asked for is no
-/// longer available: the D9 case that makes the snapshotted pools resnapshot.
+/// Explicit historical log-range refusals a node states on the wire. Transport
+/// failures, timeouts, rate limits, and retry budgets never match these, even
+/// when their own text quotes a historical phrase.
 const UNAVAILABLE_RANGE_MARKERS: [&str; 6] = [
-    "block range",
-    "range is too large",
-    "exceeds max",
-    "missing trie",
-    "not available",
-    "pruned",
+    "block range is not available",
+    "block range not available",
+    "log range is not available",
+    "logs pruned",
+    "missing trie node",
+    "state has been pruned",
 ];
 
 // ── the shared refusals ─────────────────────────────────────────────────────
@@ -181,7 +184,13 @@ fn classify_scan(error: &ProviderError) -> AdapterError {
     if matches!(error, ProviderError::InvalidBlockRange { .. }) {
         return AdapterError::EventRangeUnavailable;
     }
-    let text = error.to_string().to_ascii_lowercase();
+    // Only a JSON-RPC answer can state a historical-range refusal. Transport,
+    // timeout, rate-limit, and retry-budget failures keep their own vocabulary
+    // even when their text quotes a historical phrase.
+    let ProviderError::RpcError { message, .. } = error else {
+        return AdapterError::Other(format!("the pool event scan failed: {error}"));
+    };
+    let text = message.to_ascii_lowercase();
     if UNAVAILABLE_RANGE_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
@@ -1799,6 +1808,61 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
                 Ok(())
             }
             V2EventPayload::Observed(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// B14-C1: transport, timeout, rate-limit, and retry-budget scan failures
+    /// stay ordinary scan failures, even when their text quotes a historical
+    /// range phrase. Only a JSON-RPC historical-range refusal is typed D9.
+    #[test]
+    fn transport_and_retry_exhaustion_failures_are_not_event_range_unavailable() {
+        for error in [
+            ProviderError::ConnectionFailed {
+                message: "HTTP 503 Service Unavailable".to_string(),
+            },
+            ProviderError::Timeout {
+                message: "eth_getLogs timed out".to_string(),
+            },
+            ProviderError::RateLimited {
+                message: "rate limited".to_string(),
+            },
+            ProviderError::RetryBudgetExhausted {
+                attempt: 3,
+                elapsed_ms: 100,
+                budget_ms: 100,
+                last_error: "block range is not available; logs pruned".to_string(),
+            },
+        ] {
+            assert!(
+                matches!(classify_scan(&error), AdapterError::Other(_)),
+                "transport/retry failure must not classify EventRangeUnavailable: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_historical_range_phrases_stay_event_range_unavailable() {
+        for message in [
+            "block range is not available; logs pruned",
+            "requested block range not available",
+            "log range is not available",
+            "missing trie node deadbeef",
+            "state has been pruned",
+        ] {
+            let error = ProviderError::RpcError {
+                code: -32_000,
+                message: message.to_string(),
+            };
+            assert!(
+                matches!(classify_scan(&error), AdapterError::EventRangeUnavailable),
+                "historical range must stay typed: {message}"
+            );
         }
     }
 }

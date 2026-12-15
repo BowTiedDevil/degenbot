@@ -164,7 +164,6 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
@@ -175,8 +174,6 @@ fn pool_update_defaults_and_gates() {
             "degenbot",
             "pool",
             "update",
-            "--registry-manifest",
-            "/tmp/v3-registry.json",
             "--chunk",
             "5",
             "--to-block",
@@ -188,7 +185,6 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: 5,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            registry_manifest: Some("/tmp/v3-registry.json".into()),
             to_block: Some("1000".to_string()),
             verify_all: true,
             verify_all_interval: 7,
@@ -207,7 +203,6 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
@@ -220,7 +215,6 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: 250,
-            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
@@ -235,7 +229,6 @@ fn pool_sync_takes_no_target_and_states_its_own_widths() {
         Command::Pool(PoolCommand::Sync {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            registry_manifest: None,
             checkpoint_cadence: DEFAULT_CHECKPOINT_CADENCE,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
@@ -246,8 +239,6 @@ fn pool_sync_takes_no_target_and_states_its_own_widths() {
             "degenbot",
             "pool",
             "sync",
-            "--registry-manifest",
-            "/tmp/v3-registry.json",
             "--chunk",
             "5",
             "--checkpoint-cadence",
@@ -259,7 +250,6 @@ fn pool_sync_takes_no_target_and_states_its_own_widths() {
         Command::Pool(PoolCommand::Sync {
             chunk_size: 5,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            registry_manifest: Some("/tmp/v3-registry.json".into()),
             checkpoint_cadence: 9,
             verify_all: true,
             verify_all_interval: 7,

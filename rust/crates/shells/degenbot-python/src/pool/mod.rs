@@ -31,19 +31,13 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use degenbot_core::errors::ProviderError;
-use degenbot_pool_updater::run::{
-    self, ChunkProgress, NoProgress, ProgressSink, RunError, RunTerminal, UpdateReport,
-    V4ReplayOptions, V4ReplayRunOutcome,
-};
-use degenbot_pool_updater::{DiscoveredPoolSets, RegistryError};
+use degenbot_pool_updater::run::{self, NoProgress, RunError, UpdateReport};
 
 /// Build the `UpdateReport` return `dict`.
 ///
@@ -51,10 +45,10 @@ use degenbot_pool_updater::{DiscoveredPoolSets, RegistryError};
 /// "committed_through": int, "chunks_committed": int,
 /// "total_pools_written": int, "total_liquidity_applies": int}`.
 ///
-/// `status` is `RunTerminal::as_str` — completed, cancelled, or stopped. A
-/// cancelled run returns its dict with the progress it committed: a
-/// cooperative cancel is a terminal outcome, so the driver reads `status`
-/// instead of catching an exception.
+/// `status` is `RunTerminal::as_str` — completed or cancelled. A cancelled run
+/// returns its dict with the progress it committed: a cooperative cancel is a
+/// terminal outcome, so the driver reads `status` instead of catching an
+/// exception.
 fn update_report_to_dict(py: Python<'_>, r: &UpdateReport) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("status", r.terminal.as_str())?;
@@ -66,35 +60,6 @@ fn update_report_to_dict(py: Python<'_>, r: &UpdateReport) -> PyResult<Py<PyDict
     dict.set_item("total_pools_written", r.total_pools_written)?;
     dict.set_item("total_liquidity_applies", r.total_liquidity_applies)?;
     Ok(dict.unbind())
-}
-
-/// Validate the v4-replay pass-through combination without ever rendering
-/// the archive endpoint.
-fn validate_v4_replay_args(
-    v4_replay: bool,
-    v4_archive_node: Option<&str>,
-    registry_manifest: Option<&str>,
-    v4_replay_scan_limit: Option<usize>,
-) -> Result<(), String> {
-    if v4_archive_node.is_some() && !v4_replay {
-        return Err("v4_archive_node requires v4_replay".to_string());
-    }
-    if v4_replay_scan_limit.is_some() && !v4_replay {
-        return Err("v4_replay_scan_limit requires v4_replay".to_string());
-    }
-    if v4_replay_scan_limit == Some(0) {
-        return Err("v4_replay_scan_limit must be at least 1".to_string());
-    }
-    if v4_replay {
-        match v4_archive_node {
-            Some(url) if !url.trim().is_empty() => {}
-            _ => return Err("v4_replay requires v4_archive_node".to_string()),
-        }
-        if registry_manifest.is_none() {
-            return Err("v4_replay requires registry_manifest".to_string());
-        }
-    }
-    Ok(())
 }
 
 /// `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,
@@ -140,14 +105,11 @@ fn validate_v4_replay_args(
 /// A `dict` `{status, chain_id, from_block, to_block, committed_through,
 /// chunks_committed, total_pools_written, total_liquidity_applies}`.
 ///
-/// status is completed when the run reached to_block, cancelled only
-/// when the cancel flag was set at a chunk boundary, and stopped when a
-/// v4-replay bootstrap stopped at its batch limit or left pools
-/// unprocessed (no marker written) — mirroring the CLI core's
-/// administrative-stop verdict, never completed. A
-/// cancelled run RETURNS its dict carrying the committed progress
-/// (`committed_through` is the last durable chunk end, `0` when nothing
-/// committed) — cancellation is a terminal outcome, not an error.
+/// status is completed when the run reached to_block, and cancelled only when
+/// the cancel flag was set at a chunk boundary. A cancelled run RETURNS its
+/// dict carrying the committed progress (`committed_through` is the last durable
+/// chunk end, `0` when nothing committed) — cancellation is a terminal outcome,
+/// not an error.
 ///
 /// # Raises
 ///
@@ -174,10 +136,6 @@ fn validate_v4_replay_args(
     verify_all_interval = None,
     verify_all_at_completion = false,
     max_block_range = 10000,
-    registry_manifest = None,
-    v4_replay = false,
-    v4_archive_node = None,
-    v4_replay_scan_limit = None,
 ))]
 #[expect(clippy::too_many_arguments)]
 fn run_pool_update(
@@ -191,40 +149,15 @@ fn run_pool_update(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
     max_block_range: u64,
-    registry_manifest: Option<&str>,
-    v4_replay: bool,
-    v4_archive_node: Option<&str>,
-    v4_replay_scan_limit: Option<usize>,
 ) -> PyResult<Py<PyDict>> {
-    validate_v4_replay_args(
-        v4_replay,
-        v4_archive_node,
-        registry_manifest,
-        v4_replay_scan_limit,
-    )
-    .map_err(|message| pyo3::exceptions::PyValueError::new_err(message))?;
     let path = PathBuf::from(database_path);
     let cancel = cancel_handle.flag.clone();
-    let registry_path = registry_manifest.map(PathBuf::from);
-    let archive_node = v4_archive_node.map(str::to_owned);
 
     // GIL released across the WHOLE run — including the live transport's
     // build, which runs on the runtime the seam edge owns. The core only
     // injects the built provider, and the seam never re-enters Python.
     let report = py
         .detach(move || {
-            let registry = match registry_path.as_deref() {
-                Some(path) => match DiscoveredPoolSets::load_manifest_with_cancel(path, &cancel) {
-                    Ok(registry) => registry,
-                    Err(RegistryError::Cancelled) => DiscoveredPoolSets::default(),
-                    Err(error) => {
-                        return Err(RunError::Provider(ProviderError::InvalidParams {
-                            message: format!("pool registry manifest {}: {error}", path.display()),
-                        }));
-                    }
-                },
-                None => DiscoveredPoolSets::default(),
-            };
             // The thin live-provider wrapper (ADR-068 D5): the shell builds
             // the live transport from `rpc_url` and the core only injects it.
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
@@ -232,34 +165,7 @@ fn run_pool_update(
                 crate::provider_seam::UPDATER_MAX_RETRIES,
             ))
             .map_err(RunError::from)?;
-            if v4_replay {
-                let archive_url = archive_node.unwrap_or_default();
-                let archive_provider =
-                    crate::provider_seam::drive(crate::provider_seam::live_provider(
-                        &archive_url,
-                        crate::provider_seam::UPDATER_MAX_RETRIES,
-                    ))
-                    .map_err(|_| {
-                        RunError::Provider(ProviderError::InvalidParams {
-                            message: "could not build the v4 archive node provider".to_string(),
-                        })
-                    })?;
-                return run_pool_update_with_v4_replay_injected(
-                    &path,
-                    chain_id,
-                    to_block,
-                    chunk_size,
-                    max_block_range,
-                    provider,
-                    archive_provider,
-                    v4_replay_scan_limit,
-                    cancel,
-                    verify_all_interval,
-                    verify_all_at_completion,
-                    &registry,
-                );
-            }
-            run_pool_update_injected_with_registry(
+            run_pool_update_injected(
                 &path,
                 chain_id,
                 to_block,
@@ -269,7 +175,6 @@ fn run_pool_update(
                 cancel,
                 verify_all_interval,
                 verify_all_at_completion,
-                &registry,
             )
         })
         .map_err(|err| run_err_to_py(&err))?;
@@ -278,16 +183,12 @@ fn run_pool_update(
 }
 
 /// The pool-updater seam's provider-injected entry (ADR-068 D5): drive the
-/// core chunk loop with an ALREADY-BUILT provider.
+/// forward pool engine with an ALREADY-BUILT provider.
 ///
 /// [`run_pool_update`] is the operator's `rpc_url` adapter — it builds the
 /// live transport through [`crate::provider_seam`] and lands here. A
 /// `CassetteReplayTransport`-backed provider lands here too, which is what
 /// makes the committed capture corpus reachable from this seam at all.
-///
-/// The core emits its own throttled operator progress lines, so the seam
-/// keeps a silent sink for the core's programmatic `ProgressSink`.
-#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 fn run_pool_update_injected(
     database_path: &Path,
@@ -300,36 +201,9 @@ fn run_pool_update_injected(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
-    run_pool_update_injected_with_registry(
-        database_path,
-        chain_id,
-        to_block,
-        chunk_size,
-        max_block_range,
-        provider,
-        cancel,
-        verify_all_interval,
-        verify_all_at_completion,
-        &DiscoveredPoolSets::default(),
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn run_pool_update_injected_with_registry(
-    database_path: &Path,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    provider: degenbot_rpc::provider::AlloyProvider,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-    registry: &DiscoveredPoolSets,
-) -> Result<UpdateReport, RunError> {
     let (handle, _state) =
         degenbot_db::PoolUpdaterDb::open(database_path).map_err(RunError::from)?;
-    run::run_pool_update_with_registry(
+    run::run_pool_update(
         &handle,
         chain_id,
         to_block,
@@ -340,237 +214,7 @@ fn run_pool_update_injected_with_registry(
         Arc::new(NoProgress),
         verify_all_interval,
         verify_all_at_completion,
-        registry,
     )
-}
-
-/// The replay bootstrap stop's terminal, mirroring the CLI core: only a
-/// complete bootstrap is completed, only an actual operator cancel is
-/// cancelled, and a batch limit or unprocessed remainder (no marker
-/// written) is stopped — never completed.
-fn replay_bootstrap_terminal(stop: degenbot_pool_updater::BootstrapStop) -> RunTerminal {
-    match stop {
-        degenbot_pool_updater::BootstrapStop::Complete => RunTerminal::Completed,
-        degenbot_pool_updater::BootstrapStop::BatchLimit
-        | degenbot_pool_updater::BootstrapStop::Unprocessed => RunTerminal::Stopped,
-        degenbot_pool_updater::BootstrapStop::Cancelled => RunTerminal::Cancelled,
-    }
-}
-
-/// Periodic, endpoint-free progress for a v4-replay run, mirroring the CLI
-/// core's replay sink: scan-range commits and bootstrap-batch commits both
-/// arrive here as committed chunks (bridged in `run.rs`), and verification
-/// arrives as cumulative pool/delta/bitmap-sample counts. Counters tally
-/// committed work only; a throttled info line (first event, every twentieth,
-/// and the final chunk) emits chain, blocks, and counts — never an endpoint.
-#[derive(Default)]
-struct ReplayProgressSink {
-    events: AtomicUsize,
-    committed_chunks: AtomicUsize,
-    committed_through: AtomicU64,
-    pools_written: AtomicUsize,
-    liquidity_applies: AtomicUsize,
-    verification_events: AtomicUsize,
-    last_pools_verified: AtomicUsize,
-    last_deltas_visited: AtomicU64,
-    last_bitmap_samples_completed: AtomicUsize,
-    last_bitmap_samples_total: AtomicUsize,
-}
-
-impl ReplayProgressSink {
-    fn committed_chunks(&self) -> usize {
-        self.committed_chunks.load(Ordering::Relaxed)
-    }
-
-    fn committed_through(&self) -> u64 {
-        self.committed_through.load(Ordering::Relaxed)
-    }
-
-    fn pools_written(&self) -> usize {
-        self.pools_written.load(Ordering::Relaxed)
-    }
-
-    fn liquidity_applies(&self) -> usize {
-        self.liquidity_applies.load(Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    fn verification_events(&self) -> usize {
-        self.verification_events.load(Ordering::Relaxed)
-    }
-
-    fn last_pools_verified(&self) -> usize {
-        self.last_pools_verified.load(Ordering::Relaxed)
-    }
-
-    fn last_deltas_visited(&self) -> u64 {
-        self.last_deltas_visited.load(Ordering::Relaxed)
-    }
-
-    fn last_bitmap_samples_completed(&self) -> usize {
-        self.last_bitmap_samples_completed.load(Ordering::Relaxed)
-    }
-
-    fn last_bitmap_samples_total(&self) -> usize {
-        self.last_bitmap_samples_total.load(Ordering::Relaxed)
-    }
-}
-
-impl ProgressSink for ReplayProgressSink {
-    fn report_chunk(&self, progress: &ChunkProgress) {
-        let events = self.events.fetch_add(1, Ordering::Relaxed) + 1;
-        if progress.committed {
-            self.committed_chunks.fetch_add(1, Ordering::Relaxed);
-            self.committed_through
-                .fetch_max(progress.chunk_end, Ordering::Relaxed);
-            self.pools_written
-                .fetch_add(progress.pools_written, Ordering::Relaxed);
-            self.liquidity_applies
-                .fetch_add(progress.liquidity_apply_count, Ordering::Relaxed);
-        }
-        if events == 1 || events % 20 == 0 || progress.is_final {
-            tracing::info!(
-                chain_id = progress.chain_id,
-                committed_chunks = self.committed_chunks(),
-                committed_through = self.committed_through(),
-                pools_written = self.pools_written(),
-                liquidity_applies = self.liquidity_applies(),
-                chunk_start = progress.chunk_start,
-                chunk_end = progress.chunk_end,
-                committed = progress.committed,
-                "v4 replay progress"
-            );
-        }
-    }
-
-    fn report_replay_verification(
-        &self,
-        progress: &degenbot_pool_updater::v4_replay_verify::V4ReplayVerifyProgress,
-    ) {
-        let events = self.verification_events.fetch_add(1, Ordering::Relaxed) + 1;
-        self.last_pools_verified
-            .store(progress.pools_verified, Ordering::Relaxed);
-        self.last_deltas_visited
-            .store(progress.deltas_visited, Ordering::Relaxed);
-        self.last_bitmap_samples_completed
-            .store(progress.bitmap_samples_completed, Ordering::Relaxed);
-        self.last_bitmap_samples_total
-            .store(progress.bitmap_samples_total, Ordering::Relaxed);
-        if events == 1 || events % 20 == 0 {
-            tracing::info!(
-                pools_verified = self.last_pools_verified(),
-                deltas_visited = self.last_deltas_visited(),
-                bitmap_samples_completed = self.last_bitmap_samples_completed(),
-                bitmap_samples_total = self.last_bitmap_samples_total(),
-                "v4 replay verification progress"
-            );
-        }
-    }
-}
-
-/// The replay pass-through behind [`run_pool_update`]'s `v4_replay` kwargs:
-/// the pruned provider drives scalars/bootstrap/forward, the archive
-/// provider only the scan. A cancelled scan returns the normal cancelled
-/// report; a bounded incomplete scan raises the typed incomplete refusal.
-#[expect(clippy::too_many_arguments)]
-fn run_pool_update_with_v4_replay_injected(
-    database_path: &Path,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    provider: degenbot_rpc::provider::AlloyProvider,
-    archive_provider: degenbot_rpc::provider::AlloyProvider,
-    scan_limit: Option<usize>,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-    registry: &DiscoveredPoolSets,
-) -> Result<UpdateReport, RunError> {
-    let (handle, _state) =
-        degenbot_db::PoolUpdaterDb::open(database_path).map_err(RunError::from)?;
-    let mut options = V4ReplayOptions::new(archive_provider);
-    options.scan_range_limit = scan_limit;
-    let outcome = run::run_pool_update_with_v4_replay(
-        &handle,
-        chain_id,
-        to_block,
-        chunk_size,
-        max_block_range,
-        provider,
-        options,
-        cancel,
-        Arc::new(ReplayProgressSink::default()),
-        verify_all_interval,
-        verify_all_at_completion,
-        registry,
-    )
-    .map_err(degenbot_pool_updater::run::V4ReplayRunError::into_run_error)?;
-    match outcome {
-        V4ReplayRunOutcome::Bootstrapped {
-            bootstrap, forward, ..
-        } => {
-            let boot_pools = bootstrap.as_ref().map_or(0, |b| b.pools_committed);
-            let boot_maps = bootstrap.as_ref().map_or(0, |b| b.liquidity_maps_committed);
-            let boot_batches = bootstrap.as_ref().map_or(0, |b| b.batches_committed);
-            Ok(match forward {
-                Some(mut fwd) => {
-                    fwd.chunks_committed += boot_batches;
-                    fwd.total_pools_written += boot_pools;
-                    fwd.total_liquidity_applies += boot_maps;
-                    fwd
-                }
-                None => match bootstrap {
-                    Some(boot) => UpdateReport {
-                        chain_id,
-                        from_block: boot.block.unwrap_or_default(),
-                        to_block: boot.block.unwrap_or_default(),
-                        terminal: replay_bootstrap_terminal(boot.outcome),
-                        committed_through: boot.committed_through.unwrap_or(0),
-                        chunks_committed: boot.batches_committed,
-                        total_pools_written: boot.pools_committed,
-                        total_liquidity_applies: boot.liquidity_maps_committed,
-                    },
-                    None => UpdateReport {
-                        chain_id,
-                        from_block: to_block.unwrap_or_default(),
-                        to_block: to_block.unwrap_or_default(),
-                        terminal: RunTerminal::Completed,
-                        committed_through: to_block.unwrap_or_default(),
-                        chunks_committed: 0,
-                        total_pools_written: 0,
-                        total_liquidity_applies: 0,
-                    },
-                },
-            })
-        }
-        V4ReplayRunOutcome::ScanIncomplete {
-            from_block,
-            pin_block,
-            committed_ranges,
-            gaps,
-            cancelled,
-        } => {
-            if cancelled {
-                Ok(UpdateReport {
-                    chain_id,
-                    from_block,
-                    to_block: pin_block,
-                    terminal: RunTerminal::Cancelled,
-                    committed_through: 0,
-                    chunks_committed: committed_ranges,
-                    total_pools_written: 0,
-                    total_liquidity_applies: 0,
-                })
-            } else {
-                Err(RunError::Provider(ProviderError::InvalidParams {
-                    message: format!(
-                        "v4 replay scan incomplete: {gaps} gap(s) remain in [{from_block}, {pin_block}] after {committed_ranges} committed range(s); no bootstrap ran - rerun to resume the sidecar"
-                    ),
-                }))
-            }
-        }
-    }
 }
 
 /// The pool identity a verify call is keyed by, resolved from the `family`
@@ -981,86 +625,6 @@ mod tests {
     /// `update_report_to_dict` produces the eight-key report dict the `.pyi`
     /// contract promises (the `run_pool_update` return shape).
     #[test]
-    fn v4_replay_args_validate_without_naming_the_archive_endpoint() {
-        let secret = "https://archive.example.invalid/SECRET";
-        assert!(validate_v4_replay_args(false, None, None, None).is_ok());
-        let archive_only = validate_v4_replay_args(false, Some(secret), None, None)
-            .expect_err("archive without replay refuses");
-        assert!(!archive_only.contains("SECRET"), "{archive_only}");
-        assert!(
-            validate_v4_replay_args(true, None, Some("m.json"), None).is_err(),
-            "replay without an archive node refuses"
-        );
-        assert!(
-            validate_v4_replay_args(true, Some(secret), None, None).is_err(),
-            "replay without the manifest refuses"
-        );
-        let zero = validate_v4_replay_args(true, Some(secret), Some("m.json"), Some(0))
-            .expect_err("a zero scan limit refuses");
-        assert!(!zero.contains("SECRET"), "{zero}");
-        assert!(validate_v4_replay_args(true, Some(secret), Some("m.json"), Some(2)).is_ok());
-    }
-
-    #[test]
-    fn replay_progress_sink_tallies_committed_chunks_and_verification() {
-        fn chunk(
-            chunk_end: u64,
-            pools_written: usize,
-            liquidity_apply_count: usize,
-            committed: bool,
-        ) -> ChunkProgress {
-            ChunkProgress {
-                chain_id: 1,
-                chunk_start: 0,
-                chunk_end,
-                pools_written,
-                liquidity_apply_count,
-                committed,
-                is_final: false,
-                fetch_time: std::time::Duration::ZERO,
-                decode_compute_time: std::time::Duration::ZERO,
-                verify_time: std::time::Duration::ZERO,
-                apply_time: std::time::Duration::ZERO,
-                write_lock_hold_time: std::time::Duration::ZERO,
-            }
-        }
-        let sink = ReplayProgressSink::default();
-        sink.report_chunk(&chunk(150, 2, 3, true));
-        sink.report_chunk(&chunk(200, 1, 4, true));
-        sink.report_chunk(&chunk(999, 50, 60, false));
-        assert_eq!(sink.committed_chunks(), 2, "only committed events tally");
-        assert_eq!(sink.committed_through(), 200, "the committed high-water");
-        assert_eq!(sink.pools_written(), 3);
-        assert_eq!(sink.liquidity_applies(), 7);
-
-        sink.report_replay_verification(
-            &degenbot_pool_updater::v4_replay_verify::V4ReplayVerifyProgress {
-                scalars_read: 10,
-                pools_total: 20,
-                pools_verified: 7,
-                deltas_visited: 1_234,
-                bitmap_samples_completed: 3,
-                bitmap_samples_total: 20,
-            },
-        );
-        sink.report_replay_verification(
-            &degenbot_pool_updater::v4_replay_verify::V4ReplayVerifyProgress {
-                scalars_read: 20,
-                pools_total: 20,
-                pools_verified: 20,
-                deltas_visited: 5_678,
-                bitmap_samples_completed: 20,
-                bitmap_samples_total: 20,
-            },
-        );
-        assert_eq!(sink.verification_events(), 2);
-        assert_eq!(sink.last_pools_verified(), 20);
-        assert_eq!(sink.last_deltas_visited(), 5_678);
-        assert_eq!(sink.last_bitmap_samples_completed(), 20);
-        assert_eq!(sink.last_bitmap_samples_total(), 20);
-    }
-
-    #[test]
     fn update_report_dict_shape() {
         Python::attach(|py| {
             let r = UpdateReport {
@@ -1102,27 +666,6 @@ mod tests {
     /// A cancelled run RETURNS a dict carrying `status: "cancelled"` plus the
     /// progress it committed — never an exception, because cancellation is a
     /// terminal outcome.
-    #[test]
-    fn replay_bootstrap_terminal_never_renders_a_batch_stop_completed() {
-        use degenbot_pool_updater::BootstrapStop;
-        assert_eq!(
-            replay_bootstrap_terminal(BootstrapStop::Complete),
-            RunTerminal::Completed
-        );
-        for stop in [BootstrapStop::BatchLimit, BootstrapStop::Unprocessed] {
-            let terminal = replay_bootstrap_terminal(stop);
-            assert_eq!(terminal, RunTerminal::Stopped, "{stop:?} is not complete");
-            assert_eq!(terminal.as_str(), "stopped");
-            assert_ne!(terminal.as_str(), "completed");
-            assert_ne!(terminal.as_str(), "cancelled");
-        }
-        assert_eq!(
-            replay_bootstrap_terminal(BootstrapStop::Cancelled),
-            RunTerminal::Cancelled,
-            "cancelled is reserved for an actual cancellation"
-        );
-    }
-
     #[test]
     fn cancelled_report_dict_carries_the_status_and_committed_through() {
         Python::attach(|py| {

@@ -1,16 +1,14 @@
 //! The `pool` command arms (ADR-051 D1).
 //!
-//! - `pool update` — the chunk-loop hand-off to
-//!   [`run_pool_update`](degenbot_pool_updater::run_pool_update), with the
-//!   `--chunk` / `--to-block` / `--verify-all` / `--verify-all-interval` flags
-//!   1:1. The per-chunk on-chain-truth gate is not a flag: every chunk is
-//!   verified before its persist commits. Progress stays a no-op sink on the
-//!   ordinary arms here (ADR-051 D9: the bin paints it); the v4-replay arm
-//!   installs a periodic endpoint-free progress sink; a cooperative cancel returns a friendly
-//!   cancelled report (exit 0).
-//! - `pool sync` — the same unified engine under its unbounded stopping
-//!   policy: catch up to the finalized baseline, then follow the observed head
-//!   one block at a time until interrupted (ADR-111 D1/D4).
+//! - `pool update` — the coordinator-driven hand-off to
+//!   [`run_coordinated_update`](crate::coordinated::run_coordinated_update),
+//!   with `--to-block` as a target ceiling. The retired chunk-loop inputs are
+//!   refused at the boundary; the run commits per-batch pins and performs no
+//!   pre-commit market-wide verification. A cooperative cancel returns a
+//!   friendly cancelled report (exit 0).
+//! - `pool sync` — the retained forward chunk engine under its unbounded
+//!   stopping policy: catch up to the finalized baseline, then follow the
+//!   observed head one block at a time until interrupted (ADR-111 D1/D4).
 //! - `pool reset` — the disaster door (ADR-111 D15): ONE exchange named
 //!   explicitly by `--chain`/`--name`, purged and re-seeded in one transaction
 //!   under the exclusive maintenance fence, with a `--dry-run` purge plan.
@@ -19,7 +17,7 @@
 //!   GREEN / the named divergence list.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,18 +25,14 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{PoolChainScope, ReadError};
-use degenbot_db::sync::{RunStop, StopReason, StoppingPolicy};
+use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
 };
-use degenbot_pool_updater::run::{
-    run_pool_update_with_v4_replay, ChunkProgress, ProgressSink, V4ReplayOptions,
-    V4ReplayRunOutcome,
-};
 use degenbot_pool_updater::{
-    run_pool_sync_with_registry, verify_liquidity_map_on_chain, BootstrapStop, DiscoveredPoolSets,
-    NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec, RunError,
+    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolSyncError, PoolSyncReport,
+    PoolSyncSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -77,44 +71,21 @@ impl PoolFamily {
 pub enum PoolCommand {
     /// Advance every active exchange's liquidity state to `to_block`.
     Update {
-        /// Max blocks per chunk before committing.
+        /// Retired chunk-loop commit width: a non-default value is refused before
+        /// a transport is built.
         chunk_size: u64,
-        /// The widest block range a single `eth_getLogs` request may
-        /// span (independent of `chunk_size`).
+        /// Retired chunk-loop log width: a non-default value is refused before a
+        /// transport is built.
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
-        registry_manifest: Option<PathBuf>,
         /// The raw `--to-block` identifier (tag / tag:offset / integer);
-        /// `None` when the operator supplied none, which selects the
-        /// finalized-bounded default target.
+        /// `None` drives the coordinator until no pool is pending.
         to_block: Option<String>,
-        /// Run the pre-commit market-wide verification at the interval + completion.
+        /// Parsed with the market-wide verification gate. The coordinator runs no
+        /// such gate, so `--verify-all` is refused on this arm.
         verify_all: bool,
-        /// The block interval for the `--verify-all` gate.
+        /// Parsed with the `--verify-all` gate; it has no effect on this arm because
+        /// that gate is refused.
         verify_all_interval: u64,
-    },
-    /// `pool update` sourcing its V4 cold bootstrap from an archive
-    /// `ModifyLiquidity` replay (the same `pool update` verb; the bitmap
-    /// reader remains the default for every other run). The archive node is
-    /// used only for replay logs and is never logged.
-    UpdateWithV4Replay {
-        /// Max blocks per chunk before committing (forward continuation).
-        chunk_size: u64,
-        /// The widest block range a single `eth_getLogs` request may span.
-        max_block_range: u64,
-        /// The validated V4 registry manifest (required: it carries the
-        /// replay window and pin).
-        registry_manifest: Option<PathBuf>,
-        /// The raw `--to-block` identifier, as on `Update`.
-        to_block: Option<String>,
-        /// Run the pre-commit market-wide verification at the interval + completion.
-        verify_all: bool,
-        /// The block interval for the `--verify-all` gate.
-        verify_all_interval: u64,
-        /// Archive-capable endpoint for replay logs only.
-        archive_node: String,
-        /// Bounded-soak request limit for the scan; `None` scans to completion.
-        scan_limit: Option<usize>,
     },
     /// Follow the activated exchanges' liquidity state until interrupted.
     Sync {
@@ -122,8 +93,6 @@ pub enum PoolCommand {
         chunk_size: u64,
         /// The widest block range a single `eth_getLogs` request may span.
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest for non-enumerable V3 factories.
-        registry_manifest: Option<PathBuf>,
         /// Capture a checkpoint every this many followed blocks.
         checkpoint_cadence: u64,
         /// Run the pre-commit market-wide verification at the interval + completion.
@@ -167,8 +136,8 @@ impl PoolCommand {
 ///
 /// [`CliError::InvalidBlockTag`] / [`CliError::InvalidArgument`] /
 /// [`CliError::InvalidAddress`] for malformed inputs, [`CliError::Config`] for
-/// an unresolved driver-domain value, and [`CliError::PoolUpdate`] for a core
-/// failure.
+/// an unresolved driver-domain value, and [`CliError::PoolCoordinated`] for a
+/// coordinator failure.
 pub(crate) fn execute(
     command: &PoolCommand,
     ctx: &CliContext<'_>,
@@ -179,48 +148,20 @@ pub(crate) fn execute(
         PoolCommand::Update {
             chunk_size,
             max_block_range,
-            registry_manifest,
             to_block,
             verify_all,
-            verify_all_interval,
+            verify_all_interval: _,
         } => update(
             ctx,
             cancel,
             *chunk_size,
             *max_block_range,
-            registry_manifest.as_deref(),
             to_block.as_deref(),
             *verify_all,
-            *verify_all_interval,
-            None,
         ),
-        PoolCommand::UpdateWithV4Replay {
-            chunk_size,
-            max_block_range,
-            registry_manifest,
-            to_block,
-            verify_all,
-            verify_all_interval,
-            archive_node,
-            scan_limit,
-        } => {
-            validate_v4_replay(archive_node, registry_manifest.as_deref(), *scan_limit)?;
-            update(
-                ctx,
-                cancel,
-                *chunk_size,
-                *max_block_range,
-                registry_manifest.as_deref(),
-                to_block.as_deref(),
-                *verify_all,
-                *verify_all_interval,
-                Some((archive_node, *scan_limit)),
-            )
-        }
         PoolCommand::Sync {
             chunk_size,
             max_block_range,
-            registry_manifest,
             checkpoint_cadence,
             verify_all,
             verify_all_interval,
@@ -229,7 +170,6 @@ pub(crate) fn execute(
             cancel,
             *chunk_size,
             *max_block_range,
-            registry_manifest.as_deref(),
             *checkpoint_cadence,
             *verify_all,
             *verify_all_interval,
@@ -259,17 +199,13 @@ pub(crate) fn execute(
 }
 
 /// `pool update`.
-#[expect(clippy::too_many_arguments)]
 fn update(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
     chunk_size: u64,
     max_block_range: u64,
-    registry_manifest: Option<&Path>,
     to_block: Option<&str>,
     verify_all: bool,
-    verify_all_interval: u64,
-    replay: Option<(&str, Option<usize>)>,
 ) -> Result<PoolReport, CliError> {
     for (flag, width) in [
         ("--chunk", chunk_size),
@@ -283,17 +219,8 @@ fn update(
     }
     // The retired chunk-loop inputs are refused before any transport is built, so
     // an operator learns a flag has no effect on the coordinator path without a
-    // dial, and a verification gate can never be silently skipped. They are
-    // retired for the COORDINATOR path only: the explicitly retained V4 archive
-    // replay arm owns its manifest, its verification policy, and its own chunk and
-    // range widths, so the gate exempts that arm or the arm becomes unreachable.
-    refuse_retired_update_inputs(
-        chunk_size,
-        max_block_range,
-        verify_all,
-        registry_manifest,
-        replay.is_some(),
-    )?;
+    // dial, and a verification gate can never be silently skipped.
+    refuse_retired_update_inputs(chunk_size, max_block_range, verify_all)?;
     let database_path = ctx.database_path()?.value;
     let chain_id = ctx.chain_id()?.value;
     let rpc_url = ctx.node_request_uri()?.value;
@@ -303,74 +230,27 @@ fn update(
     let requested = requested_stop(to_block, &rpc_url)?;
     let chain = i64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
-    // The pre-run resume snapshot, for the failure line's requested-range
-    // bound: it mirrors the core's own `initial_start_block` (the minimum
-    // `last_update_block + 1` across the active exchanges). Read-only, so a
-    // failed diagnostic read must not fail the run — and it must not become an
-    // empty cursor set either: the start block stays unknown and the failure
-    // line says so.
-    let cursors = read_exchange_cursors(database_path.as_path(), chain);
-    let from_block = cursors
-        .as_ref()
-        .ok()
-        .map(|rows| initial_run_start_block(rows, requested.unwrap_or_default()));
     // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
     // construction — ONE build per run on the shared runtime — and the driver
-    // only injects it. A build failure flows through the SAME
-    // [`PoolUpdateFailure`] report as a mid-run failure (endpoint + chain +
-    // the committed resume cursors), since it IS the run's transport dying.
+    // only injects it. A build failure is the coordinated run's own transport
+    // failure report.
     let provider = match shared_runtime_block_on(async {
         degenbot_rpc::provider::AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
     }) {
         Ok(Ok(provider)) => provider,
         Ok(Err(err)) => {
             let error = PoolSyncError::from(RunError::from(err));
-            // The archive-replay arm keeps the ranged failure diagnostic (it owns
-            // a requested range and per-exchange chunk cursors); the coordinated
-            // arm states its own class and names the transport build.
-            return Err(if replay.is_some() {
-                pool_failure(
-                    error,
-                    &rpc_url,
-                    chain,
-                    from_block,
-                    requested,
-                    &database_path,
-                )
-            } else {
-                CliError::PoolCoordinated {
-                    chain_id: chain,
-                    rpc_url: rpc_url.clone(),
-                    message: format!(
-                        "the run's transport could not be built: {error}{}",
-                        crate::coordinated::read_only_state_lines(&database_path, chain)
-                    ),
-                }
+            return Err(CliError::PoolCoordinated {
+                chain_id: chain,
+                rpc_url: rpc_url.clone(),
+                message: format!(
+                    "the run's transport could not be built: {error}{}",
+                    crate::coordinated::read_only_state_lines(&database_path, chain)
+                ),
             });
         }
         Err(cli_err) => return Err(cli_err),
     };
-    if let Some((archive_node, scan_limit)) = replay {
-        let registry = load_registry(registry_manifest, &cancel.flag())?;
-        let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-        return run_v4_replay_update(
-            &database,
-            &database_path,
-            &rpc_url,
-            chain,
-            requested,
-            from_block,
-            chunk_size,
-            max_block_range,
-            verify_all,
-            verify_all_interval,
-            provider,
-            archive_node,
-            scan_limit,
-            cancel.flag(),
-            &registry,
-        );
-    }
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
     let sync = crate::coordinated::run_coordinated_update(
         &database,
@@ -447,30 +327,12 @@ fn refuse_retired_update_inputs(
     chunk_size: u64,
     max_block_range: u64,
     verify_all: bool,
-    registry_manifest: Option<&Path>,
-    replay: bool,
 ) -> Result<(), CliError> {
-    // The V4 archive-replay arm is a different path with its own legitimate use
-    // for every input below: it requires a registry manifest and runs its own
-    // pre-commit verification and scan widths. Only the coordinator path retires
-    // them.
-    if replay {
-        return Ok(());
-    }
     if verify_all {
         return Err(CliError::InvalidArgument(
             "--verify-all is not available on the coordinator-driven update path: the run \
              commits per-batch snapshots and runs no pre-commit market-wide verification; \
-             verify with `pool verify` after the run, or use `pool update --v4-replay` for \
-             the archive-replay arm that still verifies"
-                .to_string(),
-        ));
-    }
-    if registry_manifest.is_some() {
-        return Err(CliError::InvalidArgument(
-            "--registry-manifest is not consumed by the coordinator-driven update path: \
-             discovery runs through each family's creation events and factory census; drop \
-             the flag"
+             verify with `pool verify` after the run"
                 .to_string(),
         ));
     }
@@ -493,291 +355,6 @@ fn refuse_retired_update_inputs(
     Ok(())
 }
 
-/// Early, URL-free validation of a `--v4-replay` update: the archive node
-/// and the validated V4 manifest are both required, and a bounded scan
-/// limit must name at least one request. No message carries the archive
-/// endpoint.
-fn validate_v4_replay(
-    archive_node: &str,
-    registry_manifest: Option<&Path>,
-    scan_limit: Option<usize>,
-) -> Result<(), CliError> {
-    if archive_node.trim().is_empty() {
-        return Err(CliError::InvalidArgument(
-            "--v4-replay requires --v4-archive-node <URL>".to_string(),
-        ));
-    }
-    if registry_manifest.is_none() {
-        return Err(CliError::InvalidArgument(
-            "--v4-replay requires --registry-manifest <PATH> naming the validated V4 manifest"
-                .to_string(),
-        ));
-    }
-    if scan_limit == Some(0) {
-        return Err(CliError::InvalidArgument(
-            "--v4-replay-scan-limit must be at least 1".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-/// Periodic, endpoint-free progress for a v4-replay run: committed scan /
-/// bootstrap / forward events accumulate chunk, pool, and liquidity-apply
-/// totals plus the committed high-water block, and a throttled operator line
-/// is emitted (first event, every twentieth event, and the final event).
-/// Nothing here ever carries an endpoint: only chain, blocks, and counts.
-#[derive(Default)]
-struct ReplayProgressSink {
-    events: std::sync::atomic::AtomicUsize,
-    committed_chunks: std::sync::atomic::AtomicUsize,
-    committed_through: AtomicU64,
-    pools_written: std::sync::atomic::AtomicUsize,
-    liquidity_applies: std::sync::atomic::AtomicUsize,
-}
-
-impl ReplayProgressSink {
-    fn committed_chunks(&self) -> usize {
-        self.committed_chunks.load(Ordering::Relaxed)
-    }
-
-    fn committed_through(&self) -> u64 {
-        self.committed_through.load(Ordering::Relaxed)
-    }
-
-    fn pools_written(&self) -> usize {
-        self.pools_written.load(Ordering::Relaxed)
-    }
-
-    fn liquidity_applies(&self) -> usize {
-        self.liquidity_applies.load(Ordering::Relaxed)
-    }
-}
-
-impl ProgressSink for ReplayProgressSink {
-    fn report_replay_verification(
-        &self,
-        progress: &degenbot_pool_updater::v4_replay_verify::V4ReplayVerifyProgress,
-    ) {
-        let events = self.events.fetch_add(1, Ordering::Relaxed) + 1;
-        if events == 1 || events % 20 == 0 {
-            tracing::info!(
-                pools_verified = progress.pools_verified,
-                deltas_visited = progress.deltas_visited,
-                bitmap_samples_completed = progress.bitmap_samples_completed,
-                bitmap_samples_total = progress.bitmap_samples_total,
-                "v4 replay verification progress"
-            );
-        }
-    }
-
-    fn report_chunk(&self, progress: &ChunkProgress) {
-        let events = self.events.fetch_add(1, Ordering::Relaxed) + 1;
-        if progress.committed {
-            self.committed_chunks.fetch_add(1, Ordering::Relaxed);
-            self.committed_through
-                .fetch_max(progress.chunk_end, Ordering::Relaxed);
-            self.pools_written
-                .fetch_add(progress.pools_written, Ordering::Relaxed);
-            self.liquidity_applies
-                .fetch_add(progress.liquidity_apply_count, Ordering::Relaxed);
-        }
-        if events == 1 || events % 20 == 0 || progress.is_final {
-            tracing::info!(
-                chain_id = progress.chain_id,
-                committed_chunks = self.committed_chunks(),
-                committed_through = self.committed_through(),
-                pools_written = self.pools_written(),
-                liquidity_applies = self.liquidity_applies(),
-                chunk_start = progress.chunk_start,
-                chunk_end = progress.chunk_end,
-                committed = progress.committed,
-                "v4 replay progress"
-            );
-        }
-    }
-}
-
-/// The cancelled-scan report: the sidecar's committed range count is the
-/// committed work this run durable, carried in chunks_committed (no pool or
-/// liquidity work ran, because no bootstrap writer was acquired).
-fn cancelled_scan_report(chain_id: i64, committed_ranges: usize) -> PoolReport {
-    PoolReport::UpdateCancelled {
-        chain_id,
-        committed_through: 0,
-        chunks_committed: committed_ranges,
-        total_pools_written: 0,
-        total_liquidity_applies: 0,
-    }
-}
-
-/// The replay arm of `pool update`: build the archive provider (used only
-/// for replay logs), scan/verify/bootstrap at the registry pin through
-/// [`run_pool_update_with_v4_replay`], then continue forward past the pin
-/// when the request names a later target. A bounded scan that stops short
-/// is an explicit incomplete refusal: no bootstrap writer ran, and the
-/// same command resumes the sidecar.
-#[expect(clippy::too_many_arguments)]
-fn run_v4_replay_update(
-    database: &PoolUpdaterDb<'_>,
-    database_path: &Path,
-    rpc_url: &str,
-    chain: i64,
-    requested: Option<u64>,
-    from_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    verify_all: bool,
-    verify_all_interval: u64,
-    provider: degenbot_rpc::provider::AlloyProvider,
-    archive_node: &str,
-    scan_limit: Option<usize>,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    registry: &DiscoveredPoolSets,
-) -> Result<PoolReport, CliError> {
-    let archive_provider = match shared_runtime_block_on(async {
-        degenbot_rpc::provider::AlloyProvider::new(archive_node, RPC_MAX_RETRIES).await
-    }) {
-        Ok(Ok(provider)) => provider,
-        _ => {
-            return Err(CliError::InvalidArgument(
-                "could not build the --v4-archive-node provider; the endpoint is not recorded in this refusal".to_string(),
-            ));
-        }
-    };
-    let mut options = V4ReplayOptions::new(archive_provider);
-    options.scan_range_limit = scan_limit;
-    let outcome = run_pool_update_with_v4_replay(
-        database,
-        chain,
-        requested,
-        chunk_size,
-        max_block_range,
-        provider,
-        options,
-        cancel,
-        Arc::new(ReplayProgressSink::default()),
-        if verify_all {
-            Some(verify_all_interval)
-        } else {
-            None
-        },
-        verify_all,
-        registry,
-    );
-    match outcome {
-        Ok(V4ReplayRunOutcome::Bootstrapped {
-            bootstrap, forward, ..
-        }) => {
-            let verified = database.trust_mark(chain)?;
-            Ok(replay_pool_report(chain, requested, bootstrap, forward, verified))
-        }
-        Ok(V4ReplayRunOutcome::ScanIncomplete {
-            committed_ranges,
-            cancelled,
-            ..
-        }) if cancelled => Ok(cancelled_scan_report(chain, committed_ranges)),
-        Ok(V4ReplayRunOutcome::ScanIncomplete {
-            from_block,
-            pin_block,
-            committed_ranges,
-            gaps,
-            ..
-        }) => Err(CliError::InvalidArgument(format!(
-            "v4 replay scan incomplete: {gaps} gap(s) remain in [{from_block}, {pin_block}] after {committed_ranges} committed range(s); no bootstrap ran - rerun the same command to resume the sidecar"
-        ))),
-        Err(error) => Err(pool_failure(
-            PoolSyncError::from(error.into_run_error()),
-            rpc_url,
-            chain,
-            from_block,
-            requested,
-            database_path,
-        )),
-    }
-}
-
-/// Fold a replay bootstrap (+ optional forward continuation) into the one
-/// `pool update` report shape, summing both legs' committed work.
-fn replay_pool_report(
-    chain: i64,
-    requested: Option<u64>,
-    bootstrap: Option<degenbot_pool_updater::bootstrap::PoolBootstrapReport>,
-    forward: Option<degenbot_pool_updater::run::UpdateReport>,
-    verified: Option<degenbot_db::VerificationPass>,
-) -> PoolReport {
-    let boot_pools = bootstrap.as_ref().map_or(0, |b| b.pools_committed);
-    let boot_maps = bootstrap.as_ref().map_or(0, |b| b.liquidity_maps_committed);
-    let boot_batches = bootstrap.as_ref().map_or(0, |b| b.batches_committed);
-    let (outcome, from_block, to_block, committed_through, chunks, pools, applies) =
-        if let Some(fwd) = &forward {
-            (
-                match fwd.terminal {
-                    degenbot_pool_updater::run::RunTerminal::Completed => {
-                        StopReason::TargetComplete
-                    }
-                    degenbot_pool_updater::run::RunTerminal::Cancelled => StopReason::Cancelled,
-                    degenbot_pool_updater::run::RunTerminal::Stopped => {
-                        StopReason::AdministrativeStop
-                    }
-                },
-                fwd.from_block,
-                fwd.to_block,
-                (fwd.committed_through > 0).then_some(fwd.committed_through),
-                fwd.chunks_committed + boot_batches,
-                fwd.total_pools_written + boot_pools,
-                fwd.total_liquidity_applies + boot_maps,
-            )
-        } else if let Some(boot) = &bootstrap {
-            (
-                match boot.outcome {
-                    BootstrapStop::Complete => StopReason::TargetComplete,
-                    BootstrapStop::Cancelled => StopReason::Cancelled,
-                    BootstrapStop::BatchLimit | BootstrapStop::Unprocessed => {
-                        StopReason::AdministrativeStop
-                    }
-                },
-                boot.block.unwrap_or_default(),
-                boot.block.unwrap_or_default(),
-                boot.committed_through,
-                boot_batches,
-                boot_pools,
-                boot_maps,
-            )
-        } else {
-            let pin = requested.unwrap_or_default();
-            (StopReason::TargetComplete, pin, pin, Some(pin), 0, 0, 0)
-        };
-    let report = PoolSyncReport {
-        chain_id: chain,
-        from_block,
-        to_block,
-        deferred_above: None,
-        committed_through,
-        chunks_committed: chunks,
-        total_pools_written: pools,
-        total_liquidity_applies: applies,
-        outcome,
-    };
-    pool_update_report(report, RunStop::of(outcome), verified)
-}
-
-fn load_registry(
-    path: Option<&Path>,
-    cancel: &std::sync::atomic::AtomicBool,
-) -> Result<DiscoveredPoolSets, CliError> {
-    let Some(path) = path else {
-        return Ok(DiscoveredPoolSets::default());
-    };
-    match DiscoveredPoolSets::load_manifest_with_cancel(path, cancel) {
-        Ok(registry) => Ok(registry),
-        Err(degenbot_pool_updater::RegistryError::Cancelled) => Ok(DiscoveredPoolSets::default()),
-        Err(error) => Err(CliError::InvalidArgument(format!(
-            "pool registry manifest {}: {error}",
-            path.display()
-        ))),
-    }
-}
-
 /// The block an `update` stops at. `--to-block` is absent or names a bare
 /// `latest` — both are the head THIS run observes at its start, which needs no
 /// read at all; every other form is exact and is resolved here, before the run,
@@ -792,75 +369,23 @@ fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<Option<u64>, 
     }
 }
 
-/// The operator-facing failure for a refused or failed run: the endpoint, the
-/// chain, the requested range, and the post-failure resume snapshot of every
-/// exchange's committed cursor (read-only — the committed chunks stay durable
-/// and a rerun resumes from exactly these).
-fn pool_failure(
-    error: PoolSyncError,
-    rpc_url: &str,
-    chain_id: i64,
-    from_block: Option<u64>,
-    to_block: Option<u64>,
-    database_path: &Path,
-) -> CliError {
-    CliError::PoolUpdate(Box::new(PoolUpdateFailure {
-        error,
-        rpc_url: rpc_url.to_string(),
-        chain_id,
-        from_block,
-        to_block,
-        resume: read_exchange_cursors(database_path, chain_id).ok(),
-    }))
-}
-
-/// The operator-facing report for a finished run: a run the operator's own
-/// cancel stopped renders its committed progress as a SUCCESS (exit 0 —
-/// [`ExitCode::Success`](crate::ExitCode::Success)) rather than as a failure.
-/// Every other stop is the completion of the run's target.
-pub(crate) fn pool_update_report(
-    report: PoolSyncReport,
-    stop: RunStop,
-    verified: Option<degenbot_db::VerificationPass>,
-) -> PoolReport {
-    if stop.is_cancelled() {
-        return PoolReport::UpdateCancelled {
-            chain_id: report.chain_id,
-            committed_through: report.committed_through.unwrap_or(0),
-            chunks_committed: report.chunks_committed,
-            total_pools_written: report.total_pools_written,
-            total_liquidity_applies: report.total_liquidity_applies,
-        };
-    }
-    PoolReport::Updated {
-        chain_id: report.chain_id,
-        from_block: report.from_block,
-        to_block: report.committed_through.unwrap_or(report.to_block),
-        deferred_above: report.deferred_above,
-        chunks_committed: report.chunks_committed,
-        total_pools_written: report.total_pools_written,
-        total_liquidity_applies: report.total_liquidity_applies,
-        verified,
-    }
-}
-
 /// The idle poll a `pool sync` follower waits between head observations: one
 /// second, the cadence the Aave runner's production poll policy states.
 const POOL_SYNC_POLL_MS: u64 = 1_000;
 
 /// `pool sync`.
 ///
-/// The same unified engine `pool update` drives, under its unbounded stopping
-/// policy (ADR-111 D1): the observed head bounds each pass and the run ends only
-/// on the caller's interrupt. Every width is a block count, so zero selects no
-/// block at all and is refused before anything is acquired.
+/// The retained forward chunk engine for already-initialized exchanges, under
+/// its unbounded stopping policy (ADR-111 D1): the observed head bounds each
+/// pass and the run ends only on the caller's interrupt. Every width is a block
+/// count, so zero selects no block at all and is refused before anything is
+/// acquired.
 #[expect(clippy::too_many_arguments)]
 fn sync(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
     chunk_size: u64,
     max_block_range: u64,
-    registry_manifest: Option<&Path>,
     checkpoint_cadence: u64,
     verify_all: bool,
     verify_all_interval: u64,
@@ -915,9 +440,8 @@ fn sync(
         poll_ms: POOL_SYNC_POLL_MS,
         checkpoint_cadence,
     };
-    let registry = load_registry(registry_manifest, &cancel.flag())?;
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-    match run_pool_sync_with_registry(&database, spec, &registry) {
+    match run_pool_sync(&database, spec) {
         Ok(report) => Ok(pool_sync_report(report)),
         Err(error) => Err(sync_failure(error, &rpc_url, chain, &database_path)),
     }
@@ -954,8 +478,7 @@ fn pool_sync_report(report: PoolSyncReport) -> PoolReport {
 
 /// The console failure one follow run states: a target refusal keeps its typed
 /// arm, a coordination refusal keeps its own class, and every pipeline failure
-/// carries the endpoint, the chain, and the per-exchange resume state — the
-/// same diagnostic `pool update` renders, without a requested range to name.
+/// carries the endpoint, the chain, and the per-exchange resume state.
 fn sync_failure(
     error: PoolSyncError,
     rpc_url: &str,
@@ -1087,22 +610,6 @@ fn read_exchange_cursors(
 ) -> Result<Vec<ExchangeResumeState>, degenbot_db::DbError> {
     let (database, _schema_state) = PoolUpdaterDb::open_read_only(database_path)?;
     database.exchange_resume_cursors(chain_id)
-}
-
-/// The run's intended start block, mirroring the core's own
-/// `initial_start_block`: the minimum `last_update_block + 1` across the
-/// active exchanges (a never-updated exchange starts at 1). An empty
-/// registration set falls back to the requested target.
-fn initial_run_start_block(cursors: &[ExchangeResumeState], to_block: u64) -> u64 {
-    cursors
-        .iter()
-        .map(|row| {
-            row.last_update_block
-                .map_or(1, |block| u64::try_from(block).unwrap_or(0) + 1)
-        })
-        .min()
-        .unwrap_or(to_block)
-        .max(1)
 }
 
 /// `pool verify`.
@@ -1272,86 +779,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    #[expect(clippy::expect_used)]
-    fn v4_replay_validation_refuses_early_without_naming_the_archive_endpoint() {
-        let secret = "https://archive.example.invalid/SECRET-TOKEN";
-        let missing_archive = validate_v4_replay("", Some(Path::new("/tmp/manifest.json")), None)
-            .expect_err("replay without an archive node refuses");
-        assert!(missing_archive.to_string().contains("--v4-archive-node"));
-        let missing_manifest = validate_v4_replay(secret, None, None)
-            .expect_err("replay without the validated manifest refuses");
-        let message = missing_manifest.to_string();
-        assert!(message.contains("--registry-manifest"), "{message}");
-        assert!(
-            !message.contains("SECRET-TOKEN"),
-            "the endpoint never renders: {message}"
-        );
-        let zero_limit = validate_v4_replay(secret, Some(Path::new("/tmp/manifest.json")), Some(0))
-            .expect_err("a zero scan limit refuses");
-        assert!(!zero_limit.to_string().contains("SECRET-TOKEN"));
-        assert!(
-            validate_v4_replay(secret, Some(Path::new("/tmp/manifest.json")), Some(3)).is_ok(),
-            "a complete replay request validates"
-        );
-    }
-
-    #[test]
-    fn replay_progress_sink_tracks_committed_totals_and_high_water() {
-        fn progress(
-            chunk_end: u64,
-            pools_written: usize,
-            liquidity_apply_count: usize,
-            committed: bool,
-        ) -> ChunkProgress {
-            ChunkProgress {
-                chain_id: 1,
-                chunk_start: 0,
-                chunk_end,
-                pools_written,
-                liquidity_apply_count,
-                committed,
-                is_final: false,
-                fetch_time: std::time::Duration::ZERO,
-                decode_compute_time: std::time::Duration::ZERO,
-                verify_time: std::time::Duration::ZERO,
-                apply_time: std::time::Duration::ZERO,
-                write_lock_hold_time: std::time::Duration::ZERO,
-            }
-        }
-        let sink = ReplayProgressSink::default();
-        sink.report_chunk(&progress(150, 2, 3, true));
-        sink.report_chunk(&progress(200, 1, 4, true));
-        sink.report_chunk(&progress(999, 50, 60, false));
-        assert_eq!(sink.committed_chunks(), 2, "only committed events tally");
-        assert_eq!(sink.committed_through(), 200, "the committed high-water");
-        assert_eq!(sink.pools_written(), 3);
-        assert_eq!(sink.liquidity_applies(), 7);
-    }
-
-    #[test]
-    #[expect(clippy::panic)]
-    fn cancelled_scan_report_carries_the_actual_committed_range_count() {
-        let report = cancelled_scan_report(1, 37);
-        let PoolReport::UpdateCancelled {
-            committed_through,
-            chunks_committed,
-            total_pools_written,
-            total_liquidity_applies,
-            ..
-        } = report
-        else {
-            panic!("expected a cancelled report, got {report:?}");
-        };
-        assert_eq!(
-            chunks_committed, 37,
-            "a cancelled scan reports its committed ranges, not zeros"
-        );
-        assert_eq!(committed_through, 0, "no block watermark is fabricated");
-        assert_eq!(total_pools_written, 0, "no bootstrap ran");
-        assert_eq!(total_liquidity_applies, 0, "no bootstrap ran");
-    }
-
     fn sync_report(outcome: StopReason) -> PoolSyncReport {
         PoolSyncReport {
             chain_id: 1,
@@ -1379,21 +806,11 @@ mod tests {
             ),
             "the report states the reason the run recorded, whoever asked for the stop: {synced:?}"
         );
-        let updated = pool_update_report(
-            sync_report(StopReason::TargetComplete),
-            RunStop::of(StopReason::TargetComplete),
-            None,
-        );
-        assert!(
-            matches!(&updated, PoolReport::Updated { .. }),
-            "a completion is never relabelled a cancel: {updated:?}"
-        );
     }
 
     #[test]
     fn a_cancelled_run_reports_the_reason_the_run_recorded() {
-        let cancelled = StopReason::Cancelled;
-        let synced = pool_sync_report(sync_report(cancelled));
+        let synced = pool_sync_report(sync_report(StopReason::Cancelled));
         assert!(
             matches!(
                 &synced,
@@ -1403,23 +820,6 @@ mod tests {
                 }
             ),
             "the run's own terminal reason is the report's; the console never re-derives it: {synced:?}"
-        );
-        let stopped = pool_update_report(sync_report(cancelled), RunStop::of(cancelled), None);
-        assert!(
-            matches!(&stopped, PoolReport::UpdateCancelled { .. }),
-            "the recorded cancel is the cancel arm: {stopped:?}"
-        );
-    }
-
-    #[test]
-    fn a_capped_update_is_the_completed_verdict_not_a_cancel() {
-        let capped = StopReason::AdministrativeStop;
-        assert!(
-            matches!(
-                pool_update_report(sync_report(capped), RunStop::of(capped), None),
-                PoolReport::Updated { .. }
-            ),
-            "a cap that landed short is the run's completion, not a cancel"
         );
     }
 }

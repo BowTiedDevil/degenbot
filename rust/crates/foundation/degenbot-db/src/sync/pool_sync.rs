@@ -19,7 +19,7 @@
 //! rolls the whole batch back, which is what makes a crashed batch leave
 //! no new cursor evidence behind (ADR-119 D9).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use alloy::primitives::B256;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -791,6 +791,271 @@ pub(crate) fn commit_snapshot_on(
 /// The refused subject's [`PoolSyncError`]: unknown, wrong-exchange,
 /// unregistered, not yet snapshot-committed, an inconsistent partial
 /// row, a coverage regression, or a same-block hash conflict.
+/// The moving outcome of one coverage cursor, or `None` when the cursor is
+/// already at the desired state and coordinate. Shared by the per-subject and
+/// bulk doors so both preserve the same validation and error vocabulary.
+fn classify_advance_cursor(
+    cursor: &PoolSyncCursor,
+    through: BlockCoordinate,
+    to: PoolSyncState,
+) -> Result<Option<bool>, PoolSyncError> {
+    let subject = cursor.subject;
+    if !matches!(
+        cursor.state,
+        PoolSyncState::CatchingUp | PoolSyncState::Ready
+    ) {
+        return Err(PoolSyncError::IllegalTransition {
+            subject: subject_label(subject),
+            from: cursor.state,
+            to: "advance_coverage",
+        });
+    }
+    let Some(current) = cursor.synced_through else {
+        return Err(PoolSyncError::InconsistentCursor {
+            subject: subject_label(subject),
+            detail: format!("state {} states no synced_through coordinate", cursor.state),
+        });
+    };
+    if through == current {
+        // Same coordinate: the coordinate write is redundant, but the
+        // readiness judgment is not — record the move only when the state
+        // actually changes.
+        return Ok((cursor.state != to).then_some(false));
+    }
+    if through.block_number == current.block_number {
+        return Err(PoolSyncError::CoverageConflict {
+            subject: subject_label(subject),
+            block: through.block_number,
+            current,
+            attempted: through,
+        });
+    }
+    if through < current {
+        return Err(PoolSyncError::CoverageRegression {
+            subject: subject_label(subject),
+            current,
+            attempted: through,
+        });
+    }
+    if cursor.snapshot.is_none() {
+        return Err(PoolSyncError::InconsistentCursor {
+            subject: subject_label(subject),
+            detail: format!("state {} states no snapshot coordinate", cursor.state),
+        });
+    }
+    Ok(Some(true))
+}
+
+/// A bulk path for a live exchange cohort: when `subjects` is exactly the
+/// exchange's live (`catching_up` / `ready`) set, one set-based validation and
+/// one UPDATE advance the whole cohort in a statement count independent of its
+/// cardinality. Any other requested set returns `None` for the caller to run
+/// the exact per-subject validation path.
+#[expect(clippy::too_many_lines)]
+fn try_advance_all_live_coverage(
+    conn: &Connection,
+    exchange_id: i64,
+    subjects: &[PoolSubject],
+    through: BlockCoordinate,
+    to: PoolSyncState,
+) -> Result<Option<u64>, PoolSyncError> {
+    let requested = dedupe(subjects);
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    // Prove the requested set is exactly the exchange's complete live cohort
+    // by comparing ordered IDs per subject kind against one ordered live-ID
+    // scan per kind. A count-and-sum fingerprint is not set equality: a
+    // duplicate plus an equal-sum omission can preserve both aggregates while
+    // leaving an unknown subject unseen. Any mismatch falls back to the exact
+    // per-subject path.
+    let requested_pools: Vec<i64> = requested
+        .iter()
+        .filter_map(|subject| match *subject {
+            PoolSubject::Pool { id } => Some(id),
+            PoolSubject::ManagedPool { .. } => None,
+        })
+        .collect();
+    let requested_managed: Vec<i64> = requested
+        .iter()
+        .filter_map(|subject| match *subject {
+            PoolSubject::ManagedPool { id } => Some(id),
+            PoolSubject::Pool { .. } => None,
+        })
+        .collect();
+    let live_ids = |kind: &str| -> Result<Vec<i64>, PoolSyncError> {
+        let mut statement = conn.prepare(
+            "SELECT subject_id FROM pool_sync_cursors \
+             WHERE exchange_id = ?1 AND state IN ('catching_up', 'ready') \
+               AND subject_kind = ?2 \
+             ORDER BY subject_id",
+        )?;
+        let rows = statement
+            .query_map(params![exchange_id, kind], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    };
+    let live_pools = live_ids("pool")?;
+    let live_managed = live_ids("managed_pool")?;
+    if requested_pools != live_pools || requested_managed != live_managed {
+        return Ok(None);
+    }
+    let live_pool_count = crate::integer_column::integer_column(live_pools.len())
+        .map_err(|range| PoolSyncError::Db(DbError::IntegerColumn(range)))?;
+    let live_managed_count = crate::integer_column::integer_column(live_managed.len())
+        .map_err(|range| PoolSyncError::Db(DbError::IntegerColumn(range)))?;
+    // Healthy live-path probes. Each is an index-friendly existence check;
+    // any hit falls through to the exact ordered validation query below so the
+    // typed error and subject precedence match the per-subject door.
+    let mut validation_needed = false;
+    if live_pool_count > 0 {
+        let owned: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pool_sync_cursors c \
+             JOIN pools p ON p.id = c.subject_id \
+             WHERE c.exchange_id = ?1 AND c.state IN ('catching_up', 'ready') \
+               AND c.subject_kind = 'pool' AND p.exchange_id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )?;
+        if owned != live_pool_count {
+            validation_needed = true;
+        }
+    }
+    if live_managed_count > 0 {
+        let owned: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pool_sync_cursors c \
+             JOIN managed_pools m ON m.id = c.subject_id \
+             JOIN pool_managers pm ON pm.id = m.manager_id \
+             WHERE c.exchange_id = ?1 AND c.state IN ('catching_up', 'ready') \
+               AND c.subject_kind = 'managed_pool' AND pm.exchange_id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )?;
+        if owned != live_managed_count {
+            validation_needed = true;
+        }
+    }
+    let block = encode_block(through.block_number)?;
+    let hash = through.block_hash.to_string();
+    let probe = |predicate: &str, args: &[&dyn rusqlite::ToSql]| -> Result<bool, PoolSyncError> {
+        let sql = format!(
+            "SELECT 1 FROM pool_sync_cursors \
+             WHERE exchange_id = ?1 AND state IN ('catching_up', 'ready') \
+               AND ({predicate}) LIMIT 1"
+        );
+        Ok(conn
+            .query_row(sql.as_str(), args, |_row| Ok(()))
+            .optional()?
+            .is_some())
+    };
+    if probe(
+        "synced_through_block IS NULL OR synced_through_hash IS NULL",
+        &[&exchange_id],
+    )? || probe("synced_through_block > ?2", &[&exchange_id, &block])?
+        || probe(
+            "synced_through_block = ?2 AND lower(synced_through_hash) != ?3",
+            &[&exchange_id, &block, &hash],
+        )?
+        || probe(
+            "snapshot_block IS NULL AND (synced_through_block != ?2 OR lower(synced_through_hash) != ?3)",
+            &[&exchange_id, &block, &hash],
+        )?
+        || probe(
+            "synced_through_block < 0 OR snapshot_block < 0",
+            &[&exchange_id],
+        )?
+    {
+        validation_needed = true;
+    }
+    if validation_needed {
+        let ordered_sql = "SELECT c.subject_kind, c.subject_id \
+             FROM pool_sync_cursors c \
+             LEFT JOIN pools p ON c.subject_kind = 'pool' AND p.id = c.subject_id \
+             LEFT JOIN managed_pools m \
+                 ON c.subject_kind = 'managed_pool' AND m.id = c.subject_id \
+             LEFT JOIN pool_managers pm ON pm.id = m.manager_id \
+             WHERE c.exchange_id = ?1 AND c.state IN ('catching_up', 'ready') \
+               AND ((c.subject_kind = 'pool' \
+                     AND (p.id IS NULL OR p.exchange_id != ?1)) \
+                 OR (c.subject_kind = 'managed_pool' \
+                     AND (m.id IS NULL OR pm.exchange_id IS NULL OR pm.exchange_id != ?1)) \
+                 OR c.synced_through_block IS NULL OR c.synced_through_hash IS NULL \
+                 OR c.synced_through_block < 0 OR c.snapshot_block < 0 \
+                 OR length(c.synced_through_hash) != 66 \
+                 OR substr(c.synced_through_hash, 1, 2) != '0x' \
+                 OR substr(c.synced_through_hash, 3) GLOB '*[^0-9a-fA-F]*' \
+                 OR length(c.snapshot_hash) != 66 \
+                 OR substr(c.snapshot_hash, 1, 2) != '0x' \
+                 OR substr(c.snapshot_hash, 3) GLOB '*[^0-9a-fA-F]*' \
+                 OR (?2 = c.synced_through_block \
+                     AND lower(c.synced_through_hash) != ?3) \
+                 OR ?2 < c.synced_through_block \
+                 OR (c.snapshot_block IS NULL \
+                     AND (c.synced_through_block != ?2 \
+                          OR lower(c.synced_through_hash) != ?3)))\
+             ORDER BY CASE c.subject_kind WHEN 'pool' THEN 0 ELSE 1 END, c.subject_id \
+             LIMIT 1";
+        let mut ordered = conn.prepare(ordered_sql)?;
+        if let Some((kind, id)) = ordered
+            .query_row(params![exchange_id, block, hash], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .optional()?
+        {
+            let subject = decode_subject(&kind, id)?;
+            validate_subject_on(conn, exchange_id, subject)?;
+            let cursor =
+                read_cursor_on(conn, subject)?.ok_or_else(|| PoolSyncError::CursorMissing {
+                    subject: subject_label(subject),
+                })?;
+            let _checked = classify_advance_cursor(&cursor, through, to)?;
+            return Ok(None);
+        }
+        return Ok(None);
+    }
+    let floor = encode_block(receipt_retention_floor(through.block_number))?;
+    // Bounded retention: receipts older than the horizon are dropped for the
+    // rows whose coordinate actually advances (a state-only move keeps them,
+    // matching the per-subject door). One statement covers the cohort.
+    conn.execute(
+        "DELETE FROM pool_sync_event_receipts \
+         WHERE block_number < ?1 \
+           AND EXISTS ( \
+             SELECT 1 FROM pool_sync_cursors c \
+             WHERE c.exchange_id = ?2 \
+               AND c.state IN ('catching_up', 'ready') \
+               AND c.subject_kind = pool_sync_event_receipts.subject_kind \
+               AND c.subject_id = pool_sync_event_receipts.subject_id \
+               AND (c.synced_through_block != ?3 \
+                    OR lower(c.synced_through_hash) != ?4) \
+           )",
+        params![floor, exchange_id, block, hash],
+    )?;
+    // One UPDATE advances every moving row; rows already at the target state
+    // and coordinate are excluded so changes() is the exact moved count.
+    conn.execute(
+        "UPDATE pool_sync_cursors \
+         SET state = ?1, \
+             synced_through_block = CASE \
+                 WHEN synced_through_block = ?2 \
+                      AND lower(synced_through_hash) = ?3 \
+                 THEN synced_through_block ELSE ?2 END, \
+             synced_through_hash = CASE \
+                 WHEN synced_through_block = ?2 \
+                      AND lower(synced_through_hash) = ?3 \
+                 THEN synced_through_hash ELSE ?3 END \
+         WHERE exchange_id = ?4 AND state IN ('catching_up', 'ready') \
+           AND (state != ?1 \
+                OR synced_through_block != ?2 \
+                OR lower(synced_through_hash) != ?3)",
+        params![to.as_str(), block, hash, exchange_id],
+    )?;
+    Ok(Some(conn.changes()))
+}
+
+/// Minimum cohort size for the all-live set-based coverage path.
+const BULK_COVERAGE_THRESHOLD: usize = 64;
+
 pub(crate) fn advance_coverage_on(
     conn: &Connection,
     exchange_id: i64,
@@ -798,7 +1063,6 @@ pub(crate) fn advance_coverage_on(
     through: BlockCoordinate,
     target: BlockCoordinate,
 ) -> Result<u64, PoolSyncError> {
-    let subjects = dedupe(subjects);
     if subjects.is_empty() {
         return Err(PoolSyncError::EmptyBatch);
     }
@@ -811,57 +1075,21 @@ pub(crate) fn advance_coverage_on(
     } else {
         PoolSyncState::CatchingUp
     };
+    if subjects.len() >= BULK_COVERAGE_THRESHOLD {
+        if let Some(advanced) =
+            try_advance_all_live_coverage(conn, exchange_id, subjects, through, to)?
+        {
+            return Ok(advanced);
+        }
+    }
+    let subjects = dedupe(subjects);
     // (subject, whether the coordinate itself advances)
     let mut moving: Vec<(PoolSubject, bool)> = Vec::new();
     for subject in &subjects {
         let cursor = require_cursor_on(conn, exchange_id, *subject)?;
-        if !matches!(
-            cursor.state,
-            PoolSyncState::CatchingUp | PoolSyncState::Ready
-        ) {
-            return Err(PoolSyncError::IllegalTransition {
-                subject: subject_label(*subject),
-                from: cursor.state,
-                to: "advance_coverage",
-            });
+        if let Some(advances_coordinate) = classify_advance_cursor(&cursor, through, to)? {
+            moving.push((*subject, advances_coordinate));
         }
-        let Some(current) = cursor.synced_through else {
-            return Err(PoolSyncError::InconsistentCursor {
-                subject: subject_label(*subject),
-                detail: format!("state {} states no synced_through coordinate", cursor.state),
-            });
-        };
-        if through == current {
-            // Same coordinate: the coordinate write is redundant, but the
-            // readiness judgment is not — record the move only when the state
-            // actually changes.
-            if cursor.state != to {
-                moving.push((*subject, false));
-            }
-            continue;
-        }
-        if through.block_number == current.block_number {
-            return Err(PoolSyncError::CoverageConflict {
-                subject: subject_label(*subject),
-                block: through.block_number,
-                current,
-                attempted: through,
-            });
-        }
-        if through < current {
-            return Err(PoolSyncError::CoverageRegression {
-                subject: subject_label(*subject),
-                current,
-                attempted: through,
-            });
-        }
-        if cursor.snapshot.is_none() {
-            return Err(PoolSyncError::InconsistentCursor {
-                subject: subject_label(*subject),
-                detail: format!("state {} states no snapshot coordinate", cursor.state),
-            });
-        }
-        moving.push((*subject, true));
     }
     let block = encode_block(through.block_number)?;
     let hash = through.block_hash.to_string();
@@ -1233,6 +1461,99 @@ pub(crate) fn all_cursors_on(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter().map(decode_cursor).collect()
+}
+
+/// Read the cursors of the named subjects that are registered for
+/// `exchange_id`, in one exchange-scoped scan rather than one point query
+/// per subject. The result is ordered by `(subject_kind, subject_id)` as
+/// stored, which is stable across calls.
+///
+/// # Errors
+///
+/// [`PoolSyncError`] when a stored row does not decode, or the underlying
+/// SQLite failure.
+pub(crate) fn cursors_among_on(
+    conn: &Connection,
+    exchange_id: i64,
+    subjects: &[PoolSubject],
+) -> Result<Vec<PoolSyncCursor>, PoolSyncError> {
+    if subjects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted: HashSet<PoolSubject> = subjects.iter().copied().collect();
+    let cursors = all_cursors_on(conn, exchange_id)?;
+    Ok(cursors
+        .into_iter()
+        .filter(|cursor| wanted.contains(&cursor.subject()))
+        .collect())
+}
+
+/// Every durable receipt position for one exchange, ordered by subject and
+/// position. Used by the coordinator's receipt cache so one scan's duplicate
+/// checks do not become one point query per event.
+///
+/// # Errors
+///
+/// [`PoolSyncError`] when a stored row does not decode, or the underlying
+/// SQLite failure.
+pub(crate) fn all_receipt_positions_on(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Vec<(PoolSubject, u64, u64)>, PoolSyncError> {
+    let mut statement = conn.prepare(
+        "SELECT subject_kind, subject_id, block_number, log_index \
+         FROM pool_sync_event_receipts WHERE exchange_id = ?1 \
+         ORDER BY subject_kind, subject_id, block_number, log_index",
+    )?;
+    let rows = statement
+        .query_map(params![exchange_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut positions = Vec::with_capacity(rows.len());
+    for (kind, id, block, log_index) in rows {
+        let subject = decode_subject(&kind, id)?;
+        let block = u64::try_from(block)
+            .map_err(|_| PoolSyncError::Decode(format!("receipt block {block} is not a height")))?;
+        let log_index = u64::try_from(log_index).map_err(|_| {
+            PoolSyncError::Decode(format!("receipt log index {log_index} is negative"))
+        })?;
+        positions.push((subject, block, log_index));
+    }
+    Ok(positions)
+}
+
+/// The family rows owned by `exchange_id`, split into `pools.id` and
+/// `managed_pools.id` lists sorted ascending. Used by the coordinator's
+/// receipt cache for O(log n) subject validation without storing a hash map of
+/// millions of subjects.
+///
+/// # Errors
+///
+/// The underlying SQLite failure.
+pub(crate) fn exchange_subject_ids_on(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<(Vec<i64>, Vec<i64>), PoolSyncError> {
+    let mut pools_statement =
+        conn.prepare("SELECT id FROM pools WHERE exchange_id = ?1 ORDER BY id")?;
+    let pools = pools_statement
+        .query_map(params![exchange_id], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut managed_statement = conn.prepare(
+        "SELECT m.id FROM managed_pools m \
+         JOIN pool_managers pm ON pm.id = m.manager_id \
+         WHERE pm.exchange_id = ?1 ORDER BY m.id",
+    )?;
+    let managed = managed_statement
+        .query_map(params![exchange_id], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((pools, managed))
 }
 
 /// The derived report for one exchange, read from its cursor rows in

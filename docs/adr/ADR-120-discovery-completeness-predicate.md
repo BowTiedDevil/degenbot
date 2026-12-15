@@ -1,6 +1,6 @@
 # ADR-120 — Discovery completeness is a two-sided predicate
 
-- Status: **proposed**
+- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4)**
 - Decided: during `ITMPEG` boundary 6
 - Supersedes: nothing
 - Related: [ADR-119](ADR-119-moving-pin-pool-synchronization.md) (the coordinator this predicate governs), [ADR-073](ADR-073-central-dispatch-census.md) (the census whose scan is broader than its rule)

@@ -96,8 +96,8 @@ one data-driven pair.
 
 | Command | Flags | Behaviour |
 |---|---|---|
-| `pool update` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--to-block <BLOCK>` (default: the finalized-bounded target below), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | Advance liquidity-pool state for every activated exchange, committing per chunk. Every chunk is verified against on-chain truth before its persist commits (no flag disables it). |
-| `pool sync` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--checkpoint-cadence <BLOCKS>` (default `32`), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | The same engine under its unbounded stopping policy: catch up to the finalized baseline, then follow the observed head one block at a time until interrupted. It takes no target. |
+| `pool update` | `--to-block <BLOCK>`, `--chunk <BLOCKS>` (default only; non-default refused), `--max-block-range <BLOCKS>` (default only; non-default refused), `--verify-all` / `--no-verify-all` (default: off; `--verify-all` is refused), `--verify-all-interval <BLOCKS>` | Coordinator-driven: every activated exchange advances through per-pool snapshot/synced-through cursors toward the target ceiling, with fresh per-batch pins. Catch-up scans commit in bounded 100,000-block chunks (`CATCH_UP_SCAN_CHUNK_BLOCKS`); snapshot batches follow once catch-up reaches the head. Discovery uses each family’s factory census and creation-event scan; no bootstrap command or registry manifest exists. |
+| `pool sync` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--checkpoint-cadence <BLOCKS>` (default `32`), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | The retained forward chunk engine for already-initialized exchanges: catch up to the finalized baseline, then follow the observed head one block at a time until interrupted. It takes no target and no registry manifest; an uninitialized exchange is refused loudly with `ColdBootRequired`. A new coordinator cold start cannot be consumed by `pool sync` or Python `run_pool_update`: the coordinator leaves the legacy exchange marker `NULL`/`cold_boot`, so both refuse until the deferred unified-follow / legacy exchange-marker migration lands. |
 | `pool reset` | `--chain <CHAIN>` and `--name <NAME>` (both required), `--dry-run` | Reset exactly ONE exchange: purge its pools, liquidity maps, and continuous evidence, then re-seed the cold-boot substrate a fresh activation writes, in one transaction under the exclusive maintenance fence. There is no all-exchanges form. |
 | `pool verify` | `--rpc-url <URL>`, `--chain <CHAIN_ID>`, `--block <BLOCK>`, `--pool <POOL>`, `--family <v3\|v4>` (all required), `--pool-manager <ADDRESS>` (V4 only) | Compare a pool's committed liquidity map against on-chain truth at `--block`; prints GREEN/RED with named divergences. |
 
@@ -105,17 +105,18 @@ one data-driven pair.
 `<number>`) with an optional `:offset`, e.g. `latest:-64` or `safe:128`.
 `aave update` accepts the same vocabulary.
 
-Omitting `--to-block` resolves the default target to the chain's actual
-finalized block. An explicit `latest:-64` is exactly 64 blocks behind the tip —
-it is neither the default nor a finality guarantee — and a bare tag resolves to
-that tag's actual block.
-
-No target is refused for its height (ADR-111 D2). A run advances journal-free only
-up to the observed finalized watermark and reports the blocks between that
-watermark and its own target as deferred follow-phase work, so a bare `latest`, a
-bare `finalized`, and an explicit `latest:-64` are all safe targets. A numeric
-`--to-block` is exact and takes no chain read. A provider that cannot answer
-`finalized` refuses the run instead of falling back to a tip-relative target.
+`pool update` is coordinator-driven: an omitted `--to-block` (or a bare
+`latest`, which states no ceiling) drives until no pool is pending; a numeric
+target or other tag resolves to an exact target ceiling. `pool sync` takes no
+target: its retained forward engine catches up to the observed finalized
+watermark, then follows the observed head, and refuses an uninitialized
+exchange with `ColdBootRequired`. A coordinator cold start leaves the legacy
+exchange marker `NULL`/`cold_boot`; until the deferred unified-follow / legacy
+exchange-marker migration lands, neither `pool sync` nor Python
+`run_pool_update` can consume it. A forward run advances journal-free only up
+to the observed finalized watermark and reports blocks above that watermark as
+deferred follow-phase work; a provider that cannot answer `finalized` refuses
+that forward run instead of falling back to a tip-relative target.
 
 ### `degenbot aave`
 

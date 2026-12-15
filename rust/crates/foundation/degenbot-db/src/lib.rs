@@ -176,8 +176,6 @@ pub mod sql_ledger;
 pub mod sync;
 /// The whole-database updater status read; see [`updater_status`] (ADR-112 D11).
 pub mod updater_status;
-/// The durable V4 archive-delta replay sidecar; see [`v4_replay_sidecar`].
-pub mod v4_replay_sidecar;
 /// The durable verification passes: which pass ran, at which block, over which
 /// scope, and when (ADR-111 D13/D14); see [`verification`].
 pub mod verification;

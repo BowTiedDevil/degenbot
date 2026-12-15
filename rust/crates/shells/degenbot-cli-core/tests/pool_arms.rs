@@ -63,7 +63,6 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: Some("bogus".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -101,7 +100,6 @@ fn pool_update_default_and_latest_take_no_target_read() {
             &Command::Pool(PoolCommand::Update {
                 chunk_size: 10_000,
                 max_block_range: 10_000,
-                registry_manifest: None,
                 to_block: to_block.clone(),
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -142,7 +140,6 @@ fn pool_update_refuses_the_retired_chunk_loop_inputs() {
             PoolCommand::Update {
                 chunk_size: 500,
                 max_block_range: 10_000,
-                registry_manifest: None,
                 to_block: Some("100".to_string()),
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -153,7 +150,6 @@ fn pool_update_refuses_the_retired_chunk_loop_inputs() {
             PoolCommand::Update {
                 chunk_size: 10_000,
                 max_block_range: 512,
-                registry_manifest: None,
                 to_block: Some("100".to_string()),
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -164,23 +160,11 @@ fn pool_update_refuses_the_retired_chunk_loop_inputs() {
             PoolCommand::Update {
                 chunk_size: 10_000,
                 max_block_range: 10_000,
-                registry_manifest: None,
                 to_block: Some("100".to_string()),
                 verify_all: true,
                 verify_all_interval: 1_000_000,
             },
             "--verify-all",
-        ),
-        (
-            PoolCommand::Update {
-                chunk_size: 10_000,
-                max_block_range: 10_000,
-                registry_manifest: Some(std::path::PathBuf::from("/tmp/registry.json")),
-                to_block: Some("100".to_string()),
-                verify_all: false,
-                verify_all_interval: 1_000_000,
-            },
-            "--registry-manifest",
         ),
     ];
     for (command, expected) in cases {
@@ -215,7 +199,6 @@ fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -251,77 +234,6 @@ fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
 }
 
 #[test]
-fn pool_update_v4_replay_is_exempt_from_the_retired_input_gate() {
-    // B7-C2: the retired inputs are retired for the COORDINATOR path only. The V4
-    // archive-replay arm requires a registry manifest and owns its own verify and
-    // width knobs, so the gate must not intercept it — otherwise the retained arm
-    // is unreachable. Selection is proven by the arm's own manifest load, which is
-    // the first thing it does.
-    let dir = TempDir::new().unwrap();
-    let db = write_db(dir.path());
-    let e = env_with_rpc();
-    let ctx = CliContext::new(&e).with_database(db.display().to_string());
-    let prompter = NoPrompt::new();
-    let manifest = dir.path().join("v4-registry.json");
-    let manifest_text = manifest.display().to_string();
-    let replay = run(
-        &Command::Pool(PoolCommand::UpdateWithV4Replay {
-            chunk_size: 500,
-            max_block_range: 512,
-            registry_manifest: Some(manifest.clone()),
-            to_block: Some("100".to_string()),
-            verify_all: true,
-            verify_all_interval: 1_000_000,
-            archive_node: "http://127.0.0.1:1".to_string(),
-            scan_limit: None,
-        }),
-        &ctx,
-        &prompter,
-    );
-    match replay.error() {
-        Some(CliError::InvalidArgument(message)) => {
-            assert!(
-                message.contains("pool registry manifest"),
-                "the replay arm was selected and failed loading its own manifest: {message}"
-            );
-            assert!(
-                message.contains(&manifest_text),
-                "the failure names the manifest it tried: {message}"
-            );
-            assert!(
-                !message.contains("not consumed by the coordinator-driven update path"),
-                "the retired-input gate must not intercept the replay arm: {message}"
-            );
-        }
-        other => panic!("expected the replay arm's manifest refusal, got {other:?}"),
-    }
-
-    // The same inputs on the plain coordinator path are still refused: the
-    // exemption is the replay arm's, not a general relaxation.
-    let plain = run(
-        &Command::Pool(PoolCommand::Update {
-            chunk_size: 500,
-            max_block_range: 512,
-            registry_manifest: Some(manifest),
-            to_block: Some("100".to_string()),
-            verify_all: true,
-            verify_all_interval: 1_000_000,
-        }),
-        &ctx,
-        &prompter,
-    );
-    match plain.error() {
-        Some(CliError::InvalidArgument(message)) => {
-            assert!(
-                message.contains("--verify-all"),
-                "the coordinator path still refuses the retired verification policy: {message}"
-            );
-        }
-        other => panic!("expected the retired-input refusal, got {other:?}"),
-    }
-}
-
-#[test]
 fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
     // A numeric target takes no chain read, the CLI's live-provider wrapper
     // builds an HTTP transport WITHOUT dialing (connection-pool construction is
@@ -336,7 +248,6 @@ fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -386,7 +297,6 @@ fn pool_update_cancel_is_a_truthful_incomplete_report() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -435,7 +345,6 @@ fn pool_update_without_a_chain_id_is_a_config_failure() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -530,7 +439,6 @@ fn prompt_plans_are_none_for_both_pool_arms() {
         PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: None,
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -723,7 +631,6 @@ fn pool_sync_refuses_a_zero_width_before_any_rpc() {
             PoolCommand::Sync {
                 chunk_size: 0,
                 max_block_range: 10_000,
-                registry_manifest: None,
                 checkpoint_cadence: 32,
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -734,7 +641,6 @@ fn pool_sync_refuses_a_zero_width_before_any_rpc() {
             PoolCommand::Sync {
                 chunk_size: 10_000,
                 max_block_range: 10_000,
-                registry_manifest: None,
                 checkpoint_cadence: 0,
                 verify_all: false,
                 verify_all_interval: 1_000_000,
@@ -801,7 +707,6 @@ fn drop_failure_message(db_path: &Path) -> String {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -1079,7 +984,6 @@ fn run_pool_update_against(
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            registry_manifest: None,
             to_block,
             verify_all: false,
             verify_all_interval: 1_000_000,

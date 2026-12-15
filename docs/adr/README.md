@@ -149,8 +149,8 @@ The load-bearing decisions behind the two-consumer architecture:
 | [116](ADR-116-devcontainer-runs-the-distro-rust.md) | The devcontainer runs the distro's Rust at the MSRV floor instead of a rustup-managed stream | accepted (implemented) |
 | [117](ADR-117-profit-asset-set-and-the-per-shape-currency-bridge-contract.md) | The profit-asset set and the per-shape currency-bridge contract | accepted (design; implementation tracked by epic `QISN7B`) |
 | [118](ADR-118-certified-compiler-builds.md) | Certified compiler builds — the tag names semantics; a compiler bump appends a build | accepted (implemented) |
-| [119](ADR-119-moving-pin-pool-synchronization.md) | Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator | proposed (design; implementation tracked by epic `ITMPEG`) |
-| [120](ADR-120-discovery-completeness-predicate.md) | Discovery completeness is a two-sided predicate — never complete with an unreconciled candidate, always complete when none remains; a withheld V4 `Initialize` is an accepted, named limit | proposed (design; the property matrix binds P1–P4 per family and scope case; limit 5 records the V4 truncation gap with its red tripwire) |
+| [119](ADR-119-moving-pin-pool-synchronization.md) | Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator | accepted (implemented; live Base V4 rollout 3,489,683 ready at 70,547,091) |
+| [120](ADR-120-discovery-completeness-predicate.md) | Discovery completeness is a two-sided predicate — never complete with an unreconciled candidate, always complete when none remains; a withheld V4 `Initialize` is an accepted, named limit | accepted (implemented; live Base V4 registry completed with 0 pending pools; property matrix binds P1–P4) |
 
 ## Historical — provenance only
 

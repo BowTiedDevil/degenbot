@@ -73,27 +73,6 @@ pub struct V4PoolSnapshot {
     pub liquidity_map: LiquidityMap,
 }
 
-/// One V4 pool's mutable scalars at a pinned block: the grouped
-/// slot0+liquidity read without any bitmap or tick-state reads.
-///
-/// This is the scalar half of [`V4PoolSnapshot`]; both types are produced by
-/// the same `read_scalar_states` internals, so identity checks, manager
-/// grouping, block pinning, dynamic-fee handling, and reserved-bit and
-/// domain validation are identical between the two reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct V4PoolScalars {
-    /// The PoolManager that supplied the storage words.
-    pub pool_manager: Address,
-    /// The manager-scoped pool identity.
-    pub pool_id: B256,
-    /// The validated immutable key. A dynamic pool retains the exact sentinel.
-    pub pool_key: V4PoolKey,
-    /// The decoded Slot0 word.
-    pub slot0: V4Slot0,
-    /// The pool's current active liquidity.
-    pub liquidity: u128,
-}
-
 /// Read one complete V4 snapshot through the bounded multi-pool reader.
 ///
 /// # Errors
@@ -148,9 +127,14 @@ pub async fn fetch_v4_snapshots(
     let mut ledger = BitmapWordLedger::new(pools, &bounds)?;
     let mut bitmaps: Vec<HashMap<i32, U256>> = (0..pools.len()).map(|_| HashMap::new()).collect();
     let mut ticks: Vec<HashMap<i32, TickInfo>> = (0..pools.len()).map(|_| HashMap::new()).collect();
-    let mut tick_keys = Vec::with_capacity(READ_WAVE_CALL_BUDGET);
+    let mut tick_keys = Vec::new();
+    // Bound one bitmap wave to enough requests to fill every configured
+    // in-flight lane: previously each wave held only ~one envelope and the
+    // outer loop awaited it before starting the next, serializing the whole
+    // snapshot batch regardless of max_in_flight.
+    let wave_budget = READ_WAVE_CALL_BUDGET.saturating_mul(max_in_flight.get());
 
-    for (start, end) in bitmap_wave_ranges(&bounds)? {
+    for (start, end) in bitmap_wave_ranges(&bounds, wave_budget)? {
         let (calls, requests) = bitmap_requests(pools, &bounds, start, end)?;
         if requests.len() != calls.len() {
             return Err(decode_error(format!(
@@ -203,7 +187,7 @@ pub async fn fetch_v4_snapshots(
                         v4_pool_state_base_slot(pools[request.pool_index].pool_id),
                         tick,
                     ));
-                    if tick_keys.len() == READ_WAVE_CALL_BUDGET {
+                    if tick_keys.len() >= wave_budget {
                         flush_tick_wave(
                             transport,
                             &mut tick_keys,
@@ -237,46 +221,6 @@ pub async fn fetch_v4_snapshots(
                     pool.pool_key.tick_spacing,
                 ),
             }
-        })
-        .collect())
-}
-
-/// Read only the V4 scalars (Slot0 + active liquidity) for `pools`, in input
-/// order, with the same manager-grouped two-slot `extsload` per pool, the
-/// same pinned block, and the same validation as [`fetch_v4_snapshots`] —
-/// but no bitmap-word or tick-slot reads. This is the verification read a
-/// replayed tick history is checked against: its slot0/liquidity must match
-/// the snapshot scalars exactly.
-///
-/// Static fees must equal Slot0's `lpFee`. Exactly `0x800000` marks a dynamic
-/// key; its current `lpFee` may differ and the returned key retains the sentinel.
-///
-/// # Errors
-///
-/// Returns [`ProviderError::InvalidParams`] for invalid identity, spacing, or
-/// fee, [`ProviderError::DecodingError`] for malformed responses, zero Slot0,
-/// reserved bits, or inconsistent scalars, and the transport's own error
-/// when any required read fails.
-pub async fn fetch_v4_scalars(
-    transport: &impl ContractRead,
-    pools: &[V4PoolSnapshotSpec],
-    block: u64,
-    max_in_flight: NonZeroUsize,
-) -> ProviderResult<Vec<V4PoolScalars>> {
-    validate_specs(pools)?;
-    if pools.is_empty() {
-        return Ok(Vec::new());
-    }
-    let states = read_scalar_states(transport, pools, block, max_in_flight).await?;
-    Ok(pools
-        .iter()
-        .zip(states)
-        .map(|(pool, state)| V4PoolScalars {
-            pool_manager: pool.pool_manager,
-            pool_id: pool.pool_id,
-            pool_key: pool.pool_key.clone(),
-            slot0: state.slot0,
-            liquidity: state.liquidity,
         })
         .collect())
 }
@@ -526,13 +470,16 @@ fn bitmap_word_bounds(tick_spacing: i32) -> ProviderResult<(i16, i16)> {
     Ok((lowest, highest))
 }
 
-fn bitmap_wave_ranges(bounds: &[(i16, i16)]) -> ProviderResult<Vec<(usize, usize)>> {
+fn bitmap_wave_ranges(
+    bounds: &[(i16, i16)],
+    wave_budget: usize,
+) -> ProviderResult<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut used = 0usize;
     for (index, &(lowest, highest)) in bounds.iter().enumerate() {
         let count = word_count(lowest, highest)?;
-        if used > 0 && used.saturating_add(count) > READ_WAVE_CALL_BUDGET {
+        if used > 0 && used.saturating_add(count) > wave_budget {
             ranges.push((start, index));
             start = index;
             used = 0;
@@ -784,12 +731,16 @@ mod tests {
     use super::*;
     use crate::boot_read_test_support::ScriptedBootTransport;
     use crate::multicall3::MULTICALL3_ADDRESS;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use alloy::dyn_abi::{DynSolType, DynSolValue};
     use alloy::primitives::{Address, Bytes, U128, U256};
     use degenbot_pools::{
-        encode_v4_slot0, encode_v4_tick_info_slot, v4_pool_id, v4_pool_state_base_slot,
-        v4_slot0_slot, v4_tick_bitmap_word_slot, v4_tick_mapping_slot, PoolTickCoverage,
-        V4Slot0Parts,
+        encode_v4_slot0, encode_v4_tick_info_slot, v4_liquidity_slot, v4_pool_id,
+        v4_pool_state_base_slot, v4_slot0_slot, v4_tick_bitmap_word_slot, v4_tick_mapping_slot,
+        PoolTickCoverage, V4Slot0Parts,
     };
 
     const BLOCK: u64 = 42;
@@ -1141,106 +1092,6 @@ mod tests {
             "got {error:?}"
         );
         assert_eq!(transport.batch_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn scalar_only_read_matches_snapshot_scalars_without_bitmap_or_tick_reads() {
-        let static_pool = spec(3_000);
-        let dynamic_pool = spec(V4_DYNAMIC_FEE_FLAG);
-        let pools = [static_pool.clone(), dynamic_pool.clone()];
-        // Both pools share one manager, so the grouped scalar read loads
-        // them in ONE four-slot extsload call; the scripted answer keys on
-        // that combined call.
-        let scalar_slots: Vec<B256> = pools
-            .iter()
-            .flat_map(|pool| {
-                let state = v4_pool_state_base_slot(pool.pool_id);
-                [
-                    slot_word(v4_slot0_slot(state)),
-                    slot_word(v4_liquidity_slot(state)),
-                ]
-            })
-            .collect();
-        let script_scalars = || {
-            ScriptedBootTransport::new().answer(
-                static_pool.pool_manager,
-                extsload(&scalar_slots),
-                extsload_answer(&[
-                    slot0_word(&static_pool),
-                    U256::from(111u64),
-                    slot0_with_lp_fee(500),
-                    U256::from(222u64),
-                ]),
-            )
-        };
-        // The scalar-only transport scripts ONLY the scalar call: any bitmap
-        // or tick read would be an unscripted-call error, so succeeding here
-        // proves the scalar read never issues one.
-        let scalar_transport = script_scalars();
-        let scalars = fetch_v4_scalars(&scalar_transport, &pools, BLOCK, NonZeroUsize::MIN)
-            .await
-            .expect("scalar-only read serves the static and dynamic pools");
-        assert_eq!(scalars.len(), 2);
-        assert_eq!(
-            scalar_transport.batch_calls(),
-            1,
-            "both pools ride one manager-grouped scalar envelope"
-        );
-        assert_eq!(
-            aggregate3_envelope_slot_counts(&scalar_transport),
-            vec![4],
-            "two slots per pool, no bitmap or tick slots"
-        );
-        assert_eq!(scalars[0].liquidity, 111);
-        assert_eq!(scalars[1].pool_key.fee, V4_DYNAMIC_FEE_FLAG);
-        assert_eq!(scalars[1].slot0.lp_fee, U256::from(500u64));
-        assert_eq!(scalars[1].liquidity, 222);
-
-        let snapshot_transport = script_bitmaps(script_scalars(), &static_pool, &[]);
-        let snapshot_transport = script_bitmaps(snapshot_transport, &dynamic_pool, &[]);
-        let snapshots = fetch_v4_snapshots(&snapshot_transport, &pools, BLOCK, NonZeroUsize::MIN)
-            .await
-            .expect("snapshot read over the same scripted state");
-        assert!(
-            snapshot_transport.batch_calls() > scalar_transport.batch_calls(),
-            "the snapshot spent bitmap reads the scalar read did not"
-        );
-        for (scalar, snapshot) in scalars.iter().zip(&snapshots) {
-            assert_eq!(scalar.pool_manager, snapshot.pool_manager);
-            assert_eq!(scalar.pool_id, snapshot.pool_id);
-            assert_eq!(scalar.pool_key, snapshot.pool_key);
-            assert_eq!(scalar.slot0, snapshot.slot0);
-            assert_eq!(scalar.liquidity, snapshot.liquidity);
-        }
-    }
-
-    #[tokio::test]
-    async fn scalar_only_read_of_no_pools_is_empty_and_reads_nothing() {
-        let transport = ScriptedBootTransport::new();
-        let scalars = fetch_v4_scalars(&transport, &[], BLOCK, NonZeroUsize::MIN)
-            .await
-            .expect("an empty pool list reads as an empty result");
-        assert!(scalars.is_empty());
-        assert_eq!(transport.batch_calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn scalar_only_read_refuses_a_pool_id_that_does_not_match_its_key_before_any_read() {
-        let mut bad = spec(3_000);
-        bad.pool_id = B256::from([0xEE; 32]);
-        let transport = ScriptedBootTransport::new();
-        let error = fetch_v4_scalars(&transport, &[bad], BLOCK, NonZeroUsize::MIN)
-            .await
-            .expect_err("a mismatched pool id is refused");
-        assert!(
-            matches!(error, ProviderError::InvalidParams { .. }),
-            "expected InvalidParams, got {error:?}"
-        );
-        assert_eq!(
-            transport.batch_calls(),
-            0,
-            "identity refusal precedes any read"
-        );
     }
 
     #[tokio::test]
@@ -1778,6 +1629,103 @@ mod tests {
             );
             assert_eq!(transport.calls(), Vec::new());
         }
+    }
+
+    /// Wraps the scripted transport with a delay and active-request gauge to
+    /// prove the V4 snapshot wave stream really runs requests concurrently at
+    /// the configured `max_in_flight` bound.
+    struct ConcurrencyProbeTransport {
+        inner: Arc<ScriptedBootTransport>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+
+    impl ContractRead for ConcurrencyProbeTransport {
+        fn call(
+            &self,
+            to: Address,
+            data: Bytes,
+            block: Option<u64>,
+        ) -> impl std::future::Future<Output = ProviderResult<Bytes>> + Send {
+            let inner = Arc::clone(&self.inner);
+            let active = Arc::clone(&self.active);
+            let max_active = Arc::clone(&self.max_active);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let result = inner.call(to, data, block).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                result
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_bitmap_waves_fill_the_configured_in_flight_bound() {
+        let manager = Address::repeat_byte(2);
+        let pools: Vec<V4PoolSnapshotSpec> = (0..2_200_u32)
+            .map(|index| {
+                let pool_key = V4PoolKey {
+                    currency0: Address::ZERO,
+                    currency1: Address::repeat_byte(1),
+                    fee: index + 1,
+                    tick_spacing: 60,
+                    hooks: Address::ZERO,
+                };
+                V4PoolSnapshotSpec {
+                    pool_manager: manager,
+                    pool_id: v4_pool_id(&pool_key),
+                    pool_key,
+                }
+            })
+            .collect();
+        let mut scripted = ScriptedBootTransport::new();
+        for group in pools.chunks(EXTSLOAD_SLOT_BATCH / 2) {
+            let slots: Vec<B256> = group
+                .iter()
+                .flat_map(|pool| {
+                    let state = v4_pool_state_base_slot(pool.pool_id);
+                    [
+                        slot_word(v4_slot0_slot(state)),
+                        slot_word(v4_liquidity_slot(state)),
+                    ]
+                })
+                .collect();
+            let values: Vec<U256> = group
+                .iter()
+                .flat_map(|pool| [slot0_word(pool), U256::from(1u64)])
+                .collect();
+            scripted = scripted.answer(manager, extsload(&slots), extsload_answer(&values));
+        }
+        for pool in &pools {
+            scripted = script_bitmaps(scripted, pool, &[]);
+        }
+        let probe = ConcurrencyProbeTransport {
+            inner: Arc::new(scripted),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let snapshots = fetch_v4_snapshots(
+            &probe,
+            &pools,
+            BLOCK,
+            NonZeroUsize::new(64).expect("nonzero concurrency"),
+        )
+        .await
+        .expect("all snapshot envelopes answer");
+
+        assert_eq!(snapshots.len(), pools.len());
+        let observed = probe.max_active.load(Ordering::SeqCst);
+        assert!(
+            observed > 16,
+            "bitmap waves must not serialize below the old 16-request bound; observed {observed}"
+        );
+        assert!(
+            observed <= 64,
+            "in-flight requests must respect max_in_flight=64; observed {observed}"
+        );
     }
 
     #[tokio::test]

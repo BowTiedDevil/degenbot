@@ -186,6 +186,9 @@ pub struct StubState {
     /// Whether `eth_getLogs` refuses every range as unavailable (a node past its
     /// log-retention window).
     pub log_range_unavailable: bool,
+    /// Whether `eth_getLogs` answers HTTP 503 directly (a transient endpoint
+    /// failure, not a JSON-RPC historical refusal).
+    pub log_http_503: bool,
     /// Every JSON-RPC request the stub answered, whatever its method.
     pub requests: usize,
 }
@@ -219,6 +222,7 @@ impl StubState {
             eth_calls: 0,
             call_pins: Vec::new(),
             log_range_unavailable: false,
+            log_http_503: false,
             requests: 0,
         }
     }
@@ -466,6 +470,14 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
             Ok(body)
         }
         "eth_getLogs" => {
+            if held.log_http_503 {
+                return write_http_status(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    "node eth_call capacity saturated\n",
+                );
+            }
             if held.log_range_unavailable {
                 return write_response(
                     stream,
@@ -935,6 +947,21 @@ pub fn v3_pool_created_log(
         B256::new(fee_word),
     ];
     v4_log(factory, topics, data, block, log_index)
+}
+
+fn write_http_status(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
 }
 
 fn write_response(stream: &mut TcpStream, response: &Value) -> std::io::Result<()> {

@@ -708,8 +708,9 @@ print(activation.exchange_id, activation.already_active)
 del writer  # the shared maintenance hold ends here
 ```
 
-Creation states the bootstrap origin, so the exchange a driver or a fixture
-creates can be chunked from block 1 without any direct cursor write.
+Creation states the cold-boot origin. The coordinator (`pool update`) initializes
+that exchange; the retained forward engine refuses it with `ColdBootRequired`
+until it is initialized, so no direct cursor write is needed.
 
 An activation of a row that is already active writes **nothing** and reports
 `already_active=True`, the supplied manager row included: a re-stated activation
@@ -736,15 +737,15 @@ claim the next chunk is validated against:
 | Stored `(last_update_block, cursor_origin)` | `activate(...)` |
 | --- | --- |
 | `(NULL, NULL)` — a row that never claimed anything | stamps `cold_boot` beside the flag |
-| `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
+| `(NULL, cold_boot)` — a cold-boot start (coordinator initializes it) | accepted unchanged |
 | `(marker, forward)` — exact forward progress | accepted unchanged |
-| `(marker, continuous)` — the resume state a unified run writes | accepted unchanged |
+| `(marker, continuous)` — the resume state an initialized forward run writes | accepted unchanged |
 | `(marker, NULL)`, `(NULL, forward)`, `(NULL, continuous)`, `(marker, cold_boot)` | `ValueError`: an administrative reset is required |
 | `unknown`, any other origin | `ValueError`: an administrative reset is required |
 
 An absent `cursor_origin` is the schema's spelling of `unknown` — the chunk
 validation reads it that way — so a marker without an origin is ambiguous
-progress, not a bootstrap start. Nothing is guessed or erased: a refused
+progress, not a cold-boot start. Nothing is guessed or erased: a refused
 activation writes neither the flag nor the cursor, and deactivation
 (`deactivate_named`) changes the flag alone, keeping an ambiguous cursor for
 the operator's reset.

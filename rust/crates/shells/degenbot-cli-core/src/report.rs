@@ -803,33 +803,6 @@ impl CoordinatedSync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolReport {
-    Updated {
-        chain_id: i64,
-        from_block: u64,
-        to_block: u64,
-        /// The blocks the run's own request named above the observed finalized
-        /// watermark: follow-phase work, never advanced journal-free
-        /// (ADR-111 D2). `None` when the request sat at or below it.
-        deferred_above: Option<u64>,
-        chunks_committed: usize,
-        total_pools_written: usize,
-        total_liquidity_applies: usize,
-        /// The chain's durable trust mark, when the run's first pass over
-        /// inherited data recorded one (ADR-111 D13/Q16). `None` means no pass
-        /// was owed: a cold boot, or a map that was already verified.
-        verified: Option<degenbot_db::VerificationPass>,
-    },
-    /// `pool update` stopped at a chunk boundary on a cooperative cancel —
-    /// a terminal outcome, not a failure. The committed chunks stay durable and
-    /// the counts are the progress the run reached.
-    UpdateCancelled {
-        chain_id: i64,
-        /// The highest committed chunk end (`0` when nothing committed).
-        committed_through: u64,
-        chunks_committed: usize,
-        total_pools_written: usize,
-        total_liquidity_applies: usize,
-    },
     /// `pool sync`: the branch the follower advanced and why it stopped. The run
     /// recorded the same reason, so the report and the record cannot disagree.
     Synced {
@@ -888,67 +861,6 @@ impl PoolReport {
     #[must_use]
     pub fn render_lines(&self) -> Vec<String> {
         match self {
-            Self::Updated {
-                chain_id,
-                from_block,
-                to_block,
-                deferred_above,
-                chunks_committed,
-                total_pools_written,
-                total_liquidity_applies,
-                verified,
-            } => {
-                let first = if *chunks_committed == 0 && from_block > to_block {
-                    format!(
-                        "Chain {chain_id}: already covered through block {to_block}; no update chunks \
-                         committed ({total_pools_written} pools written, {total_liquidity_applies} \
-                         liquidity applies)."
-                    )
-                } else {
-                    format!(
-                        "Chain {chain_id}: advanced {from_block}->{to_block} in {chunks_committed} \
-                         chunks ({total_pools_written} pools written, {total_liquidity_applies} \
-                         liquidity applies)."
-                    )
-                };
-                let mut lines = vec![first];
-                if let Some(requested) = deferred_above {
-                    lines.push(format!(
-                        "  the request named blocks through {requested}, above the observed \
-                         finalized watermark; those blocks are follow-phase work and were not \
-                         advanced journal-free."
-                    ));
-                }
-                if let Some(pass) = verified {
-                    lines.push(format!(
-                        "Liquidity map verified against chain truth: {} at block {} over {} \
-                         (recorded {} ms after the epoch) — the inherited map is trustworthy.",
-                        pass.kind.as_str(),
-                        pass.block_number,
-                        pass.scope,
-                        pass.verified_at_ms
-                    ));
-                }
-                lines
-            }
-            Self::UpdateCancelled {
-                chain_id,
-                committed_through,
-                chunks_committed,
-                total_pools_written,
-                total_liquidity_applies,
-            } => vec![format!(
-                "Chain {chain_id}: cancelled — {}; committed chunks stay durable.",
-                if *chunks_committed == 0 {
-                    "no chunk committed".to_string()
-                } else {
-                    format!(
-                        "{chunks_committed} chunks committed through block \
-                         {committed_through} ({total_pools_written} pools written, \
-                         {total_liquidity_applies} liquidity applies)"
-                    )
-                }
-            )],
             Self::Synced {
                 chain_id,
                 from_block,

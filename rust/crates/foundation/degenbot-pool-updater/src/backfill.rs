@@ -47,7 +47,7 @@ use std::time::Instant;
 
 use alloy::eips::BlockNumberOrTag;
 use alloy::network::Ethereum;
-use alloy::primitives::{Address, B256};
+use alloy::primitives::Address;
 use alloy::providers::Provider;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
@@ -57,26 +57,19 @@ use degenbot_db::sync::{
     FinalizedWatermark, FollowCandidate, JournalFreeChunk, JournalFreeTarget, Mode,
     PoolChunkEvidence, PoolChunkWriter, PoolCursor, PoolFollowEvidence, ProjectionFamily,
     ProjectionId, ProjectionWriterGuard, ResolvedStop, RunOutcome, RunRecord, RunRegistry,
-    RunStart, StagedClaim, StagedState, StopReason, StoppingPolicy, SurvivingAnchor, SyncError,
-    TargetSpec, TouchedPool,
+    RunStart, StopReason, StoppingPolicy, SurvivingAnchor, SyncError, TargetSpec, TouchedPool,
 };
 use degenbot_db::{
     DbError, PoolUpdaterDb, VerificationPass, VerificationPassKind, VerificationPassOutcome,
 };
-use degenbot_rpc::block_target::{observe_target_ceiling, BlockTargetError, TargetObservations};
+use degenbot_rpc::block_target::{observe_target_ceiling, BlockTargetError};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
-use crate::bootstrap::{
-    enumerator_for, run_cold_bootstrap, stop_reason as bootstrap_stop_reason, BootstrapError,
-    BootstrapStop, ColdBootSelection, NoBootstrapProgress, PoolBootstrapReport, PoolBootstrapSpec,
-    BOOTSTRAP_BATCH_SIZE,
-};
 use crate::fetch::{
     fetch_pool_created_logs_for_spec, fetch_v3_liquidity_logs_grouped,
     fetch_v4_liquidity_logs_grouped, PoolFamily,
 };
-use crate::registry::DiscoveredPoolSets;
 use crate::run::{
     apply_chunk_relations, compute_preverified_liquidity, map_pool_creations,
     verify_precomputed_maps, ChunkInputs, ChunkProgress, PoolCreationToWrite, ProgressSink,
@@ -93,8 +86,9 @@ use crate::verify::{
 /// names the command rather than the crate.
 pub const POOL_SYNC_FAMILY: &str = "pool-sync";
 
-/// The first block a cold-boot exchange is processed from: block 1, one past the
-/// genesis marker an `exchanges` row cannot state as "processed".
+/// The first block a forward run starts from when no higher cursor exists:
+/// block 1, one past the genesis marker an `exchanges` row cannot state as
+/// "processed".
 const COLD_BOOT_START: u64 = 1;
 
 /// The final report from one unified pool run.
@@ -130,9 +124,18 @@ pub struct PoolSyncReport {
 /// shared-pipeline failure.
 #[derive(Debug, thiserror::Error)]
 pub enum PoolSyncError {
-    /// A V2 cold-start snapshot could not be initialized at the run's target.
-    #[error("snapshot initialization: {0}")]
-    Bootstrap(#[from] BootstrapError),
+    /// An active exchange has never been initialized. Cold startup belongs to
+    /// the pool update coordinator; this forward engine only advances initialized
+    /// exchanges.
+    #[error(
+        "exchange {exchange_id} ({name}) is not initialized: run the pool update coordinator to cold-start it before the forward sync"
+    )]
+    ColdBootRequired {
+        /// The exchange that still needs a coordinator cold boot.
+        exchange_id: i64,
+        /// The exchange's configured name.
+        name: String,
+    },
     /// The target was refused, and there is no fallback target.
     #[error("block target: {0}")]
     Target(#[from] BlockTargetError),
@@ -179,21 +182,6 @@ pub fn run_pool_sync(
     db: &PoolUpdaterDb<'_>,
     spec: PoolSyncSpec,
 ) -> Result<PoolSyncReport, PoolSyncError> {
-    run_pool_sync_with_registry(db, spec, &DiscoveredPoolSets::default())
-}
-
-/// Advance a run with verified, externally discovered registries available to
-/// non-enumerable V3 factories and V4 PoolManagers (schema-v2 registries).
-///
-/// # Errors
-///
-/// Returns the same target, chain-binding, coordination, bootstrap, and shared
-/// pipeline refusals as [`run_pool_sync`].
-pub fn run_pool_sync_with_registry(
-    db: &PoolUpdaterDb<'_>,
-    spec: PoolSyncSpec,
-    discovered: &DiscoveredPoolSets,
-) -> Result<PoolSyncReport, PoolSyncError> {
     let PoolSyncSpec {
         chain_id,
         stopping,
@@ -216,7 +204,7 @@ pub fn run_pool_sync_with_registry(
         return Err(no_database().into());
     };
     let registry = RunRegistry::new(database)?;
-    let mut specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
+    let specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
     if specs.is_empty() {
         return Ok(PoolSyncReport {
             chain_id,
@@ -230,22 +218,15 @@ pub fn run_pool_sync_with_registry(
             outcome: StopReason::AlreadyAdvanced,
         });
     }
-    let initialization = match initialize_cold_exchanges(
-        &mut specs,
-        ColdInitContext {
-            db,
-            chain_id,
-            stopping: &stopping,
-            cancel: &cancel,
-            provider: &provider,
-            now_ms,
-            discovered,
-        },
-    )? {
-        ColdInitialization::NotRequired => None,
-        ColdInitialization::Completed(observations, report) => Some((observations, report)),
-        ColdInitialization::Cancelled(report) => return Ok(report),
-    };
+    if let Some(exchange) = specs.iter().find(|exchange| {
+        exchange.last_update_block.is_none()
+            || exchange.cursor_origin.as_deref() == Some("cold_boot")
+    }) {
+        return Err(PoolSyncError::ColdBootRequired {
+            exchange_id: exchange.id,
+            name: exchange.name.clone(),
+        });
+    }
 
     // A policy that names its block filters the scope set before the fence is
     // taken, so a scope at or past that block is already advanced for this run: it
@@ -261,24 +242,17 @@ pub fn run_pool_sync_with_registry(
         })
         .collect();
     if specs.is_empty() {
-        let (to_block, committed_through) =
-            initialization.as_ref().map_or((1, None), |(_, report)| {
-                (report.block.unwrap_or(1), report.committed_through)
-            });
-        return Ok(with_initialization(
-            PoolSyncReport {
-                chain_id,
-                from_block: 1,
-                to_block,
-                deferred_above: None,
-                committed_through,
-                chunks_committed: 0,
-                total_pools_written: 0,
-                total_liquidity_applies: 0,
-                outcome: StopReason::AlreadyAdvanced,
-            },
-            initialization.as_ref(),
-        ));
+        return Ok(PoolSyncReport {
+            chain_id,
+            from_block: 1,
+            to_block: 1,
+            deferred_above: None,
+            committed_through: None,
+            chunks_committed: 0,
+            total_pools_written: 0,
+            total_liquidity_applies: 0,
+            outcome: StopReason::AlreadyAdvanced,
+        });
     }
     let projections = specs
         .iter()
@@ -308,164 +282,9 @@ pub fn run_pool_sync_with_registry(
         started: Instant::now(),
         poll_ms,
         checkpoint_cadence,
-        initial_observations: initialization
-            .as_ref()
-            .map(|(observations, _)| *observations),
-        chain_bound: initialization.is_some(),
     };
     let report = drive_selected(db, &registry, &specs, &projections, false, &request, &flow)?;
-    Ok(with_initialization(report, initialization.as_ref()))
-}
-
-struct ColdInitContext<'a> {
-    db: &'a PoolUpdaterDb<'a>,
-    chain_id: i64,
-    stopping: &'a StoppingPolicy,
-    cancel: &'a Arc<AtomicBool>,
-    provider: &'a AlloyProvider,
-    now_ms: i64,
-    discovered: &'a DiscoveredPoolSets,
-}
-
-enum ColdInitialization {
-    NotRequired,
-    Completed(TargetObservations, PoolBootstrapReport),
-    Cancelled(PoolSyncReport),
-}
-
-fn cold_bootstrap_spec(ctx: &ColdInitContext<'_>, block: Option<u64>) -> PoolBootstrapSpec {
-    PoolBootstrapSpec {
-        chain_id: ctx.chain_id,
-        block,
-        batch_size: BOOTSTRAP_BATCH_SIZE,
-        max_batches: None,
-        cancel: ctx.cancel.clone(),
-        progress: Arc::new(NoBootstrapProgress),
-        provider: ctx.provider.clone(),
-        now_ms: ctx.now_ms,
-    }
-}
-
-fn initialize_cold_exchanges(
-    specs: &mut Vec<ExchangeSpec>,
-    ctx: ColdInitContext<'_>,
-) -> Result<ColdInitialization, PoolSyncError> {
-    if ctx.cancel.load(Ordering::Acquire)
-        || !specs.iter().any(|exchange| {
-            exchange.last_update_block.is_none()
-                && exchange.cursor_origin.as_deref() == Some("cold_boot")
-                && (enumerator_for(&exchange.name).is_some()
-                    || ctx
-                        .discovered
-                        .identities_for_factory(exchange.factory)
-                        .is_some())
-        })
-    {
-        return Ok(ColdInitialization::NotRequired);
-    }
-    let chain = u64::try_from(ctx.chain_id).map_err(|_| {
-        PoolSyncError::Bootstrap(BootstrapError::InvalidChainId {
-            chain_id: ctx.chain_id,
-        })
-    })?;
-    get_runtime()
-        .block_on(ctx.provider.bind_to_chain(chain))
-        .map_err(|error| PoolSyncError::Chain(ChainEvidenceError::from(error)))?;
-    let observations =
-        get_runtime().block_on(observe_target_ceiling(&ctx.provider.provider_arc()))?;
-    let discovered_target = specs
-        .iter()
-        .filter(|exchange| {
-            exchange.last_update_block.is_none()
-                && exchange.cursor_origin.as_deref() == Some("cold_boot")
-        })
-        .filter_map(|exchange| ctx.discovered.identities_for_factory(exchange.factory))
-        .map(|registry| registry.target_block)
-        .min();
-    let mut discovered_report = None;
-    if let Some(target) = discovered_target {
-        let block = ctx
-            .stopping
-            .named_block()
-            .map_or(target, |stop| stop.min(target));
-        let report = run_cold_bootstrap(
-            ctx.db,
-            cold_bootstrap_spec(&ctx, Some(block)),
-            observations,
-            ctx.discovered,
-            ColdBootSelection::DiscoveredOnly,
-        )?;
-        if report.outcome == BootstrapStop::Cancelled {
-            return Ok(ColdInitialization::Cancelled(cancelled_initialization(
-                ctx.chain_id,
-                &report,
-            )));
-        }
-        discovered_report = Some(report);
-    }
-    // A later-deployed enumerable factory reads at the requested stop, not below
-    // its deployment. Discovered rows already carry their checkpoint marker.
-    let remaining = run_cold_bootstrap(
-        ctx.db,
-        cold_bootstrap_spec(&ctx, ctx.stopping.named_block()),
-        observations,
-        ctx.discovered,
-        ColdBootSelection::All,
-    )?;
-    let initialized = if let Some(mut first) = discovered_report {
-        merge_bootstrap_report(&mut first, remaining);
-        first
-    } else {
-        remaining
-    };
-    if initialized.outcome == BootstrapStop::Cancelled {
-        return Ok(ColdInitialization::Cancelled(cancelled_initialization(
-            ctx.chain_id,
-            &initialized,
-        )));
-    }
-    *specs = load_active_exchange_specs(ctx.db, ctx.chain_id).map_err(RunError::from)?;
-    Ok(ColdInitialization::Completed(observations, initialized))
-}
-
-fn merge_bootstrap_report(total: &mut PoolBootstrapReport, next: PoolBootstrapReport) {
-    total.batches_committed += next.batches_committed;
-    total.pools_committed += next.pools_committed;
-    total.liquidity_maps_committed += next.liquidity_maps_committed;
-    total.pools_remaining = next.pools_remaining;
-    total.block = next.block.or(total.block);
-    total.committed_through = match (total.committed_through, next.committed_through) {
-        (Some(current), Some(next)) => Some(current.min(next)),
-        (current, next) => current.or(next),
-    };
-    total.outcome = next.outcome;
-    total.exchanges.extend(next.exchanges);
-}
-
-fn cancelled_initialization(chain_id: i64, initialized: &PoolBootstrapReport) -> PoolSyncReport {
-    PoolSyncReport {
-        chain_id,
-        from_block: 1,
-        to_block: initialized.block.unwrap_or(0),
-        deferred_above: None,
-        committed_through: initialized.committed_through,
-        chunks_committed: 0,
-        total_pools_written: initialized.pools_committed,
-        total_liquidity_applies: initialized.liquidity_maps_committed,
-        outcome: StopReason::Cancelled,
-    }
-}
-
-fn with_initialization(
-    mut report: PoolSyncReport,
-    initialization: Option<&(TargetObservations, PoolBootstrapReport)>,
-) -> PoolSyncReport {
-    if let Some((_, initialized)) = initialization {
-        report.total_pools_written += initialized.pools_committed;
-        report.total_liquidity_applies += initialized.liquidity_maps_committed;
-        report.committed_through = report.committed_through.or(initialized.committed_through);
-    }
-    report
+    Ok(report)
 }
 
 /// The acquisition and ONE terminal epilogue every pool run shares: one sorted
@@ -661,8 +480,6 @@ struct SyncFlow<'a> {
     started: Instant,
     poll_ms: u64,
     checkpoint_cadence: u64,
-    initial_observations: Option<TargetObservations>,
-    chain_bound: bool,
 }
 
 impl SyncFlow<'_> {
@@ -722,10 +539,7 @@ impl SyncFlow<'_> {
     ) -> Result<PoolSyncReport, PoolSyncError> {
         let mut report = self.report(from_block, from_block, StopReason::TargetComplete);
         self.bind_chain(writer)?;
-        let observations = match self.initial_observations {
-            Some(observations) => observations,
-            None => get_runtime().block_on(observe_target_ceiling(self.provider))?,
-        };
+        let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
         let watermark = FinalizedWatermark::observed(observations.finalized);
         let requested = policy
             .stop_at(observations.latest)
@@ -1016,9 +830,6 @@ impl SyncFlow<'_> {
     /// evidence is fetched. A covered run states no chain-local claim, so it owes
     /// no binding.
     fn bind_chain(&self, writer: &PoolChunkWriter) -> Result<(), PoolSyncError> {
-        if self.chain_bound {
-            return Ok(());
-        }
         get_runtime()
             .block_on(self.alloy_provider.bind_to_chain(writer.chain_id()))
             .map_err(|error| PoolSyncError::Chain(ChainEvidenceError::from(error)))
@@ -1067,7 +878,7 @@ impl SyncFlow<'_> {
         requested: u64,
         mut report: PoolSyncReport,
     ) -> Result<PoolSyncReport, PoolSyncError> {
-        self.verify_inherited_map_once(writer, report.from_block, specs, scopes)?;
+        self.verify_inherited_map_once(report.from_block, specs, scopes)?;
         let mut last_progress_log = Instant::now();
         loop {
             if self.cancel.load(Ordering::Acquire) {
@@ -1144,7 +955,6 @@ impl SyncFlow<'_> {
     /// earned one (Q16).
     fn verify_inherited_map_once(
         &self,
-        writer: &PoolChunkWriter<'_>,
         from_block: u64,
         specs: &[ExchangeSpec],
         scopes: &[ScopeStart],
@@ -1201,53 +1011,6 @@ impl SyncFlow<'_> {
         if divergences.is_empty() {
             return Ok(());
         }
-        // A divergent pool whose committed map is stamped ahead of the cursor
-        // its scope resumes from is not suspect inheritance - it is the
-        // bootstrap-staged shape (an interrupted older rerun rebuilt the map
-        // above the marker that claims it): refuse with the downgrade gate's
-        // typed complete-or-reset remedy rather than the reset-door suspicion.
-        // Every other divergence keeps the honest InheritedMapSuspect route.
-        for divergence in &divergences {
-            let Ok(pool) = <Address as std::str::FromStr>::from_str(&divergence.pool) else {
-                continue;
-            };
-            let Some(state) = self
-                .db
-                .v3_pool_update_state(self.chain_id, &pool.to_checksum(None))?
-            else {
-                continue;
-            };
-            let Some(stamp) = state.last_update else {
-                continue;
-            };
-            let owners = self.db.pool_owners(self.chain_id, &[pool])?;
-            let Some((_, owner)) = owners.first() else {
-                continue;
-            };
-            let Some(scope) = scopes.iter().find(|scope| scope.spec.id == *owner) else {
-                continue;
-            };
-            let Some(cursor) = writer
-                .cursor(&scope.projection)
-                .and_then(PoolCursor::height)
-            else {
-                continue;
-            };
-            if stamp.block > cursor {
-                match self.staged_map_refusal(
-                    writer,
-                    scopes,
-                    &divergence.pool,
-                    None,
-                    stamp.block,
-                    cursor.saturating_add(1),
-                ) {
-                    Ok(Some(refusal)) => return Err(refusal),
-                    Ok(None) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-        }
         Err(RunError::InheritedMapSuspect {
             block_number: inherited_block,
             reset: ResetDoor::Pool {
@@ -1257,6 +1020,52 @@ impl SyncFlow<'_> {
             divergences,
         }
         .into())
+    }
+
+    /// Drop shared-scan V3 events that predate the emitting pool owner's own
+    /// cursor. A lagging owner still receives its events; a settled checkpoint
+    /// does not replay the history its snapshot already includes.
+    fn filter_precursor_v3_events(
+        &self,
+        scopes: &[ScopeStart],
+        inputs: &mut ChunkInputs,
+    ) -> Result<(), PoolSyncError> {
+        let Some(first) = scopes.first() else {
+            return Ok(());
+        };
+        if scopes.iter().all(|scope| scope.start == first.start) {
+            return Ok(());
+        }
+        let starts: std::collections::HashMap<i64, u64> = scopes
+            .iter()
+            .map(|scope| (scope.spec.id, scope.start))
+            .collect();
+        let mut filtered = std::collections::HashMap::with_capacity(inputs.v3_liquidity.len());
+        for (pool, events) in std::mem::take(&mut inputs.v3_liquidity) {
+            let owner_starts: Vec<u64> = self
+                .db
+                .pool_owners(self.chain_id, &[pool])?
+                .into_iter()
+                .filter_map(|(_, owner)| starts.get(&owner).copied())
+                .collect();
+            if owner_starts.is_empty() {
+                filtered.insert(pool, events);
+                continue;
+            }
+            let events: Vec<_> = events
+                .into_iter()
+                .filter(|event| {
+                    owner_starts
+                        .iter()
+                        .any(|start| event.position.block() >= *start)
+                })
+                .collect();
+            if !events.is_empty() {
+                filtered.insert(pool, events);
+            }
+        }
+        inputs.v3_liquidity = filtered;
+        Ok(())
     }
 
     /// Commit ONE chunk: the shared fetch phase, the read pass, both verification
@@ -1283,42 +1092,10 @@ impl SyncFlow<'_> {
         let mut inputs = self.fetch_chunk(scopes, chunk_end)?;
         self.filter_precursor_v3_events(scopes, &mut inputs)?;
         let fetch_time = fetch_started.elapsed();
-        self.refuse_bootstrap_staged_rows(writer, scopes, &inputs)?;
-        self.refuse_bootstrap_staged_v4_maps(writer, scopes, &inputs)?;
 
         let specs: Vec<ExchangeSpec> = scopes.iter().map(|scope| scope.spec.clone()).collect();
         let compute_started = Instant::now();
-        let preverified =
-            match compute_preverified_liquidity(self.db, self.chain_id, &specs, &inputs) {
-                Ok(preverified) => preverified,
-                Err(error) => {
-                    // The pre-transaction compute refuses a staged-ahead map with the
-                    // same typed DbError the in-transaction compute raises; translate
-                    // it into the downgrade gate's BootstrapStaged refusal here too,
-                    // where the scopes and the writer's cursor are in scope.
-                    if let DbError::StagedLiquidityMap {
-                        pool,
-                        stamp_block,
-                        event_block,
-                        ..
-                    } = &error
-                    {
-                        match self.staged_map_refusal(
-                            writer,
-                            scopes,
-                            pool,
-                            emitting_v4_manager(&inputs, pool),
-                            *stamp_block,
-                            *event_block,
-                        ) {
-                            Ok(Some(refusal)) => return Err(refusal),
-                            Ok(None) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                    return Err(error.into());
-                }
-            };
+        let preverified = compute_preverified_liquidity(self.db, self.chain_id, &specs, &inputs)?;
         let decode_compute_time = compute_started.elapsed();
 
         let verify_started = Instant::now();
@@ -1380,7 +1157,7 @@ impl SyncFlow<'_> {
                     apply_time: std::time::Duration::ZERO,
                     write_lock_hold_time,
                 });
-                return Err(self.commit_chunk_error(error, writer, scopes, &inputs));
+                return Err(commit_error(error));
             }
         };
         let progress = ChunkProgress {
@@ -1405,314 +1182,7 @@ impl SyncFlow<'_> {
         })
     }
 
-    /// The downgrade gate: an ordinary run refuses to write over bootstrap-staged rows.
-    ///
-    /// A bootstrap commits its intermediate batches as STAGED chunks — the pool rows and
-    /// their maps land, the exchange's completeness marker does not — because rows read at
-    /// ONE block cannot be claimed by a marker before the whole enumeration has been read.
-    /// An interrupted or capped bootstrap therefore leaves pool rows no marker claims, and
-    /// a run that resumes from that marker re-reads the same history: the base upsert would
-    /// INSERT a `(address, chain)` row that already exists, `SQLITE_CONSTRAINT` would roll
-    /// the whole chunk back, and the operator would be told about a constraint instead of
-    /// the half-finished bootstrap that caused it.
-    ///
-    /// A creation whose row already exists IS that collision, and it is decidable here —
-    /// Drop shared-scan V3 events that predate the emitting pool owner's own
-    /// cursor. A lagging owner still receives its events; a settled checkpoint
-    /// does not replay the history its snapshot already includes.
-    fn filter_precursor_v3_events(
-        &self,
-        scopes: &[ScopeStart],
-        inputs: &mut ChunkInputs,
-    ) -> Result<(), PoolSyncError> {
-        let Some(first) = scopes.first() else {
-            return Ok(());
-        };
-        if scopes.iter().all(|scope| scope.start == first.start) {
-            return Ok(());
-        }
-        let starts: std::collections::HashMap<i64, u64> = scopes
-            .iter()
-            .map(|scope| (scope.spec.id, scope.start))
-            .collect();
-        let mut filtered = std::collections::HashMap::with_capacity(inputs.v3_liquidity.len());
-        for (pool, events) in std::mem::take(&mut inputs.v3_liquidity) {
-            let owner_starts: Vec<u64> = self
-                .db
-                .pool_owners(self.chain_id, &[pool])?
-                .into_iter()
-                .filter_map(|(_, owner)| starts.get(&owner).copied())
-                .collect();
-            if owner_starts.is_empty() {
-                filtered.insert(pool, events);
-                continue;
-            }
-            let events: Vec<_> = events
-                .into_iter()
-                .filter(|event| {
-                    owner_starts
-                        .iter()
-                        .any(|start| event.position.block() >= *start)
-                })
-                .collect();
-            if !events.is_empty() {
-                filtered.insert(pool, events);
-            }
-        }
-        inputs.v3_liquidity = filtered;
-        Ok(())
-    }
-
-    /// on the pre-transaction read pass, before any write — so the run refuses with the
-    /// remedy the operator needs. It holds under either marker state a staged bootstrap
-    /// can leave: a cold-boot claim (a first, interrupted bootstrap) and an earlier marker
-    /// (a later bootstrap re-run that staged rows above it).
-    fn refuse_bootstrap_staged_rows(
-        &self,
-        writer: &PoolChunkWriter<'_>,
-        scopes: &[ScopeStart],
-        inputs: &ChunkInputs,
-    ) -> Result<(), PoolSyncError> {
-        let creations: Vec<(i64, Address)> = inputs
-            .pool_creations
-            .iter()
-            .filter_map(|creation| match creation {
-                PoolCreationToWrite::V2 { exchange_id, row } => Some((*exchange_id, row.address)),
-                PoolCreationToWrite::V3 { exchange_id, row } => Some((*exchange_id, row.address)),
-                PoolCreationToWrite::V4 { .. } => None,
-            })
-            .collect();
-        let v4_creations: Vec<(i64, &str)> = inputs
-            .pool_creations
-            .iter()
-            .filter_map(|creation| match creation {
-                PoolCreationToWrite::V4 { exchange_id, row } => {
-                    Some((*exchange_id, row.pool_hash.as_str()))
-                }
-                PoolCreationToWrite::V2 { .. } | PoolCreationToWrite::V3 { .. } => None,
-            })
-            .collect();
-        if !creations.is_empty() {
-            let addresses: Vec<Address> = creations.iter().map(|(_, pool)| *pool).collect();
-            let owners = self.db.pool_owners(self.chain_id, &addresses)?;
-            for (exchange_id, pool) in creations {
-                let Some((_, owner)) = owners.iter().find(|(address, _)| *address == pool) else {
-                    continue;
-                };
-                // A row another exchange owns is not this exchange's staged state: the base
-                // upsert's own uniqueness refusal is the honest answer to two exchanges naming
-                // one pool, and no bootstrap produced that row.
-                if *owner != exchange_id {
-                    continue;
-                }
-                let scope = scopes
-                    .iter()
-                    .find(|scope| scope.spec.id == exchange_id)
-                    .ok_or_else(|| {
-                        PoolSyncError::from(DbError::MissingRow(format!(
-                            "no held scope for exchange {exchange_id}"
-                        )))
-                    })?;
-                return Err(refused(
-                    &scope.projection,
-                    ChunkRefusal::BootstrapStaged {
-                        pool,
-                        staged: StagedState::Row,
-                        claim: match writer
-                            .cursor(&scope.projection)
-                            .and_then(PoolCursor::height)
-                        {
-                            None => StagedClaim::ColdBoot,
-                            Some(marker) => StagedClaim::Marker(marker),
-                        },
-                    },
-                ));
-            }
-        }
-        if !v4_creations.is_empty() {
-            for (exchange_id, pool_hash) in v4_creations {
-                let scope = scopes
-                    .iter()
-                    .find(|scope| scope.spec.id == exchange_id)
-                    .ok_or_else(|| {
-                        PoolSyncError::from(DbError::MissingRow(format!(
-                            "no held scope for exchange {exchange_id}"
-                        )))
-                    })?;
-                let owned = self
-                    .db
-                    .v4_pool_bootstrap_state(self.chain_id, scope.spec.factory, pool_hash)?
-                    .is_some();
-                if !owned {
-                    continue;
-                }
-                let pool_hash = pool_hash.parse::<B256>().map_err(|error| {
-                    DbError::Decode(format!("invalid V4 pool hash {pool_hash:?}: {error}"))
-                })?;
-                return Err(refused_v4(writer, scope, pool_hash, StagedState::Row));
-            }
-        }
-        Ok(())
-    }
-
-    /// Refuse a future-stamped V4 map before the full-map compute can surface its
-    /// pool-less position refusal. The state read names the `PoolId`; the ordinary
-    /// map translator then proves its `PoolManager` belongs to a held scope.
-    fn refuse_bootstrap_staged_v4_maps(
-        &self,
-        writer: &PoolChunkWriter<'_>,
-        scopes: &[ScopeStart],
-        inputs: &ChunkInputs,
-    ) -> Result<(), PoolSyncError> {
-        let mut pools: Vec<_> = inputs.v4_liquidity.iter().collect();
-        pools.sort_by(|(left, _), (right, _)| left.cmp(right));
-        for ((manager, pool_hash), events) in pools {
-            let Some(first) = events.iter().find(|event| !event.liquidity_delta.is_zero()) else {
-                continue;
-            };
-            let Ok(pool_id) = pool_hash.parse::<B256>() else {
-                continue;
-            };
-            let Some(scope) = scopes.iter().find(|scope| {
-                scope.spec.family == PoolFamily::V4 && scope.spec.factory == *manager
-            }) else {
-                continue;
-            };
-            let Some(staged) =
-                self.db
-                    .v4_pool_bootstrap_state(inputs.pool_manager_chain, *manager, pool_hash)?
-            else {
-                continue;
-            };
-            let Some(last) = staged.state.last_update else {
-                continue;
-            };
-            let event_block = first.position.block();
-            let event_log_index = first.position.log_index().unwrap_or(0);
-            if (last.block, last.log_index) < (event_block, event_log_index) {
-                continue;
-            }
-            return Err(refused_v4(
-                writer,
-                scope,
-                pool_id,
-                StagedState::Map {
-                    stamp: last.block,
-                    event: event_block,
-                },
-            ));
-        }
-        Ok(())
-    }
-
-    /// The error a failed chunk becomes: a staged-ahead liquidity map's typed
-    /// `DbError` becomes the downgrade gate's `BootstrapStaged` refusal (both
-    /// shapes name both remedies); every other failure keeps `commit_error`'s
-    /// mapping. One funnel for the planning and committing surfaces alike, so
-    /// neither path leaks the low-level position refusal against a future stamp.
-    fn commit_chunk_error(
-        &self,
-        error: ChunkCommitError<DbError>,
-        writer: &PoolChunkWriter<'_>,
-        scopes: &[ScopeStart],
-        inputs: &ChunkInputs,
-    ) -> PoolSyncError {
-        if let ChunkCommitError::Apply(DbError::StagedLiquidityMap {
-            pool,
-            stamp_block,
-            event_block,
-            ..
-        }) = &error
-        {
-            match self.staged_map_refusal(
-                writer,
-                scopes,
-                pool,
-                emitting_v4_manager(inputs, pool),
-                *stamp_block,
-                *event_block,
-            ) {
-                Ok(Some(refusal)) => return refusal,
-                Ok(None) => {}
-                Err(error) => return error,
-            }
-        }
-        commit_error(error)
-    }
-
-    /// The downgrade gate's map shape: a chunk compute refused a pool whose committed
-    /// liquidity map is stamped at or after the chunk's first event - the map may be
-    /// bootstrap-staged ahead of the marker this run resumes from. Translated here,
-    /// where the scopes and the writer's cursor are in scope, into the same typed
-    /// `BootstrapStaged` refusal the creation gate raises, so both shapes name both
-    /// remedies. `None` when the pool belongs to no held scope: the compute's own
-    /// error is then the honest answer.
-    fn staged_map_refusal(
-        &self,
-        writer: &PoolChunkWriter<'_>,
-        scopes: &[ScopeStart],
-        pool: &str,
-        manager: Option<Address>,
-        stamp_block: u64,
-        event_block: u64,
-    ) -> Result<Option<PoolSyncError>, PoolSyncError> {
-        if let Ok(address) = <Address as std::str::FromStr>::from_str(pool) {
-            let owners = self.db.pool_owners(self.chain_id, &[address])?;
-            let Some((_, owner)) = owners.first() else {
-                return Ok(None);
-            };
-            let Some(scope) = scopes.iter().find(|scope| scope.spec.id == *owner) else {
-                return Ok(None);
-            };
-            return Ok(Some(refused(
-                &scope.projection,
-                ChunkRefusal::BootstrapStaged {
-                    pool: address,
-                    staged: StagedState::Map {
-                        stamp: stamp_block,
-                        event: event_block,
-                    },
-                    claim: match writer
-                        .cursor(&scope.projection)
-                        .and_then(PoolCursor::height)
-                    {
-                        None => StagedClaim::ColdBoot,
-                        Some(marker) => StagedClaim::Marker(marker),
-                    },
-                },
-            )));
-        }
-        let Ok(pool_hash) = pool.parse::<B256>() else {
-            return Ok(None);
-        };
-        let Some(manager) = manager else {
-            return Ok(None);
-        };
-        let Some(scope) = scopes
-            .iter()
-            .find(|scope| scope.spec.family == PoolFamily::V4 && scope.spec.factory == manager)
-        else {
-            return Ok(None);
-        };
-        if self
-            .db
-            .v4_pool_bootstrap_state(self.chain_id, manager, pool)?
-            .is_none()
-        {
-            return Ok(None);
-        }
-        Ok(Some(refused_v4(
-            writer,
-            scope,
-            pool_hash,
-            StagedState::Map {
-                stamp: stamp_block,
-                event: event_block,
-            },
-        )))
-    }
-
-    /// The chunk's fetch phase across every held scope: pool creations per
+    /// The chunk's fetch phase across every held scope:    /// The chunk's fetch phase across every held scope: pool creations per
     /// exchange from that exchange's own next block, ONE whole-chain V3 liquidity
     /// scan from the lowest next block, and the V4 liquidity scans per
     /// `PoolManager`.
@@ -2026,39 +1496,6 @@ fn verify_inherited_map_per_manager(
     Ok(report)
 }
 
-fn emitting_v4_manager(inputs: &ChunkInputs, pool_hash: &str) -> Option<Address> {
-    let mut managers = inputs
-        .v4_manager_addresses
-        .iter()
-        .filter(|((_, candidate), _)| candidate == pool_hash)
-        .map(|((manager, _), emitting)| (*manager, *emitting));
-    let (manager, emitting) = managers.next()?;
-    (manager == emitting && managers.next().is_none()).then_some(manager)
-}
-
-fn refused_v4(
-    writer: &PoolChunkWriter<'_>,
-    scope: &ScopeStart,
-    pool_hash: B256,
-    staged: StagedState,
-) -> PoolSyncError {
-    refused(
-        &scope.projection,
-        ChunkRefusal::BootstrapStagedV4 {
-            manager: scope.spec.factory,
-            pool_hash,
-            staged,
-            claim: match writer
-                .cursor(&scope.projection)
-                .and_then(PoolCursor::height)
-            {
-                None => StagedClaim::ColdBoot,
-                Some(marker) => StagedClaim::Marker(marker),
-            },
-        },
-    )
-}
-
 fn exchange_id_of(projection: &ProjectionId) -> Result<i64, PoolSyncError> {
     let ProjectionFamily::PoolExchange { exchange_id, .. } = projection.family() else {
         return Err(PoolSyncError::Sync(SyncError::ScopeShape {
@@ -2187,7 +1624,7 @@ fn commit_error(error: ChunkCommitError<DbError>) -> PoolSyncError {
 /// The terminal stop reason a refused run records (ADR-111 D8).
 fn stop_reason(error: &PoolSyncError) -> StopReason {
     match error {
-        PoolSyncError::Bootstrap(error) => bootstrap_stop_reason(error),
+        PoolSyncError::ColdBootRequired { .. } => StopReason::ResetRequired,
         PoolSyncError::Target(error) => match error {
             BlockTargetError::FinalizedUnsupported(_) => StopReason::FinalizedUnsupported,
             BlockTargetError::FinalizedObservationFailed(_) => {
@@ -2214,7 +1651,7 @@ fn stop_reason(error: &PoolSyncError) -> StopReason {
             | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
         },
         PoolSyncError::Run(error) => match error {
-            RunError::Bootstrap(error) => bootstrap_stop_reason(error),
+            RunError::ColdBootRequired { .. } => StopReason::ResetRequired,
             RunError::Provider(_) => StopReason::ObservationExhausted,
             // A difference over rows this run did not write is suspect state: its
             // typed terminal is the reset route a person decides on (ADR-111

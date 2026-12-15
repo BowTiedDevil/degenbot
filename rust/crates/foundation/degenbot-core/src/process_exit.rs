@@ -219,6 +219,10 @@ mod tests {
     /// One test walks the process-global chains: a second test in this binary
     /// would register into the same chains and race the drain it asserts on.
     #[test]
+    #[expect(
+        clippy::panic,
+        reason = "the test deliberately panics inside a registered hook to prove the drain catches it"
+    )]
     fn the_chains_drain_in_reverse_and_a_panicking_hook_skips_nothing() {
         let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let clean_stops = Arc::new(AtomicUsize::new(0));

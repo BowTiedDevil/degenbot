@@ -84,3 +84,16 @@ rust/crates/shells/degenbot-python/src/rpc/provider.rs:verify_gil_release
 rust/crates/facade/degenbot/src/soak.rs:run
 rust/crates/facade/degenbot/src/soak.rs:spawn_engine
 rust/crates/facade/degenbot/src/soak.rs:run_engine_child
+
+# --- shipped one-shot teardown helper (JIT pool drain) ---
+#
+# `evm2::jit::drain` is called only by the JIT exit hook and the clean-stop hook
+# to drop the last holder and join the compile pool under its 25 s
+# `DRAIN_DEADLINE`. It spawns one fixed-name `evm2-jit-drain` thread for that
+# teardown only, then returns; on the exit path an overrun leaves via `_exit`
+# immediately. It is not a long-lived worker pool and has no live count to
+# publish: registering from the exit hook would mutate/log the process-global
+# census table while libc exit handling is in progress, and a static row would
+# report only a constant 1. The fixed thread name remains available to the
+# `/proc/<pid>/task/*/comm` cross-check.
+rust/crates/engine/degenbot-simulation/src/sim/evm2/jit.rs:drain

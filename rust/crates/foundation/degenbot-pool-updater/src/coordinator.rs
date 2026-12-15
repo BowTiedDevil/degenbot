@@ -29,6 +29,7 @@
 //! [`PoolSyncCoordinator::recover_stale_snapshotting`] performs that
 //! recovery for a crashed predecessor's in-flight batch.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::B256;
@@ -67,6 +68,12 @@ pub const RECEIPT_RETENTION_WINDOW_BLOCKS: u64 = RECEIPT_RETENTION_BLOCKS;
 /// through [`PoolSyncAdapter::discovery_lookback_blocks`]; a fresh exchange
 /// (no live cursor) still scans from genesis.
 pub const DISCOVERY_LOOKBACK_BLOCKS: u64 = 5_000;
+
+/// How many blocks one live catch-up scan/commit chunk spans. A ~6.4M-block
+/// live range commits in ~65 bounded chunks (plus snapshot batches, still well
+/// under the run's 256-step budget), so progress and receipts become durable
+/// within a bounded chunk instead of after the whole range scans.
+pub const CATCH_UP_SCAN_CHUNK_BLOCKS: u64 = 100_000;
 
 /// The coverage a catch-up chunk commits beside its family effects and
 /// receipts (B2-S1): every listed subject's synced-through coordinate
@@ -905,16 +912,51 @@ pub trait PoolSyncStore {
 /// a family's pools — and every transition goes through the db doors,
 /// which refuse edges the state machine does not admit.
 #[derive(Debug)]
+struct ReceiptCache {
+    positions: BTreeSet<(PoolSubject, u64, u64)>,
+    pools: Vec<i64>,
+    managed_pools: Vec<i64>,
+}
+
+#[derive(Debug)]
 pub struct DbPoolSyncStore<'db> {
     db: &'db PoolUpdaterDb<'db>,
     exchange_id: i64,
+    receipt_cache: RefCell<Option<ReceiptCache>>,
 }
 
 impl<'db> DbPoolSyncStore<'db> {
     /// A store over `db` for one exchange.
     #[must_use]
     pub const fn new(db: &'db PoolUpdaterDb<'db>, exchange_id: i64) -> Self {
-        Self { db, exchange_id }
+        Self {
+            db,
+            exchange_id,
+            receipt_cache: RefCell::new(None),
+        }
+    }
+
+    /// Drop the scan-level receipt snapshot after any door that mutates
+    /// receipts (snapshot commit, receipt record, resnapshot invalidation,
+    /// coverage pruning). The next scan reloads it with one query.
+    fn invalidate_receipt_cache(&self) {
+        *self.receipt_cache.borrow_mut() = None;
+    }
+
+    /// Load the exchange's bounded receipt set and valid subject ids once for
+    /// a scan, avoiding millions of per-event point queries (LG5YFP).
+    fn load_receipt_cache(&self) -> Result<(), PoolSyncError> {
+        if self.receipt_cache.borrow().is_some() {
+            return Ok(());
+        }
+        let positions = self.db.pool_sync_receipt_positions(self.exchange_id)?;
+        let (pools, managed_pools) = self.db.pool_sync_exchange_subject_ids(self.exchange_id)?;
+        *self.receipt_cache.borrow_mut() = Some(ReceiptCache {
+            positions: positions.into_iter().collect(),
+            pools,
+            managed_pools,
+        });
+        Ok(())
     }
 
     /// The exchange this store serves.
@@ -931,18 +973,20 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
     }
 
     fn cursors_among(&self, subjects: &[PoolSubject]) -> Result<Vec<StoredCursor>, PoolSyncError> {
-        let mut cursors = Vec::with_capacity(subjects.len());
-        for subject in subjects {
-            if let Some(cursor) = self.db.pool_sync_cursor(*subject)? {
-                cursors.push(StoredCursor::new(
+        let cursors = self
+            .db
+            .pool_sync_cursors_among(self.exchange_id, subjects)?;
+        Ok(cursors
+            .into_iter()
+            .map(|cursor| {
+                StoredCursor::new(
                     cursor.subject(),
                     cursor.state(),
                     cursor.snapshot(),
                     cursor.synced_through(),
-                ));
-            }
-        }
-        Ok(cursors)
+                )
+            })
+            .collect())
     }
 
     fn pending_batch(&self, limit: usize) -> Result<Vec<PoolSubject>, PoolSyncError> {
@@ -959,6 +1003,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         pin: BlockCoordinate,
         subjects: &[PoolSubject],
     ) -> Result<u64, PoolSyncError> {
+        self.invalidate_receipt_cache();
         self.db
             .commit_pool_snapshot_batch(self.exchange_id, pin, subjects)
     }
@@ -969,11 +1014,13 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         through: BlockCoordinate,
         target: BlockCoordinate,
     ) -> Result<u64, PoolSyncError> {
+        self.invalidate_receipt_cache();
         self.db
             .advance_pool_coverage(self.exchange_id, subjects, through, target)
     }
 
     fn mark_resnapshot_required(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
+        self.invalidate_receipt_cache();
         self.db
             .mark_pool_sync_resnapshot_required(self.exchange_id, subjects)
     }
@@ -994,8 +1041,58 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         position: EventPosition,
         synced_through: BlockCoordinate,
     ) -> Result<ReceiptVerdict, PoolSyncError> {
-        self.db
-            .pool_sync_receipt_verdict(self.exchange_id, subject, position, synced_through)
+        if i64::try_from(position.block_number()).is_err()
+            || i64::try_from(position.log_index()).is_err()
+        {
+            return self.db.pool_sync_receipt_verdict(
+                self.exchange_id,
+                subject,
+                position,
+                synced_through,
+            );
+        }
+        self.load_receipt_cache()?;
+        let (valid, present) = {
+            let cache = self.receipt_cache.borrow();
+            let Some(cache) = cache.as_ref() else {
+                return self.db.pool_sync_receipt_verdict(
+                    self.exchange_id,
+                    subject,
+                    position,
+                    synced_through,
+                );
+            };
+            let valid = match subject {
+                PoolSubject::Pool { id } => cache.pools.binary_search(&id).is_ok(),
+                PoolSubject::ManagedPool { id } => cache.managed_pools.binary_search(&id).is_ok(),
+            };
+            let present =
+                cache
+                    .positions
+                    .contains(&(subject, position.block_number(), position.log_index()));
+            (valid, present)
+        };
+        if !valid {
+            // Preserve the point door's exact UnknownSubject / WrongExchange
+            // refusal for an unregistered subject (rare; valid scans hit the
+            // exchange-scoped id cache above).
+            return self.db.pool_sync_receipt_verdict(
+                self.exchange_id,
+                subject,
+                position,
+                synced_through,
+            );
+        }
+        if present {
+            return Ok(ReceiptVerdict::Present);
+        }
+        if position.block_number()
+            >= degenbot_db::sync::receipt_retention_floor(synced_through.block_number())
+        {
+            Ok(ReceiptVerdict::Absent)
+        } else {
+            Ok(ReceiptVerdict::Pruned)
+        }
     }
 
     fn commit_snapshot_atomically(
@@ -1004,6 +1101,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         subjects: &[PoolSubject],
         persist: &mut FamilyWrite<'_>,
     ) -> Result<u64, CoordinatorError> {
+        self.invalidate_receipt_cache();
         self.db.pool_sync_transaction(self.exchange_id, |tx| {
             persist(Some(tx.connection()))?;
             Ok(tx.commit_snapshot(pin, subjects)?)
@@ -1017,6 +1115,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         coverage: &CoverageAdvance,
         discoveries: &[PoolSubject],
     ) -> Result<u64, CoordinatorError> {
+        self.invalidate_receipt_cache();
         self.db.pool_sync_transaction(self.exchange_id, |tx| {
             apply(Some(tx.connection()))?;
             // B4-C3: the row the apply just wrote is what makes the
@@ -1137,6 +1236,15 @@ pub trait PoolSyncAdapter {
         event: &PoolSyncEvent<Self::EventPayload>,
         family: Option<&Connection>,
     ) -> Result<(), AdapterError>;
+}
+
+/// One catch-up pass result: the fresh head selected for this step and
+/// whether live coverage reached it (false when only one bounded chunk was
+/// committed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CatchUpPass {
+    head: BlockCoordinate,
+    complete: bool,
 }
 
 /// The serialized pool sync coordinator for one exchange (ADR-119
@@ -1333,12 +1441,18 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// pruning or persist failure aborts only the in-flight batch
     /// (see [`StepOutcome::SnapshotAborted`]).
     pub fn step(&mut self) -> Result<StepOutcome, CoordinatorError> {
-        let head = self.catch_up_to_fresh_head()?;
+        let pass = self.catch_up_to_fresh_head()?;
+        if !pass.complete {
+            // A bounded catch-up chunk committed; snapshotting waits until the
+            // live cohort reaches the fresh head so pending-discard ordering
+            // (D5/D6) keeps naming every pending pool after the last scan.
+            return Ok(StepOutcome::CaughtUpOnly { head: pass.head });
+        }
         let pending = self.store.pending_batch(self.batch_limit)?;
         if pending.is_empty() {
-            return Ok(StepOutcome::CaughtUpOnly { head });
+            return Ok(StepOutcome::CaughtUpOnly { head: pass.head });
         }
-        self.snapshot_batch(head, pending)
+        self.snapshot_batch(pass.head, pending)
     }
 
     /// Run serialized steps until the derived report is complete for
@@ -1448,14 +1562,26 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         // its block was orphaned by a reorg; its pool resnapshots, its
         // canonical siblings are untouched.
         let mut orphaned: Vec<PoolSubject> = Vec::new();
+        // Every legacy cursor often shares the same snapshot/coverage block, so
+        // querying the canonical hash per cursor turns one block's check into
+        // millions of identical RPC reads. Cache one observation per block
+        // number for this scan; a different block still gets its own lookup and
+        // a differing hash still orphans that block's cursors.
+        let mut canonical_by_block: BTreeMap<u64, B256> = BTreeMap::new();
         for cursor in &cursors {
             for coordinate in [cursor.snapshot(), cursor.synced_through()]
                 .into_iter()
                 .flatten()
             {
-                if self.adapter.canonical_hash_at(coordinate.block_number())?
-                    != coordinate.block_hash()
-                {
+                let block_number = coordinate.block_number();
+                let canonical = if let Some(known) = canonical_by_block.get(&block_number) {
+                    *known
+                } else {
+                    let observed = self.adapter.canonical_hash_at(block_number)?;
+                    canonical_by_block.insert(block_number, observed);
+                    observed
+                };
+                if canonical != coordinate.block_hash() {
                     orphaned.push(cursor.subject());
                     break;
                 }
@@ -1504,9 +1630,11 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         Ok(live)
     }
 
-    /// ADR-119 D5 step 2: one shared scan to a fresh head. Returns the
-    /// head coverage was advanced to (or attempted).
-    fn catch_up_to_fresh_head(&mut self) -> Result<BlockCoordinate, CoordinatorError> {
+    /// ADR-119 D5 step 2: one shared scan to a fresh head, bounded to one
+    /// catch-up chunk of live coverage. Returns the selected fresh head and
+    /// whether this pass reached it (a bounded chunk leaves `complete` false
+    /// so `step` skips snapshotting until the live cohort catches up).
+    fn catch_up_to_fresh_head(&mut self) -> Result<CatchUpPass, CoordinatorError> {
         let head = self.adapter.canonical_head()?;
         self.last_head = Some(head);
         self.trace
@@ -1548,7 +1676,10 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 Err(AdapterError::EventRangeUnavailable) => {
                     self.trace
                         .push(CoordinatorTrace::DiscoveryRangeUnavailable { head });
-                    return Ok(head);
+                    return Ok(CatchUpPass {
+                        head,
+                        complete: true,
+                    });
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -1556,13 +1687,19 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // reorg between head selection and the scan must not commit evidence
             // from a now-noncanonical head.
             if !self.verify_catch_up_head(head)? {
-                return Ok(head);
+                return Ok(CatchUpPass {
+                    head,
+                    complete: true,
+                });
             }
             let (events, scanned_from) = receipt.into_parts();
             let empty: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
-            self.apply_scan(&empty, events, head)?;
+            self.apply_scan(&empty, events, head, head)?;
             self.commit_verified_scan_from(scanned_from);
-            return Ok(head);
+            return Ok(CatchUpPass {
+                head,
+                complete: true,
+            });
         }
         let coverage_floor = live
             .iter()
@@ -1571,7 +1708,24 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             .min()
             .unwrap_or(head.block_number());
         let after_block = coverage_floor.saturating_sub(self.adapter.discovery_lookback_blocks());
-        let receipt = match self.adapter.scan_events(after_block, head) {
+        let chunk_end = coverage_floor.saturating_add(CATCH_UP_SCAN_CHUNK_BLOCKS);
+        let catch_up_complete = chunk_end >= head.block_number();
+        let through = if catch_up_complete {
+            head
+        } else {
+            let through_block = chunk_end;
+            let through_hash = match self.adapter.canonical_hash_at(through_block) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    self.trace.push(CoordinatorTrace::CatchUpHeadUnverified {
+                        head: BlockCoordinate::new(through_block, B256::ZERO),
+                    });
+                    return Err(error.into());
+                }
+            };
+            BlockCoordinate::new(through_block, through_hash)
+        };
+        let receipt = match self.adapter.scan_events(after_block, through) {
             Ok(receipt) => receipt,
             Err(AdapterError::EventRangeUnavailable) => {
                 let subjects: Vec<PoolSubject> = live.iter().map(StoredCursor::subject).collect();
@@ -1586,7 +1740,10 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 // above resnapshot.
                 self.trace
                     .push(CoordinatorTrace::DiscoveryRangeUnavailable { head });
-                return Ok(head);
+                return Ok(CatchUpPass {
+                    head,
+                    complete: true,
+                });
             }
             Err(error) => return Err(error.into()),
         };
@@ -1605,30 +1762,45 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         // window. The NEXT pass's stored-coordinate scan marks exactly the
         // pools whose own snapshot or synced-through hash is actually
         // noncanonical.
-        if !self.verify_catch_up_head(head)? {
-            return Ok(head);
+        if !self.verify_catch_up_coordinate(through)? {
+            return Ok(CatchUpPass {
+                head,
+                complete: catch_up_complete,
+            });
         }
         let (events, scanned_from) = receipt.into_parts();
-        self.apply_scan(&by_subject, events, head)?;
+        self.apply_scan(&by_subject, events, through, head)?;
         self.commit_verified_scan_from(scanned_from);
-        Ok(head)
+        Ok(CatchUpPass {
+            head,
+            complete: catch_up_complete,
+        })
     }
 
     /// Verify `head`'s hash is canonical before its scan evidence may commit.
     /// Returns `false` after tracing `CatchUpHeadUnverified` on mismatch; a
     /// hash-read failure returns the adapter error after tracing it.
     fn verify_catch_up_head(&mut self, head: BlockCoordinate) -> Result<bool, CoordinatorError> {
-        let canonical = match self.adapter.canonical_hash_at(head.block_number()) {
+        self.verify_catch_up_coordinate(head)
+    }
+
+    /// Verify one coordinate (the fresh head or a bounded catch-up through)
+    /// against the canonical hash before its evidence may commit.
+    fn verify_catch_up_coordinate(
+        &mut self,
+        coordinate: BlockCoordinate,
+    ) -> Result<bool, CoordinatorError> {
+        let canonical = match self.adapter.canonical_hash_at(coordinate.block_number()) {
             Ok(canonical) => canonical,
             Err(error) => {
                 self.trace
-                    .push(CoordinatorTrace::CatchUpHeadUnverified { head });
+                    .push(CoordinatorTrace::CatchUpHeadUnverified { head: coordinate });
                 return Err(error.into());
             }
         };
-        if canonical != head.block_hash() {
+        if canonical != coordinate.block_hash() {
             self.trace
-                .push(CoordinatorTrace::CatchUpHeadUnverified { head });
+                .push(CoordinatorTrace::CatchUpHeadUnverified { head: coordinate });
             return Ok(false);
         }
         Ok(true)
@@ -1655,11 +1827,13 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
 
     /// Sequence one shared scan in canonical order (D4/D5), returning
     /// the snapshotted subjects whose coverage may advance to the head.
+    #[expect(clippy::too_many_lines)]
     fn apply_scan(
         &mut self,
         snapshotted: &BTreeMap<PoolSubject, StoredCursor>,
         mut events: Vec<PoolSyncEvent<A::EventPayload>>,
-        head: BlockCoordinate,
+        through: BlockCoordinate,
+        target: BlockCoordinate,
     ) -> Result<(), CoordinatorError> {
         events.sort_by(|left, right| {
             (left.block_number(), left.log_index()).cmp(&(right.block_number(), right.log_index()))
@@ -1788,7 +1962,15 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         }
         let discoveries = self.unregistered_discoveries(&to_apply);
         let advancing: Vec<PoolSubject> = snapshotted.keys().copied().collect();
-        self.commit_scan(&to_apply, receipts, &late, advancing, head, &discoveries)
+        self.commit_scan(
+            &to_apply,
+            receipts,
+            &late,
+            advancing,
+            through,
+            target,
+            &discoveries,
+        )
     }
 
     /// Sequence a discovery event's creation effect once per position: it is
@@ -1841,9 +2023,10 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         applied: &[&PoolSyncEvent<A::EventPayload>],
     ) -> Vec<PoolSubject> {
         let mut discoveries: Vec<PoolSubject> = Vec::new();
+        let mut seen: BTreeSet<PoolSubject> = BTreeSet::new();
         for event in applied {
             if let Some(discovered) = event.discovers() {
-                if !self.known.contains(&discovered) && !discoveries.contains(&discovered) {
+                if !self.known.contains(&discovered) && seen.insert(discovered) {
                     discoveries.push(discovered);
                 }
             }
@@ -1861,7 +2044,8 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         receipts: BTreeMap<PoolSubject, Vec<EventPosition>>,
         late: &BTreeSet<PoolSubject>,
         mut advancing: Vec<PoolSubject>,
-        head: BlockCoordinate,
+        through: BlockCoordinate,
+        target: BlockCoordinate,
         discoveries: &[PoolSubject],
     ) -> Result<(), CoordinatorError> {
         if !late.is_empty() {
@@ -1873,7 +2057,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             let applied_events = to_apply;
             let receipt_list: Vec<(PoolSubject, Vec<EventPosition>)> =
                 receipts.into_iter().collect();
-            let coverage = CoverageAdvance::new(advancing.clone(), head, head);
+            let coverage = CoverageAdvance::new(advancing.clone(), through, target);
             let mut apply = |family: Option<&Connection>| -> Result<(), AdapterError> {
                 for event in applied_events {
                     self.adapter.apply_event(event, family)?;
@@ -1892,15 +2076,15 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                     .push(CoordinatorTrace::PoolDiscovered { subject: *subject });
             }
             self.trace.push(CoordinatorTrace::CoverageAdvanced {
-                through: head,
+                through,
                 subjects: advancing,
             });
         } else if !advancing.is_empty() {
             // No family effects in this chunk (D3: a pool no event touched
             // still advances), so only coverage moves.
-            self.store.advance_coverage(&advancing, head, head)?;
+            self.store.advance_coverage(&advancing, through, target)?;
             self.trace.push(CoordinatorTrace::CoverageAdvanced {
-                through: head,
+                through,
                 subjects: advancing,
             });
         }

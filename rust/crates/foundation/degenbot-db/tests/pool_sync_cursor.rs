@@ -7,12 +7,15 @@
 //! partial legacy row the doors themselves would refuse to write.
 #![expect(clippy::unwrap_used)]
 
+use std::sync::Mutex;
+
 use alloy::primitives::{Address, B256};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops::{upgrade_database, UpgradeOutcome};
 use degenbot_db::pool_updater::PoolUpdaterDb;
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
+use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::sync::{
     pool_sync_family, BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncState,
     PoolSyncTransaction, ReceiptVerdict, RECEIPT_RETENTION_BLOCKS,
@@ -107,6 +110,60 @@ fn count_cursors(path: &std::path::Path) -> i64 {
     .unwrap()
 }
 
+/// The `LedgerDb` capture slot is process-global; tests that arm it take turns.
+static LEDGER_SESSION: Mutex<()> = Mutex::new(());
+
+/// Seed `count` committed live (`catching_up`) pool subjects on `exchange_id`.
+/// The ids start above the fixture's 1..=2 pools and managed pool so the
+/// subject kinds never collide.
+fn add_live_pools(path: &std::path::Path, exchange_id: i64, count: i64) -> Vec<PoolSubject> {
+    let subjects: Vec<PoolSubject> = (0..count)
+        .map(|offset| PoolSubject::Pool { id: 1_000 + offset })
+        .collect();
+    {
+        let conn = Connection::open(path).unwrap();
+        for subject in &subjects {
+            let id = subject.id();
+            let mut bytes = [0u8; 20];
+            bytes[12..].copy_from_slice(&id.to_be_bytes());
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (?1, ?2, ?3, 'uniswap_v3', 1, 2, ?4)",
+                params![
+                    id,
+                    Address::from(bytes).to_checksum(None),
+                    CHAIN,
+                    exchange_id
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let (db, _state) = PoolUpdaterDb::open(path).unwrap();
+    db.register_pool_sync_subjects(exchange_id, &subjects)
+        .unwrap();
+    db.begin_pool_snapshot_batch(exchange_id, &subjects)
+        .unwrap();
+    db.commit_pool_snapshot_batch(exchange_id, at(100, 0xAA), &subjects)
+        .unwrap();
+    subjects
+}
+
+fn assert_cursor(
+    db: &PoolUpdaterDb,
+    subject: PoolSubject,
+    state: PoolSyncState,
+    through: BlockCoordinate,
+) {
+    let cursor = db.pool_sync_cursor(subject).unwrap().unwrap();
+    assert_eq!(cursor.state(), state, "state for {subject:?}");
+    assert_eq!(
+        cursor.synced_through(),
+        Some(through),
+        "coverage for {subject:?}"
+    );
+}
+
 #[test]
 fn a_fresh_head_and_a_v16_upgrade_both_carry_the_sync_relation() {
     let (_dir, path, exchange_id) = seeded();
@@ -156,6 +213,306 @@ fn a_fresh_head_and_a_v16_upgrade_both_carry_the_sync_relation() {
     assert_eq!(report.total(), 3, "every seeded pool backfilled");
     assert_eq!(report.discovered(), 3);
     assert_eq!(report.min_synced_through(), None);
+}
+
+/// LG5YFP: reading cursors for many known subjects is ONE exchange-scoped
+/// SELECT, never one point query per subject (3.3M legacy cursors at live scale).
+#[test]
+fn cursors_among_reads_exchange_cursors_once_not_per_subject() {
+    let _slot = LEDGER_SESSION.lock().unwrap();
+    let (_dir, path, exchange_id) = seeded();
+    let subjects = add_live_pools(&path, exchange_id, 512);
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+    let before = ledger.records().unwrap().len();
+
+    let among = updater
+        .pool_sync_cursors_among(exchange_id, &subjects)
+        .unwrap();
+
+    assert_eq!(among.len(), 512, "every requested live subject is returned");
+    let records = ledger.records().unwrap();
+    let captured = &records[before..];
+    let cursor_selects: Vec<_> = captured
+        .iter()
+        .filter(|record| {
+            record.normalized_sql.starts_with("SELECT")
+                && record.normalized_sql.contains("FROM pool_sync_cursors")
+        })
+        .collect();
+    assert_eq!(
+        cursor_selects.len(),
+        1,
+        "one exchange-scoped cursor fetch, not 512 point SELECTs: {captured:?}"
+    );
+    assert!(
+        captured.iter().all(|record| {
+            !record
+                .normalized_sql
+                .contains("WHERE subject_kind = ? AND subject_id = ?")
+        }),
+        "no per-subject cursor point query: {captured:?}"
+    );
+}
+
+/// LG5YFP: advancing every live cursor is a constant statement count regardless
+/// of cohort size (one validation scan, one receipt prune, one UPDATE), and the
+/// exact moved count and Ready state are preserved.
+#[test]
+fn bulk_coverage_advance_statement_count_is_independent_of_pool_count() {
+    let _slot = LEDGER_SESSION.lock().unwrap();
+    let coverage_run = |pool_count: i64| -> (u64, Vec<degenbot_db::sql_ledger::StatementRecord>) {
+        let (_dir, path, exchange_id) = seeded();
+        let subjects = add_live_pools(&path, exchange_id, pool_count);
+        let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+        let advanced = updater
+            .advance_pool_coverage(exchange_id, &subjects, at(120, 0xCC), at(120, 0xCC))
+            .unwrap();
+        assert_eq!(advanced, u64::try_from(pool_count).unwrap());
+        let records = ledger.records().unwrap();
+        let update = records
+            .iter()
+            .find(|record| {
+                record
+                    .normalized_sql
+                    .starts_with("UPDATE pool_sync_cursors")
+            })
+            .unwrap();
+        assert_eq!(
+            update.rows_changed, pool_count,
+            "one UPDATE moves the cohort"
+        );
+        let ready: i64 = ledger
+            .db()
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM pool_sync_cursors \
+                 WHERE subject_kind = 'pool' AND state = 'ready'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ready, pool_count);
+        (advanced, records)
+    };
+
+    let (_, small) = coverage_run(96);
+    let (_, large) = coverage_run(1_024);
+    assert_eq!(
+        small.len(),
+        large.len(),
+        "statement count must not scale with pool count: small={small:?} large={large:?}"
+    );
+    assert!(
+        large.len() <= 16,
+        "the live cohort advance is bounded to a handful of statements: {large:?}"
+    );
+    assert!(
+        large.iter().all(|record| {
+            !record
+                .normalized_sql
+                .contains("WHERE subject_kind = ? AND subject_id = ?")
+        }),
+        "no per-subject coverage statement: {large:?}"
+    );
+}
+
+/// LG5YFP: the bulk path uses the same validation vocabulary as the point
+/// door: conflict, regression, missing snapshot, and non-live state all refuse.
+#[test]
+fn bulk_coverage_advance_preserves_point_door_refusals() {
+    let (_dir, path, exchange_id) = seeded();
+    let subjects = add_live_pools(&path, exchange_id, 128);
+    let victim = subjects[10];
+    let reset = |synced_block: i64, synced_hash: &str, state: &str| {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE pool_sync_cursors SET snapshot_block = 100, snapshot_hash = ?1, \
+             synced_through_block = ?2, synced_through_hash = ?3, state = ?4 \
+             WHERE subject_kind = 'pool' AND subject_id = ?5",
+            params![
+                at(100, 0xAA).block_hash().to_string(),
+                synced_block,
+                synced_hash,
+                state,
+                victim.id()
+            ],
+        )
+        .unwrap();
+    };
+    let conflict = || {
+        reset(120, &at(120, 0xDD).block_hash().to_string(), "catching_up");
+        let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+        db.advance_pool_coverage(exchange_id, &subjects, at(120, 0xCC), at(120, 0xCC))
+            .unwrap_err()
+    };
+    assert!(
+        matches!(conflict(), PoolSyncError::CoverageConflict { subject, block: 120, .. } if subject == format!("pool:{}", victim.id())),
+        "bulk path preserves same-block conflict refusal"
+    );
+    reset(130, &at(130, 0xEE).block_hash().to_string(), "catching_up");
+    {
+        let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+        let error = db
+            .advance_pool_coverage(exchange_id, &subjects, at(120, 0xCC), at(120, 0xCC))
+            .unwrap_err();
+        assert!(
+            matches!(error, PoolSyncError::CoverageRegression { ref subject, .. } if subject == &format!("pool:{}", victim.id())),
+            "bulk path preserves regression refusal: {error:?}"
+        );
+    }
+    reset(100, &at(100, 0xAA).block_hash().to_string(), "catching_up");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE pool_sync_cursors SET snapshot_block = NULL, snapshot_hash = NULL \
+             WHERE subject_kind = 'pool' AND subject_id = ?1",
+            params![victim.id()],
+        )
+        .unwrap();
+        let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+        let error = db
+            .advance_pool_coverage(exchange_id, &subjects, at(120, 0xCC), at(120, 0xCC))
+            .unwrap_err();
+        assert!(
+            matches!(error, PoolSyncError::InconsistentCursor { ref subject, ref detail } if subject == &format!("pool:{}", victim.id()) && detail.contains("no snapshot")),
+            "bulk path preserves missing-snapshot refusal: {error:?}"
+        );
+    }
+    reset(100, &at(100, 0xAA).block_hash().to_string(), "discovered");
+    {
+        let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+        let error = db
+            .advance_pool_coverage(exchange_id, &subjects, at(120, 0xCC), at(120, 0xCC))
+            .unwrap_err();
+        assert!(
+            matches!(error, PoolSyncError::IllegalTransition { ref subject, .. } if subject == &format!("pool:{}", victim.id())),
+            "bulk fallback preserves state refusal: {error:?}"
+        );
+    }
+}
+
+/// B14-C2: count + sum is not set equality. This request has the live
+/// cohort's cardinality AND id sum, but omits two live pools and names two
+/// others twice. The old fingerprint admitted it and advanced all 64 rows;
+/// exact sorted-ID comparison falls back and moves only the 62 named pools.
+#[test]
+fn bulk_coverage_falls_back_on_a_duplicate_and_equal_sum_omission() {
+    let (_dir, path, exchange_id) = seeded();
+    let subjects = add_live_pools(&path, exchange_id, 64);
+    let omitted = [subjects[0], subjects[3]];
+    let mut requested = subjects.clone();
+    requested[0] = subjects[1];
+    requested[3] = subjects[2];
+    assert_eq!(requested.len(), 64, "the request is still at the threshold");
+    assert_eq!(
+        requested.iter().map(|subject| subject.id()).sum::<i64>(),
+        subjects.iter().map(|subject| subject.id()).sum::<i64>(),
+        "the lossy count-and-sum fingerprint would have matched"
+    );
+
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let advanced = db
+        .advance_pool_coverage(exchange_id, &requested, at(120, 0xCC), at(120, 0xCC))
+        .unwrap();
+    assert_eq!(
+        advanced, 62,
+        "the duplicate/omission request moves only its deduplicated named set"
+    );
+    for subject in &subjects {
+        if omitted.contains(subject) {
+            assert_cursor(&db, *subject, PoolSyncState::CatchingUp, at(100, 0xAA));
+        } else {
+            assert_cursor(&db, *subject, PoolSyncState::Ready, at(120, 0xCC));
+        }
+    }
+    assert_eq!(db.pool_sync_report(exchange_id).unwrap().ready(), 62);
+}
+
+/// B14-C2: an omitted live pool must not ride along on the unnamed cohort.
+/// At one above the threshold the request is still bulk-sized, yet exact set
+/// comparison falls back and the per-subject door leaves the omission alone.
+#[test]
+fn bulk_coverage_omission_above_threshold_moves_only_the_named_cohort() {
+    let (_dir, path, exchange_id) = seeded();
+    let subjects = add_live_pools(&path, exchange_id, 65);
+    let requested = &subjects[..64];
+    let omitted = subjects[64];
+
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let advanced = db
+        .advance_pool_coverage(exchange_id, requested, at(120, 0xCC), at(120, 0xCC))
+        .unwrap();
+    assert_eq!(advanced, 64, "only the 64 named pools move");
+    for subject in requested {
+        assert_cursor(&db, *subject, PoolSyncState::Ready, at(120, 0xCC));
+    }
+    assert_cursor(&db, omitted, PoolSyncState::CatchingUp, at(100, 0xAA));
+    let report = db.pool_sync_report(exchange_id).unwrap();
+    assert_eq!(report.ready(), 64);
+    assert_eq!(report.catching_up(), 1);
+}
+
+/// B14-C2: the named collision from the review. Replacing live IDs 1000 and
+/// 1001 with unknown 999 and a second 1002 preserves both count and sum, but
+/// the exact door must reject the unknown subject and leave every row intact.
+/// Covered at and above the threshold so the bulk door itself is exercised.
+#[test]
+fn bulk_coverage_equal_sum_unknown_subject_is_refused_and_changes_nothing() {
+    let assert_refused = |pool_count: i64| {
+        let (_dir, path, exchange_id) = seeded();
+        let subjects = add_live_pools(&path, exchange_id, pool_count);
+        let mut requested = subjects.clone();
+        requested[0] = PoolSubject::Pool { id: 999 };
+        requested[1] = subjects[2];
+        assert_eq!(requested.len(), subjects.len(), "cardinality is unchanged");
+        assert_eq!(
+            requested.iter().map(|subject| subject.id()).sum::<i64>(),
+            subjects.iter().map(|subject| subject.id()).sum::<i64>(),
+            "the lossy count-and-sum fingerprint would have matched"
+        );
+
+        let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+        let error = db
+            .advance_pool_coverage(exchange_id, &requested, at(120, 0xCC), at(120, 0xCC))
+            .unwrap_err();
+        assert!(
+            matches!(error, PoolSyncError::UnknownSubject { ref subject } if subject == "pool:999"),
+            "the exact door refuses the unknown named subject: {error:?}"
+        );
+        for subject in &subjects {
+            assert_cursor(&db, *subject, PoolSyncState::CatchingUp, at(100, 0xAA));
+        }
+        let report = db.pool_sync_report(exchange_id).unwrap();
+        assert_eq!(report.ready(), 0, "refusal rolled every row back");
+        assert_eq!(report.catching_up(), u64::try_from(pool_count).unwrap());
+    };
+
+    assert_refused(64);
+    assert_refused(65);
+}
+
+/// B14-C2: deduplication, not rejection. An extra named copy of an already
+/// requested live pool leaves the deduplicated set equal to the live cohort,
+/// so the bulk door stays admissible and moves it exactly once.
+#[test]
+fn bulk_coverage_deduplicates_an_extra_named_copy() {
+    let (_dir, path, exchange_id) = seeded();
+    let subjects = add_live_pools(&path, exchange_id, 64);
+    let mut requested = subjects.clone();
+    requested.push(subjects[0]);
+    assert_eq!(requested.len(), 65);
+
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let advanced = db
+        .advance_pool_coverage(exchange_id, &requested, at(120, 0xCC), at(120, 0xCC))
+        .unwrap();
+    assert_eq!(advanced, 64, "the duplicate copy moves nothing extra");
+    for subject in &subjects {
+        assert_cursor(&db, *subject, PoolSyncState::Ready, at(120, 0xCC));
+    }
+    assert_eq!(db.pool_sync_report(exchange_id).unwrap().ready(), 64);
 }
 
 #[test]

@@ -586,8 +586,11 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
     }
 
     /// The read identities a batch of subjects names, in subject order.
+    /// Newly discovered identities are resolved once through the event half and
+    /// cached here, so repeated snapshot batches never re-query the database for
+    /// the same pool.
     fn batch_identities(
-        &self,
+        &mut self,
         subjects: &[PoolSubject],
     ) -> Result<Vec<V4ReadIdentity>, AdapterError> {
         let mut seen: BTreeSet<i64> = BTreeSet::new();
@@ -605,11 +608,15 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
             }
             let identity = match self.identities.get(id) {
                 Some(identity) => identity.clone(),
-                None => self.events.identity_for(*id).ok_or_else(|| {
-                    AdapterError::Other(format!(
-                        "managed pool {id} has no V4 read identity in this adapter"
-                    ))
-                })?,
+                None => {
+                    let resolved = self.events.identity_for(*id).ok_or_else(|| {
+                        AdapterError::Other(format!(
+                            "managed pool {id} has no V4 read identity in this adapter"
+                        ))
+                    })?;
+                    self.identities.insert(*id, resolved.clone());
+                    resolved
+                }
             };
             identities.push(identity);
         }

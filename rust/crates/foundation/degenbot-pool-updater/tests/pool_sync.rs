@@ -26,8 +26,8 @@ use common::forward;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    ChunkRefusal, CursorOrigin, Lifecycle, ProjectionId, RecordedMode, RunRegistry, StagedClaim,
-    StagedState, StopReason, StoppingPolicy, SyncError, TerminalDisposition,
+    CursorOrigin, Lifecycle, ProjectionId, RecordedMode, RunRegistry, StagedClaim, StopReason,
+    StoppingPolicy, TerminalDisposition,
 };
 use degenbot_db::{PoolUpdaterDb, V4PoolRowInput};
 use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncError, PoolSyncSpec, ProgressSink};
@@ -436,10 +436,6 @@ impl StagedV4Fixture {
         }
     }
 
-    fn run(&self, stub: &StubNode) -> Result<degenbot_pool_updater::PoolSyncReport, PoolSyncError> {
-        self.run_at(stub, 90)
-    }
-
     fn run_at(
         &self,
         stub: &StubNode,
@@ -662,33 +658,6 @@ fn v4_log(manager: Address, topics: Vec<B256>, data: Vec<u8>, block: u64) -> ser
     })
 }
 
-fn v4_initialize_log(block: u64) -> serde_json::Value {
-    v4_initialize_log_for_manager(V4_MANAGER, block)
-}
-
-fn v4_initialize_log_for_manager(manager: Address, block: u64) -> serde_json::Value {
-    let mut data = vec![0_u8; 160];
-    data[29..32].copy_from_slice(&500_u32.to_be_bytes()[1..]);
-    data[60..64].copy_from_slice(&60_i32.to_be_bytes());
-    data[96..128]
-        .copy_from_slice(&(alloy::primitives::U256::from(1_u8) << 96_u32).to_be_bytes::<32>());
-    v4_log(
-        manager,
-        vec![
-            degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
-            V4_POOL_ID,
-            V4_CURRENCY0.into_word(),
-            V4_CURRENCY1.into_word(),
-        ],
-        data,
-        block,
-    )
-}
-
-fn v4_modify_liquidity_log(block: u64) -> serde_json::Value {
-    v4_modify_liquidity_log_for_manager(V4_MANAGER, block)
-}
-
 fn v4_modify_liquidity_log_for_manager(manager: Address, block: u64) -> serde_json::Value {
     v4_modify_liquidity_log_with_ticks(manager, block, -60, 60, 1_000)
 }
@@ -714,40 +683,6 @@ fn v4_modify_liquidity_log_with_ticks(
         data,
         block,
     )
-}
-
-fn assert_v4_staged_refusal(error: &PoolSyncError, staged: StagedState, claim: StagedClaim) {
-    assert_v4_staged_refusal_for_manager(error, V4_MANAGER, staged, claim);
-}
-
-#[expect(clippy::panic)]
-fn assert_v4_staged_refusal_for_manager(
-    error: &PoolSyncError,
-    expected_manager: Address,
-    staged: StagedState,
-    claim: StagedClaim,
-) {
-    let PoolSyncError::Sync(SyncError::Refused {
-        refusal:
-            ChunkRefusal::BootstrapStagedV4 {
-                manager,
-                pool_hash,
-                staged: actual_staged,
-                claim: actual_claim,
-            },
-        ..
-    }) = error
-    else {
-        panic!("V4 staged state must be a typed chunk refusal, got {error:?}");
-    };
-    assert_eq!(*manager, expected_manager);
-    assert_eq!(*pool_hash, V4_POOL_ID);
-    assert_eq!(*actual_staged, staged);
-    assert_eq!(*actual_claim, claim);
-    let rendered = error.to_string();
-    assert!(rendered.contains("resume initialization"), "{rendered}");
-    assert!(rendered.contains("reset the exchange"), "{rendered}");
-    assert!(rendered.contains(&V4_POOL_ID.to_string()), "{rendered}");
 }
 
 #[test]
@@ -986,135 +921,6 @@ fn mixed_height_sync_does_not_blame_another_manager_for_a_historical_event() {
             .is_empty(),
         "B's map stays byte-identical while A advances"
     );
-}
-
-#[test]
-fn ordinary_sync_scopes_staged_v4_rows_to_their_manager() {
-    let manager_b = Address::repeat_byte(0x45);
-    let fixture = StagedV4Fixture::new("v4-two-manager-staged-row.db", StagedClaim::ColdBoot);
-    let exchange_b = fixture.add_same_pool_at_manager(manager_b);
-    let before = fixture.claim_for(exchange_b);
-    let mut state = StubState::new(V4_CHAIN as u64, 150, Vec::new());
-    state
-        .logs
-        .push(v4_initialize_log_for_manager(manager_b, 80));
-    let stub = StubNode::spawn(state);
-
-    let error = fixture
-        .run(&stub)
-        .expect_err("only manager B's exact staged row collides with its Initialize event");
-
-    assert_v4_staged_refusal_for_manager(
-        &error,
-        manager_b,
-        StagedState::Row,
-        StagedClaim::ColdBoot,
-    );
-    assert_eq!(fixture.claim_for(exchange_b), before);
-    assert_eq!(fixture.claim(), (None, Some("cold_boot".to_string())));
-}
-
-#[test]
-fn ordinary_sync_scopes_staged_v4_maps_to_their_manager() {
-    let manager_b = Address::repeat_byte(0x45);
-    let fixture = StagedV4Fixture::new("v4-two-manager-staged-map.db", StagedClaim::ColdBoot);
-    let exchange_b = fixture.add_same_pool_at_manager(manager_b);
-    fixture.set_map_stamp_for_manager(manager_b, 100);
-    let before = fixture.claim_for(exchange_b);
-    let mut state = StubState::new(V4_CHAIN as u64, 150, Vec::new());
-    state
-        .logs
-        .push(v4_modify_liquidity_log_for_manager(manager_b, 80));
-    let stub = StubNode::spawn(state);
-
-    let error = fixture
-        .run(&stub)
-        .expect_err("manager B's staged map is found without a global PoolId lookup");
-
-    assert_v4_staged_refusal_for_manager(
-        &error,
-        manager_b,
-        StagedState::Map {
-            stamp: 100,
-            event: 80,
-        },
-        StagedClaim::ColdBoot,
-    );
-    assert_eq!(fixture.claim_for(exchange_b), before);
-    let handle = PoolUpdaterDb::borrow_fixture(&fixture.db);
-    let manager_a = handle
-        .v4_pool_bootstrap_state(V4_CHAIN, V4_MANAGER, &V4_POOL_ID.to_string())
-        .unwrap()
-        .unwrap();
-    let manager_b = handle
-        .v4_pool_bootstrap_state(V4_CHAIN, manager_b, &V4_POOL_ID.to_string())
-        .unwrap()
-        .unwrap();
-    assert_eq!(manager_a.state.last_update, None);
-    assert_eq!(manager_b.state.snapshot_block(), 100);
-}
-
-#[test]
-fn ordinary_sync_refuses_staged_v4_rows_under_either_completeness_claim() {
-    for claim in [StagedClaim::ColdBoot, StagedClaim::Marker(50)] {
-        let fixture = StagedV4Fixture::new("v4-staged-row.db", claim);
-        let before = fixture.claim();
-        let mut state = StubState::new(V4_CHAIN as u64, 150, Vec::new());
-        state.logs.push(v4_initialize_log(80));
-        let stub = StubNode::spawn(state);
-
-        let error = fixture
-            .run(&stub)
-            .expect_err("an interrupted V4 discovered bootstrap row cannot be inserted again");
-
-        assert_v4_staged_refusal(&error, StagedState::Row, claim);
-        assert_eq!(fixture.claim(), before, "the refusal moved no marker");
-        let conn = rusqlite::Connection::open(&fixture.path).unwrap();
-        let rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM uniswap_v4_pools", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(
-            rows, 1,
-            "the collision neither duplicated nor replaced the staged row"
-        );
-    }
-}
-
-#[test]
-fn ordinary_sync_refuses_staged_v4_maps_under_either_completeness_claim() {
-    for claim in [StagedClaim::ColdBoot, StagedClaim::Marker(50)] {
-        let fixture = StagedV4Fixture::new("v4-staged-map.db", claim);
-        fixture.set_map_stamp(100);
-        let before = fixture.claim();
-        let mut state = StubState::new(V4_CHAIN as u64, 150, Vec::new());
-        state.logs.push(v4_modify_liquidity_log(80));
-        let stub = StubNode::spawn(state);
-
-        let error = fixture
-            .run(&stub)
-            .expect_err("a future-stamped V4 map cannot compute over earlier events");
-
-        assert_v4_staged_refusal(
-            &error,
-            StagedState::Map {
-                stamp: 100,
-                event: 80,
-            },
-            claim,
-        );
-        assert_eq!(fixture.claim(), before, "the refusal moved no marker");
-        let state = PoolUpdaterDb::borrow_fixture(&fixture.db)
-            .v4_pool_update_state(&V4_POOL_ID.to_string(), V4_CHAIN)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            state.snapshot_block(),
-            100,
-            "the staged map stayed untouched"
-        );
-    }
 }
 
 /// A row an earlier writer stored with mixed-case `pool_hash` text is the same pool:

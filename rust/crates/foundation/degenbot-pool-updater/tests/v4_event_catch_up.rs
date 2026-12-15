@@ -12,6 +12,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use common::bootstrap_node::{
@@ -20,12 +21,15 @@ use common::bootstrap_node::{
 };
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::sync::{pool_sync_family, BlockCoordinate, PoolSubject};
+use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::{
+    pool_sync_family, BlockCoordinate, EventPosition, PoolSubject, ReceiptVerdict,
+};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_pool_updater::{
     AdapterError, CoordinatorError, CoordinatorTrace, DbPoolSyncStore, PoolSyncCoordinator,
-    ResnapshotReason, StepOutcome, SyncReportView, V4ChainAdapter, V4EventHalf, V4EventPayload,
-    V4PoolEvents, V4ReadIdentity, V4SnapshotReadPlan,
+    PoolSyncStore, ResnapshotReason, StepOutcome, SyncReportView, V4ChainAdapter, V4EventHalf,
+    V4EventPayload, V4PoolEvents, V4ReadIdentity, V4SnapshotReadPlan,
 };
 use degenbot_pools::{v4_pool_id, V4PoolKey};
 use degenbot_rpc::provider::AlloyProvider;
@@ -143,6 +147,7 @@ struct Lane {
     keys: Vec<(i64, V4PoolKey)>,
     batch_limit: usize,
     known: Vec<PoolSubject>,
+    retry_budget: Option<Duration>,
 }
 
 impl Lane {
@@ -155,11 +160,17 @@ impl Lane {
             keys,
             batch_limit: 1,
             known,
+            retry_budget: None,
         }
     }
 
     fn batch(mut self, batch_limit: usize) -> Self {
         self.batch_limit = batch_limit;
+        self
+    }
+
+    fn retry_budget(mut self, retry_budget: Option<Duration>) -> Self {
+        self.retry_budget = retry_budget;
         self
     }
 
@@ -175,7 +186,7 @@ impl Lane {
     fn try_step(&self) -> Result<(StepOutcome, Vec<CoordinatorTrace>), CoordinatorError> {
         let (fixture, _state) = FixtureDb::open_for_writes(&self.path).unwrap();
         let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
-        let provider = provider(&self.stub);
+        let provider = provider(&self.stub).with_retry_budget(self.retry_budget);
         let events = V4PoolEvents::new(
             &updater,
             Arc::new(provider.clone()),
@@ -1343,7 +1354,7 @@ fn a_removed_log_refuses_the_range_and_resnapshots_instead_of_folding_it() {
     );
 }
 
-/// A refused scan cannot seed scanned_from: only a scan whose fetch and
+/// A refused scan cannot seed `scanned_from`: only a scan whose fetch and
 /// decode completed records the interval, and a later failure preserves the
 /// minimum from earlier successful scans.
 #[test]
@@ -1400,6 +1411,115 @@ fn a_refused_v4_scan_never_records_a_scanned_interval() {
         events.scanned_from(),
         Some(0),
         "a later refusal preserves the prior minimum"
+    );
+}
+
+/// B14-C1: HTTP 503 is an ordinary scan failure, never the historical
+/// EventRangeUnavailable refusal; a live cursor and its receipt survive.
+#[test]
+fn http_503_scan_failure_does_not_resnapshot_or_delete_receipts() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -60,
+            60,
+            10,
+            95,
+            1,
+        ));
+    }
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(100) });
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100))
+    );
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 105;
+        state.finalized = 103;
+        state.log_http_503 = true;
+    }
+    let error = lane
+        .try_step()
+        .expect_err("HTTP 503 propagates as a scan failure");
+    assert!(
+        matches!(error, CoordinatorError::Adapter(AdapterError::Other(_))),
+        "HTTP 503 must not classify EventRangeUnavailable: {error:?}"
+    );
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100))
+    );
+}
+
+/// B14-C1: a retry budget exhausted by HTTP 503 is likewise an ordinary scan
+/// failure; the durable cursor and receipt stay exactly where they were.
+#[test]
+fn retry_budget_exhaustion_does_not_resnapshot_or_delete_receipts() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys.clone());
+    assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
+
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -60,
+            60,
+            10,
+            95,
+            1,
+        ));
+    }
+    assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(100) });
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100))
+    );
+
+    let lane = lane.retry_budget(Some(Duration::ZERO));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 105;
+        state.finalized = 103;
+        state.log_http_503 = true;
+    }
+    let error = lane.try_step().expect_err("retry exhaustion propagates");
+    assert!(
+        matches!(error, CoordinatorError::Adapter(AdapterError::Other(_))),
+        "retry exhaustion must not classify EventRangeUnavailable: {error:?}"
+    );
+    assert_eq!(receipts(&path, 1), vec![(95, 1)]);
+    assert_eq!(
+        cursor(&path, 1),
+        (String::from("ready"), Some(90), Some(100))
     );
 }
 
@@ -1489,6 +1609,270 @@ fn a_malformed_log_after_a_signature_match_refuses_the_chunk() {
             "{kind}: coverage never advanced over the dropped log"
         );
     }
+}
+
+/// KTAQGL: the manager's committed V4 rows load once at startup, repeated
+/// scans and single-row identity lookups never re-read the full committed
+/// registry, and a creation candidate is promoted only after its committed
+/// detail row is found by the indexed per-pool lookup.
+#[test]
+fn v4_live_scale_registry_loads_once_and_scans_stay_incremental() {
+    let keys: Vec<(i64, V4PoolKey)> = (1_i64..=128)
+        .map(|id| (id, key(u8::try_from(id + 1).unwrap())))
+        .collect();
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let stub = StubNode::spawn(stub_state(100, Vec::new()));
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+    let mut events = V4PoolEvents::new(
+        &updater,
+        Arc::new(provider(&stub)),
+        exchange_id,
+        CHAIN,
+        MANAGER,
+        FEE_DENOMINATOR,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .unwrap();
+    let bootstrap_reads = |ledger: &LedgerDb| -> Vec<String> {
+        ledger
+            .records()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.normalized_sql)
+            .filter(|sql| {
+                sql.contains("FROM uniswap_v4_pools v4")
+                    && sql.contains("JOIN managed_pools managed")
+                    && sql.contains("JOIN pool_managers manager")
+            })
+            .collect()
+    };
+
+    let startup = bootstrap_reads(&ledger);
+    assert_eq!(
+        startup.len(),
+        1,
+        "startup performs exactly one manager-scoped committed-row load: {startup:?}"
+    );
+    assert!(
+        startup[0].contains("manager.address = ?"),
+        "the startup load is scoped to this exchange's manager: {}",
+        startup[0]
+    );
+    assert!(
+        !startup[0].contains("managed.id = ?"),
+        "the startup load is not a single-row lookup: {}",
+        startup[0]
+    );
+
+    events.scan_events(0, pin(100)).unwrap();
+    events.scan_events(100, pin(110)).unwrap();
+    assert_eq!(
+        bootstrap_reads(&ledger).len(),
+        1,
+        "repeated scans never reload the committed registry"
+    );
+
+    let existing = events.identity_for(1).expect("existing pool identity");
+    assert_eq!(existing.managed_pool_id(), 1);
+    let reads = bootstrap_reads(&ledger);
+    assert_eq!(reads.len(), 2);
+    assert!(
+        reads[1].contains("managed.id = ?"),
+        "identity_for uses the indexed single-row lookup: {}",
+        reads[1]
+    );
+
+    let new_key = key(0xF0);
+    {
+        let mut state = stub.state();
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &new_key,
+            U256::from(1_u8) << 96,
+            0,
+            95,
+            1,
+        ));
+    }
+    let first = events.scan_events(90, pin(100)).unwrap().into_events();
+    let first_creation = first
+        .iter()
+        .find(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
+        .expect("the scan names the creation");
+    let first_row_exists = match first_creation.payload() {
+        V4EventPayload::Creation(creation) => creation.row_exists(),
+        _ => unreachable!(),
+    };
+    assert!(!first_row_exists, "a fresh creation has no committed row");
+    let candidate_id = first_creation.subject().id();
+    assert!(candidate_id > 128);
+    assert_eq!(
+        bootstrap_reads(&ledger)
+            .iter()
+            .filter(|sql| !sql.contains("managed.id = ?"))
+            .count(),
+        1,
+        "naming a candidate never triggers another full registry load"
+    );
+
+    {
+        let mut guard = ledger.db().lock();
+        let transaction = guard.transaction().unwrap();
+        events
+            .apply_event(first_creation, Some(&*transaction))
+            .expect("the creation detail writes");
+        transaction.commit().unwrap();
+    }
+
+    let second = events.scan_events(90, pin(100)).unwrap().into_events();
+    let second_creation = second
+        .iter()
+        .find(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
+        .expect("the duplicate Initialize is still decoded");
+    let second_row_exists = match second_creation.payload() {
+        V4EventPayload::Creation(creation) => creation.row_exists(),
+        _ => unreachable!(),
+    };
+    assert!(
+        second_row_exists,
+        "the committed detail is promoted by the next scan's single-row check"
+    );
+    assert_eq!(
+        events
+            .identity_for(candidate_id)
+            .map(|identity| identity.managed_pool_id()),
+        Some(candidate_id)
+    );
+    let reads = bootstrap_reads(&ledger);
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|sql| !sql.contains("managed.id = ?"))
+            .count(),
+        1,
+        "only the startup load reads the manager's committed rows"
+    );
+}
+
+/// LG5YFP: many new `Initialize` creations in one scan share ONE naming
+/// transaction rather than opening a write transaction per discovered pool.
+#[test]
+fn multiple_new_creations_are_named_in_one_scan_transaction() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    {
+        let mut state = stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &key(0x07),
+            U256::from(1_u8) << 96,
+            0,
+            95,
+            1,
+        ));
+        state.logs.push(v4_initialize_log(
+            MANAGER,
+            &key(0x08),
+            U256::from(1_u8) << 96,
+            0,
+            95,
+            2,
+        ));
+    }
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+    let mut events = V4PoolEvents::new(
+        &updater,
+        Arc::new(provider(&stub)),
+        exchange_id,
+        CHAIN,
+        MANAGER,
+        FEE_DENOMINATOR,
+        MAX_BLOCKS_PER_REQUEST,
+    )
+    .unwrap();
+    let baseline = ledger.records().unwrap().len();
+
+    let scanned = events.scan_events(0, pin(100)).unwrap().into_events();
+
+    let creations: Vec<_> = scanned
+        .iter()
+        .filter(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
+        .collect();
+    assert_eq!(creations.len(), 2, "both new pools are named creations");
+    assert_ne!(
+        creations[0].subject(),
+        creations[1].subject(),
+        "distinct new pools get distinct named subjects"
+    );
+    let records = ledger.records().unwrap();
+    let captured = &records[baseline..];
+    let begins = captured
+        .iter()
+        .filter(|record| record.normalized_sql.starts_with("BEGIN"))
+        .count();
+    assert_eq!(
+        begins, 1,
+        "two new creations share one naming transaction: {captured:?}"
+    );
+}
+
+/// LG5YFP: receipt duplicate checks for a scan load exchange evidence once
+/// instead of issuing a point query per event (millions of events at live
+/// scale).
+#[test]
+fn receipt_verdict_cache_loads_once_for_a_scan_of_many_positions() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        updater
+            .register_pool_sync_subjects(exchange_id, &[subject(1)])
+            .unwrap();
+        updater
+            .begin_pool_snapshot_batch(exchange_id, &[subject(1)])
+            .unwrap();
+        updater
+            .commit_pool_snapshot_batch(exchange_id, pin(100), &[subject(1)])
+            .unwrap();
+    }
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+    let store = DbPoolSyncStore::new(&updater, exchange_id);
+    let baseline = ledger.records().unwrap().len();
+
+    for log_index in 0..200 {
+        let verdict = store
+            .receipt_verdict(subject(1), EventPosition::new(101, log_index), pin(100))
+            .unwrap();
+        assert_eq!(verdict, ReceiptVerdict::Absent);
+    }
+
+    let records = ledger.records().unwrap();
+    let captured = &records[baseline..];
+    assert!(
+        captured.len() <= 4,
+        "200 receipt checks cost a bounded load, not 200 point queries: {captured:?}"
+    );
+    assert!(
+        captured.iter().all(|record| {
+            !(record.normalized_sql.starts_with("SELECT")
+                && record
+                    .normalized_sql
+                    .contains("FROM pool_sync_event_receipts")
+                && record.normalized_sql.contains("subject_id = ?"))
+        }),
+        "the receipt cache never falls back to per-event point SELECTs: {captured:?}"
+    );
 }
 
 /// B3-C2: a creation write that rolls back must leave the instance exactly as

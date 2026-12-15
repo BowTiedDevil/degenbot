@@ -34,7 +34,6 @@
 //!   vocabulary the console owns is the driver-domain set of ADR-051 D8.
 
 use std::io::Write as _;
-use std::path::PathBuf;
 
 use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use degenbot_cli_core::{
@@ -276,12 +275,6 @@ pub enum PoolSub {
         /// non-default value is refused rather than silently ignored.
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 `PoolManager` (schema v2).
-        /// Consumed only by the `--v4-replay` arm; a plain update discovers
-        /// through its family's factory census and creation events, so supplying
-        /// one there is refused.
-        #[arg(long = "registry-manifest", value_name = "PATH")]
-        registry_manifest: Option<PathBuf>,
         /// The update's target CEILING. Must be a valid block identifier:
         /// 'earliest', 'finalized', 'safe', 'latest', 'pending', with an optional
         /// offset (e.g. 'latest:-64'). Every pool reaches the ceiling through its
@@ -292,12 +285,11 @@ pub enum PoolSub {
         to_block: Option<String>,
         /// The pre-commit market-wide verification policy. The coordinator run
         /// performs no pre-commit verification, so `--verify-all` is refused on
-        /// this arm; verify with `pool verify` after the run, or use
-        /// `--v4-replay` for the archive-replay arm that still verifies.
+        /// this arm; verify with `pool verify` after the run.
         #[command(flatten)]
         verify: MarketVerifyFlags,
-        /// Block interval for the `--verify-all` full-verification gate. Applies
-        /// only to the `--v4-replay` arm; ignored unless `--verify-all` is set.
+        /// Block interval for the `--verify-all` full-verification gate. Ignored
+        /// unless `--verify-all` is set.
         #[arg(
             long = "verify-all-interval",
             value_name = "BLOCKS",
@@ -305,21 +297,6 @@ pub enum PoolSub {
             value_parser = clap::value_parser!(u64).range(1..)
         )]
         verify_all_interval: u64,
-        /// Source the V4 cold bootstrap from an archive `ModifyLiquidity`
-        /// replay instead of the bitmap reader (requires
-        /// `--v4-archive-node` and `--registry-manifest`). The archive node
-        /// serves replay logs only; `--node` remains the pruned read node.
-        #[arg(long = "v4-replay", action = ArgAction::SetTrue)]
-        v4_replay: bool,
-        /// Archive-capable RPC endpoint for V4 replay logs only. Requires
-        /// `--v4-replay`. Never logged.
-        #[arg(long = "v4-archive-node", value_name = "URL")]
-        v4_archive_node: Option<String>,
-        /// Bounded-soak scan limit: stop after this many archive requests,
-        /// report the sidecar incomplete, and run no bootstrap. Requires
-        /// `--v4-replay`.
-        #[arg(long = "v4-replay-scan-limit", value_name = "REQUESTS")]
-        v4_replay_scan_limit: Option<usize>,
     },
     /// Follow the activated exchanges' liquidity state in the foreground: catch
     /// up to the finalized baseline, then commit every block up to the observed
@@ -333,9 +310,6 @@ pub enum PoolSub {
         /// span, independent of `--chunk`.
         #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
         max_block_range: u64,
-        /// A verified discovered-pool registry manifest: V3 factory (schema v1) or V4 `PoolManager` (schema v2).
-        #[arg(long = "registry-manifest", value_name = "PATH")]
-        registry_manifest: Option<PathBuf>,
         /// Capture a checkpoint every this many blocks.
         #[arg(
             long = "checkpoint-cadence",
@@ -1067,72 +1041,25 @@ fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
         PoolSub::Update {
             chunk_size,
             max_block_range,
-            registry_manifest,
             to_block,
             verify,
             verify_all_interval,
-            v4_replay,
-            v4_archive_node,
-            v4_replay_scan_limit,
-        } => {
-            if v4_archive_node.is_some() && !v4_replay {
-                return Err(CliError::InvalidArgument(
-                    "--v4-archive-node requires --v4-replay".to_string(),
-                ));
-            }
-            if v4_replay_scan_limit.is_some() && !v4_replay {
-                return Err(CliError::InvalidArgument(
-                    "--v4-replay-scan-limit requires --v4-replay".to_string(),
-                ));
-            }
-            if *v4_replay_scan_limit == Some(0) {
-                return Err(CliError::InvalidArgument(
-                    "--v4-replay-scan-limit must be at least 1".to_string(),
-                ));
-            }
-            if *v4_replay {
-                let archive_node = v4_archive_node.clone().ok_or_else(|| {
-                    CliError::InvalidArgument(
-                        "--v4-replay requires --v4-archive-node <URL>".to_string(),
-                    )
-                })?;
-                if archive_node.trim().is_empty() {
-                    return Err(CliError::InvalidArgument(
-                        "--v4-replay requires --v4-archive-node <URL>".to_string(),
-                    ));
-                }
-                Ok(PoolCommand::UpdateWithV4Replay {
-                    chunk_size: *chunk_size,
-                    max_block_range: *max_block_range,
-                    registry_manifest: registry_manifest.clone(),
-                    to_block: to_block.clone(),
-                    verify_all: verify.all_gate(),
-                    verify_all_interval: *verify_all_interval,
-                    archive_node,
-                    scan_limit: *v4_replay_scan_limit,
-                })
-            } else {
-                Ok(PoolCommand::Update {
-                    chunk_size: *chunk_size,
-                    max_block_range: *max_block_range,
-                    registry_manifest: registry_manifest.clone(),
-                    to_block: to_block.clone(),
-                    verify_all: verify.all_gate(),
-                    verify_all_interval: *verify_all_interval,
-                })
-            }
-        }
+        } => Ok(PoolCommand::Update {
+            chunk_size: *chunk_size,
+            max_block_range: *max_block_range,
+            to_block: to_block.clone(),
+            verify_all: verify.all_gate(),
+            verify_all_interval: *verify_all_interval,
+        }),
         PoolSub::Sync {
             chunk_size,
             max_block_range,
-            registry_manifest,
             checkpoint_cadence,
             verify,
             verify_all_interval,
         } => Ok(PoolCommand::Sync {
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
-            registry_manifest: registry_manifest.clone(),
             checkpoint_cadence: *checkpoint_cadence,
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,
@@ -1428,73 +1355,11 @@ mod tests {
     }
 
     #[test]
-    fn pool_update_defaults_to_the_bitmap_path() {
+    fn pool_update_defaults_to_the_coordinator_arm() {
         let mapped = mapped_pool(&["degenbot", "pool", "update"]).expect("the default maps");
         assert!(
             matches!(mapped, PoolCommand::Update { .. }),
-            "no replay flag keeps the default update: {mapped:?}"
+            "the default maps to the coordinator update: {mapped:?}"
         );
-    }
-
-    #[test]
-    fn pool_update_v4_replay_flags_map_to_the_replay_arm() {
-        let mapped = mapped_pool(&[
-            "degenbot",
-            "pool",
-            "update",
-            "--v4-replay",
-            "--v4-archive-node",
-            "https://archive.example.invalid",
-            "--v4-replay-scan-limit",
-            "9",
-            "--registry-manifest",
-            "/tmp/v4-manifest.json",
-        ])
-        .expect("the replay flags map");
-        let PoolCommand::UpdateWithV4Replay {
-            archive_node,
-            scan_limit,
-            registry_manifest,
-            ..
-        } = mapped
-        else {
-            panic!("expected the replay arm, got {mapped:?}");
-        };
-        assert_eq!(archive_node, "https://archive.example.invalid");
-        assert_eq!(scan_limit, Some(9));
-        assert_eq!(
-            registry_manifest,
-            Some(PathBuf::from("/tmp/v4-manifest.json"))
-        );
-    }
-
-    #[test]
-    fn pool_update_replay_flag_combinations_refuse_without_naming_the_endpoint() {
-        let archive_only = mapped_pool(&[
-            "degenbot",
-            "pool",
-            "update",
-            "--v4-archive-node",
-            "https://archive.example.invalid/SECRET",
-        ])
-        .expect_err("an archive node without --v4-replay refuses");
-        let message = archive_only.to_string();
-        assert!(
-            message.contains("--v4-archive-node requires --v4-replay"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("SECRET"),
-            "the endpoint never renders: {message}"
-        );
-        let replay_only = mapped_pool(&["degenbot", "pool", "update", "--v4-replay"])
-            .expect_err("--v4-replay without an archive node refuses");
-        assert!(replay_only.to_string().contains("--v4-archive-node"));
-        let limit_only =
-            mapped_pool(&["degenbot", "pool", "update", "--v4-replay-scan-limit", "3"])
-                .expect_err("a scan limit without --v4-replay refuses");
-        assert!(limit_only
-            .to_string()
-            .contains("--v4-replay-scan-limit requires"));
     }
 }
