@@ -298,39 +298,6 @@ pub enum PoolSub {
         )]
         verify_all_interval: u64,
     },
-    /// Follow the activated exchanges' liquidity state in the foreground: catch
-    /// up to the finalized baseline, then commit every block up to the observed
-    /// head until interrupted.
-    Sync {
-        /// The maximum number of blocks to process before committing changes to
-        /// the database.
-        #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
-        chunk_size: u64,
-        /// The maximum number of blocks a single `eth_getLogs` request may
-        /// span, independent of `--chunk`.
-        #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
-        max_block_range: u64,
-        /// Capture a checkpoint every this many blocks.
-        #[arg(
-            long = "checkpoint-cadence",
-            value_name = "BLOCKS",
-            default_value_t = DEFAULT_CHECKPOINT_CADENCE
-        )]
-        checkpoint_cadence: u64,
-        /// The pre-commit market-wide verification policy. (The per-chunk
-        /// on-chain-truth gate has no flag: every chunk is verified.)
-        #[command(flatten)]
-        verify: MarketVerifyFlags,
-        /// Block interval for the `--verify-all` full-verification gate. Ignored
-        /// unless `--verify-all` is set.
-        #[arg(
-            long = "verify-all-interval",
-            value_name = "BLOCKS",
-            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL,
-            value_parser = clap::value_parser!(u64).range(1..)
-        )]
-        verify_all_interval: u64,
-    },
     /// Reset ONE exchange: purge its pools, liquidity maps, and continuous
     /// evidence, then re-seed the cold-boot substrate a fresh activation writes.
     /// The disaster door for a pool exchange whose progress no evidence can
@@ -1048,19 +1015,6 @@ fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
             to_block: to_block.clone(),
-            verify_all: verify.all_gate(),
-            verify_all_interval: *verify_all_interval,
-        }),
-        PoolSub::Sync {
-            chunk_size,
-            max_block_range,
-            checkpoint_cadence,
-            verify,
-            verify_all_interval,
-        } => Ok(PoolCommand::Sync {
-            chunk_size: *chunk_size,
-            max_block_range: *max_block_range,
-            checkpoint_cadence: *checkpoint_cadence,
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,
         }),

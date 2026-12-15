@@ -97,7 +97,6 @@ one data-driven pair.
 | Command | Flags | Behaviour |
 |---|---|---|
 | `pool update` | `--to-block <BLOCK>`, `--chunk <BLOCKS>` (default only; non-default refused), `--max-block-range <BLOCKS>` (default only; non-default refused), `--verify-all` / `--no-verify-all` (default: off; `--verify-all` is refused), `--verify-all-interval <BLOCKS>` | Coordinator-driven: every activated exchange advances through per-pool snapshot/synced-through cursors toward the target ceiling, with fresh per-batch pins. Catch-up scans commit in bounded 100,000-block chunks (`CATCH_UP_SCAN_CHUNK_BLOCKS`); snapshot batches follow once catch-up reaches the head. Discovery uses each family’s factory census and creation-event scan; no bootstrap command or registry manifest exists. |
-| `pool sync` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--checkpoint-cadence <BLOCKS>` (default `32`), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | The retained forward chunk engine for already-initialized exchanges: catch up to the finalized baseline, then follow the observed head one block at a time until interrupted. It takes no target and no registry manifest; an uninitialized exchange is refused loudly with `ColdBootRequired`. A new coordinator cold start cannot be consumed by `pool sync` or Python `run_pool_update`: the coordinator leaves the legacy exchange marker `NULL`/`cold_boot`, so both refuse until the deferred unified-follow / legacy exchange-marker migration lands. |
 | `pool reset` | `--chain <CHAIN>` and `--name <NAME>` (both required), `--dry-run` | Reset exactly ONE exchange: purge its pools, liquidity maps, and continuous evidence, then re-seed the cold-boot substrate a fresh activation writes, in one transaction under the exclusive maintenance fence. There is no all-exchanges form. |
 | `pool verify` | `--rpc-url <URL>`, `--chain <CHAIN_ID>`, `--block <BLOCK>`, `--pool <POOL>`, `--family <v3\|v4>` (all required), `--pool-manager <ADDRESS>` (V4 only) | Compare a pool's committed liquidity map against on-chain truth at `--block`; prints GREEN/RED with named divergences. |
 
@@ -107,29 +106,10 @@ one data-driven pair.
 
 `pool update` is coordinator-driven: an omitted `--to-block` (or a bare
 `latest`, which states no ceiling) drives until no pool is pending; a numeric
-target or other tag resolves to an exact target ceiling. `pool sync` takes no
-target: its retained forward engine catches up to the observed finalized
-watermark, then follows the observed head, and refuses an uninitialized
-exchange with `ColdBootRequired`. A coordinator cold start leaves the legacy
-exchange marker `NULL`/`cold_boot`; until the deferred unified-follow / legacy
-exchange-marker migration lands, neither `pool sync` nor Python
-`run_pool_update` can consume it. A forward run advances journal-free only up
-to the observed finalized watermark and reports blocks above that watermark as
-deferred follow-phase work; a provider that cannot answer `finalized` refuses
-that forward run instead of falling back to a tip-relative target.
-
-**Planned unified cutover (ADR-119 amendment 2026-12-15, not yet implemented):**
-the pool surface moves to one coordinator entry with `UntilTarget` (one-shot
-`pool update`) and `Forever` (continuous, preferably `pool update --follow`)
-policies and one durable hash-bearing scan frontier distinct from per-pool
-coverage. The legacy `pool sync` engine and its knobs are removed or become an
-explicit thin alias; Python and stubtest use the same coordinator entry point
-and policy; reports derive from per-pool rows; `UntilTarget` scopes completion
-to pools discovered at or before its target and leaves post-target creations
-pending for the next run/follow. Pool-only follower/exchange-marker/fences/modes
-and the `ColdBootRequired` split retire per ADR-087; shared Aave continuous
-machinery and shared transaction primitives stay. The table above describes the
-current interim split until ADR-119 U11's cards land.
+target or other tag resolves to an exact target ceiling. The coordinator owns
+cold start and follow; the legacy forward pool-sync engine, its knobs, and the
+exchange-marker liquidity authority are gone. Shared Aave continuous machinery
+and shared transaction primitives stay; reports derive from per-pool rows.
 
 ### `degenbot aave`
 

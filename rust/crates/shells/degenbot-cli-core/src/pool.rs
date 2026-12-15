@@ -6,9 +6,6 @@
 //!   refused at the boundary; the run commits per-batch pins and performs no
 //!   pre-commit market-wide verification. A cooperative cancel returns a
 //!   friendly cancelled report (exit 0).
-//! - `pool sync` — the retained forward chunk engine under its unbounded
-//!   stopping policy: catch up to the finalized baseline, then follow the
-//!   observed head one block at a time until interrupted (ADR-111 D1/D4).
 //! - `pool reset` — the disaster door (ADR-111 D15): ONE exchange named
 //!   explicitly by `--chain`/`--name`, purged and re-seeded in one transaction
 //!   under the exclusive maintenance fence, with a `--dry-run` purge plan.
@@ -17,29 +14,23 @@
 //!   GREEN / the named divergence list.
 
 use std::future::Future;
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{PoolChainScope, ReadError};
-use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
 };
-use degenbot_pool_updater::{
-    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolSyncError, PoolSyncReport,
-    PoolSyncSpec, RunError,
-};
+use degenbot_pool_updater::{verify_liquidity_map_on_chain, RunError};
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
 use crate::block::{resolve_block_target, BlockTag, BlockTargetRequest, ToBlockSpec};
 use crate::cancel::CancelHandle;
 use crate::context::CliContext;
-use crate::error::{CliError, ExchangeResumeState, PoolUpdateFailure};
+use crate::error::{CliError, PoolUpdateFailure};
 use crate::prompt::{PromptPlan, Prompter};
 use crate::report::{PoolReinit, PoolReport};
 
@@ -85,19 +76,6 @@ pub enum PoolCommand {
         verify_all: bool,
         /// Parsed with the `--verify-all` gate; it has no effect on this arm because
         /// that gate is refused.
-        verify_all_interval: u64,
-    },
-    /// Follow the activated exchanges' liquidity state until interrupted.
-    Sync {
-        /// Max blocks per chunk before committing.
-        chunk_size: u64,
-        /// The widest block range a single `eth_getLogs` request may span.
-        max_block_range: u64,
-        /// Capture a checkpoint every this many followed blocks.
-        checkpoint_cadence: u64,
-        /// Run the pre-commit market-wide verification at the interval + completion.
-        verify_all: bool,
-        /// The block interval for the `--verify-all` gate.
         verify_all_interval: u64,
     },
     /// Reset ONE exchange: purge it and re-seed its cold-boot substrate.
@@ -158,21 +136,6 @@ pub(crate) fn execute(
             *max_block_range,
             to_block.as_deref(),
             *verify_all,
-        ),
-        PoolCommand::Sync {
-            chunk_size,
-            max_block_range,
-            checkpoint_cadence,
-            verify_all,
-            verify_all_interval,
-        } => sync(
-            ctx,
-            cancel,
-            *chunk_size,
-            *max_block_range,
-            *checkpoint_cadence,
-            *verify_all,
-            *verify_all_interval,
         ),
         PoolCommand::Reset {
             chain,
@@ -239,7 +202,7 @@ fn update(
     }) {
         Ok(Ok(provider)) => provider,
         Ok(Err(err)) => {
-            let error = PoolSyncError::from(RunError::from(err));
+            let error = RunError::from(err);
             return Err(CliError::PoolCoordinated {
                 chain_id: chain,
                 rpc_url: rpc_url.clone(),
@@ -369,134 +332,6 @@ fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<Option<u64>, 
     }
 }
 
-/// The idle poll a `pool sync` follower waits between head observations: one
-/// second, the cadence the Aave runner's production poll policy states.
-const POOL_SYNC_POLL_MS: u64 = 1_000;
-
-/// `pool sync`.
-///
-/// The retained forward chunk engine for already-initialized exchanges, under
-/// its unbounded stopping policy (ADR-111 D1): the observed head bounds each
-/// pass and the run ends only on the caller's interrupt. Every width is a block
-/// count, so zero selects no block at all and is refused before anything is
-/// acquired.
-#[expect(clippy::too_many_arguments)]
-fn sync(
-    ctx: &CliContext<'_>,
-    cancel: &CancelHandle,
-    chunk_size: u64,
-    max_block_range: u64,
-    checkpoint_cadence: u64,
-    verify_all: bool,
-    verify_all_interval: u64,
-) -> Result<PoolReport, CliError> {
-    for (flag, width) in [
-        ("--chunk", chunk_size),
-        ("--max-block-range", max_block_range),
-        ("--checkpoint-cadence", checkpoint_cadence),
-    ] {
-        if width == 0 {
-            return Err(CliError::InvalidArgument(format!(
-                "{flag} must be at least one block"
-            )));
-        }
-    }
-    let database_path = ctx.database_path()?.value;
-    let chain_id = ctx.chain_id()?.value;
-    let rpc_url = ctx.node_request_uri()?.value;
-    crate::registrations::ensure_supported_registrations(&database_path)?;
-    let chain = i64::try_from(chain_id)
-        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
-    let provider = match shared_runtime_block_on(async {
-        degenbot_rpc::provider::AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
-    }) {
-        Ok(Ok(provider)) => provider,
-        Ok(Err(err)) => {
-            return Err(CliError::PoolSync {
-                chain_id: chain,
-                rpc_url,
-                message: PoolSyncError::from(RunError::from(err)).to_string(),
-                resume: read_exchange_cursors(&database_path, chain).ok(),
-            })
-        }
-        Err(cli_err) => return Err(cli_err),
-    };
-    let spec = PoolSyncSpec {
-        chain_id: chain,
-        stopping: StoppingPolicy::sync(),
-        chunk_size,
-        max_block_range,
-        max_chunks: None,
-        verify_all_interval: if verify_all {
-            Some(verify_all_interval)
-        } else {
-            None
-        },
-        verify_all_at_completion: verify_all,
-        cancel: cancel.flag(),
-        progress: Arc::new(NoProgress),
-        provider,
-        now_ms: crate::database::now_ms()?,
-        poll_ms: POOL_SYNC_POLL_MS,
-        checkpoint_cadence,
-    };
-    let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-    match run_pool_sync(&database, spec) {
-        Ok(report) => Ok(pool_sync_report(report)),
-        Err(error) => Err(sync_failure(error, &rpc_url, chain, &database_path)),
-    }
-}
-
-/// The report one finished follow run renders: a cancel is its own terminal
-/// outcome, not a failure, and the committed chunks stay durable. The reason the
-/// run recorded is the reason the report states, so a caller's stale cancel latch
-/// cannot relabel a run that ended on its own target.
-fn pool_sync_report(report: PoolSyncReport) -> PoolReport {
-    let PoolSyncReport {
-        chain_id,
-        from_block,
-        to_block,
-        deferred_above,
-        committed_through,
-        chunks_committed,
-        total_pools_written,
-        total_liquidity_applies,
-        outcome,
-    } = report;
-    PoolReport::Synced {
-        chain_id,
-        from_block,
-        to_block,
-        deferred_above,
-        committed_through,
-        chunks_committed,
-        total_pools_written,
-        total_liquidity_applies,
-        outcome,
-    }
-}
-
-/// The console failure one follow run states: a target refusal keeps its typed
-/// arm, a coordination refusal keeps its own class, and every pipeline failure
-/// carries the endpoint, the chain, and the per-exchange resume state.
-fn sync_failure(
-    error: PoolSyncError,
-    rpc_url: &str,
-    chain_id: i64,
-    database_path: &Path,
-) -> CliError {
-    match error {
-        PoolSyncError::Target(error) => CliError::from(error),
-        PoolSyncError::Sync(error) => CliError::from(error),
-        other => CliError::PoolSync {
-            chain_id,
-            rpc_url: rpc_url.to_string(),
-            message: other.to_string(),
-            resume: read_exchange_cursors(database_path, chain_id).ok(),
-        },
-    }
-}
-
 /// `pool reset`.
 ///
 /// The disaster door (ADR-111 D15) for a state no evidence can restore: ONE
@@ -600,18 +435,6 @@ fn reset_failure(error: PoolResetError) -> CliError {
     }
 }
 
-/// The read-only per-exchange cursor snapshot for `chain_id` — the resume
-/// state a mid-run failure leaves committed. The diagnostic handle reads it in
-/// ONE read transaction, so it writes nothing; `None` cursors are the
-/// never-updated exchanges.
-fn read_exchange_cursors(
-    database_path: &Path,
-    chain_id: i64,
-) -> Result<Vec<ExchangeResumeState>, degenbot_db::DbError> {
-    let (database, _schema_state) = PoolUpdaterDb::open_read_only(database_path)?;
-    database.exchange_resume_cursors(chain_id)
-}
-
 /// `pool verify`.
 fn verify(
     ctx: &CliContext<'_>,
@@ -634,7 +457,7 @@ fn verify(
         CliError::InvalidArgument(format!("chain id {chain_id} is not a valid chain"))
     })?;
     // ONE chain-verified provider for the whole arm, on the process-wide
-    // shared runtime — the pattern `run_pool_update` uses for its chunk
+    // shared runtime — the pattern `the pool coordinator` uses for its chunk
     // loop — NOT a fresh runtime + transport built inside `block::block_on`
     // per target family (a per-family, per-verification build with its
     // connection tasks destroyed alongside the ad-hoc runtime is the churn
@@ -654,7 +477,7 @@ fn verify(
             .await
             .map_err(|err| {
                 CliError::PoolUpdate(Box::new(PoolUpdateFailure {
-                    error: PoolSyncError::Run(err),
+                    error: err,
                     rpc_url: rpc_url.to_string(),
                     chain_id,
                     from_block: Some(block_number),
@@ -767,59 +590,5 @@ fn resolve_verify_target(
                 },
             ))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! The finished run's verdict: one projection renders it, so a caller's
-    //! stale latch can never relabel a report the run itself already stated.
-
-    use degenbot_db::sync::StopReason;
-
-    use super::*;
-
-    fn sync_report(outcome: StopReason) -> PoolSyncReport {
-        PoolSyncReport {
-            chain_id: 1,
-            from_block: 100,
-            to_block: 200,
-            deferred_above: None,
-            committed_through: Some(200),
-            chunks_committed: 2,
-            total_pools_written: 4,
-            total_liquidity_applies: 8,
-            outcome,
-        }
-    }
-
-    #[test]
-    fn target_complete_is_completed_regardless_of_the_latch() {
-        let synced = pool_sync_report(sync_report(StopReason::TargetComplete));
-        assert!(
-            matches!(
-                &synced,
-                PoolReport::Synced {
-                    outcome: StopReason::TargetComplete,
-                    ..
-                }
-            ),
-            "the report states the reason the run recorded, whoever asked for the stop: {synced:?}"
-        );
-    }
-
-    #[test]
-    fn a_cancelled_run_reports_the_reason_the_run_recorded() {
-        let synced = pool_sync_report(sync_report(StopReason::Cancelled));
-        assert!(
-            matches!(
-                &synced,
-                PoolReport::Synced {
-                    outcome: StopReason::Cancelled,
-                    ..
-                }
-            ),
-            "the run's own terminal reason is the report's; the console never re-derives it: {synced:?}"
-        );
     }
 }

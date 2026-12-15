@@ -16,7 +16,7 @@ workspace = true
 # oracle corpus recorder, the path-fixture recapture, the concentrated-liquidity
 # capture generator, the aggregate3 cassette migrator, and the refused-aggregate3
 # recorder -- are DEFAULT targets of this package (none reads the statement
-# ledger, so no feature may hide them), and the four SQL-ledger binaries need those
+# ledger, so no feature may hide them), and the three SQL-ledger binaries need those
 # same crates. Cargo has no per-target
 # dependency selection, so every crate the default binaries link must be a plain edge
 # here; the feature cannot narrow what a default target already needs.
@@ -137,14 +137,14 @@ tokio = { version = "^1.54", features = ["rt-multi-thread", "macros"] }
 [features]
 default = []
 
-# The `[[bin]]` gate for the four programs that replay their goldens through
+# The `[[bin]]` gate for the three programs that replay their goldens through
 # the ledger: each of those entries carries its own `required-features` so a
 # default check skips it deliberately instead of failing on a cfg'd-out module.
 # This forward exists in no other tool package: the ledger is fixture-tools'
 # lane alone. The ledger MODULE itself is already compiled into every lane — the
 # `degenbot-db` edge enables `degenbot-db/sql-ledger` unconditionally for the
 # recorder's replay-seed codec (see that edge) — so this feature now selects
-# those four targets and nothing else.
+# those three targets and nothing else.
 #
 # A forward is not a resolved tree. The package's product edges are
 # default-features edges: no lane of this package carries the vendored JIT
@@ -158,26 +158,22 @@ default = []
 # `default` lane by exactly the ledger feature.
 sql-ledger = ["degenbot-db/sql-ledger"]
 
-# The ten programs this package carries, split by whether they touch the
+# The nine programs this package carries, split by whether they touch the
 # statement ledger.
 #
-# FOUR replay their SQL goldens through the statement-ledger wrapper, hence the
-# `sql-ledger` requirement -- a default check skips every one of them deliberately.
-[[bin]]
-name = "generate_evm_oracle_captures"
-path = "src/bin/generate_evm_oracle_captures/main.rs"
-required-features = ["sql-ledger"]
-
+# THREE replay their SQL goldens through the statement-ledger wrapper — the Aave
+# offline capture generator plus two live span recorders — hence the
+# `sql-ledger` requirement: a default check skips every one of them deliberately.
 [[bin]]
 name = "generate_aave_adversarial_captures"
 path = "src/bin/generate_aave_adversarial_captures/main.rs"
 required-features = ["sql-ledger"]
 
-# The two LIVE span recorders: each drives the real `run_aave_update` chunk loop over
+# The two LIVE span recorders: each drives the real `run_aave_sync` chunk loop over
 # a `RecordingTransport` against a node, then replays the recorded bytes through the
 # statement ledger. Their `--check` arm is the same offline drift gate shape as the
-# two generators above, but a full run (and therefore the drift proof) needs a live
-# endpoint -- report them as compile-verified, never as live-verified.
+# Aave capture generator above, but a full run (and therefore the drift proof) needs a
+# live endpoint -- report them as compile-verified, never as live-verified.
 [[bin]]
 name = "generate_aave_upgrade_windows"
 path = "src/bin/generate_aave_upgrade_windows/main.rs"
@@ -196,17 +192,20 @@ required-features = ["sql-ledger"]
 # that lane is what proves a default-feature build of this package still works. Its
 # argv surface: `--check <cassette.json>...`, `--check-seed <seed.json>...` (the
 # offline seed drift gate: restore -> re-export must be byte-identical), the
-# `pool` / `aave` / `aave-run` kinds, the `--verify` verification-surface arm,
-# `--seed-out` (the `aave-run` replay seed, dumped through degenbot-db's
-# case-preserving seed codec), `--node` over configured-node resolution, and
+# `aave` / `aave-run` kinds, `--seed-out` (the `aave-run` replay seed, dumped
+# through degenbot-db's case-preserving seed codec), `--check-seed` with
+# `--cassette`/`--delta` replay, `--node` over configured-node resolution, and
 # `--out`.
+# Live re-recording for a legacy-envelope entry whose recorded sub-call evidence
+# cannot derive a canonical answer (see the bin's own docs for its retirement
+# condition). Default target: it reads the pinned node response, never the ledger.
+# The retained Aave cassette recorder: records the real Aave chunk loop and
+# serves the offline seed/replay drift checks. The retired pool-forward arms are
+# gone; this binary is Aave-only.
 [[bin]]
 name = "record_updater_cassette"
 path = "src/bin/record_updater_cassette/main.rs"
 
-# Live re-recording for a legacy-envelope entry whose recorded sub-call evidence
-# cannot derive a canonical answer (see the bin's own docs for its retirement
-# condition). Default target: it reads the pinned node response, never the ledger.
 [[bin]]
 name = "record_refused_aggregate3"
 path = "src/bin/record_refused_aggregate3/main.rs"

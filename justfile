@@ -1273,29 +1273,13 @@ bench-continuous-evidence *args:
     node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
 
-# The EVM-oracle capture generator's gate: regenerate the
-# pool-update cassettes + SQL goldens into a temp home and exit 1 on any byte
-# drift against the committed artifacts. The generator is a
-# `degenbot-fixture-tools` binary; its `[[bin]]` required-features name the SQL
-# ledger, carried by the tool package's `sql-ledger` lane forward —
-# this recipe is the one command that carries the feature. The two positional
-# homes are accepted and ignored (the program resolves them from the repository
-# root); pass `--fixtures-home <dir>` to run the same gate against a copy.
-check-evm-captures *args:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- --check tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle {{ args }}
+# The retired EVM-oracle pool generator has no supported Cargo target or recipe;
+# its committed artifacts remain historical fixture data. Do not add an
+# entry point without adding the target back.
 
-# The WRITE mode of the EVM-oracle generator: the one recording entry point for
-# the committed pool-update cassettes and their SQL goldens. Byte-identical to
-# `check-evm-captures` minus `--check`, so the writer and its gate cannot
-# spell the homes differently; pass `--fixtures-home <dir>` to record into a
-# copy. Its output is proven two ways: the write into a copy is byte-identical
-# to the committed tree, and the gate over a deliberately perturbed copy fails.
-write-evm-captures *args:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle {{ args }}
-
-# The aave-side adversarial capture generator's gate: the
-# same drift gate as check-evm-captures over the adversarial fixture homes, run from
-# the same `degenbot-fixture-tools` sql-ledger lane.
+# The aave-side adversarial capture generator's gate: the same offline drift
+# gate over the adversarial fixture homes, run from the same
+# `degenbot-fixture-tools` sql-ledger lane.
 check-aave-captures *args:
     cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_aave_adversarial_captures -- --check tests/fixtures/cassettes/aave_adversarial tests/fixtures/sql_goldens/aave_adversarial {{ args }}
 

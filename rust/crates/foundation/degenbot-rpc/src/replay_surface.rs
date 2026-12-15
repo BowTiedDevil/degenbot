@@ -71,7 +71,7 @@ pub struct ReplaySurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureKind {
-    /// `run_pool_update`.
+    /// `the pool coordinator`.
     PoolUpdate,
     /// `run_aave_update` / `run_aave_sync`.
     AaveUpdate,

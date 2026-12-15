@@ -20,7 +20,7 @@
 //! - [`PromptPlan`] + [`Prompter`]: interactive policy is declared data
 //!   (ADR-051 D4).
 //! - [`CancelHandle`]: the cooperative cancel carrier the updater arms thread
-//!   into `run_pool_update` / `run_aave_update` (the facade owns the SIGINT
+//!   into `the pool coordinator` / `run_aave_update` (the facade owns the SIGINT
 //!   policy, ADR-051 D7).
 //!
 //! # Groups

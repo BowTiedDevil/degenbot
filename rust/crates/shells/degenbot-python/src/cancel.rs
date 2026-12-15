@@ -1,5 +1,5 @@
 //! `degenbot._ffi.cancel.CancelHandle` — the cooperative cancel flag for the
-//! long-running updater chunk loops (`run_pool_update`, `run_aave_update`).
+//! long-running updater chunk loops (`run_aave_update`).
 //!
 //! The cancel flag is a generic primitive (an `Arc<AtomicBool>`-backed
 //! handle), NOT pool-specific: the pool and Aave updater seams reuse it
@@ -15,9 +15,9 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 /// `degenbot._ffi.cancel.CancelHandle` — the cooperative cancel flag for the
-/// long-running updater loops (`run_pool_update`, `run_aave_update`).
+/// long-running updater loops (`run_aave_update`).
 ///
-/// Construct up front; pass to `run_pool_update` / `run_aave_update`; a
+/// Construct up front; pass to `run_aave_update`; a
 /// `signal.SIGINT` handler (installed by the CLI driver) calls `.cancel()` to
 /// stop the run at the next chunk boundary. The loop polls the flag between
 /// chunks (NOT mid-chunk) so a cancel never breaks the chunk's atomicity — the
@@ -28,11 +28,11 @@ use pyo3::prelude::*;
 /// `OnceLock<Arc<AtomicBool>>`): the handle is per-run (no global mutable
 /// state, no race between concurrent runs, no stale global stuck "set" after
 /// a run), + Python owns the lifetime (drop after the run). Mirrors the
-/// `Arc<AtomicBool>` the core `run_pool_update` / `run_aave_update` take.
+/// `Arc<AtomicBool>` the core `run_aave_update` take.
 #[pyclass(name = "CancelHandle", module = "degenbot._ffi.cancel")]
 pub struct CancelHandle {
     /// The shared flag the chunk loop polls between chunks. `Arc`-cloned into
-    /// the core call (both `run_pool_update` + `run_aave_update` take
+    /// the core call (`run_aave_update` take
     /// `Arc<AtomicBool>`).
     pub(crate) flag: Arc<AtomicBool>,
 }

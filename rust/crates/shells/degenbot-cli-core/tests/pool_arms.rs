@@ -620,46 +620,6 @@ fn pool_reset_of_an_unknown_exchange_is_refused_before_any_write() {
     ));
 }
 
-#[test]
-fn pool_sync_refuses_a_zero_width_before_any_rpc() {
-    let dir = TempDir::new().unwrap();
-    let db = write_db(dir.path());
-    let e = env_with_rpc();
-    let ctx = CliContext::new(&e).with_database(db.display().to_string());
-    for (command, flag) in [
-        (
-            PoolCommand::Sync {
-                chunk_size: 0,
-                max_block_range: 10_000,
-                checkpoint_cadence: 32,
-                verify_all: false,
-                verify_all_interval: 1_000_000,
-            },
-            "--chunk",
-        ),
-        (
-            PoolCommand::Sync {
-                chunk_size: 10_000,
-                max_block_range: 10_000,
-                checkpoint_cadence: 0,
-                verify_all: false,
-                verify_all_interval: 1_000_000,
-            },
-            "--checkpoint-cadence",
-        ),
-    ] {
-        let outcome = run(&Command::Pool(command), &ctx, &NoPrompt::new());
-        assert_eq!(outcome.exit_code, ExitCode::Failure);
-        match outcome.error() {
-            Some(CliError::InvalidArgument(message)) => assert!(
-                message.contains(flag) && message.contains("at least one block"),
-                "{message}"
-            ),
-            other => panic!("{flag} must refuse zero: {other:?}"),
-        }
-    }
-}
-
 fn seed_active_exchanges(db_path: &Path, chain_id: i64) -> Vec<(String, Option<i64>)> {
     ensure_supported_registrations(db_path).unwrap(); // already registered; idempotent
     let conn = rusqlite::Connection::open(db_path).unwrap();
@@ -964,7 +924,7 @@ fn seed_cold_boot_exchange(db_path: &Path) {
     .unwrap();
 }
 
-fn run_pool_update_against(
+fn run_coordinated_update_against(
     node_url: &str,
     to_block: Option<String>,
 ) -> degenbot_cli_core::CommandOutcome {
@@ -1001,7 +961,7 @@ fn pool_update_no_longer_reads_the_finalized_tag() {
     // longer participates: a node that refuses `finalized` is not a pre-run
     // refusal here, and the arm never reports the finalized-tag classes.
     let node = StubNode::spawn(true);
-    let outcome = run_pool_update_against(&node.url, None);
+    let outcome = run_coordinated_update_against(&node.url, None);
 
     assert!(
         !matches!(

@@ -44,7 +44,6 @@ impl CommandReport {
                 .iter()
                 .map(|entry| entry.outcome.disposition())
                 .max(),
-            Self::Pool(PoolReport::Synced { outcome, .. }) => Some(outcome.disposition()),
             Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
             _ => None,
         }
@@ -803,26 +802,6 @@ impl CoordinatedSync {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolReport {
-    /// `pool sync`: the branch the follower advanced and why it stopped. The run
-    /// recorded the same reason, so the report and the record cannot disagree.
-    Synced {
-        chain_id: i64,
-        /// The lowest block the run had to process.
-        from_block: u64,
-        /// The block the run's last committed chunk reached.
-        to_block: u64,
-        /// The blocks the run's own request named above the observed finalized
-        /// watermark, which are follow-phase work rather than a journal-free
-        /// advance. Always `None` for the unbounded policy.
-        deferred_above: Option<u64>,
-        /// The common terminal height of the last committed chunk.
-        committed_through: Option<u64>,
-        chunks_committed: usize,
-        total_pools_written: usize,
-        total_liquidity_applies: usize,
-        /// Why the follow loop stopped.
-        outcome: StopReason,
-    },
     /// `pool update` driven through the coordinator (ADR-119 D8): the derived
     /// per-pool state — counts, coverage floor, committed batch pins and timings
     /// — rather than one exchange-wide stamp.
@@ -861,29 +840,6 @@ impl PoolReport {
     #[must_use]
     pub fn render_lines(&self) -> Vec<String> {
         match self {
-            Self::Synced {
-                chain_id,
-                from_block,
-                to_block,
-                deferred_above,
-                committed_through,
-                chunks_committed,
-                total_pools_written,
-                total_liquidity_applies,
-                outcome,
-            } => {
-                let mut lines = vec![format!(
-                    "Chain {chain_id}: followed {from_block}->{to_block} in {chunks_committed}                      chunks ({total_pools_written} pools written, {total_liquidity_applies}                      liquidity applies), committed through {}: {outcome} ({}); committed blocks                      stay durable.",
-                    render_block(*committed_through),
-                    outcome.disposition().as_str()
-                )];
-                if let Some(requested) = deferred_above {
-                    lines.push(format!(
-                        "  blocks above the observed finalized watermark, through {requested},                          are follow-phase work and were not advanced journal-free."
-                    ));
-                }
-                lines
-            }
             Self::UpdatedCoordinated {
                 chain_id,
                 sync,

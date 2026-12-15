@@ -9,7 +9,7 @@
 //!   the row-input types the chunk-loop writers consume.
 //!
 //! The fetcher wrappers here are the foundation for The chunk loop (the
-//! `run_pool_update` core function): they expose the chunk loop's exact needs
+//! the shared pipeline): they expose the chunk loop's exact needs
 //! as a typed async API (`fetch_pool_created_logs` + per-family
 //! `fetch_*_liquidity_logs`) returning decoder-native structs (for pool
 //! creation) and the workspace's one [`LiquidityDelta`] (for liquidity), so the
@@ -20,13 +20,12 @@
 //! it does not re-implement decode logic). The decoder-struct →
 //! `V*PoolRowInput` mapping (which carries the `fee_denominator`/`kind`
 //! DB-specific concerns the leaf correctly avoids) is deferred to Task
-//! the chunk loop's `run_pool_update` (the chunk loop is the natural owner — it
+//! the chunk loop's shared pipeline (the chunk loop is the natural owner — it
 //! knows the `exchange_id`/`chain_id`/`fee_denominator` context per batch).
 //!
 //! No `pyo3` (enforced by `just check-no-pyo3-in-cores`). The `PyO3` seam will
 //! live in `degenbot-python` (a later task).
 
-pub mod backfill;
 pub mod boot_gap;
 pub mod coordinator;
 pub mod coordinator_run;
@@ -48,7 +47,6 @@ pub const DEFAULT_SNAPSHOT_BATCH_SIZE: usize = crate::coordinator_run::DEFAULT_S
 /// The maximum serialized steps one coordinated run may spend.
 pub const MAX_STEPS: usize = crate::coordinator_run::MAX_STEPS;
 
-pub use backfill::{run_pool_sync, PoolSyncError, PoolSyncReport, PoolSyncSpec, POOL_SYNC_FAMILY};
 pub use boot_gap::{
     BootClocks, BootGapDisposition, BootGapInflation, BootGapPolicy, BootGapReading,
     BootGapRefusal, FamilyClock, OverrideSource, BOOT_GAP_OVERRIDE_ENV, BOOT_GAP_OVERRIDE_FLAG,
@@ -79,10 +77,9 @@ pub use fetch::{
     AlloyLiquidityLogSource, DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
 pub use run::{
-    apply_chunk_relations, map_pool_creation, run_pool_update, ChunkInputs, ChunkProgress,
-    ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap, PoolCreationToWrite,
-    PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal, UpdateReport,
-    V4PoolIdentity,
+    apply_chunk_relations, map_pool_creation, ChunkInputs, ChunkProgress, ChunkWriteReport,
+    MapError, NoProgress, PlannedLiquidityMap, PoolCreationToWrite, PreVerifiedLiquidity,
+    ProgressSink, RunError, RunTerminal, V4PoolIdentity,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};

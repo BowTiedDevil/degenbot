@@ -3,93 +3,16 @@
 
 """
 The `degenbot._ffi.pool` Python submodule (declarative `#[pymodule]`),
-carrying the pool-updater chunk-loop + liquidity-map verify pyfunctions.
-The parent module registers the submodule itself and its `sys.modules`
-entry. `CancelHandle` is registered by `crate::cancel::cancel` (shared
-with the Aave updater seam).
+exposing only the read-only liquidity-map verification function
+`verify_liquidity_map`. No Python pool-run entry remains: the pool
+coordinator is driven from Rust/CLI. The parent module registers the
+submodule itself and its `sys.modules` entry. `CancelHandle` is registered
+by `crate::cancel::cancel` (shared with the Aave updater seam).
 """
 
 from typing import SupportsIndex
 
-from .cancel import CancelHandle
-
-__all__ = ["run_pool_update", "verify_liquidity_map"]
-
-def run_pool_update(
-    database_path: str,
-    chain_id: SupportsIndex,
-    to_block: SupportsIndex | None,
-    chunk_size: SupportsIndex,
-    rpc_url: str,
-    cancel_handle: CancelHandle,
-    *,
-    verify_all_interval: SupportsIndex | None = None,
-    verify_all_at_completion: bool = False,
-    max_block_range: SupportsIndex = 10000,
-) -> dict:
-    """
-    `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,
-    chunk_size, rpc_url, cancel_handle) -> dict`
-
-    Drive the Rust-owned pool updater for `chain_id`, advancing every active
-    exchange's cursor to `to_block` (or to the observed finalized watermark when
-    `to_block is None`).
-    See [`degenbot_pool_updater::run::run_pool_update`] for the chunk-atomicity
-    invariants (`docs/architecture/chunk-atomicity.md`; atomicity /
-    restart-invariance / idempotent re-run) +
-    [`degenbot_pool_updater::run::apply_chunk_relations`] over the chunk's
-    [`degenbot_db::sync::PoolChunkApply`] for the transaction-semantics core.
-
-    The GIL is released across the WHOLE run (`py.detach`) and the core
-    emits its own throttled operator progress lines — no per-chunk
-    GIL re-acquisition. A Python-side `KeyboardInterrupt` won't pre-empt
-    mid-chunk; the SIGINT handler calls `cancel_handle.cancel()` (the
-    cooperative flag the loop polls between chunks — the interrupt contract
-    (`docs/architecture/chunk-atomicity.md`):
-    SIGINT between chunks → honored immediately; SIGINT mid-chunk → the chunk
-    completes atomically first).
-
-    # Args
-
-    - `database_path` — the writeable `DegenbotDb` path (must already be
-      migrated to the Rust-owned schema; the chunk loop does NOT migrate).
-    - `chain_id` — the chain to advance.
-    - `to_block` — `int` to advance to exactly that block; `None` for the
-      observed finalized watermark, never the bare chain tip.
-    - `chunk_size` — blocks per chunk (the batch the chunk's single
-      transaction covers).
-    - `max_block_range` — the widest block range a single `eth_getLogs`
-      request may span (the `MAX_BLOCKS_PER_REQUEST` clamp, independent of
-      `chunk_size`); the Python updater's per-request clamp.
-    - `rpc_url` — the HTTP RPC endpoint.
-    - `cancel_handle` — a [`CancelHandle`] constructed up front; a
-      `signal.SIGINT` handler calls `.cancel()` on it to stop the run at the
-      next chunk boundary.
-
-    # Returns
-
-    A `dict` `{status, chain_id, from_block, to_block, committed_through,
-    chunks_committed, total_pools_written, total_liquidity_applies}`.
-
-    status is completed when the run reached to_block, and cancelled only when
-    the cancel flag was set at a chunk boundary. A cancelled run RETURNS its
-    dict carrying the committed progress (`committed_through` is the last durable
-    chunk end, `0` when nothing committed) — cancellation is a terminal outcome,
-    not an error.
-
-    # Raises
-
-    `ValueError` on a target/finality/coordination refusal or a DB or RPC
-    failure (the in-flight chunk is rolled back before returning; committed
-    chunks stay durable). Everything above the observed finalized watermark is
-    follow-phase work rather than a refusal, so no target is ineligible.
-
-    # Runtime nesting
-
-    Must NOT be called from within an existing `tokio` runtime (the core owns
-    its runtime; nesting panics). The CLI driver runs this from a worker
-    thread with no ambient runtime. See the module docs.
-    """
+__all__ = ["verify_liquidity_map"]
 
 def verify_liquidity_map(
     database_path: str,
@@ -113,9 +36,9 @@ def verify_liquidity_map(
     `PoolManager.extsload(bytes32[])` for `family="v4"`. Returns the divergence
     list (empty when the DB matches the chain at `block_number`).
 
-    This is the ad-hoc / spot-check sibling of the pre-commit gate every
-    `run_pool_update` chunk runs; the gate runs the SAME core verify BEFORE the
-    write commits, while this reads the already-committed state.
+    This is the post-run spot check: the coordinator verifies canonical
+    head/pin coordinates on commit, not the liquidity-map gate; this function
+    compares the already-committed map with chain truth.
 
     The GIL is released across the whole call (`py.detach`); the live
     `AlloyProvider` is built through [`crate::provider_seam`] and the call
@@ -144,6 +67,5 @@ def verify_liquidity_map(
     """
 
 __all__ = [
-    "run_pool_update",
     "verify_liquidity_map",
 ]

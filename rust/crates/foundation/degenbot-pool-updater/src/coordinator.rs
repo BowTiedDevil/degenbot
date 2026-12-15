@@ -1024,7 +1024,7 @@ impl<'db> DbPoolSyncStore<'db> {
         }
     }
 
-    /// A store whose atomic commits reconcile the coordinator run's held
+    /// A store whose atomic commits reconcile the pool coordinator's held
     /// projection fences before and after their relational work.
     #[must_use]
     pub(crate) fn new_fenced(

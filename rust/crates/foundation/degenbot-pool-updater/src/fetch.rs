@@ -169,7 +169,7 @@ pub async fn fetch_pool_created_logs(
 /// [`fetch_pool_created_logs`] but resolved from an [`ExchangeSpec`] — the
 /// `eth_getLogs` filter uses `spec.event_topic`, the exchange's own declared
 /// topic0, and each returned log decodes through `spec.family`'s leaf. The
-/// chunk loop (`run_pool_update`) calls this per in-scope exchange.
+/// chunk loop calls this per in-scope exchange.
 ///
 /// # Errors
 ///

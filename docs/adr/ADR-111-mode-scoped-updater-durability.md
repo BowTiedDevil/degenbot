@@ -2,7 +2,7 @@
 
 **Status: accepted, and amended 2026-12-04 into accepted design whose implementation is pending (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`; WP5b consolidated the console, the concurrent soak, and the evidence lane's canonical reference pass onto the one reusable runner at `FTUL7Z`; the 2026-12-04 amendment replaces the mode-scoped engine with one engine per family and `update`/`sync` as stopping policies on it — accepted design, implemented by epic `YOCYZH`'s later cards `IMFA7P`, `HVVLV4`, `OAATZ7`, `JBG5LY`, `QC2CKB`, `GYR56F`, and `RVGIA4`). Amended 2026-12-15: the pool-only follow engine retirement is governed by ADR-119's unified pool-sync amendment; shared Aave continuous machinery is retained.**
 
-**Amendment (2026-12-15) — pool-only follow retires, shared Aave durability stays.** ADR-119's 2026-12-15 unified contract supersedes the pool-only side of the 2026-12-04 "pool sync is first class" clause: the forward pool follower (`run_pool_sync`), exchange-marker restart semantics, old follow fences/modes, and the `ColdBootRequired` command split retire per ADR-087 under ADR-119's U11 cards. This record's shared Aave continuous machinery remains: `ContinuousSyncRunner`, continuous recovery/evidence/checkpoint/caps, Aave reset/backfill, shared fetch/decode/apply/prune/transaction primitives, and the `ProjectionWriterGuard`/run registry as single-writer exclusion only. D12 identity evidence is unaffected.
+**Amendment (2026-12-15) — pool-only follow retires, shared Aave durability stays.** ADR-119's 2026-12-15 unified contract supersedes the pool-only side of the 2026-12-04 "pool sync is first class" clause: the legacy pool forward follower, exchange-marker restart semantics, old follow fences/modes, and the old cold-start refusal command split retire per ADR-087 under ADR-119's U11 cards. This record's shared Aave continuous machinery remains: `ContinuousSyncRunner`, continuous recovery/evidence/checkpoint/caps, Aave reset/backfill, shared fetch/decode/apply/prune/transaction primitives, and the `ProjectionWriterGuard`/run registry as single-writer exclusion only. D12 identity evidence is unaffected.
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -114,7 +114,7 @@ handle is deleted, `DegenbotDb` no longer implements `TickMapDb`, and the tick-m
 only as a consumer trait that `HeldTickMaps` and pool-assembly test fakes implement, reading a
 held read's typed doors.
 
-M1.7k converted the last two fixture and bench writers. `generate_evm_oracle_captures` states its
+M1.7k converted the last two fixture and bench writers. the former EVM oracle generator states its
 recorded exchange's exact `Forward` position through `ExchangeConfigWriter`'s fixture seed, whose one
 transaction creates the exchange, states the claim, and proves the stored triple. The facade
 `updater_replay_bench` states every harness market the same way the recorders do: the Aave corpus
@@ -260,7 +260,7 @@ lifetime, taking the lock only inside acquisition, each chunk commit, and the te
 `PoolBackfillWriter::acquire`, `PoolBackfillChunkTx::commit`/`commit_with`,
 `PoolBackfillWriter::stop`, and `run_pool_chunk` take no `Connection` and no write-capable
 `DegenbotDb`, the native entry point is `run_pool_backfill` over the handle rather than
-`run_pool_backfill_on_db`, `run_pool_update` takes the handle it writes through, and the PyO3
+`run_pool_backfill_on_db`, the coordinator takes the handle it writes through, and the PyO3
 V2/V3/V4 and empty-cursor chunk doors open one instead of a `DegenbotDb`. The handle's typed read
 doors are the run's OWN reads — the active exchange rows, the per-pool rows and V3/V4 liquidity
 computes the read pass plans from, the V3/V4 address, update-state, and tick-map reads the

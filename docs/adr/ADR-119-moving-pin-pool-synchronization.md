@@ -1,6 +1,6 @@
 # ADR-119: Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator
 
-**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091). Amended 2026-12-15: the unified pool-sync contract below records the deferred one-coordinator / two-policy / durable-scan-frontier end state; the current tree retains the split `pool sync`/Python forward engine until the named cutover cards land.** Pool
+**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091; amended 2026-12-15: one-coordinator / two-policy / durable-scan-frontier contract implemented, with the legacy forward pool engine and exchange-marker liquidity authority retired).** Pool
 bootstrap and catch-up against a pruned node use fresh explicit pins per
 snapshot batch and authoritative per-pool sync cursors, sequenced by one
 coordinator. A fixed exchange-wide pin is retired as the bootstrap mechanism:
@@ -401,7 +401,7 @@ for replay. Nothing in this ADR's correctness rests on stored events.
 
 ## Amendment (2026-12-15) — unified pool-sync contract: one coordinator, two run policies, one scan frontier
 
-**Status of this amendment: accepted design; implementation deferred to the follow-up cards in U11.** Boundary 14 accepted the coordinator and retired the fixed-pin bootstrap, but left a split: CLI `pool update` uses the coordinator while CLI `pool sync` and Python `run_pool_update` still run the retained forward chunk follower (`run_pool_sync`). `EL3NBR`'s scope named both `pool update` and `pool sync`; its landed commits moved only the coordinator core and CLI `pool update`, deliberately retaining `pool sync` and Python on the forward engine. This amendment closes that remaining cutover as a contract; where it disagrees with current code, the code is right until the follow-up cards land.
+**Status of this amendment: accepted design; core cutover implemented (7CNBS5).** Boundary 14 accepted the coordinator and retired the fixed-pin bootstrap; the 7CNBS5 cutover removed the legacy forward pool follower, exchange-marker liquidity authority, old branch/follow fences/modes, and the cold-boot command split. Shared Aave continuous machinery and shared transaction primitives remain.
 
 ### U1 — One progress authority
 
@@ -444,14 +444,14 @@ One-shot is `pool update`; continuous follow is `pool update --follow` (preferre
 
 ### U10 — Retirement plan (ADR-087) and preserved shared machinery
 
-**Pool-only deletion at cutover:** `crate::backfill::run_pool_sync` forward follower and its exchange-marker restart semantics; branch-cursor/follow fences and old run modes; the `ColdBootRequired` command split (coordinator cold start becomes the only cold-start path); `pool sync` knobs/flags/aliases per U9; Python's forward-only entry/plumbing; pool-only tests, tripwires, and stale docs.
+**Pool-only deletion at cutover:** the legacy pool forward follower and its exchange-marker restart semantics; branch-cursor/follow fences and old run modes; the old cold-start refusal command split (coordinator cold start becomes the only cold-start path); `pool sync` knobs/flags/aliases per U9; Python's forward-only entry/plumbing; pool-only tests, tripwires, and stale docs.
 
 **Keep (shared with Aave):** `ContinuousSyncRunner` and the shared Aave continuous recovery/evidence/checkpoint/cap model; shared fetch/decode/apply/prune/transaction and WAL/SQLite maintenance primitives; `ProjectionWriterGuard`/run-registry machinery for exclusion; Aave reset/backfill; historical discovery-coverage fact and legacy migration commands until separately retired. The nine foreign dirty paths named on the boundary-14 rollout card stay outside every card in this sequence and are preserved byte-for-byte.
 
 ### U11 — Deferred follow-up sequence (dependency-ordered)
 
 1. **Schema + coordinator foundation:** durable scan frontier table/migration with canonical/rewind rules; coordinator single-writer fences/run records; chain-level multi-exchange stepping; `UntilTarget` step-budget and post-target creation scoping; snapshot-seed consumer migration; verification placement/tests.
-2. **Core retirement/cutover:** move Python/core/API to the coordinator; delete the pool-only forward follower, exchange-marker restart semantics, old branch/follow fences/modes, and `ColdBootRequired` split; keep shared Aave machinery; delete retired tests/tripwires.
+2. **Core retirement/cutover:** move Python/core/API to the coordinator; delete the pool-only forward follower, exchange-marker restart semantics, old branch/follow fences/modes, and the old cold-start refusal split; keep shared Aave machinery; delete retired tests/tripwires.
 3. **CLI/Python surface cutover:** implement `pool update --follow`; remove or explicitly alias `pool sync` and its knobs; regenerate stubs; update docs; no permanent parallel implementation.
 4. **Live validation and ADR closeout:** Base V4 follow, V2/V3 paths, post-target creation churn, reorg/resume/fences, final gates, and ADR status/evidence updates.
 

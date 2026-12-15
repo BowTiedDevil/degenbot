@@ -18,7 +18,7 @@ use degenbot_db::DbError;
 /// cursor rows (counts and synced-through coverage) by the pool updater's
 /// diagnostic handle; legacy exchange-marker metadata is not consulted.
 pub use degenbot_db::read::ExchangeResumeState;
-use degenbot_pool_updater::{PoolSyncError as PoolRunError, RunError as PoolDriverError};
+use degenbot_pool_updater::RunError as PoolDriverError;
 use degenbot_rpc::block_target::BlockTargetError;
 
 /// The process exit code a command run maps to.
@@ -104,7 +104,7 @@ impl std::error::Error for UnknownVariant {}
 #[derive(Debug)]
 pub struct PoolUpdateFailure {
     /// The underlying driver error.
-    pub error: PoolRunError,
+    pub error: PoolDriverError,
     /// The RPC endpoint the run was bound to.
     pub rpc_url: String,
     /// The chain the run advances.
@@ -172,7 +172,7 @@ impl PoolUpdateFailure {
     /// `degenbot-core`'s `ProviderError` renders; the variant boundary is
     /// still matched structurally.
     fn is_rpc_connection_failure(&self, error_text: &str) -> bool {
-        matches!(&self.error, PoolRunError::Run(PoolDriverError::Provider(_)))
+        matches!(&self.error, PoolDriverError::Provider(_))
             && (error_text.starts_with("rpc error: Connection failed: ")
                 || error_text.starts_with("rpc error: Request timeout: "))
     }
@@ -302,20 +302,6 @@ pub enum CliError {
         /// The DEX name slug the operator named.
         name: String,
     },
-    /// A `pool sync` pipeline failure: the endpoint the follower was bound to,
-    /// the chain it advances, and the per-exchange resume state — the same
-    /// diagnostic `pool update` renders, with no requested range to name.
-    PoolSync {
-        /// The chain the run advances.
-        chain_id: i64,
-        /// The RPC endpoint the run was bound to.
-        rpc_url: String,
-        /// The underlying driver failure.
-        message: String,
-        /// The post-failure per-exchange resume snapshot; `None` when the
-        /// read-only cursor read itself failed.
-        resume: Option<Vec<ExchangeResumeState>>,
-    },
     /// A malformed block identifier — the exact `Invalid block tag: {tag}`
     /// refusal.
     InvalidBlockTag(String),
@@ -398,7 +384,7 @@ pub enum CliError {
     /// keeps its own typed class through `From<SyncError>`.
     Sync(SyncError),
     /// A command arm that `block_on`s the process-wide shared runtime was invoked
-    /// from inside an existing `tokio` runtime. `run_pool_update`/`run_aave_update`
+    /// from inside an existing `tokio` runtime. `the pool coordinator`/`run_aave_update`
     /// ride `get_runtime()` and must not nest; the arms hold the same
     /// constraint.
     RuntimeNested,
@@ -468,20 +454,6 @@ impl CliError {
             Self::UnknownExchange { chain_id, name } => {
                 format!("No exchange named {name:?} on chain {chain_id}.")
             }
-            Self::PoolSync {
-                chain_id,
-                rpc_url,
-                message,
-                resume,
-            } => format!(
-                "Chain {chain_id}: pool sync against {rpc_url} stopped: {message}{}",
-                if resume.is_some() {
-                    " Committed chunks stay durable; rerunning resumes from the recorded \
-                     per-exchange cursors."
-                } else {
-                    ""
-                }
-            ),
             Self::InvalidBlockTag(tag) => format!("Invalid block tag: {tag}"),
             Self::InvalidAddress(address) => format!("Invalid address: {address}"),
             Self::NoActiveAaveMarkets => "No active Aave markets found.".to_string(),
@@ -672,7 +644,6 @@ impl CliError {
             | Self::UnknownChain { .. }
             | Self::UnknownDeployment { .. }
             | Self::UnknownExchange { .. }
-            | Self::PoolSync { .. }
             | Self::PoolCoordinated { .. }
             | Self::InvalidBlockTag(_)
             | Self::BlockResolution(_)

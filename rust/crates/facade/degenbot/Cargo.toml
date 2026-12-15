@@ -135,13 +135,13 @@ soak = [
     "dep:tokio",
 ]
 
-# The EVM-oracle and aave-side adversarial capture generators used
-# to live here as `sql-ledger` examples. They are fixture tooling, not consumer
-# starting points, so the fixture-tools migration moved them into
-# `rust/tools/fixture-tools/src/bin/<name>/main.rs` as `[[bin]]` targets of
-# `degenbot-fixture-tools` (each still carrying `required-features =
-# ["sql-ledger"]`, now on the tool package's lane). `just check-evm-captures` /
-# `just check-aave-captures` run those binaries and are unchanged as recipes.
+# The Aave-side adversarial capture generator used to live here as a
+# `sql-ledger` example. It is fixture tooling, not a consumer starting point, so
+# the fixture-tools migration moved it into
+# `rust/tools/fixture-tools/src/bin/generate_aave_adversarial_captures/main.rs` as
+# a `[[bin]]` target of `degenbot-fixture-tools` (still carrying
+# `required-features = ["sql-ledger"]`, now on the tool package's lane).
+# `just check-aave-captures` / `just write-aave-captures` run that binary.
 
 # The two live Aave span recorders (`generate_aave_upgrade_windows` for the
 # upgrade spans, `generate_aave_config_windows` for the config-dispatch spans)
@@ -162,11 +162,11 @@ soak = [
 # `rust/tools/fixture-tools/src/bin/record_updater_cassette/main.rs` as a `[[bin]]`
 # target of `degenbot-fixture-tools` with NO `required-features`, so
 # `just check-dev-tools default` builds it and its `--check` arm stays offline (no
-# secret `sql-ledger` requirement). Its pool / Aave / `--verify` / `aave-run` kinds,
-# the configured-node resolution, the canonical cassette writer, and the argv surface
-# are unchanged; its usage block carries the current invocation. The example file is
-# gone with the move, so the two dev-dependency edges below are the fixture tools'
-# alone.
+# secret `sql-ledger` requirement). Its Aave-only `aave` / `aave-run` kinds,
+# seed/replay checks, the configured-node resolution, the canonical cassette writer,
+# and the argv surface stay on the tool package's lane; its usage block carries the
+# current invocation. The example file is gone with the move, so the two
+# dev-dependency edges below are the fixture tools' alone.
 #
 # The Python oracle corpus recorder (`record_py_oracle_corpus`) reads no
 # statement ledger either, so it never carried a feature requirement. It is

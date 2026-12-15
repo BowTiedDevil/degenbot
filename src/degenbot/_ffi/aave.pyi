@@ -126,7 +126,7 @@ def run_aave_update(
       request may span (independent of `chunk_size`); the Python updater's
       per-request clamp.
     - `rpc_url` — the HTTP RPC endpoint.
-    - `cancel_handle` — a [`CancelHandle`] (shared with `run_pool_update`);
+    - `cancel_handle` — a [`CancelHandle`] (shared updater seam);
       a `signal.SIGINT` handler calls `.cancel()`.
     - `verify_chunk` — if `True`, run pre-commit verification on each chunk:
       the chunk's chain truth is acquired during resolution, outside the

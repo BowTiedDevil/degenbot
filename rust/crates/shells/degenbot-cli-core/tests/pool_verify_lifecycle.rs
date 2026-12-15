@@ -1,7 +1,7 @@
 //! Integration tests for the `pool verify` provider lifecycle.
 //!
 //! The verify arm builds one chain-verified provider per run, on the
-//! process-wide shared runtime (the pattern `run_pool_update` uses for its
+//! process-wide shared runtime (the pattern `the pool coordinator` uses for its
 //! chunk loop) — never a throwaway runtime + transport per target family,
 //! whose connection tasks die with the ad-hoc runtime (the alloy
 //! `BackendGone` churn). These tests pin the lifecycle through the public

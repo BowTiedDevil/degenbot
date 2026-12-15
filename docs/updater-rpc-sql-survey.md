@@ -15,7 +15,7 @@ tests/fixtures/replay_surfaces/manifest.json      schema tag: degenbot.replay-su
 | Field | Meaning |
 |---|---|
 | `id` | the capture's artifact name without `.json.zst`; also the replay suite's name for the workload |
-| `kind` | `pool_update` (governs `run_pool_update`) or `aave_update` (governs the `run_aave_sync` continuous driver) |
+| `kind` | `pool_update` (governs `run_exchange_sync`) or `aave_update` (governs the `run_aave_sync` continuous driver) |
 | `cassette` | the committed cassette package the replay serves from |
 | `span.from_block` / `span.to_block` | the recorded span (provenance; always forward) |
 | `rpc.round_trips`, `rpc.response_bytes` | the RPC surface the replayed run must serve |

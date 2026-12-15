@@ -1782,7 +1782,7 @@ fn only_the_updater_shells_open_the_db_for_writes() {
         // shell. The two capture generators now live under this package's
         // `src/bin/`, and a `src/bin/` target is production
         // `src` — so the fence now scans programs that run the REAL
-        // `run_pool_update` / `run_aave_update` chunk loops and therefore need
+        // `the pool coordinator` / `run_aave_update` chunk loops and therefore need
         // a writer. Their write opens are TEMPORARY HARNESS DBs only:
         // `FixtureDb::open_for_writes` seeds the throwaway DB each recorded
         // chunk applies to and `LedgerDb::open_for_writes` opens the replay DB

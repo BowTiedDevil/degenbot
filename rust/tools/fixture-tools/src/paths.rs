@@ -274,7 +274,7 @@ mod tests {
     }
 
     /// Pins: this package's own manifest directory resolves to a repository root that
-    /// carries the committed corpus — the anchor the two generators depend on.
+    /// carries the committed corpus — the anchor the fixture generators depend on.
     #[test]
     fn this_package_resolves_the_repository_root_and_its_corpus() {
         let root = repo_root().expect("repository root");

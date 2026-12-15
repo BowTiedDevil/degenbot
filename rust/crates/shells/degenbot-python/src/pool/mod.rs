@@ -1,221 +1,17 @@
-//! `PyO3` seam for the `degenbot-pool-updater` chunk loop.
+//! `PyO3` seam for the pool-verification surface.
 //!
-//! Thin `#[pyfunction]` wrapper over
-//! [`degenbot_pool_updater::run::run_pool_update`].
-//! Arg extraction → GIL release (`py.detach`) → core call → result wrap.
-//! No business logic (three-layer architecture, ADR-005). The "Rust is the
-//! engine; Python is the cockpit" framing: Python threads the args + a
-//! cancel handle; Rust owns the loop, the RPC fetches, the decode, the DB
-//! writes, + the per-chunk transaction, and emits its own throttled operator
-//! progress lines.
-//!
-//! # GIL discipline
-//!
-//! `py.detach(|| core::run_pool_update(...))` releases the GIL across the
-//! WHOLE run (long RPC polls hold NO GIL); the core
-//! never re-acquires it. A Python-side `KeyboardInterrupt` won't
-//! pre-empt mid-chunk (the GIL is released); the signal handler calls
-//! [`CancelHandle::cancel`] (the cooperative flag the loop polls between
-//! chunks — see [`degenbot_pool_updater::run::run_pool_update`]'s shared-
-//! runtime constraint + the interrupt contract).
-//!
-//! # Owned-runtime constraint
-//!
-//! [`degenbot_pool_updater::run::run_pool_update`] owns its
-//! `tokio::runtime::Runtime`. Calling it from within an existing tokio
-//! runtime panics ("Cannot start a runtime from within a runtime"). The
-//! CLI driver runs `run_pool_update` from a worker thread with NO ambient
-//! tokio runtime (the standard degenbot CLI doesn't embed one) — the
-//! constraint holds. If a future async-Python driver embeds tokio, wrap the
-//! call in `tokio::task::spawn_blocking`.
+//! This module exposes `verify_liquidity_map`, the read-only on-chain-truth
+//! spot check. The pool coordinator is driven by Rust/CLI (`run_exchange_sync` /
+//! `run_exchange_forever`); no Python pool-run entry remains.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use degenbot_pool_updater::run::{self, NoProgress, RunError, UpdateReport};
-
-/// Build the `UpdateReport` return `dict`.
-///
-/// Shape: `{"status": str, "chain_id": int, "from_block": int, "to_block": int,
-/// "committed_through": int, "chunks_committed": int,
-/// "total_pools_written": int, "total_liquidity_applies": int}`.
-///
-/// `status` is `RunTerminal::as_str` — completed or cancelled. A cancelled run
-/// returns its dict with the progress it committed: a cooperative cancel is a
-/// terminal outcome, so the driver reads `status` instead of catching an
-/// exception.
-fn update_report_to_dict(py: Python<'_>, r: &UpdateReport) -> PyResult<Py<PyDict>> {
-    let dict = PyDict::new(py);
-    dict.set_item("status", r.terminal.as_str())?;
-    dict.set_item("chain_id", r.chain_id)?;
-    dict.set_item("from_block", r.from_block)?;
-    dict.set_item("to_block", r.to_block)?;
-    dict.set_item("committed_through", r.committed_through)?;
-    dict.set_item("chunks_committed", r.chunks_committed)?;
-    dict.set_item("total_pools_written", r.total_pools_written)?;
-    dict.set_item("total_liquidity_applies", r.total_liquidity_applies)?;
-    Ok(dict.unbind())
-}
-
-/// `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,
-/// chunk_size, rpc_url, cancel_handle) -> dict`
-///
-/// Drive the Rust-owned pool updater for `chain_id`, advancing every active
-/// exchange's cursor to `to_block` (or to the observed finalized watermark when
-/// `to_block is None`).
-/// See [`degenbot_pool_updater::run::run_pool_update`] for the chunk-atomicity
-/// invariants (`docs/architecture/chunk-atomicity.md`; atomicity /
-/// restart-invariance / idempotent re-run) +
-/// [`degenbot_pool_updater::run::apply_chunk_relations`] over the chunk's
-/// [`degenbot_db::sync::PoolChunkApply`] for the transaction-semantics core.
-///
-/// The GIL is released across the WHOLE run (`py.detach`) and the core
-/// emits its own throttled operator progress lines — no per-chunk
-/// GIL re-acquisition. A Python-side `KeyboardInterrupt` won't pre-empt
-/// mid-chunk; the SIGINT handler calls `cancel_handle.cancel()` (the
-/// cooperative flag the loop polls between chunks — the interrupt contract
-/// (`docs/architecture/chunk-atomicity.md`):
-/// SIGINT between chunks → honored immediately; SIGINT mid-chunk → the chunk
-/// completes atomically first).
-///
-/// # Args
-///
-/// - `database_path` — the writeable `DegenbotDb` path (must already be
-///   migrated to the Rust-owned schema; the chunk loop does NOT migrate).
-/// - `chain_id` — the chain to advance.
-/// - `to_block` — `int` to advance to exactly that block; `None` for the
-///   observed finalized watermark, never the bare chain tip.
-/// - `chunk_size` — blocks per chunk (the batch the chunk's single
-///   transaction covers).
-/// - `max_block_range` — the widest block range a single `eth_getLogs`
-///   request may span (the `MAX_BLOCKS_PER_REQUEST` clamp, independent of
-///   `chunk_size`); the Python updater's per-request clamp.
-/// - `rpc_url` — the HTTP RPC endpoint.
-/// - `cancel_handle` — a [`CancelHandle`] constructed up front; a
-///   `signal.SIGINT` handler calls `.cancel()` on it to stop the run at the
-///   next chunk boundary.
-///
-/// # Returns
-///
-/// A `dict` `{status, chain_id, from_block, to_block, committed_through,
-/// chunks_committed, total_pools_written, total_liquidity_applies}`.
-///
-/// status is completed when the run reached to_block, and cancelled only when
-/// the cancel flag was set at a chunk boundary. A cancelled run RETURNS its
-/// dict carrying the committed progress (`committed_through` is the last durable
-/// chunk end, `0` when nothing committed) — cancellation is a terminal outcome,
-/// not an error.
-///
-/// # Raises
-///
-/// `ValueError` on a target/finality/coordination refusal or a DB or RPC
-/// failure (the in-flight chunk is rolled back before returning; committed
-/// chunks stay durable). Everything above the observed finalized watermark is
-/// follow-phase work rather than a refusal, so no target is ineligible.
-///
-/// # Runtime nesting
-///
-/// Must NOT be called from within an existing `tokio` runtime (the core owns
-/// its runtime; nesting panics). The CLI driver runs this from a worker
-/// thread with no ambient runtime. See the module docs.
-
-#[pyfunction]
-#[pyo3(signature = (
-    database_path,
-    chain_id,
-    to_block,
-    chunk_size,
-    rpc_url,
-    cancel_handle,
-    *,
-    verify_all_interval = None,
-    verify_all_at_completion = false,
-    max_block_range = 10000,
-))]
-#[expect(clippy::too_many_arguments)]
-fn run_pool_update(
-    py: Python<'_>,
-    database_path: &str,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    rpc_url: &str,
-    cancel_handle: &CancelHandle,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-    max_block_range: u64,
-) -> PyResult<Py<PyDict>> {
-    let path = PathBuf::from(database_path);
-    let cancel = cancel_handle.flag.clone();
-
-    // GIL released across the WHOLE run — including the live transport's
-    // build, which runs on the runtime the seam edge owns. The core only
-    // injects the built provider, and the seam never re-enters Python.
-    let report = py
-        .detach(move || {
-            // The thin live-provider wrapper (ADR-068 D5): the shell builds
-            // the live transport from `rpc_url` and the core only injects it.
-            let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
-                rpc_url,
-                crate::provider_seam::UPDATER_MAX_RETRIES,
-            ))
-            .map_err(RunError::from)?;
-            run_pool_update_injected(
-                &path,
-                chain_id,
-                to_block,
-                chunk_size,
-                max_block_range,
-                provider,
-                cancel,
-                verify_all_interval,
-                verify_all_at_completion,
-            )
-        })
-        .map_err(|err| run_err_to_py(&err))?;
-
-    update_report_to_dict(py, &report)
-}
-
-/// The pool-updater seam's provider-injected entry (ADR-068 D5): drive the
-/// forward pool engine with an ALREADY-BUILT provider.
-///
-/// [`run_pool_update`] is the operator's `rpc_url` adapter — it builds the
-/// live transport through [`crate::provider_seam`] and lands here. A
-/// `CassetteReplayTransport`-backed provider lands here too, which is what
-/// makes the committed capture corpus reachable from this seam at all.
-#[expect(clippy::too_many_arguments)]
-fn run_pool_update_injected(
-    database_path: &Path,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    provider: degenbot_rpc::provider::AlloyProvider,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-) -> Result<UpdateReport, RunError> {
-    let (handle, _state) =
-        degenbot_db::PoolUpdaterDb::open(database_path).map_err(RunError::from)?;
-    run::run_pool_update(
-        &handle,
-        chain_id,
-        to_block,
-        chunk_size,
-        max_block_range,
-        provider,
-        cancel,
-        Arc::new(NoProgress),
-        verify_all_interval,
-        verify_all_at_completion,
-    )
-}
+use degenbot_pool_updater::run::RunError;
 
 /// The pool identity a verify call is keyed by, resolved from the `family`
 /// argument plus the raw argument strings.
@@ -303,9 +99,9 @@ fn parse_verify_identity(
 /// `PoolManager.extsload(bytes32[])` for `family="v4"`. Returns the divergence
 /// list (empty when the DB matches the chain at `block_number`).
 ///
-/// This is the ad-hoc / spot-check sibling of the pre-commit gate every
-/// `run_pool_update` chunk runs; the gate runs the SAME core verify BEFORE the
-/// write commits, while this reads the already-committed state.
+/// This is the post-run spot check: the coordinator verifies canonical
+/// head/pin coordinates on commit, not the liquidity-map gate; this function
+/// compares the already-committed map with chain truth.
 ///
 /// The GIL is released across the whole call (`py.detach`); the live
 /// `AlloyProvider` is built through [`crate::provider_seam`] and the call
@@ -475,7 +271,7 @@ fn divergences_to_dicts(
     out
 }
 
-// Shared with the Aave updater seam. Re-exported here so `run_pool_update`'s
+// Shared with the Aave updater seam. Re-exported here so the shared updater seam's
 // `cancel_handle: &CancelHandle` resolves + existing `pool::CancelHandle`
 // references work.
 pub use crate::cancel::CancelHandle;
@@ -484,29 +280,28 @@ pub use crate::cancel::CancelHandle;
 ///
 /// Every [`RunError`] is an operation failure and maps to `ValueError` (the
 /// degenbot convention, mirroring [`crate::db::db_err_to_py`] where `Db`
-/// variants already land). A cooperative cancel never reaches this map: the
-/// run RETURNS its report with `status: "cancelled"`.
+/// variants already land).
 fn run_err_to_py(err: &RunError) -> PyErr {
     pyo3::exceptions::PyValueError::new_err(err.to_string())
 }
 
 /// The `degenbot._ffi.pool` Python submodule (declarative `#[pymodule]`),
-/// carrying the pool-updater chunk-loop + liquidity-map verify pyfunctions.
-/// The parent module registers the submodule itself and its `sys.modules`
-/// entry. `CancelHandle` is registered by `crate::cancel::cancel` (shared
-/// with the Aave updater seam).
+/// exposing only the read-only liquidity-map verification function
+/// `verify_liquidity_map`. No Python pool-run entry remains: the pool
+/// coordinator is driven from Rust/CLI. The parent module registers the
+/// submodule itself and its `sys.modules` entry. `CancelHandle` is registered
+/// by `crate::cancel::cancel` (shared with the Aave updater seam).
 #[pymodule(submodule)]
 #[pyo3(module = "degenbot._ffi")]
 pub mod pool {
     #[pymodule_export]
-    use super::{run_pool_update, verify_liquidity_map};
+    use super::verify_liquidity_map;
 }
 
 #[cfg(all(test, feature = "auto-initialize"))]
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use degenbot_pool_updater::run::RunTerminal;
 
     /// The `PoolId` the V4 verify cases carry.
     const POOL_ID_HEX: &str = "0x0101010101010101010101010101010101010101010101010101010101010101";
@@ -620,350 +415,5 @@ mod tests {
                 );
             }
         });
-    }
-
-    /// `update_report_to_dict` produces the eight-key report dict the `.pyi`
-    /// contract promises (the `run_pool_update` return shape).
-    #[test]
-    fn update_report_dict_shape() {
-        Python::attach(|py| {
-            let r = UpdateReport {
-                chain_id: 1,
-                from_block: 10,
-                to_block: 99,
-                terminal: RunTerminal::Completed,
-                committed_through: 99,
-                chunks_committed: 3,
-                total_pools_written: 7,
-                total_liquidity_applies: 4,
-            };
-            let d = update_report_to_dict(py, &r).unwrap();
-            let bound = d.bind(py);
-            for k in [
-                "status",
-                "chain_id",
-                "from_block",
-                "to_block",
-                "committed_through",
-                "chunks_committed",
-                "total_pools_written",
-                "total_liquidity_applies",
-            ] {
-                assert!(bound.contains(k).unwrap(), "missing key {k}");
-            }
-            assert_eq!(
-                bound
-                    .get_item("chunks_committed")
-                    .unwrap()
-                    .unwrap()
-                    .extract::<usize>()
-                    .unwrap(),
-                3
-            );
-        });
-    }
-
-    /// A cancelled run RETURNS a dict carrying `status: "cancelled"` plus the
-    /// progress it committed — never an exception, because cancellation is a
-    /// terminal outcome.
-    #[test]
-    fn cancelled_report_dict_carries_the_status_and_committed_through() {
-        Python::attach(|py| {
-            let r = UpdateReport {
-                chain_id: 1,
-                from_block: 10,
-                to_block: 99,
-                terminal: RunTerminal::Cancelled,
-                committed_through: 40,
-                chunks_committed: 2,
-                total_pools_written: 5,
-                total_liquidity_applies: 6,
-            };
-            let d = update_report_to_dict(py, &r).unwrap();
-            let bound = d.bind(py);
-            assert_eq!(
-                bound
-                    .get_item("status")
-                    .unwrap()
-                    .unwrap()
-                    .extract::<String>()
-                    .unwrap(),
-                "cancelled"
-            );
-            assert_eq!(
-                bound
-                    .get_item("committed_through")
-                    .unwrap()
-                    .unwrap()
-                    .extract::<u64>()
-                    .unwrap(),
-                40
-            );
-            assert_eq!(
-                bound
-                    .get_item("chunks_committed")
-                    .unwrap()
-                    .unwrap()
-                    .extract::<usize>()
-                    .unwrap(),
-                2
-            );
-        });
-    }
-
-    /// The Uniswap V3 factory the capture was recorded against.
-    const V3_FACTORY: &str = "0x1F98431c8aD98523631AE4a59f267346ea31F984";
-
-    /// The workspace nests every crate manifest four levels under the
-    /// repository root.
-    fn repo_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..")
-    }
-
-    /// The committed replay-surface authority's entry for the pool capture: the
-    /// one reviewed home of the RPC counters and applied deltas this seam pin
-    /// re-asserts — shared with the replay suites and `updater_replay_bench`.
-    fn surface_capture() -> degenbot_rpc::replay_surface::ReplayCapture {
-        use degenbot_rpc::replay_surface::{ReplaySurface, POOL_UPDATE_CAPTURE};
-
-        let surface = ReplaySurface::load_committed(&repo_root())
-            .expect("the committed replay-surface authority must load");
-        surface
-            .capture(POOL_UPDATE_CAPTURE)
-            .expect("the authority governs the pool capture")
-            .clone()
-    }
-
-    fn cassette_path() -> std::path::PathBuf {
-        repo_root().join(&surface_capture().cassette)
-    }
-
-    /// A scratch database under the process temp dir, removed on drop so a
-    /// failing assertion cannot leak it.
-    struct ScratchDb(std::path::PathBuf);
-
-    impl ScratchDb {
-        fn new(tag: &str) -> Self {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("the clock is after the epoch")
-                .as_nanos();
-            Self(std::env::temp_dir().join(format!(
-                "degenbot-provider-seam-{tag}-{}-{stamp}.db",
-                std::process::id()
-            )))
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for ScratchDb {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            for suffix in ["-wal", "-shm"] {
-                let sibling = std::path::PathBuf::from(format!("{}{suffix}", self.0.display()));
-                let _ = std::fs::remove_file(sibling);
-            }
-        }
-    }
-
-    /// Seed one ACTIVE `uniswap_v3` exchange stamped at `from - 1`, so the
-    /// run's fetch window is exactly the cassette's recorded span.
-    fn seeded_db(path: &Path, chain_id: i64, from: u64) {
-        use degenbot_db::fixture::FixtureDb;
-
-        let (db, _schema_state) = FixtureDb::open_for_writes(path).unwrap();
-        let factory: alloy::primitives::Address = V3_FACTORY.parse().unwrap();
-        let exchange = db
-            .upsert_exchange(chain_id, "uniswap_v3", factory, None)
-            .unwrap();
-        db.set_exchange_active(exchange.id, true).unwrap();
-        db.set_exchange_last_update_block(chain_id, exchange.id, i64::try_from(from - 1).unwrap())
-            .unwrap();
-        let conn = db.lock();
-        conn.execute(
-            "UPDATE exchanges SET cursor_origin = 'forward' WHERE id = ?1",
-            [exchange.id],
-        )
-        .unwrap();
-    }
-
-    /// Read + parse the committed corpus, checking the drift gate on the way.
-    fn committed_cassette() -> (Vec<u8>, degenbot_rpc::cassette::Cassette) {
-        use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette};
-
-        let path = cassette_path();
-        let bytes = degenbot_rpc::cassette::read_artifact(&path)
-            .unwrap_or_else(|e| panic!("the committed cassette {}: {e}", path.display()));
-        verify_cassette_bytes(&bytes).expect("the committed cassette passes its drift gate");
-        let cassette = Cassette::from_json_bytes(&bytes).expect("a valid cassette");
-        (bytes, cassette)
-    }
-
-    /// A `CassetteReplayTransport`-backed provider drives the SAME entry the
-    /// operator's `rpc_url` call drives (ADR-068 D5: the provider seam is
-    /// injection). No socket exists to dial, so the replayed run's real
-    /// fetch → decode → apply → stamp cycle reads only the recorded ledger.
-    #[test]
-    fn run_pool_update_entry_accepts_a_cassette_backed_provider() {
-        use degenbot_rpc::cassette_replay::CassetteReplayTransport;
-        use std::sync::atomic::AtomicBool;
-
-        let capture = surface_capture();
-        let applied = capture
-            .pool_applied()
-            .expect("the authority states the pool capture's applied counts");
-        let (_bytes, cassette) = committed_cassette();
-        let chain_id = i64::try_from(cassette.chain_id).unwrap();
-        let span = capture.span;
-        assert_eq!(
-            cassette.provenance.span.from_block, span.from_block,
-            "the cassette is the capture's recorded span"
-        );
-        assert_eq!(cassette.provenance.span.to_block, span.to_block);
-
-        let transport = CassetteReplayTransport::new(cassette);
-        let provider = transport.as_alloy_provider();
-
-        let scratch = ScratchDb::new("replay");
-        seeded_db(scratch.path(), chain_id, span.from_block);
-
-        let report = run_pool_update_injected(
-            scratch.path(),
-            chain_id,
-            Some(span.to_block),
-            span.to_block - span.from_block + 1,
-            10_000,
-            provider,
-            Arc::new(AtomicBool::new(false)),
-            None,
-            false,
-        )
-        .expect("the replayed run must commit cleanly");
-
-        assert_eq!(
-            report.from_block, span.from_block,
-            "the run starts at the pin"
-        );
-        assert_eq!(
-            report.to_block, span.to_block,
-            "the run advances to the pin"
-        );
-        assert_eq!(report.chunks_committed, 1, "the whole span is one chunk");
-        assert_eq!(
-            report.total_pools_written, applied.pools_written,
-            "the applied pool count drifted from the replay-surface authority"
-        );
-        assert_eq!(
-            report.total_liquidity_applies, applied.liquidity_applies,
-            "the applied liquidity count drifted from the replay-surface authority"
-        );
-
-        // The python seam's entry states one bounded continuous run, so its surface
-        // IS the capture's exactly: the fetch passes, the run-scoped chain binding,
-        // and the one authoritative latest/finalized observation the run resolves
-        // its stop against — there is no separate preview pass to add.
-        let served = transport.served_snapshot();
-        assert_eq!(
-            served.requests, served.served,
-            "every request must be a served ledger entry — a fixture gap is loud, not silent"
-        );
-        assert_eq!(
-            served.served, capture.rpc.round_trips,
-            "RPC round-trip count drifted — the seam's surface added or removed a pass"
-        );
-        assert!(
-            served.response_bytes >= capture.rpc.response_bytes,
-            "the corpus's recorded answers must all be served: {} < {}",
-            served.response_bytes,
-            capture.rpc.response_bytes
-        );
-        // Three height reads, never more: the engine's own latest/finalized pair
-        // plus the anchor its baseline proves. The forward capture recorded the
-        // pair alone.
-        assert!(
-            served
-                .per_method
-                .get("eth_getBlockByNumber")
-                .is_some_and(|method| method.served == 3),
-            "the head observation and the baseline anchor are the only height reads: {:?}",
-            served.per_method
-        );
-    }
-
-    /// The red half of the same seam pin: one ledger key removed in memory —
-    /// the entry must refuse with the typed provider error rather than
-    /// silently miss a fetch. The committed corpus file is never written, so
-    /// it stays byte-identical (asserted through its keccak digest), and the
-    /// refused run leaves the stamp where it started.
-    #[test]
-    fn run_pool_update_entry_refuses_a_cassette_ledger_gap() {
-        use degenbot_db::fixture::FixtureDb;
-        use degenbot_rpc::cassette_replay::CassetteReplayTransport;
-        use std::sync::atomic::AtomicBool;
-
-        let (bytes, mut cassette) = committed_cassette();
-        let before = alloy::primitives::keccak256(&bytes);
-        let chain_id = i64::try_from(cassette.chain_id).unwrap();
-        let span = cassette.provenance.span;
-
-        let missing = cassette
-            .entries
-            .keys()
-            .find(|key| key.contains("eth_getLogs"))
-            .expect("the corpus carries the chunk's getLogs entries")
-            .clone();
-        cassette.entries.remove(&missing);
-
-        let transport = CassetteReplayTransport::new(cassette);
-        let provider = transport.as_alloy_provider();
-
-        let scratch = ScratchDb::new("ledger-gap");
-        seeded_db(scratch.path(), chain_id, span.from_block);
-
-        let err = run_pool_update_injected(
-            scratch.path(),
-            chain_id,
-            Some(span.to_block),
-            span.to_block - span.from_block + 1,
-            10_000,
-            provider,
-            Arc::new(AtomicBool::new(false)),
-            None,
-            false,
-        )
-        .expect_err("a ledger gap must refuse the run");
-        assert!(
-            matches!(err, RunError::Provider(_)),
-            "expected the typed provider refusal, got {err:?}"
-        );
-
-        // The corpus on disk was never touched: the mutation lived in memory.
-        let after = alloy::primitives::keccak256(
-            degenbot_rpc::cassette::read_artifact(cassette_path()).expect("cassette read"),
-        );
-        assert_eq!(after, before, "the committed cassette must not be mutated");
-
-        // Nothing was written and the restart cursor did not move.
-        let (db, _schema_state) = FixtureDb::open(scratch.path()).unwrap();
-        let conn = db.lock();
-        let pools: i64 = conn
-            .query_row("SELECT COUNT(*) FROM pools", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(pools, 0, "the refused chunk must leave no pool rows");
-        let stamp: Option<i64> = conn
-            .query_row(
-                "SELECT MAX(last_update_block) FROM exchanges WHERE active = 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            stamp,
-            Some(i64::try_from(span.from_block - 1).unwrap()),
-            "the restart cursor must not advance past the pin"
-        );
     }
 }

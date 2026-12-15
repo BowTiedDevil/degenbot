@@ -30,7 +30,7 @@ impl CancelHandle {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// The underlying flag, for threading into `run_pool_update` /
+    /// The underlying flag, for threading into `the pool coordinator` /
     /// `run_aave_update`.
     #[must_use]
     pub fn flag(&self) -> Arc<AtomicBool> {

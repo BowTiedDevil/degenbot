@@ -111,8 +111,8 @@
 //! at a copy: it is how the drift gate's red path is demonstrated without touching the
 //! committed corpus.
 
-// Run-once diagnostic program: stdout/stderr reports ARE its interface (the
-// generate_evm_oracle_captures precedent), and the two-pass determinism gate
+// Run-once diagnostic program: stdout/stderr reports ARE its interface (as with
+// the other fixture generators), and the two-pass determinism gate
 // asserts by panic — the same scoping the committed examples carried. The
 // `unwrap_used` entry the example carried is gone: this file never unwraps, and
 // a `[[bin]]` in this package is checked under the workspace lint set, so an

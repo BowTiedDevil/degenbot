@@ -209,11 +209,19 @@ pub use degenbot_aave as aave;
 pub use degenbot_fork as fork;
 
 /// The standalone-Rust pool updater. A `cargo add degenbot` consumer opens
-/// `db::PoolUpdaterDb` and drives `pool_updater::run_pool_sync` over a
-/// `pool_updater::PoolSyncSpec` — the same shape the Aave updater states:
-/// the handle owns the ONE write connection, and the chunk capability takes its
-/// lock inside each commit, so the consumer never spells a lock or a
-/// transaction.
+/// `db::PoolUpdaterDb` and drives `pool_updater::run_exchange_sync` with the
+/// handle, an `AlloyProvider`, an `ExchangeSpec`, an optional target ceiling, a
+/// `&AtomicBool` cancel flag, and a `V4SnapshotReadPlan`;
+/// `pool_updater::run_exchange_forever` takes the same exchange inputs plus a
+/// poll interval and no ceiling. Both high-level entry points construct the
+/// coordinator and run context internally, and the handle owns the ONE write
+/// connection with the chunk capability taking its lock inside each commit, so
+/// the consumer never spells a lock or a transaction.
+///
+/// A consumer that explicitly assembles its own adapter and store can instead
+/// construct a `pool_updater::PoolSyncCoordinator` and
+/// `pool_updater::RunContext` and hand them to the lower-level
+/// `pool_updater::drive_assembled`.
 pub use degenbot_pool_updater as pool_updater;
 
 /// The role-switching worker fleet (ADR-042): the `WorkerRole` FSM, the

@@ -1,108 +1,39 @@
-//! Record a golden-capture cassette (ADR-068 D1/D2) for one updater chunk
-//! span against the configured live node, or run the drift gate.
+//! Record an Aave golden-capture cassette (ADR-068 D1/D2) for one market
+//! chunk span against the configured live node, or run the offline drift /
+//! seed-replay gates.
 //!
-//! The recorder wraps the live endpoint in the recording transport
-//! (`degenbot-rpc`'s `cassette` module) and drives the updaters' real forward
-//! backfill surface — one pool-updater run (the `PoolCreated` fetch, the
-//! whole-chain V3 liquidity scan, one run-scoped `eth_chainId` binding, and the
-//! authoritative latest/finalized pair) or one Aave market run — plus the
-//! ancillary `eth_chainId`/`eth_blockNumber` round trips. The
-//! cassette is flushed with the recorder's canonical writer; the same writer
-//! is what the drift gate (`--check`, and the `degenbot-rpc` corpus test)
-//! re-runs, so regeneration is byte-identical.
+//! The retired pool-forward recorder arms are gone; this binary retains the
+//! Aave surface only. The recorder wraps the live endpoint in the recording
+//! transport (`degenbot-rpc`'s `cassette` module) and drives the real
+//! `run_aave_sync` chunk loop plus the ancillary `eth_chainId` /
+//! `eth_blockNumber` / anchor round trips. The cassette is flushed with the
+//! canonical writer; `--check` and `--check-seed` replay the same bytes offline.
 //!
-//! # Home
-//!
-//! This program lives in `degenbot-fixture-tools` (`src/bin/<name>/main.rs`), not in the
-//! facade's `examples/`: it is fixture tooling, not a consumer starting point (the epic's
-//! taxonomy). Nothing about the recording changed with that move — the pool / Aave /
-//! `--verify` / `aave-run` kinds, the real chunk loops, the recorder writer and its
-//! canonical bytes, the configured-node resolution, and the argv surface all travelled
-//! with the source; only the invocation did. It needs NO feature lane: it never reads the
-//! statement ledger, so it builds under this package's default features (the four
-//! SQL-ledger binaries keep their own `required-features`). It also resolves no fixture
-//! home itself — every cassette path is an argv path (`--out`, `--check`) — so the move
-//! needed no repository-root re-anchor and no `paths` call.
-//!
-//! Config resolution follows ADR-062 exactly: the node URI comes from
-//! `--node` / `DEGENBOT_RPC_*` / the `nodes.*` tables — nothing is hardcoded.
+//! Config resolution follows ADR-062: the node URI comes from `--node` /
+//! `DEGENBOT_RPC_*` / the `nodes.*` tables.
 //!
 //! Usage:
 //!
 //!     cargo run --locked --manifest-path rust/Cargo.toml \
-//!         -p degenbot-fixture-tools --bin record_updater_cassette \
-//!         -- --check <cassette.json.zst>...
+//!         -p degenbot-fixture-tools --bin record_updater_cassette -- \
+//!         --check <cassette.json.zst>...
 //!
 //!     cargo run --locked --manifest-path rust/Cargo.toml \
-//!         -p degenbot-fixture-tools --bin record_updater_cassette \
-//!         -- --kind pool \
-//!         --factory 0x1F98431c8aD98523631AE4a59f267346ea31F984 \
-//!         --from 26102622 --to 26102626 \
-//!         --out tests/fixtures/cassettes/pool_update_chunk_26102622-26102626.json
+//!         -p degenbot-fixture-tools --bin record_updater_cassette -- \
+//!         --kind aave --pool 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2 \
+//!         --from 26130440 --to 26130445 --out tests/fixtures/cassettes/aave.json.zst
 //!
-//!     ... --kind aave --pool 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2 \
-//!         --from 26130440 --to 26130445 --out tests/fixtures/cassettes/…
+//!     cargo run --locked --manifest-path rust/Cargo.toml \
+//!         -p degenbot-fixture-tools --bin record_updater_cassette -- \
+//!         --kind aave-run --address-provider <addr> --gho <addr> \
+//!         --from 17699253 --to 17699253 --out tests/fixtures/cassettes/aave.json.zst \
+//!         --seed-out tests/fixtures/cassettes/aave.seed.json
 //!
-//! The `--kind pool` capture is the REAL continuous run
-//! (`run_pool_sync`) over a freshly seeded temp DB whose exchange
-//! states a `Forward` cursor at `from - 1`, so the cassette holds everything the
-//! run asks: the fetch surface, the pre-commit gate's tick/bitmap reads at the
-//! chunk end (the gate runs on every chunk), the run-scoped chain binding, and
-//! the numeric target's authoritative latest/finalized pair — whose two TAGS the
-//! recorder serves as the node's real headers at the capture's own ceiling
-//! (`degenbot_fixture_tools::forward::PinnedBlockTags`), so a numeric replay
-//! judges its target against the window it pins. Those entries are what the
-//! negative probes mutate.
-//!
-//! Extended capture modes (the replay-suite chunk):
-//!
-//! - `--kind aave-run` records the full Aave chunk loop. The market's identity
-//!   facts are fetched at the CAPTURE PARENT (`from - 1`) through
-//!   `fetch_activation_metadata_at`, and the loop's warm-boot substrate
-//!   (`POOL/POOL_CONFIGURATOR/PRICE_ORACLE` contract rows, the span's reserve
-//!   assets with their revisions, and the GHO discount token/rate strategy) is
-//!   resolved over an UNRECORDED side channel, every getter pinned to that same
-//!   parent block. Both become ONE typed fixture value
-//!   (`degenbot_aave::fixture_seed::AaveCassetteSeed`) that the capability seeds
-//!   in ONE transaction: production's own activation substrate plus the warm boot
-//!   plus the exact `Forward` claim, so no harness state is ever half-built. The
-//!   REAL forward backfill (`run_aave_sync`, the supported entry point
-//!   the console and the `PyO3` seam call) then runs over the
-//!   recording transport — every
-//!   getLogs pass and per-tx config-dispatch call it issues is recorded, plus the
-//!   chain facts the forward driver reads itself: the seeded `Forward` claim's
-//!   own header proof, one exact anchor per chunk boundary, the ONE run-scoped
-//!   chain binding, and the authoritative latest/finalized pair (ADR-111 D2/D4),
-//!   whose two TAGS the recorder serves as the node's real headers at the
-//!   capture's ceiling (`degenbot_fixture_tools::forward::pinned_block_tags`) so
-//!   the committed capture is self-sufficient and deterministic (the old
-//!   `--kind aave` seed captured only the Pool-contract pass).
-//!
-//! `--seed-out <seed.json>` dumps that seeded substrate through degenbot-db's
-//! case-preserving `degenbot.aave-seed/v1` codec, AFTER the substrate rows are
-//! committed and BEFORE the recorded update writes anything: the dump is a
-//! function of archive state at the capture parent alone, so a replay starts from
-//! exactly the rows the recorded run read (checksummed addresses and all).
-//!
-//! The write-versus-check contract is unchanged. Record mode is the LIVE arm: it flushes
-//! the cassette through the canonical writer and hands `--out` to the cassette module,
-//! which writes the committed artifact as a `.json.zst` package (`write_artifact`).
-//! `--check <cassette.json[.zst]>...` is fully OFFLINE and writes nothing: it decodes
-//! each committed artifact, re-serializes it through that same writer, and re-checks
-//! every entry digest, printing one verdict per file and exiting 1 on any drift.
-//! `--check-seed <seed.json>...` is its seed twin, also fully offline: it decodes the
-//! committed seed, restores it into a fresh harness DB through the seed capability
-//! (`degenbot_db::aave_seed::AaveSeedWriter`, the codec's transactional doors), and
-//! requires the re-export to be byte-identical.
-//!
-//! `--cassette <cassette.json.zst> --delta <delta-stream.json>` extend that seed gate
-//! with its REPLAY half, still fully offline: after the byte-identical restore, the
-//! recorded run replays through the cassette replay transport and its canonical delta
-//! stream must match the committed one byte for byte; the restored market's
-//! `Forward` claim is stated through the same capability, validated against the
-//! chain the restored row carries. Both are explicit argv paths and
-//! accompany exactly one `--check-seed`; without them the gate stays the canonical-only
-//! restore check, so no path is ever inferred from the seed's name or home.
+//! `--seed-out` dumps the seeded substrate through the case-preserving
+//! `degenbot.aave-seed/v1` codec. `--check` is the offline cassette drift gate;
+//! `--check-seed` restores a committed seed into a fresh harness DB and requires
+//! byte-identical re-export; `--cassette ... --delta ...` adds the offline replay
+//! half and must accompany exactly one `--check-seed`.
 
 // Run-once diagnostic tool: stdout/stderr reports ARE its interface, its
 // prose names CLI flags and updaters that pedantry would backtick, and the
@@ -129,13 +60,9 @@ use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveReserveSeed, AaveSeedWriter,
 };
 use degenbot_db::aave_updater::AaveUpdaterDb;
-use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sync::{EvidenceLimits, StoppingPolicy};
-use degenbot_db::{DegenbotDb, PoolUpdaterDb};
+use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::forward;
-use degenbot_pool_updater::{
-    run_pool_sync, NoProgress as PoolNoProgress, PoolSyncReport, PoolSyncSpec,
-};
 use degenbot_rpc::cassette::{
     read_artifact, rfc3339_utc, verify_cassette_bytes, write_artifact, Cassette,
     CassetteProvenance, CassetteSpan, RecordingTransport,
@@ -186,7 +113,6 @@ fn run_spec(
 #[derive(Default)]
 struct RecordArgs {
     kind_raw: String,
-    factory_raw: String,
     pool_raw: String,
     address_provider_raw: String,
     gho_raw: String,
@@ -216,9 +142,6 @@ struct RecordSpec {
 }
 
 enum Kind {
-    Pool {
-        factory: alloy::primitives::Address,
-    },
     Aave {
         pool: alloy::primitives::Address,
     },
@@ -245,8 +168,6 @@ fn usage() -> String {
        or:  record_updater_cassette --check-seed <seed.json>...\n \
        or:  record_updater_cassette --check-seed <seed.json> \
        --cassette <cassette.json.zst> --delta <delta-stream.json>\n \
-       or:  record_updater_cassette --kind pool --factory <addr> \
-       --from <n> --to <n> --out <path>\n \
        or:  record_updater_cassette --kind aave --pool <addr> \
        --from <n> --to <n> --out <path>\n \
        or:  record_updater_cassette --help\n \
@@ -274,7 +195,6 @@ fn parse_args(flags: impl Iterator<Item = String>) -> Result<Either, String> {
             "--cassette" => cassette = Some(PathBuf::from(value("--cassette")?)),
             "--delta" => delta = Some(PathBuf::from(value("--delta")?)),
             "--kind" => args.kind_raw = value("--kind")?,
-            "--factory" => args.factory_raw = value("--factory")?,
             "--pool" => args.pool_raw = value("--pool")?,
             "--from" => args.from_block = Some(parse_block("--from", &value("--from")?)?),
             "--to" => args.to_block = Some(parse_block("--to", &value("--to")?)?),
@@ -353,9 +273,6 @@ fn parse_args(flags: impl Iterator<Item = String>) -> Result<Either, String> {
     }
     let out = args.out.ok_or("--out <path> is required")?;
     let kind = match args.kind_raw.as_str() {
-        "pool" => Kind::Pool {
-            factory: parse_addr("--factory", &args.factory_raw)?,
-        },
         "aave" => Kind::Aave {
             pool: parse_addr("--pool", &args.pool_raw)?,
         },
@@ -364,9 +281,7 @@ fn parse_args(flags: impl Iterator<Item = String>) -> Result<Either, String> {
             gho: parse_addr("--gho", &args.gho_raw)?,
         },
         other => {
-            return Err(format!(
-                "--kind {other:?} (expected pool | aave | aave-run)"
-            ));
+            return Err(format!("--kind {other:?} (expected aave | aave-run)"));
         }
     };
     // The seed is the `aave-run` substrate dump: the other kinds run no
@@ -617,78 +532,6 @@ async fn probe_source(node_uri: &str) -> String {
             .unwrap_or_else(|| "unknown".to_string()),
         Err(_) => "unknown".to_string(),
     }
-}
-
-/// Seed the pool-update harness DB the replay suites use: one ACTIVE
-/// `uniswap_v3` exchange stating a `Forward` cursor at `from - 1`, so the run's
-/// fetch window is exactly the pinned span. Mirrors the `degenbot-pool-updater`
-/// replay suites' `seeded_db` (same rows, same claim).
-fn seed_pool_update_db(
-    database_path: &Path,
-    chain_id: i64,
-    factory: alloy::primitives::Address,
-    from_block: u64,
-) -> Result<(), String> {
-    let cursor_height = from_block
-        .checked_sub(1)
-        .ok_or("--from must be >= 1 for the pool-verify capture")?;
-    let writer = ExchangeConfigWriter::open(database_path).map_err(|e| format!("db open: {e}"))?;
-    writer
-        .seed_forward_pool(&PoolForwardFixture {
-            chain_id,
-            name: "uniswap_v3",
-            factory,
-            deployer: None,
-            cursor_height,
-        })
-        .map_err(|e| format!("pool Forward seed: {e}"))?;
-    Ok(())
-}
-
-/// One pool run's spec: the bounded stopping policy every recording states, the
-/// recorder's fixed clock, and a sink that reports nothing.
-fn pool_spec(
-    chain_id: i64,
-    to_block: u64,
-    chunk_size: u64,
-    provider: degenbot_rpc::provider::AlloyProvider,
-) -> PoolSyncSpec {
-    PoolSyncSpec {
-        chain_id,
-        stopping: StoppingPolicy::update_at(to_block),
-        chunk_size,
-        max_block_range: 10_000,
-        max_chunks: None,
-        verify_all_interval: None,
-        verify_all_at_completion: false,
-        cancel: Arc::new(AtomicBool::new(false)),
-        progress: Arc::new(PoolNoProgress),
-        provider,
-        now_ms: RUN_NOW_MS,
-        poll_ms: 0,
-        checkpoint_cadence: 0,
-    }
-}
-
-/// `run_pool_sync` on a plain OS thread - the engine blocks on the shared
-/// runtime for its RPC phases and MUST NOT run inside any tokio context (this
-/// example's `#[tokio::main]` is one), so the blocking call hops to a bare
-/// thread.
-fn run_pool_sync_off_runtime(
-    database_path: PathBuf,
-    chain_id: i64,
-    to_block: u64,
-    chunk_size: u64,
-    provider: degenbot_rpc::provider::AlloyProvider,
-) -> Result<PoolSyncReport, String> {
-    std::thread::spawn(move || {
-        let (db, _state) =
-            PoolUpdaterDb::open(&database_path).map_err(|e| format!("db open: {e}"))?;
-        let spec = pool_spec(chain_id, to_block, chunk_size, provider);
-        run_pool_sync(&db, spec).map_err(|e| format!("run_pool_sync: {e}"))
-    })
-    .join()
-    .map_err(|_| "run_pool_sync worker thread panicked".to_string())?
 }
 
 /// The capture parent every seeded substrate read is pinned to: the block
@@ -1239,32 +1082,8 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
             args.to_block
         ));
     }
-    let chain_id_i64 = i64::try_from(chain_id).map_err(|e| format!("chain id {chain_id}: {e}"))?;
-
     let fetcher = LogFetcher::new(Arc::new(provider), 2000);
     let decoded = match &args.kind {
-        Kind::Pool { factory } => {
-            // The pool capture: seed the pool-update harness DB (one ACTIVE
-            // uniswap_v3 exchange stating a Forward cursor at from-1 - the same
-            // rows the replay suites seed) and run the REAL continuous engine
-            // (`run_pool_sync`, the supported entry point). Everything
-            // the run asks lands in the recording ledger: the fetch passes, the
-            // pre-commit verification gate's per-pool tick/bitmap reads (the gate
-            // runs on every chunk - it is not an option), the ONE run-scoped
-            // `eth_chainId` binding, and the authoritative latest/finalized pair a
-            // numeric target is judged against (ADR-111 D2).
-            let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
-            let db_path = dir.path().join("pool-update.db");
-            seed_pool_update_db(&db_path, chain_id_i64, *factory, args.from_block)?;
-            let report = run_pool_sync_off_runtime(
-                db_path,
-                chain_id_i64,
-                args.to_block,
-                args.to_block - args.from_block + 1,
-                recorder.as_alloy_provider(),
-            )?;
-            report.total_pools_written + report.total_liquidity_applies
-        }
         Kind::Aave { pool } => {
             let logs = fetch_pool_logs(&fetcher, args.from_block, args.to_block, *pool)
                 .await
@@ -1366,7 +1185,6 @@ mod tests {
     use super::*;
 
     use alloy::primitives::{address, b256, keccak256, Address};
-    use degenbot_db::read_session::PoolChainScope;
     use degenbot_rpc::offline::OfflineProvider;
 
     const ADDRESS_PROVIDER: Address = address!("2f39d218133afab8f2b819b1066c7e434ad94e9e");
@@ -1482,53 +1300,6 @@ mod tests {
             seed_block(0).is_err(),
             "a span starting at genesis has no capture parent"
         );
-    }
-
-    /// The pool lane's seed states the position the forward driver resumes from,
-    /// so a recording starts where a replay does.
-    #[test]
-    fn the_pool_lane_seeds_a_forward_cursor() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("pool-seed.db");
-        seed_pool_update_db(&path, 1, POOL, FROM).unwrap();
-
-        let (reader, _state) = DegenbotDb::open(&path).unwrap();
-        let scope = PoolChainScope::chain(&path, 1).unwrap();
-        let exchange = reader
-            .read_pool_chain(&scope, |session| session.exchange_by_name("uniswap_v3"))
-            .unwrap()
-            .expect("the seed creates the exchange the run resolves its pools under");
-        assert_eq!(
-            exchange.last_update_block,
-            Some(i64::try_from(PARENT).unwrap()),
-            "the recorded run resumes one block past the pinned span's parent"
-        );
-        assert!(
-            exchange.active,
-            "an unactivated exchange is never backfilled"
-        );
-        assert_eq!(exchange.factory, POOL);
-    }
-
-    /// The pool lane's run is the bounded catch-up the replay suites drive: an
-    /// `update` stopping policy at the span end, the span as one chunk, and the
-    /// per-chunk gate policy the loop also ran.
-    #[test]
-    fn the_pool_lane_states_a_bounded_update_run() {
-        let spec = pool_spec(1, 12, 5, seed_provider());
-
-        assert!(spec.stopping.is_bounded());
-        assert!(
-            spec.stopping.stop_at(11).is_some(),
-            "an explicit target is the stop whatever head the run observed"
-        );
-        assert!(spec.stopping.stop_at(12).is_some());
-        assert_eq!(spec.chunk_size, 5);
-        assert_eq!(spec.max_block_range, 10_000);
-        assert!(spec.max_chunks.is_none());
-        assert!(spec.verify_all_interval.is_none());
-        assert!(!spec.verify_all_at_completion);
-        assert_eq!(spec.now_ms, RUN_NOW_MS);
     }
 
     #[test]
@@ -1779,9 +1550,9 @@ mod tests {
     fn a_seed_out_outside_the_aave_run_kind_is_refused() {
         let parsed = parse_args(argv(&[
             "--kind",
-            "pool",
-            "--factory",
-            "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+            "aave",
+            "--pool",
+            "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
             "--from",
             "17699253",
             "--to",
@@ -1838,6 +1609,117 @@ mod tests {
             "--check <cassette",
         ] {
             assert!(usage.contains(flag), "usage must name {flag}");
+        }
+    }
+    #[test]
+    fn usage_names_only_aave_lanes_and_exact_lanes() {
+        let usage = usage();
+        for exact in [
+            "--kind aave --pool <addr>",
+            "--kind aave-run --address-provider <addr>",
+            "--check-seed <seed.json>",
+            "--cassette <cassette.json.zst> --delta <delta-stream.json>",
+        ] {
+            assert!(
+                usage.contains(exact),
+                "usage must contain {exact}:\n{usage}"
+            );
+        }
+        for retired in ["--kind pool", "--factory"] {
+            assert!(
+                !usage.contains(retired),
+                "usage must not advertise {retired}:\n{usage}"
+            );
+        }
+        assert_eq!(
+            usage.matches("--from <n>").count(),
+            2,
+            "one range per Aave lane:\n{usage}"
+        );
+    }
+
+    #[test]
+    fn retired_pool_kind_and_factory_are_refused_at_argv_boundary() {
+        let pool = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2";
+        let factory = "0x1f98431c8ad98523631ae4a59f267346ea31f984";
+        let kind = parse_args(argv(&[
+            "--kind",
+            "pool",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--out",
+            "x.json.zst",
+        ]));
+        let kind_error = match kind {
+            Err(error) => error,
+            Ok(_) => panic!("--kind pool must be refused"),
+        };
+        assert!(
+            kind_error.contains("expected aave | aave-run"),
+            "--kind pool must be refused: {kind_error}"
+        );
+        let factory_flag = parse_args(argv(&[
+            "--kind",
+            "aave",
+            "--pool",
+            pool,
+            "--factory",
+            factory,
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--out",
+            "x.json.zst",
+        ]));
+        let factory_error = match factory_flag {
+            Err(error) => error,
+            Ok(_) => panic!("--factory must be refused as unknown"),
+        };
+        assert!(
+            factory_error.contains("unknown flag \"--factory\""),
+            "--factory must be refused as unknown: {factory_error}"
+        );
+    }
+
+    #[test]
+    fn every_module_documented_command_parses() {
+        for raw in [
+            vec![
+                "--kind",
+                "aave",
+                "--pool",
+                "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
+                "--from",
+                "26130440",
+                "--to",
+                "26130445",
+                "--out",
+                "aave.json.zst",
+            ],
+            vec![
+                "--kind",
+                "aave-run",
+                "--address-provider",
+                "0x2f39d218133afab8f2b819b1066c7e434ad94e9e",
+                "--gho",
+                "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
+                "--from",
+                "17699253",
+                "--to",
+                "17699253",
+                "--out",
+                "aave.json.zst",
+                "--seed-out",
+                "seed.json",
+            ],
+        ] {
+            assert!(
+                parse_args(argv(&raw)).is_ok(),
+                "documented command must parse: {raw:?}"
+            );
         }
     }
 }

@@ -16,9 +16,9 @@ __all__ = ["CancelHandle"]
 class CancelHandle:
     """
     `degenbot._ffi.cancel.CancelHandle` — the cooperative cancel flag for the
-    long-running updater loops (`run_pool_update`, `run_aave_update`).
+    long-running updater loops (`run_aave_update`).
 
-    Construct up front; pass to `run_pool_update` / `run_aave_update`; a
+    Construct up front; pass to `run_aave_update`; a
     `signal.SIGINT` handler (installed by the CLI driver) calls `.cancel()` to
     stop the run at the next chunk boundary. The loop polls the flag between
     chunks (NOT mid-chunk) so a cancel never breaks the chunk's atomicity — the
@@ -29,7 +29,7 @@ class CancelHandle:
     `OnceLock<Arc<AtomicBool>>`): the handle is per-run (no global mutable
     state, no race between concurrent runs, no stale global stuck "set" after
     a run), + Python owns the lifetime (drop after the run). Mirrors the
-    `Arc<AtomicBool>` the core `run_pool_update` / `run_aave_update` take.
+    `Arc<AtomicBool>` the core `run_aave_update` take.
     """
     def __new__(cls, /) -> CancelHandle:
         """

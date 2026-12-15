@@ -422,14 +422,15 @@ mod _ffi {
     #[pymodule_export]
     use crate::eip_1559::eip_1559;
 
-    // `CancelHandle` — the cooperative cancel flag for the updater loops
-    // (`run_pool_update`, `run_aave_update`). Gated on either updater feature
-    // (whichever needs it); registered once, as its own submodule.
+    // `CancelHandle` — the cooperative cancel flag for the retained
+    // `run_aave_update` loop. Gated on either updater feature; registered once,
+    // as its own submodule.
     #[cfg(any(feature = "pool", feature = "aave-updater"))]
     #[pymodule_export]
     use crate::cancel::cancel;
 
-    // Pool-updater chunk-loop seam (feature = "pool") — `run_pool_update`.
+    // Pool-verification seam (feature = "pool") — `verify_liquidity_map`; the
+    // forward Python pool-run entry is retired.
     #[cfg(feature = "pool")]
     #[pymodule_export]
     use crate::pool::pool;

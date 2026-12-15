@@ -113,9 +113,9 @@ census is a typed failure (exit `1`), never a completed report.
 - **Rust**: `degenbot_pool_updater::run_exchange_sync` is the per-exchange
   coordinator; `degenbot-cli-core` aggregates the active exchanges through
   `run_coordinated_update`.
-- **Python**: `degenbot._ffi.pool.run_pool_update(...)` remains the forward
-  chunk-engine seam for initialized exchanges; it accepts no registry or replay
-  keyword arguments.
+- **Python**: no forward-only pool updater entry remains; the coordinator is
+  driven from Rust/`pool update`. Python DB fixture chunk doors are a separate
+  maintenance/fixture surface.
 
 #### Example usage
 
@@ -130,89 +130,6 @@ A failed coordinated run names the endpoint, the chain, and the derived
 per-exchange state a rerun picks up from. The report never presents a requested
 ceiling as reached when the per-pool coverage or the discovery census says work
 remains.
-
-### `degenbot pool sync`
-
-Follow the activated exchanges' liquidity state in the foreground.
-
-```bash
-degenbot pool sync [--chunk SIZE] [--max-block-range BLOCKS] [--checkpoint-cadence BLOCKS] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
-```
-
-`pool sync` is the retained FORWARD chunk engine for exchanges that are already
-initialized. It is not the coordinator path: it catches up to the observed
-finalized baseline, then commits every block up to the observed head until
-interrupted. `--chunk`, `--max-block-range`, `--checkpoint-cadence`, and the
-verification flags configure that forward engine; there is no
-`--registry-manifest` input.
-
-An uninitialized or partially initialized exchange is refused loudly with
-`ColdBootRequired`. A new coordinator cold start is NOT a handoff to this
-forward engine or to Python's `degenbot._ffi.pool.run_pool_update` seam: the
-coordinator records per-pool cursors and leaves the legacy exchange marker
-`NULL`/`cold_boot`, so both forward entry points refuse the follow-up with
-`ColdBootRequired`. That handoff remains unavailable until the deferred
-unified-follow / legacy exchange-marker migration lands; until then, keep
-advancing a coordinator-cold-started exchange through `pool update` only.
-
-```bash
-degenbot pool sync
-degenbot pool sync --chunk 500 --checkpoint-cadence 16
-```
-
-### Cold starts and discovery
-
-`pool update` is the coordinator and the cold-start path. There is no separate
-bootstrap command or preparation step: activate the exchange and run
-`degenbot pool update`. A coordinator cold start does not populate the legacy
-exchange marker, so `pool sync` and the Python forward seam cannot consume it
-until the deferred unified-follow / legacy exchange-marker migration lands.
-
-- **V2** initialization enumerates the factory as a read and fetches each
-  pool's reserves and identity at the coordinator's pins; it batches reads
-  through Multicall3 and issues no `eth_getLogs` for the state snapshot.
-- **V3/V4** creation discovery comes from the family's creation-event scan.
-  V4 uses `Initialize` events and has no factory census; a node that silently
-  truncates a range, or a withheld `Initialize`, can therefore leave a V4 pool
-  undiscovered (ADR-120 known limit 5). A visible `DiscoveryIncomplete` is a
-  refusal, not a successful empty run.
-- **No registry manifest or archive-replay arm exists.** External discovered-
-  pool registries and the V4 `ModifyLiquidity` archive replay were retired with
-  the fixed-pin bootstrap; discovery is the live factory/event scan.
-
-Interrupted coordinator runs leave per-pool cursors and committed batches
-durable. Rerunning `pool update` resumes from those rows; it does not rescan or
-recreate pools that already committed a snapshot.
-
-### Planned unified follow-up contract (not yet implemented)
-
-[ADR-119](../adr/ADR-119-moving-pin-pool-synchronization.md)'s 2026-12-15 amendment
-records the unified end state that replaces today's coordinator/forward split:
-
-- **One progress authority and one scan frontier.** Per-pool
-  `pool_sync_cursors`, receipts, and snapshot/resnapshot state are the only
-  liquidity progress authority; exchange rows are configuration/metadata, not
-  liquidity stamps. A separate durable hash-bearing per-exchange scan frontier
-  records discovery scanning and is never a completeness stamp.
-- **One bounded step, two policies.** `UntilTarget` is one-shot `pool update`;
-  `Forever` is continuous follow (`pool update --follow` preferred). Both use
-  the same bounded coordinator step; `UntilTarget` scopes completion to pools
-  discovered at or before its target (post-target creations remain durable
-  pending work for the next run/follow and are reported truthfully), while
-  `Forever` absorbs continuous creations. `Forever` never returns a false
-  `StepBudget`.
-- **Hard cutover.** The legacy `pool sync` forward engine and its knobs are
-  removed or become an explicitly decided thin alias; Python and stubtest use
-  the same coordinator entry point and stop policy; reports derive from
-  per-pool rows. Per AGENTS there is no permanent parallel implementation.
-- **Retirement split.** Pool-only pieces retire per ADR-087: the `run_pool_sync`
-  forward follower, exchange-marker restart semantics, old follow
-  fences/modes, and the `ColdBootRequired` command split. Shared Aave continuous
-  machinery and shared fetch/decode/apply/prune/transaction primitives are kept.
-
-The sections above document the current interim split (coordinator update,
-forward `pool sync`/Python `run_pool_update`) until the follow-up cards named in
-ADR-119 U11 land.
 
 ### `degenbot pool reset`
 
@@ -363,7 +280,10 @@ row mirrors from `degenbot.db`; the updater writes through Rust-owned seams:
 
 | Table | Fields Updated | Notes |
 |-------|----------------|-------|
-| `exchanges` | `last_update_block`, `last_update_block_hash`, `cursor_origin` | Every chunk commits the marker and the `continuous` origin together: a journal-free chunk clears the anchor hash (it proves no branch), and a followed block states its own |
+| `exchanges` | `last_update_block`, `last_update_block_hash`, `cursor_origin`, `discovered_from_genesis` | Legacy exchange-marker metadata only (fixture doors may write it); never snapshot-seed, completion, or resume authority. `discovered_from_genesis` is a historical discovery-coverage fact, not a liquidity stamp |
+| `pool_sync_cursors` | `state`, `snapshot_block`, `snapshot_hash`, `synced_through_block`, `synced_through_hash` | Per-pool liquidity progress and coverage truth, committed with the chunk |
+| `pool_sync_event_receipts` | Applied event positions | Per-pool redelivery dedupe receipts committed with the cursor/coverage |
+| `exchange_scan_frontiers` | `last_scanned_block`, `last_scanned_hash`, `origin` | Exchange discovery/event scan frontier, distinct from per-pool coverage |
 | `erc20_tokens` | New rows created | For token0/token1/currency0/currency1 |
 | `pools` | New rows created | V2/V3 pool metadata from factory events |
 | `uniswap_v4_pools` | New rows created | V4 pool metadata from manager events |
@@ -377,15 +297,9 @@ row mirrors from `degenbot.db`; the updater writes through Rust-owned seams:
 
 ### Batch and chunk processing
 
-`pool update` (coordinator) commits one snapshot batch per family at one
-explicit pin. Every pool in the batch is read at that pin and committed with its
-own cursor in the same atomic write; the next batch takes a fresh pin. This is
-why pools may report different heights without inconsistency.
-
-`pool sync` (forward chunk engine) processes blocks in chunks, with one
-terminal height per chunk, so a long follow run bounds memory and commits
-incrementally. Events remain ordered by block number and log index within both
-paths.
+The coordinator processes snapshot batches and bounded
+`CATCH_UP_SCAN_CHUNK_BLOCKS` catch-up scans; each step commits family rows, per-pool
+cursors/coverage, receipts, and its scan frontier in one transaction.
 
 ### Event Ordering
 

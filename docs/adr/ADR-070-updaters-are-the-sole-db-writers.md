@@ -43,12 +43,11 @@ on a temporary-harness-only boundary.** `degenbot-fixture-tools`, the
 non-publishable development-tool package, is now also allowed to name a
 write-capable constructor, and it is listed by name in the fence's
 `WRITER_OWNERS`. What forced the entry is a relocation, not a new capability:
-the two offline capture generators `generate_evm_oracle_captures` and
-`generate_aave_adversarial_captures` moved from the facade's `examples/` — where
-D6's gate does not scan (an example is not production `src`) — into that
-package's `src/bin/<name>/main.rs`, where it does. Both programs run the REAL
-`run_pool_update` / `run_aave_update` chunk loops over a recorded transport, so
-they need a writer exactly as the updater shells do: `DegenbotDb::open_for_writes`
+the offline Aave capture generator `generate_aave_adversarial_captures` moved
+from the facade's `examples/` — where D6's gate does not scan (an example is not
+production `src`) — into that package's `src/bin/<name>/main.rs`, where it does.
+That program runs the REAL `run_aave_sync` chunk loop over a recorded transport,
+so it needs a writer exactly as the updater shells do: `DegenbotDb::open_for_writes`
 seeds the harness DB each recorded chunk applies to, and
 `LedgerDb::open_for_writes` opens the DB the SQL goldens are dumped from.
 
@@ -64,9 +63,9 @@ raise no new question: the exemption is about where the write open lands, not
 
 about which program makes it.
 
-The boundary is the rule, not a description of today's eight programs: **every
+The boundary is the rule, not a description of today's nine programs: **every
 write open in `degenbot-fixture-tools` targets a throwaway harness DB under a
-`TempDir`** (and three of the eight open no database at all, so they open no write
+`TempDir`** (and five of the nine open no database at all, so they open no write
 either). The artifacts those programs produce are written by ordinary
 `fs::write` into the corpus homes, and `--check` writes nothing at all, so the
 subject of the fence — who may open the operator's database for writing — is
@@ -76,9 +75,8 @@ remain the only crates that may write an operator DB, and this entry exempts no
 other tool package: a later `src/bin/` program in `degenbot-solver-lab` or
 `degenbot-engine-lab` must earn its own row.
 
-The sixth program in the package, the Python oracle corpus recorder
-(`record_py_oracle_corpus`, moved out of the facade's `examples/`), opens no
-database at all — neither read nor write. It records RPC answers into JSON
+The Python oracle corpus recorder (`record_py_oracle_corpus`, moved out of the
+facade's `examples/`), opens no database at all — neither read nor write. It records RPC answers into JSON
 corpus files with `fs::write`, so it neither needs nor receives a place in the
 fence, and its arrival widens nothing: the exemption still covers throwaway
 harness DBs only.
@@ -140,34 +138,23 @@ guards only the swap.
   writer-enabled package outside that set. It is not part of a default
   workspace build (it is absent from `default-members`). Nine programs live
   there as `[[bin]]` targets, and the lane that builds each is the feature it
-  needs: four — the two node-free capture generators and the two live span
-  recorders — replay their SQL goldens, so they carry
-  `required-features = ["sql-ledger"]` and only
-  `just check-dev-tools fixture-sql-ledger` and the two capture recipes build
-  them, deliberately. The fifth, the live updater cassette recorder, reads no
-  statement ledger and carries no `required-features`, so
-  `just check-dev-tools default` builds it. Its write opens are the same
-  temporary-harness-only kind: one `DegenbotDb::open_for_writes` per recorded
-  chunk (the `--verify` pool arm and the aave-run arm, each on its own
-  `TempDir`), and its `--check` arm writes nothing. The sixth, the Python oracle
-  corpus recorder `record_py_oracle_corpus`, opens no DB of any kind — it opens
-  no operator DB, and it opens no harness DB either: its only writes are the
-  JSON corpus files, so D2's subject (who may open the operator's database for
-  writing) is not engaged by its arrival. The seventh, the path-fixture recapture
-  `capture_path_fixture` (moved out of the facade's `examples/`), is the same
-  case: it opens no DB of any kind — its only writes are the fixture JSON files
-  it recaptures, by `fs::write` — so it widens nothing, adds no `WRITER_OWNERS`
-  entry, and leaves the fence's subject exactly where it was. The eighth, the
-  concentrated-liquidity capture generator `concentrated_liquidity_capture_gen`
-  (moved out of `degenbot-rpc`'s `examples/`), is the same case again: it opens
-  no DB of any kind — its only writes are the capture JSONL and its `.block`
-  sidecar, by `File::create` and `fs::write` — so the fence's subject is not
-  engaged and `WRITER_OWNERS` is unchanged. The ninth, the three-hop
-  production-calldata helper `encode_three_hop` (moved out of
-  `degenbot-executor`'s `examples/`), is the same case once more: it opens no DB
-  of any kind and writes nothing at all — its only output is the hex command
-  stream on stdout — so the fence's subject is not engaged and `WRITER_OWNERS` is
-  unchanged.
+  needs: three — the offline Aave capture generator and the two live span
+  recorders — replay their SQL goldens through the statement ledger, so they
+  carry `required-features = ["sql-ledger"]` and only
+  `just check-dev-tools fixture-sql-ledger`, `just check-aave-captures`, and
+  `just write-aave-captures` build them, deliberately. The six default-feature
+  targets are the Aave-only updater cassette recorder `record_updater_cassette`,
+  `record_refused_aggregate3`, the aggregate3 cassette migrator
+  `migrate_aggregate3_cassettes`, `record_py_oracle_corpus`,
+  `capture_path_fixture`, and `concentrated_liquidity_capture_gen`. The
+  cassette recorder's write opens are the same temporary-harness-only kind: one
+  `DegenbotDb::open_for_writes` per recorded Aave chunk (each on its own
+  `TempDir`), and its offline `--check` / `--check-seed` arms write nothing.
+  The other five open no DB of any kind and only write fixture/corpus files (or
+  stdout) through ordinary filesystem APIs, so D2's subject (who may open the
+  operator's database for writing) is not engaged by them. The separate
+  `degenbot-executor-fixture-tools` package carries `encode_three_hop`, which
+  opens no DB and writes only its hex command stream on stdout.
 - The fixture slice is recognition, not a new write path. Those programs
   always opened throwaway harness DBs for writing; while they were facade
   examples the fence never asked the question, and the relocation into
@@ -175,8 +162,8 @@ guards only the swap.
   never an operator DB — is recorded in D2's addendum, and the verification
   route is `just test-rust-nextest -p degenbot -E
   'test(only_the_updater_shells_open_the_db_for_writes)'` (the fence) plus
-  `just check-evm-captures` / `just check-aave-captures` (the programs still
-  reproduce the committed corpus byte-for-byte offline). The two live span
+  `just check-aave-captures` (the surviving Aave generator still reproduces the
+  committed corpus byte-for-byte offline). The two live span
 
   recorders have no offline `--check` proof of their own: both need an endpoint,
 

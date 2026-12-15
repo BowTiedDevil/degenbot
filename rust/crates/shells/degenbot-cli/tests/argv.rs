@@ -223,46 +223,6 @@ fn pool_update_defaults_and_gates() {
 }
 
 #[test]
-fn pool_sync_takes_no_target_and_states_its_own_widths() {
-    assert_eq!(
-        resolve(&["degenbot", "pool", "sync"]),
-        Command::Pool(PoolCommand::Sync {
-            chunk_size: DEFAULT_CHUNK_SIZE,
-            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            checkpoint_cadence: DEFAULT_CHECKPOINT_CADENCE,
-            verify_all: false,
-            verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
-        })
-    );
-    assert_eq!(
-        resolve(&[
-            "degenbot",
-            "pool",
-            "sync",
-            "--chunk",
-            "5",
-            "--checkpoint-cadence",
-            "9",
-            "--verify-all",
-            "--verify-all-interval",
-            "7"
-        ]),
-        Command::Pool(PoolCommand::Sync {
-            chunk_size: 5,
-            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            checkpoint_cadence: 9,
-            verify_all: true,
-            verify_all_interval: 7,
-        })
-    );
-    // A follow run takes no target: a target selector is not a follow input.
-    assert!(
-        Cli::try_parse_from(["degenbot", "pool", "sync", "--to-block", "1000"]).is_err(),
-        "pool sync must refuse a target"
-    );
-}
-
-#[test]
 fn pool_reset_names_exactly_one_exchange() {
     assert_eq!(
         resolve(&[
@@ -805,7 +765,7 @@ fn group_help_renders_the_leaf_commands() {
             ],
         ),
         ("exchange", vec!["activate", "deactivate"]),
-        ("pool", vec!["update", "sync", "reset", "verify"]),
+        ("pool", vec!["update", "reset", "verify"]),
         (
             "aave",
             vec!["activate", "deactivate", "update", "sync", "position"],

@@ -709,7 +709,7 @@ del writer  # the shared maintenance hold ends here
 ```
 
 Creation states the cold-boot origin. The coordinator (`pool update`) initializes
-that exchange; the retained forward engine refuses it with `ColdBootRequired`
+that exchange through the coordinator; there is no retained forward engine
 until it is initialized, so no direct cursor write is needed.
 
 An activation of a row that is already active writes **nothing** and reports

@@ -567,19 +567,6 @@ pub fn verify_all_pools_pre_commit(ctx: &PreCommitFullVerifyCtx<'_>) -> Result<(
     Ok(())
 }
 
-/// Whether a market-wide verification interval boundary is crossed.
-pub(crate) fn should_run_full_verify_at_interval(
-    working_start: u64,
-    chunk_end: u64,
-    interval: Option<u64>,
-) -> bool {
-    let Some(n) = interval else { return false };
-    if n == 0 || chunk_end == 0 {
-        return false;
-    }
-    working_start.saturating_sub(1) / n != chunk_end / n
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
