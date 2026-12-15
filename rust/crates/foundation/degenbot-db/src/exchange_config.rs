@@ -61,17 +61,6 @@
 //! implementation detail every door delegates to: one behavior, one SQL, one
 //! place to correct it.
 //!
-//! # The fixture-only Forward seed
-//!
-//! A recorded pool capture starts from an exchange that already states an exact
-//! `Forward` position, which activation alone cannot express: the activation
-//! state machine either accepts a stored claim or stamps `cold_boot`, and a
-//! fixture recording needs the third choice — state the claim. That composition
-//! is [`ExchangeConfigWriter::seed_forward_pool`], compiled ONLY under the
-//! `sql-ledger` fixture lane (default OFF), in ONE transaction over the
-//! get-or-create, the claim, and a read-back of the stored triple, so no
-//! production build carries a door that invents a resume position.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -99,19 +88,6 @@ const EXCHANGE_ACTIVATE_COLD_BOOT: &str =
 /// Activation of an exchange whose stored cursor already resumes: the flag moves
 /// and the cursor is left exactly as it was.
 const EXCHANGE_SET_ACTIVE: &str = "UPDATE exchanges SET active = ?2 WHERE id = ?1";
-
-/// The fixture-only exact `Forward` claim: the flag, the height, and the
-/// completeness origin land in one statement, so a seed states a position the
-/// activation state machine can only accept or refuse.
-#[cfg(feature = "sql-ledger")]
-const EXCHANGE_CLAIM_FORWARD: &str =
-    "UPDATE exchanges SET active = 1, last_update_block = ?2, cursor_origin = 'forward' \
-     WHERE id = ?1";
-
-/// The triple that claim wrote, read back so the seed proves what it stated.
-#[cfg(feature = "sql-ledger")]
-const EXCHANGE_STORED_CLAIM: &str =
-    "SELECT active, last_update_block, cursor_origin FROM exchanges WHERE id = ?1";
 
 /// The V4 `pool_managers` row an exchange carries: the singleton's own
 /// addresses, not a CREATE2 factory pair.
@@ -388,91 +364,6 @@ impl ExchangeConfigWriter {
         transaction.commit()?;
         Ok(outcome)
     }
-}
-
-#[cfg(feature = "sql-ledger")]
-impl ExchangeConfigWriter {
-    /// Create-or-reuse the exchange a recorded pool capture names and state its
-    /// exact `Forward` claim, in ONE transaction.
-    ///
-    /// The claim is written and then read back, so a fixture seed proves the
-    /// stored `(height, forward, active)` triple instead of assuming it. Returns
-    /// the `exchanges` id every pool row of the run resolves through.
-    ///
-    /// # Errors
-    ///
-    /// [`DbError::Io`] when the claim's height is not a storable block number
-    /// (nothing is written), [`DbError::MissingRow`] when the claimed exchange row
-    /// cannot be re-read, [`DbError::Decode`] when the stored triple is not the
-    /// one claimed, and [`DbError::Sqlite`] on a query failure.
-    pub fn seed_forward_pool(&self, fixture: &PoolForwardFixture<'_>) -> Result<i64, DbError> {
-        let height =
-            crate::integer_column::integer_column(fixture.cursor_height).map_err(|_| {
-                DbError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!(
-                        "the fixture Forward claim's height {} is not a storable block number",
-                        fixture.cursor_height
-                    ),
-                ))
-            })?;
-        let mut connection = self.handle.lock();
-        let transaction = connection.transaction()?;
-        let row = DegenbotDb::upsert_exchange_on_conn(
-            &transaction,
-            fixture.chain_id,
-            fixture.name,
-            fixture.factory,
-            fixture.deployer,
-        )?;
-        let claimed = transaction.execute(EXCHANGE_CLAIM_FORWARD, params![row.id, height])?;
-        if claimed != 1 {
-            return Err(DbError::MissingRow(format!(
-                "exchange id {} took no Forward claim ({claimed} rows)",
-                row.id
-            )));
-        }
-        let stored: Option<(bool, Option<i64>, Option<String>)> = transaction
-            .query_row(EXCHANGE_STORED_CLAIM, params![row.id], |stored| {
-                Ok((stored.get(0)?, stored.get(1)?, stored.get(2)?))
-            })
-            .optional()?;
-        match stored {
-            Some((true, Some(stored_height), Some(origin)))
-                if stored_height == height && origin == CursorOrigin::Forward.as_str() => {}
-            other => {
-                return Err(DbError::Decode(format!(
-                    "exchange id {} stores {other:?} instead of the claimed Forward triple \
-                     ({height}, forward, active)",
-                    row.id
-                )));
-            }
-        }
-        transaction.commit()?;
-        Ok(row.id)
-    }
-}
-
-/// The fixture-only pool seed: the exchange a recorded pool capture runs
-/// against, and the exact `Forward` position its first chunk resumes after.
-///
-/// `exchanges` carries the height and the completeness origin but no terminal
-/// hash (see [`crate::schema::SCHEMA_HEAD`]), so the claim this value states is
-/// the `(height, forward)` pair on `chain_id` — the same pair
-/// [`crate::sync::pool_chunk`] resumes from.
-#[cfg(feature = "sql-ledger")]
-#[derive(Clone, Copy, Debug)]
-pub struct PoolForwardFixture<'a> {
-    /// The chain the exchange belongs to.
-    pub chain_id: i64,
-    /// The exchange name (`uniswap_v3` for the committed pool captures).
-    pub name: &'a str,
-    /// The exchange's factory address.
-    pub factory: Address,
-    /// The factory's deployer, when the family has one.
-    pub deployer: Option<Address>,
-    /// The block the recorded run's first chunk resumes AFTER.
-    pub cursor_height: u64,
 }
 
 /// What activation must do to leave an exchange's stored cursor resumable.
@@ -1433,119 +1324,5 @@ mod tests {
             writer.deactivate_named(8453, "uniswap_v4").unwrap(),
             ExchangeDeactivation::NoEntry,
         );
-    }
-}
-
-/// The fixture-only Forward seed: the pool capture's exact resume claim, stated
-/// and proved against the row it wrote.
-#[cfg(all(test, feature = "sql-ledger"))]
-#[expect(clippy::unwrap_used)]
-mod forward_seed_tests {
-    use super::*;
-    use alloy::primitives::address;
-
-    const FIXTURE_CHAIN: i64 = 1;
-    const FACTORY_V3: Address = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
-    const HEIGHT: u64 = 26_102_621;
-
-    fn open_writer() -> (tempfile::TempDir, ExchangeConfigWriter) {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("fixture.db");
-        crate::ops::create_new_database(&database).unwrap();
-        let writer = ExchangeConfigWriter::open(&database).unwrap();
-        (directory, writer)
-    }
-
-    fn fixture(cursor_height: u64) -> PoolForwardFixture<'static> {
-        PoolForwardFixture {
-            chain_id: FIXTURE_CHAIN,
-            name: "uniswap_v3",
-            factory: FACTORY_V3,
-            deployer: None,
-            cursor_height,
-        }
-    }
-
-    /// The stored claim, read through the capability's own handle so an assertion
-    /// states what the database holds.
-    fn stored_claim(
-        writer: &ExchangeConfigWriter,
-        exchange_id: i64,
-    ) -> (bool, Option<i64>, String) {
-        let connection = writer.handle.lock();
-        connection
-            .query_row(EXCHANGE_STORED_CLAIM, params![exchange_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .unwrap()
-    }
-
-    /// A recorded pool run resumes one block past the span's parent, so the seed
-    /// states that height as its claim.
-    #[test]
-    fn a_fixture_pool_seed_states_the_exact_forward_claim() {
-        let (_directory, writer) = open_writer();
-        let exchange_id = writer.seed_forward_pool(&fixture(HEIGHT)).unwrap();
-
-        assert_eq!(
-            stored_claim(&writer, exchange_id),
-            (
-                true,
-                Some(i64::try_from(HEIGHT).unwrap()),
-                "forward".to_string()
-            ),
-            "the claim's stored triple IS the height the fixture stated"
-        );
-        let row = writer
-            .handle
-            .lock()
-            .query_row(
-                "SELECT chain_id, factory, deployer FROM exchanges WHERE id = ?1",
-                params![exchange_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .unwrap();
-        assert_eq!(row, (FIXTURE_CHAIN, FACTORY_V3.to_checksum(None), None));
-    }
-
-    #[test]
-    fn a_repeated_fixture_seed_reuses_the_exchange_row() {
-        let (_directory, writer) = open_writer();
-        let first = writer.seed_forward_pool(&fixture(HEIGHT)).unwrap();
-        let second = writer.seed_forward_pool(&fixture(HEIGHT + 1)).unwrap();
-
-        assert_eq!(second, first, "one exchange row per (chain, name)");
-        assert_eq!(
-            stored_claim(&writer, first),
-            (
-                true,
-                Some(i64::try_from(HEIGHT + 1).unwrap()),
-                "forward".to_string()
-            ),
-            "a re-seed states the later claim instead of stacking rows"
-        );
-    }
-
-    #[test]
-    fn an_unstorable_fixture_height_is_refused_without_writing() {
-        let (_directory, writer) = open_writer();
-        let error = writer.seed_forward_pool(&fixture(u64::MAX)).unwrap_err();
-
-        assert!(
-            matches!(error, DbError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
-            "an unstorable height is an unstatable seed, got {error:?}"
-        );
-        let rows: i64 = writer
-            .handle
-            .lock()
-            .query_row("SELECT COUNT(*) FROM exchanges", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(rows, 0, "a refused claim writes no exchange row");
     }
 }

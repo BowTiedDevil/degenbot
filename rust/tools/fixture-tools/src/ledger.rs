@@ -10,9 +10,10 @@
 //! The pair is read through one function on purpose. Two generators that each
 //! reached for the ledger's records and the table dump on their own would drift in
 //! *which* tables they dump or in *when* they take the lock, and the drift would show
-//! up as a fixture diff nobody can attribute. The replay-side consumers
-//! (`evm_oracle_capture_replay`, `aave_adversarial_capture_replay`) call the same two writers, which
-//! is what makes the committed goldens comparable in both directions.
+//! up as a fixture diff nobody can attribute. The replay-side suites (the Aave
+//! cassette/adversarial/config-span/upgrade-span replay families) call the same
+//! two writers, which is what makes the committed goldens comparable in both
+//! directions.
 
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
 

@@ -1846,9 +1846,9 @@ mod tests {
     #[test]
     fn committed_cassette_corpus_is_byte_identical() {
         // The corpus home carries the seed recordings at the top level and
-        // per-generator scenario subdirectories beneath it (the
-        // EVM-oracle captures live in `evm_oracle/`) — the guard walks the whole
-        // home so a subdirectory can never hide a drifted cassette.
+        // per-scenario subdirectories beneath it (`aave_adversarial/`,
+        // `aave_config_spans/`, `aave_upgrade_spans/`) — the guard walks the
+        // whole home so a subdirectory can never hide a drifted cassette.
         fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir)
                 .unwrap_or_else(|e| panic!("cassette corpus missing at {}: {e}", dir.display()))
@@ -1862,6 +1862,16 @@ mod tests {
             }
         }
         let dir = corpus_dir();
+        for required in [
+            "aave_update_chunk_26130440-26130445.json.zst",
+            "aave_config_chunk_19091050-19091059.json.zst",
+            "pool_v3_created_26102622-26102626.json.zst",
+        ] {
+            assert!(
+                dir.join(required).is_file(),
+                "retained cassette {required} is missing from the corpus"
+            );
+        }
         let mut files = Vec::new();
         collect(&dir, &mut files);
         files.sort();
@@ -2092,8 +2102,8 @@ mod tests {
     /// rule exists to prevent.
     #[test]
     fn corpus_guard_flags_nonminimal_short_hex_on_in_memory_copy() {
-        // In-memory copy (never written to disk): the pool cassette's
-        // recorded eth_blockNumber answer becomes the non-minimal token.
+        // In-memory copy (never written to disk): the V3 creation-log
+        // cassette's recorded eth_blockNumber answer becomes the non-minimal token.
         let path = corpus_dir().join("pool_v3_created_26102622-26102626.json");
         let bytes = read_artifact(&path).unwrap();
         let mut cassette = Cassette::from_json_bytes(&bytes).unwrap();

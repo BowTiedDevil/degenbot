@@ -1,16 +1,20 @@
 //! The committed replay-surface authority: the one reviewed home of the
-//! per-capture expectations the replay suites and the replay bench assert
-//! against (ADR-068 D6).
+//! per-capture expectations the committed Aave replay suites assert against
+//! (ADR-068 D6).
 //!
 //! A golden capture pins one recorded span's RPC answers
 //! (`tests/fixtures/cassettes/`) and its SQL product
 //! (`tests/fixtures/sql_goldens/`). This authority pins the COUNTERS those
-//! artifacts must produce when the REAL chunk loop replays them — RPC round
-//! trips, response bytes, SQL statements, and the applied deltas/events — in
-//! one committed, machine-readable file
-//! (`tests/fixtures/replay_surfaces/manifest.json`). Replay suites and
-//! `updater_replay_bench` read the same entry, so a bench row and a replay
-//! assertion cannot drift into two independently maintained literals.
+//! artifacts must produce when the REAL run pipeline replays them — RPC round
+//! trips, response bytes, SQL statements, and applied events — in one committed,
+//! machine-readable file (`tests/fixtures/replay_surfaces/manifest.json`).
+//! Replay suites read the same entry, so their assertions cannot drift into two
+//! independently maintained literals.
+//!
+//! The legacy forward-engine pool capture and its replay suite retired with the
+//! forward engine (ADR-087, ADR-119); the authority governs the committed Aave
+//! captures only. A retired `pool_update` entry or pool count field is refused
+//! at parse time rather than left as a silently accepted shape.
 //!
 //! The values are never derived from the run being measured: the manifest is
 //! committed, reviewed data and every assertion compares an observed run
@@ -24,18 +28,13 @@
 //! `run_aave_sync` produces (ADR-111 D1-D4). Its RPC count carries the
 //! stored `Forward` claim's proof, the run-scoped chain binding, the
 //! authoritative latest/finalized ceiling pair, and one exact anchor per chunk
-//! boundary — where the legacy driver also re-read its terminal per chunk; its SQL
-//! count carries the cursor triple, the run registry record, and the fence
-//! reconciliation, where the legacy pipeline also journaled every delta,
-//! checkpointed its cursor, and stamped a global anchor. Stale legacy numbers are
-//! not carried for continuity: an Aave counter moves only with its replay suite
-//! and the shared benchmark, in one reviewed diff.
+//! boundary; its SQL count carries the cursor triple, the run registry record,
+//! and the fence reconciliation. An Aave counter moves only with its replay
+//! suite in one reviewed diff.
 //!
 //! Parse-time validation keeps the authority self-consistent: the schema tag
-//! must match, capture ids are unique, spans are forward, and an entry's
-//! `kind` must agree with the applied counts it carries (a pool capture
-//! states pools written + liquidity applies; an Aave capture states applied
-//! events).
+//! must match, capture ids are unique, spans are forward, and every entry is an
+//! `aave_update` capture carrying applied events.
 
 use std::path::Path;
 
@@ -46,9 +45,6 @@ pub const SCHEMA: &str = "degenbot.replay-surface/v1";
 
 /// The authority's committed home, relative to the repository root.
 pub const MANIFEST_RELATIVE_PATH: &str = "tests/fixtures/replay_surfaces/manifest.json";
-
-/// The primary pool-update capture (the seed corpus's chunk replay).
-pub const POOL_UPDATE_CAPTURE: &str = "pool_update_chunk_26102622-26102626";
 
 /// The primary Aave-update capture (the current-era chunk replay).
 pub const AAVE_UPDATE_CAPTURE: &str = "aave_update_chunk_26130440-26130445";
@@ -67,12 +63,10 @@ pub struct ReplaySurface {
     pub captures: Vec<ReplayCapture>,
 }
 
-/// Which chunk loop an entry governs.
+/// Which run pipeline an entry governs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureKind {
-    /// `the pool coordinator`.
-    PoolUpdate,
     /// `run_aave_update` / `run_aave_sync`.
     AaveUpdate,
 }
@@ -94,9 +88,8 @@ pub struct ReplayCapture {
     pub rpc: RpcSurface,
     /// The SQL surface the replayed chunk apply must run.
     pub sql: SqlSurface,
-    /// The deltas/events the replayed chunk apply must report; read it
-    /// through [`Self::pool_applied`] / [`Self::aave_applied`], which enforce
-    /// the kind's shape.
+    /// The events the replayed run must report; read it through
+    /// [`Self::aave_applied`], which enforces the entry's shape.
     applied: AppliedSurface,
 }
 
@@ -128,29 +121,14 @@ pub struct SqlSurface {
     pub statements: usize,
 }
 
-/// The applied deltas/events a chunk apply must report. The `kind` decides
-/// which family is present; the other family's fields must be absent.
+/// The applied events a run must report. Unknown fields (including the
+/// retired pool capture counts) are refused at parse time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppliedSurface {
-    /// Pool rows the chunk wrote (`pool_update` only).
-    #[serde(default)]
-    pub pools_written: Option<usize>,
-    /// In-scope liquidity applies the chunk committed (`pool_update` only).
-    #[serde(default)]
-    pub liquidity_applies: Option<usize>,
-    /// Configuration effects the chunk applied (`aave_update` only).
+    /// Configuration effects the run applied.
     #[serde(default)]
     pub events_applied: Option<usize>,
-}
-
-/// A pool capture's applied expectation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolApplied {
-    /// Pool rows the chunk wrote.
-    pub pools_written: usize,
-    /// In-scope liquidity applies the chunk committed.
-    pub liquidity_applies: usize,
 }
 
 /// An Aave capture's applied expectation.
@@ -233,24 +211,6 @@ impl ReplaySurface {
 }
 
 impl ReplayCapture {
-    /// The pool-update applied expectation, for a `pool_update` entry.
-    #[must_use]
-    pub fn pool_applied(&self) -> Option<PoolApplied> {
-        match (
-            self.kind,
-            self.applied.pools_written,
-            self.applied.liquidity_applies,
-        ) {
-            (CaptureKind::PoolUpdate, Some(pools_written), Some(liquidity_applies)) => {
-                Some(PoolApplied {
-                    pools_written,
-                    liquidity_applies,
-                })
-            }
-            _ => None,
-        }
-    }
-
     /// The Aave-update applied expectation, for an `aave_update` entry.
     #[must_use]
     pub fn aave_applied(&self) -> Option<AaveApplied> {
@@ -266,17 +226,7 @@ impl ReplayCapture {
                 id: self.id.clone(),
             });
         }
-        let shape_matches = match self.kind {
-            CaptureKind::PoolUpdate => {
-                self.pool_applied().is_some() && self.applied.events_applied.is_none()
-            }
-            CaptureKind::AaveUpdate => {
-                self.aave_applied().is_some()
-                    && self.applied.pools_written.is_none()
-                    && self.applied.liquidity_applies.is_none()
-            }
-        };
-        if !shape_matches {
+        if self.aave_applied().is_none() {
             return Err(ReplaySurfaceError::AppliedShape {
                 id: self.id.clone(),
             });
@@ -324,9 +274,9 @@ pub enum ReplaySurfaceError {
         /// The offending capture.
         id: String,
     },
-    /// An entry whose applied counts disagree with its kind.
+    /// An entry whose applied counts do not match its kind.
     #[error(
-        "the replay-surface entry {id} must state exactly the applied counts its kind carries (a pool capture: pools_written + liquidity_applies; an aave capture: events_applied)"
+        "the replay-surface entry {id} must state the applied events its aave capture carries"
     )]
     AppliedShape {
         /// The offending capture.
@@ -351,7 +301,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("the committed replay-surface authority must load: {e}"))
     }
 
-    /// A one-entry manifest over an in-memory pool capture (never the
+    /// A one-entry manifest over an in-memory Aave capture (never the
     /// committed corpus: the probes mutate a copy).
     fn manifest(entries: &[String]) -> String {
         format!(
@@ -360,37 +310,45 @@ mod tests {
         )
     }
 
-    fn pool_entry(id: &str) -> String {
+    fn aave_entry(id: &str) -> String {
         format!(
             r#"{{
                 "id": "{id}",
-                "kind": "pool_update",
+                "kind": "aave_update",
                 "cassette": "tests/fixtures/cassettes/{id}.json.zst",
                 "span": {{"from_block": 1, "to_block": 2}},
                 "rpc": {{"round_trips": 2, "response_bytes": 10}},
                 "sql": {{"statements": 3}},
-                "applied": {{"pools_written": 1, "liquidity_applies": 0}}
+                "applied": {{"events_applied": 20}}
             }}"#
         )
     }
 
-    /// The committed authority governs exactly the three primary captures and
-    /// agrees with the committed cassettes it points at: the file exists, its
-    /// bytes pass the cassette drift gate, the manifest's span is the
-    /// cassette's provenance span, and the id is the cassette artifact's stem.
+    /// The committed authority governs the committed Aave captures and agrees
+    /// with the cassettes it points at: the file exists, its bytes pass the
+    /// cassette drift gate, the manifest's span is the cassette's provenance
+    /// span, and every entry carries applied events.
     #[test]
     fn the_committed_authority_matches_the_committed_cassettes() {
         let surface = committed_surface();
         assert_eq!(surface.schema, SCHEMA);
-
-        for id in [
-            POOL_UPDATE_CAPTURE,
+        let expected_ids = [
             AAVE_UPDATE_CAPTURE,
             AAVE_CONFIG_CAPTURE,
-        ] {
+            "aave_gho_first_mint_17699253",
+            "aave_reserve_init_source_19859211",
+        ];
+        assert_eq!(
+            surface.captures.len(),
+            expected_ids.len(),
+            "the authority governs exactly the committed Aave captures"
+        );
+
+        for id in expected_ids {
             let capture = surface
                 .capture(id)
-                .expect("the authority governs the primary captures");
+                .expect("the authority governs the committed Aave captures");
+            assert_eq!(capture.kind, CaptureKind::AaveUpdate);
             assert!(
                 capture.cassette.ends_with(&format!("/{id}.json.zst")),
                 "capture {id} must name its own cassette package, not {}",
@@ -409,72 +367,74 @@ mod tests {
                 },
                 "capture {id}: the authority's span must be the cassette's provenance span"
             );
-        }
-
-        let pool = surface
-            .capture(POOL_UPDATE_CAPTURE)
-            .expect("the pool capture");
-        assert!(
-            pool.pool_applied().is_some(),
-            "the pool capture carries pool counts"
-        );
-        assert!(
-            pool.aave_applied().is_none(),
-            "the pool capture carries no applied-event count"
-        );
-        for id in [AAVE_UPDATE_CAPTURE, AAVE_CONFIG_CAPTURE] {
-            let aave = surface.capture(id).expect("the aave capture");
-            assert_eq!(aave.kind, CaptureKind::AaveUpdate);
+            let applied = capture
+                .aave_applied()
+                .expect("the Aave capture carries applied events");
             assert!(
-                aave.aave_applied().is_some(),
-                "the aave capture carries applied events"
-            );
-            assert!(
-                aave.pool_applied().is_none(),
-                "an aave capture carries no pool counts"
+                applied.events_applied > 0,
+                "capture {id} must state a positive applied-event count"
             );
         }
     }
 
-    /// The applied counts are the capture's own kind: a pool capture may not
-    /// borrow the Aave event count (or the reverse) to make a run match.
+    /// The retired forward-engine pool capture kind and its pool counters are
+    /// refused at parse time rather than silently accepted as a current shape.
     #[test]
-    fn applied_counts_must_match_the_captures_kind() {
-        let pool_with_events = pool_entry("a").replace(
-            r#""applied": {"pools_written": 1, "liquidity_applies": 0}"#,
+    fn a_retired_pool_capture_kind_or_count_field_is_refused() {
+        let retired_kind =
+            aave_entry("a").replace(r#""kind": "aave_update""#, r#""kind": "pool_update""#);
+        assert!(matches!(
+            ReplaySurface::parse(manifest(&[retired_kind]).as_bytes()),
+            Err(ReplaySurfaceError::Parse(_))
+        ));
+
+        let retired_counts = aave_entry("b").replace(
             r#""applied": {"events_applied": 20}"#,
+            r#""applied": {"pools_written": 1, "liquidity_applies": 1}"#,
         );
         assert!(matches!(
-            ReplaySurface::parse(manifest(&[pool_with_events]).as_bytes()),
+            ReplaySurface::parse(manifest(&[retired_counts]).as_bytes()),
+            Err(ReplaySurfaceError::Parse(_))
+        ));
+    }
+
+    /// An Aave capture must state its applied events; an unknown or missing
+    /// applied field is refused.
+    #[test]
+    fn applied_counts_must_state_events() {
+        let missing =
+            aave_entry("a").replace(r#""applied": {"events_applied": 20}"#, r#""applied": {}"#);
+        assert!(matches!(
+            ReplaySurface::parse(manifest(&[missing]).as_bytes()),
             Err(ReplaySurfaceError::AppliedShape { .. })
         ));
 
-        let aave_with_pool_counts =
-            pool_entry("b").replace(r#""kind": "pool_update""#, r#""kind": "aave_update""#);
+        let misspelled =
+            aave_entry("b").replace(r#""events_applied": 20"#, r#""events_applied2": 20"#);
         assert!(matches!(
-            ReplaySurface::parse(manifest(&[aave_with_pool_counts]).as_bytes()),
-            Err(ReplaySurfaceError::AppliedShape { .. })
+            ReplaySurface::parse(manifest(&[misspelled]).as_bytes()),
+            Err(ReplaySurfaceError::Parse(_))
         ));
     }
 
     #[test]
     fn a_repeated_capture_id_is_refused() {
         assert!(matches!(
-            ReplaySurface::parse(manifest(&[pool_entry("a"), pool_entry("a")]).as_bytes()),
+            ReplaySurface::parse(manifest(&[aave_entry("a"), aave_entry("a")]).as_bytes()),
             Err(ReplaySurfaceError::DuplicateCapture { .. })
         ));
     }
 
     #[test]
     fn a_foreign_schema_tag_or_a_misspelled_field_is_refused() {
-        let foreign = manifest(&[pool_entry("a")]).replace(SCHEMA, "degenbot.replay-surface/v2");
+        let foreign = manifest(&[aave_entry("a")]).replace(SCHEMA, "degenbot.replay-surface/v2");
         assert!(matches!(
             ReplaySurface::parse(foreign.as_bytes()),
             Err(ReplaySurfaceError::UnsupportedSchema { .. })
         ));
 
         let misspelled =
-            manifest(&[pool_entry("a")]).replace(r#""round_trips": 2"#, r#""round_trips2": 2"#);
+            manifest(&[aave_entry("a")]).replace(r#""round_trips": 2"#, r#""round_trips2": 2"#);
         assert!(matches!(
             ReplaySurface::parse(misspelled.as_bytes()),
             Err(ReplaySurfaceError::Parse(_))

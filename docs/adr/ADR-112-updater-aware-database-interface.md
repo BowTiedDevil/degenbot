@@ -72,10 +72,12 @@ M1.7i and M1.7j extended the same interface shape to the fixture lane: a fixture
 seed capability (`AaveSeedWriter`, `sql-ledger` only) and a default-OFF `degenbot-aave`
 `fixture-seed` capability own their write handle and the shared maintenance hold, state a whole
 synthetic market in one transaction, and expose typed restore, dump, and exact `Forward` claim
-operations instead of a connection or SQL text; `ExchangeConfigWriter` gained a
-`sql-ledger`-gated forward seed for the recorded pool lane. Each of those doors validates what it
+operations instead of a connection or SQL text. Each of those doors validates what it
 wrote by reading the stored triple back, and a restored market's claim validates against the chain
-the restored row carries rather than one the caller asserts. The cassette recorder's last raw
+the restored row carries rather than one the caller asserts. The short-lived
+`sql-ledger`-gated pool forward seed retired with the recorded-pool recorder, EVM-oracle
+generator, and replay-bench lane (ADR-087, ADR-119); generic exchange activation and the
+Aave seed capabilities remain. The cassette recorder's last raw
 fixture helper (`forward::set_forward_cursor`) is deleted and the recorder performs no raw fixture
 connection or transaction: its fixture setup goes through the typed capabilities and its chain
 reads are read-only opens. The write-capable handles it does open supply
@@ -84,19 +86,21 @@ own entry points, unchanged and not retired before **M1.8**. Production authorit
 unchanged: the fixture capabilities compile only under the fixture lanes and add no
 production-default surface, and retiring the raw production API is **M1.8**.
 
-M1.7k converted the last two fixture and bench writers. the former EVM oracle generator seeds its
-recorded pool exchange through `ExchangeConfigWriter::seed_forward_pool` — the get-or-create, the
-exact `(height, forward, active)` claim, and the read-back that proves it, in one transaction —
-instead of a second `Connection::open` and an `UPDATE`. The facade `updater_replay_bench` states
-every harness market through the same two capabilities: the pool lane through the forward seed, and
-the Aave lanes through `AaveCassetteSeedWriter`, whose activation substrate writes the market row,
-the GHO identity, and the warm-boot contracts, with the reserves, the GHO link, and the exact
-`Forward` claim beside them. Each Aave claim anchors the header the committed cassette records at
-`from - 1` — the position the recording proved — rather than a hand-typed height. Both programs
-therefore state no fixture SQL, hold no raw fixture connection, and call no `_on_conn` seed
-function; the write-capable handles they open supply the typed runners and the statement ledger,
-and the progress collectors' own locks stay. The generator's golden bytes and the benchmark's
-counters, applied deltas, events, and replay-surface assertions are unchanged.
+M1.7k converted the last two fixture and bench writers. The former EVM oracle generator seeded its
+recorded pool exchange through a now-retired `sql-ledger`-gated forward seed method — the
+get-or-create, the exact `(height, forward, active)` claim, and the read-back that proved it, in one
+transaction — instead of a second `Connection::open` and an `UPDATE`. The facade `updater_replay_bench`
+stated every harness market through the same two capabilities: the pool lane through that forward
+seed, and the Aave lanes through `AaveCassetteSeedWriter`, whose activation substrate writes the
+market row, the GHO identity, and the warm-boot contracts, with the reserves, the GHO link, and the
+exact `Forward` claim beside them. Each Aave claim anchors the header the committed cassette records
+at `from - 1` — the position the recording proved — rather than a hand-typed height. Both programs
+stated no fixture SQL, held no raw fixture connection, and called no `_on_conn` seed function; the
+write-capable handles they open supply the typed runners and the statement ledger, and the progress
+collectors' own locks stay. The generator's golden bytes and the benchmark's counters, applied
+deltas, events, and replay-surface assertions were unchanged. The EVM oracle generator, the
+replay bench, and the recorded pool replay lane were subsequently retired (ADR-087, ADR-119);
+their pool forward seed surface is deleted with them.
 
 M1.8a retired the read-side snapshot handle and the raw tick-map adapters. `SnapshotDb`
 — the module, its export, its held deferred-read handle, and its `TickMapDb`

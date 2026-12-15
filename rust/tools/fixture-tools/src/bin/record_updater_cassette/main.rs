@@ -1639,6 +1639,14 @@ mod tests {
     }
 
     #[test]
+    fn the_offline_check_accepts_the_retained_aave_cassette() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../tests/fixtures/cassettes/aave_update_chunk_26130440-26130445.json.zst");
+        let code = run_check(&[path]);
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+    }
+
+    #[test]
     fn retired_pool_kind_and_factory_are_refused_at_argv_boundary() {
         let pool = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2";
         let factory = "0x1f98431c8ad98523631ae4a59f267346ea31f984";

@@ -1,12 +1,12 @@
 # The updater RPC/SQL survey
 
-The measured description of what the pool and Aave updaters actually ask the chain and actually write to SQLite — and the documented home of the replay-surface authority that pins those counts. Cited from `degenbot-rpc` (`replay_surface`, `cassette`), `degenbot-db` (`sql_ledger`), and the governed replay suites.
+The measured description of what the Aave updater actually asks the chain and actually writes to SQLite (preserving the historical baseline of the retired pool forward engine) — and the documented home of the replay-surface authority that pins those counts. Cited from `degenbot-rpc` (`replay_surface`, `cassette`), `degenbot-db` (`sql_ledger`), and the governed Aave replay suites.
 
 The one coherence mechanism both updaters had was the pre-commit chunk verification against live RPC — a production gate. The SQL apply path was tested with synthetic inputs, the fetch/decode/verify span was untested, and the verification gate had no negative probe. Recording a span once and replaying it deterministically is what turned "suspected inefficiency" into a counted surface.
 
 ## The replay-surface authority
 
-One committed, machine-readable file pins the counters each golden capture must produce when the REAL chunk loop replays it:
+One committed, machine-readable file pins the counters each committed Aave golden capture must produce when the real `run_aave_sync` pipeline replays it:
 
 ```text
 tests/fixtures/replay_surfaces/manifest.json      schema tag: degenbot.replay-surface/v1
@@ -15,18 +15,18 @@ tests/fixtures/replay_surfaces/manifest.json      schema tag: degenbot.replay-su
 | Field | Meaning |
 |---|---|
 | `id` | the capture's artifact name without `.json.zst`; also the replay suite's name for the workload |
-| `kind` | `pool_update` (governs `run_exchange_sync`) or `aave_update` (governs the `run_aave_sync` continuous driver) |
+| `kind` | `aave_update` (governs the `run_aave_sync` continuous driver); the legacy `pool_update` kind retired with the forward engine and is refused at parse time |
 | `cassette` | the committed cassette package the replay serves from |
 | `span.from_block` / `span.to_block` | the recorded span (provenance; always forward) |
 | `rpc.round_trips`, `rpc.response_bytes` | the RPC surface the replayed run must serve |
 | `sql.statements` | the SQL surface the replayed chunk apply must run |
-| `applied` | the deltas/events the replayed apply must report — `pools_written` + `liquidity_applies` for a pool capture, `events_applied` for an Aave capture |
+| `applied` | the events the replayed apply must report — `events_applied`; the retired pool count fields are refused at parse time |
 
-Parse-time validation keeps the authority self-consistent: the schema tag must match, capture ids are unique, spans are forward, and an entry's `kind` must agree with the `applied` counts it carries (`unknown` fields are refused outright).
+Parse-time validation keeps the authority self-consistent: the schema tag must match, capture ids are unique, spans are forward, and every entry is an `aave_update` capture carrying `events_applied` (unknown fields, including the retired pool counts, are refused outright).
 
-**Both** the replay suites and the replay bench that recorded these rows read the same entry, so a bench row and a replay assertion cannot drift into two independently maintained literals. The values are never derived from the run being measured: every assertion compares an observed run against committed, reviewed data. Refreshing an entry — a legitimate re-record, or a chunk loop whose RPC/SQL surface really changed — is a reviewed manifest diff, and the negative probe is one manifest edit (changing an entry's round trips fails both the replay suite and the bench row with no second literal edited; restoring it passes with the observed counters equal again).
+The committed Aave replay suites read the same entry, so their assertions cannot drift into two independently maintained literals. The legacy replay bench that recorded these rows retired with the forward-only updater drivers (see Baseline below). The values are never derived from the run being measured: every assertion compares an observed run against committed, reviewed data. Refreshing an entry — a legitimate re-record, or a run pipeline whose RPC/SQL surface really changed — is a reviewed manifest diff, and the negative probe is one manifest edit (changing an entry's round trips fails the replay suite with no second literal edited; restoring it passes with the observed counters equal again).
 
-Named captures the code addresses by constant: the seed corpus's pool chunk (`pool_update_chunk_26102622-26102626`), the current-era Aave chunk (`aave_update_chunk_26130440-26130445`), and the GHO-discount-era Aave config chunk (`aave_config_chunk_19091050-19091059` — the cross-transaction fact-dependence corpus).
+Named captures the code addresses by constant: the current-era Aave chunk (`aave_update_chunk_26130440-26130445`), and the GHO-discount-era Aave config chunk (`aave_config_chunk_19091050-19091059` — the cross-transaction fact-dependence corpus). The other committed entries are the first-mint and reserve-init captures; the legacy forward-engine pool capture retired with the forward engine and its manifest entry is gone.
 
 ## Cassette hex canonicalization
 
@@ -49,7 +49,7 @@ The gate is byte-identical regeneration through that exact code, so the volatile
 
 ## Baseline
 
-The replay bench that produced this Baseline (`updater_replay_bench`, formerly `just bench-updaters`) measured the pool and Aave workloads through the forward-only updater drivers, and **it retired with them** (ADR-111 D8): the Aave rows went first, and the pool rows followed when `run_pool_backfill` did, so neither workload has a reproducible bench any more. Every row in an earlier revision of this survey is the historical record — the measurement that justified the current manifest — not a baseline to re-rank against. Refreshing a manifest entry is still a reviewed diff against a live run: the replay suites assert the same committed entry, so a re-record is one manifest edit plus the observed counters, and the negative probe stays one entry change.
+The replay bench that produced this Baseline (`updater_replay_bench`, formerly `just bench-updaters`) measured the pool and Aave workloads through the forward-only updater drivers, and **it retired with them** (ADR-111 D8): the Aave rows went first, and the pool rows followed when `run_pool_backfill` did, so neither workload has a reproducible bench any more. The legacy forward-engine pool cassette and its SQL goldens likewise retired with the forward engine; the committed manifest now governs the Aave captures only. Every row in an earlier revision of this survey is the historical record — the measurement that justified the current manifest — not a baseline to re-rank against. Refreshing a manifest entry is still a reviewed diff against a live run: the Aave replay suites assert the same committed entry, so a re-record is one manifest edit plus the observed counters, and the negative probe stays one entry change.
 
 The table that recipe prints IS this survey's baseline. Current counters live in the manifest above and are not re-typed here: a second literal is a second source, and the authority is a transcript of the manifest. Historical measurement tables from earlier revisions of this survey are history — they stay in place as recorded measurements and are never treated as current expectations (ADR-105). Perf work re-ranks against the bench, not against a prose table.
 
@@ -64,6 +64,6 @@ No step derives an expectation from the run it is checking; a step that did woul
 ## Owner
 
 - **Maintainer:** the updater owners (`degenbot-pool-updater`, `degenbot-aave`) with `degenbot-rpc` owning the cassette/replay-surface readers and `degenbot-db` owning the statement ledger.
-- **Truth of the counters:** `tests/fixtures/replay_surfaces/manifest.json`, and the suites that consume it.
+- **Truth of the counters:** `tests/fixtures/replay_surfaces/manifest.json`, and the Aave replay suites that consume it.
 - **Truth of the decisions:** ADR-068 (golden capture replay is the updater coherence harness; D6 is the bench authority) and ADR-105 (block-anchored, event-sourced chain state — historical measurement tables stay history).
 - **Provenance of the claims:** every claim above was verified against the cited modules and tests when this page was written; re-verify against those, not against this prose.

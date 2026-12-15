@@ -587,24 +587,24 @@ pre-cleanup spellings for existing narrowing scripts. Regressions:
 ### Replay-surface authority (2026-11-23)
 
 `tests/fixtures/replay_surfaces/manifest.json` (`degenbot.replay-surface/v1`)
-is the one committed authority for the three primary captures: cassette and
-span, RPC round trips and response bytes, SQL statements, and applied
-pool/liquidity/event counts. `degenbot_rpc::replay_surface::ReplaySurface::load_committed`
-is a strict loader (an unknown field, a foreign schema tag, a duplicate id, a
-backwards span, and a kind/count mismatch all refuse), and every replay suite
-plus `updater_replay_bench` compares observed traffic against it. No assertion
-derives its expectation from the run it is checking. Current values: pool
-7/5,510/16 with 1 pool and 1 liquidity apply, Aave 19/203,117/80 with 20
-events, config 21/252,230/82 with 32 events.
+is the one committed authority for the committed Aave golden captures: cassette
+and span, RPC round trips and response bytes, SQL statements, and applied
+events. The legacy forward-engine pool capture and its manifest entry retired
+with the forward engine (ADR-087, ADR-119); the loader now accepts only
+`aave_update` entries and refuses the retired pool kind and count fields.
+`degenbot_rpc::replay_surface::ReplaySurface::load_committed` is a strict loader
+(an unknown field, a foreign schema tag, a duplicate id, a backwards span, and
+a missing applied-event count all refuse), and every Aave replay suite compares
+observed traffic against it. No assertion derives its expectation from the run
+it is checking. Current values are the manifest itself.
 
-The negative probe is one manifest edit: changing the pool entry's round trips
-fails both the pool replay suite and the bench row with no second literal
-edited, and restoring it passes with the observed counters equal again.
-Historical measurement tables in `docs/updater-rpc-sql-survey.md` stay history;
-the authority's table is a transcript of the manifest, not a second source.
-Regressions: `replay_surface::tests`
-(`the_committed_authority_matches_the_committed_cassettes` plus the refusal
-cases) and every governed replay suite.
+The negative probe is one manifest edit: changing an entry's round trips fails
+the replay suite with no second literal edited, and restoring it passes with
+the observed counters equal again. Historical measurement tables in
+`docs/updater-rpc-sql-survey.md` stay history; the authority's table is a
+transcript of the manifest, not a second source. Regressions:
+`replay_surface::tests` (`the_committed_authority_matches_the_committed_cassettes`
+plus the refusal cases) and every governed Aave replay suite.
 
 ### Deliberate number/tag lanes (not Exact reads)
 

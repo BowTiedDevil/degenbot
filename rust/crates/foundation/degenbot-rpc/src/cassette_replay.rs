@@ -704,6 +704,14 @@ mod tests {
     const AAVE_CASSETTE_FILE: &str = "aave_market_chunk_26130440-26130445.json";
     const POOL_CREATED_TOPIC0: &str =
         "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118";
+    /// The coordinator's V3 discovery topic0 OR group (`PoolCreated`, `Mint`,
+    /// `Burn`, `Swap`), in the canonical order the recorder sorts it into.
+    const V3_DISCOVERY_TOPICS: [&str; 4] = [
+        "0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c",
+        POOL_CREATED_TOPIC0,
+        "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde",
+        "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67",
+    ];
 
     fn corpus_cassette(file: &str) -> Cassette {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -715,63 +723,8 @@ mod tests {
         Cassette::from_json_bytes(&bytes).unwrap()
     }
 
-    /// The recorder example's pool request shape: `fetch_pool_created_logs` →
-    /// `fetch_logs_chunked`, one full-span chunk at the recorder's
-    /// 2000-block chunk size (the chunk-boundary collision precondition).
-    #[tokio::test]
-    async fn pool_corpus_replays_recorded_pool_created_log() {
-        let transport = CassetteReplayTransport::new(corpus_cassette(POOL_CASSETTE_FILE));
-        let fetcher = LogFetcher::new(Arc::new(transport.as_alloy_provider()), 2000);
-        let logs = fetcher
-            .fetch_logs_chunked(
-                26_102_622,
-                26_102_626,
-                Some(vec![
-                    "0x1F98431c8aD98523631AE4a59f267346ea31F984".to_string()
-                ]),
-                Some(vec![vec![POOL_CREATED_TOPIC0.to_string()]]),
-            )
-            .await
-            .unwrap();
-        assert_eq!(logs.len(), 1, "the cassette records exactly one log");
-        let log = &logs[0];
-        // Independent literals copied from the committed cassette entry (the
-        // recorded wire answer), not recomputed through the code under test.
-        // alloy `Address` Display is EIP-55 checksummed.
-        assert_eq!(
-            log.address().to_string(),
-            "0x1F98431c8aD98523631AE4a59f267346ea31F984"
-        );
-        assert_eq!(log.block_number, Some(26_102_624));
-        assert_eq!(log.log_index, Some(7));
-        assert_eq!(log.block_timestamp, Some(1_790_919_803));
-        assert_eq!(log.transaction_index, Some(1));
-        assert!(!log.removed);
-        assert_eq!(
-            log.topics()[0],
-            POOL_CREATED_TOPIC0.parse::<B256>().unwrap()
-        );
-        assert_eq!(
-            log.topics()[1].to_string(),
-            "0x0000000000000000000000006985884c4392d348587b19cb9eaaf157f13271cd"
-        );
-        assert_eq!(
-            log.topics()[3].to_string(),
-            "0x0000000000000000000000000000000000000000000000000000000000000bb8"
-        );
-        assert_eq!(
-            log.data().data.to_string(),
-            "0x000000000000000000000000000000000000000000000000000000000000003c\
-             0000000000000000000000001cd938df5700d97b393dd9ad3bd5ff2dd7fa8e13"
-        );
-        assert_eq!(
-            log.transaction_hash.unwrap().to_string(),
-            "0x71b80cef7bb9eb804e747c7784f4f46f7178007bf9f5d73aa6d3eddc60308b2c"
-        );
-    }
-
-    /// The recorder example's Aave request shape: one address + the 11-topic
-    /// topic0 OR-group, full span, 2000-block chunk size.
+    /// The Aave recorder request shape: one address + the 11-topic topic0
+    /// OR-group, full span, 2000-block chunk size.
     #[tokio::test]
     async fn aave_corpus_replays_recorded_log_set_in_fetcher_order() {
         let aave_topic0_group: [&str; 11] = [
@@ -844,7 +797,10 @@ mod tests {
                 Some(vec![
                     "0x1F98431c8aD98523631AE4a59f267346ea31F984".to_string()
                 ]),
-                Some(vec![vec![POOL_CREATED_TOPIC0.to_string()]]),
+                Some(vec![V3_DISCOVERY_TOPICS
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>()]),
             )
             .await
             .unwrap_err();

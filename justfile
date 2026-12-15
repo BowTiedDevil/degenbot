@@ -1273,9 +1273,8 @@ bench-continuous-evidence *args:
     node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
 
-# The retired EVM-oracle pool generator has no supported Cargo target or recipe;
-# its committed artifacts remain historical fixture data. Do not add an
-# entry point without adding the target back.
+# The retired forward-engine pool/EVM-oracle corpus and its generator are gone
+# (ADR-087); no Cargo target, recipe, or committed artifact remains for it.
 
 # The aave-side adversarial capture generator's gate: the same offline drift
 # gate over the adversarial fixture homes, run from the same
