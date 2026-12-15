@@ -15,10 +15,16 @@ use common::bootstrap_node::{StubNode, StubPool, StubState};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::{
+    ClearAck, DeclaredClear, Lifecycle, Mode, PoolCoordinatorRun, ProjectionId,
+    ProjectionWriterGuard, RecordedMode, RunRegistry, RunStart, StopReason, SyncError,
+    TerminalDisposition,
+};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    assemble_v2_run, drive_assembled, run_exchange_sync, CoordinatorRunReport, ExchangeSpec,
-    PoolFamily, RunStop, V4SnapshotReadPlan,
+    assemble_v2_run, drive_assembled, run_exchange_forever, run_exchange_sync,
+    run_exchanges_forever, run_exchanges_sync, CoordinatorRunError, CoordinatorRunReport,
+    ExchangeSpec, PoolFamily, RunStop, V4SnapshotReadPlan,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -1962,6 +1968,1009 @@ fn a_fully_synced_resumed_run_completes() {
             report.stop,
             RunStop::Complete,
             "a run with nothing outstanding must finish"
+        );
+    }
+}
+
+fn v2_projection(path: &std::path::Path, exchange_id: i64) -> ProjectionId {
+    ProjectionId::pool_exchange(path, CHAIN, exchange_id).unwrap()
+}
+
+fn load_run_record(
+    path: &std::path::Path,
+    projection: &ProjectionId,
+) -> degenbot_db::sync::RunRecord {
+    let registry = RunRegistry::new(path).unwrap();
+    let conn = Connection::open(path).unwrap();
+    registry.load(&conn, projection).unwrap().unwrap()
+}
+
+#[test]
+fn coordinator_run_records_outcome_heartbeat_checkpoint_and_releases_fence() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+    let cancel = AtomicBool::new(false);
+    let projection = v2_projection(&path, exchange_id);
+    let first = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(first.stop, RunStop::Complete);
+    let record = load_run_record(&path, &projection);
+    assert_eq!(record.mode, Some(RecordedMode::Runnable(Mode::Continuous)));
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+    assert!(
+        record.fence.is_some(),
+        "the run records the held fence identity"
+    );
+    assert!(record.heartbeat_at_ms.is_some());
+    assert!(record.started_at_ms.is_some());
+    assert!(record.stopped_at_ms.is_some());
+    assert!(
+        record
+            .evidence
+            .checkpoint
+            .as_deref()
+            .is_some_and(|value| value.starts_with("snapshot:") || value.starts_with("coverage:")),
+        "a committed step records checkpoint evidence: {:?}",
+        record.evidence
+    );
+    assert!(record.observed_head.is_some());
+    let first_run = record.run_id;
+
+    // The fence was released cleanly, so a second run is admitted and
+    // supersedes the completed record.
+    let second = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(second.stop, RunStop::Complete);
+    let next = load_run_record(&path, &projection);
+    assert_ne!(next.run_id, first_run);
+    assert_eq!(next.predecessor_run_id, first_run);
+    assert_eq!(next.lifecycle, Lifecycle::Stopped);
+    assert_eq!(next.stop_reason, Some(StopReason::TargetComplete));
+}
+
+#[test]
+fn second_writer_is_refused_before_any_rpc_or_projection_write() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+    let cancel = AtomicBool::new(false);
+    let projection = v2_projection(&path, exchange_id);
+    let held = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+    let before_cursors: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM pool_sync_cursors", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let error = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap_err()
+    };
+    assert!(
+        matches!(
+            error,
+            CoordinatorRunError::Fence(SyncError::MarketHeld { .. })
+        ),
+        "a held projection refuses loudly before work: {error}"
+    );
+    assert_eq!(stub.state().requests, 0, "no RPC was issued");
+    let conn = Connection::open(&path).unwrap();
+    let after_cursors: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pool_sync_cursors", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        after_cursors, before_cursors,
+        "no projection row was written"
+    );
+    let records: i64 = conn
+        .query_row("SELECT COUNT(*) FROM updater_run_registry", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(records, 0, "the refused writer created no run record");
+    drop(held);
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(report.stop, RunStop::Complete);
+}
+
+#[test]
+fn cancelled_run_records_cancelled_and_allows_resume() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+    let projection = v2_projection(&path, exchange_id);
+    let cancel = AtomicBool::new(true);
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let report = run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap();
+        assert_eq!(report.stop, RunStop::Cancelled);
+    }
+    let record = load_run_record(&path, &projection);
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+    assert_eq!(record.last_error, None);
+    assert!(
+        record.record_version >= 3,
+        "Stopping was recorded before Stopped"
+    );
+
+    let cancel = AtomicBool::new(false);
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(report.stop, RunStop::Complete);
+}
+
+#[test]
+fn crashed_active_record_releases_fence_and_next_run_supersedes_it() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let projection = v2_projection(&path, exchange_id);
+    let crashed_run = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let run = PoolCoordinatorRun::acquire(
+            &updater,
+            std::slice::from_ref(&projection),
+            &RunStart {
+                mode: Mode::Continuous,
+                target_spec: Some(String::from("forever")),
+                family: Some(String::from("pool")),
+                pending_action_resolved: false,
+                now_ms: 10,
+            },
+        )
+        .unwrap();
+        let id = run.run_id();
+        assert_eq!(run.records()[0].lifecycle, Lifecycle::Starting);
+        // Drop without stop simulates a crash: the fence is released, while
+        // the active record remains as recovery evidence.
+        drop(run);
+        id
+    };
+    let active = load_run_record(&path, &projection);
+    assert!(active.is_active());
+    assert_eq!(active.run_id, Some(crashed_run));
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+    let cancel = AtomicBool::new(false);
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(report.stop, RunStop::Complete);
+    let ended = load_run_record(&path, &projection);
+    assert_eq!(ended.predecessor_run_id, Some(crashed_run));
+    assert_eq!(ended.stop_reason, Some(StopReason::TargetComplete));
+}
+
+#[test]
+fn intervention_record_blocks_admission_until_clear_updater() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("blocked-run.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        db.upsert_exchange(CHAIN, "uniswap_v4", Address::repeat_byte(0x44), None)
+            .unwrap()
+            .id
+    };
+    let projection = ProjectionId::pool_exchange(&path, CHAIN, exchange_id).unwrap();
+    let cancel = AtomicBool::new(false);
+    let exchange = ExchangeSpec {
+        id: exchange_id,
+        chain_id: CHAIN,
+        name: String::from("uniswap_v4"),
+        factory: Address::repeat_byte(0x44),
+        family: PoolFamily::V4,
+        event_topic: B256::ZERO,
+        fee_denominator: 1_000_000,
+        v2_fee_token: None,
+        rpc_fee_call: None,
+        last_update_block: None,
+        cursor_origin: None,
+    };
+    let error = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![]))),
+            &exchange,
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(
+        error,
+        CoordinatorRunError::MissingPoolManager { .. }
+    ));
+    let blocked = load_run_record(&path, &projection);
+    assert_eq!(
+        blocked.stop_reason,
+        Some(StopReason::ObservationUnavailable)
+    );
+    assert_eq!(
+        blocked.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    assert_eq!(blocked.lifecycle, Lifecycle::Stopped);
+    let refused = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![]))),
+            &exchange,
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap_err()
+    };
+    assert!(
+        matches!(&refused, CoordinatorRunError::Fence(SyncError::ClearRequired { declared, .. }) if *declared == DeclaredClear::ClearUpdater),
+        "an InterventionRequired record blocks a new run until cleared: {refused}"
+    );
+    let clearance: ClearAck = RunRegistry::new(&path)
+        .unwrap()
+        .acknowledge_updater(&projection, "test clear", 20)
+        .unwrap()
+        .acknowledgement()
+        .clone();
+    assert_eq!(
+        clearance.record_version,
+        blocked.record_version + 1,
+        "the acknowledgement pins the version its own write produced"
+    );
+    let after_clear = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![]))),
+            &exchange,
+            None,
+            &cancel,
+            plan(),
+        )
+        .unwrap_err()
+    };
+    assert!(
+        matches!(after_clear, CoordinatorRunError::MissingPoolManager { .. }),
+        "the clear admits the run again: {after_clear}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the multi-exchange scenario sets up two exchanges, a stub, and both sorted-refusal assertions as one evidence flow"
+)]
+fn multi_exchange_run_acquires_sorted_guards_one_run_identity_and_refuses_a_peer() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("multi-exchange.db");
+    let factory_one = Address::repeat_byte(0xa1);
+    let factory_two = Address::repeat_byte(0xa2);
+    let pair_one = Address::repeat_byte(0xb1);
+    let pair_two = Address::repeat_byte(0xb2);
+    let (exchange_one, exchange_two) = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let one = db
+            .upsert_exchange(CHAIN, "uniswap_v2", factory_one, None)
+            .unwrap();
+        let two = db
+            .upsert_exchange(CHAIN, "pancakeswap_v2", factory_two, None)
+            .unwrap();
+        let conn = db.lock();
+        for (id, token) in [(1, 0x01), (2, 0x02), (3, 0x03), (4, 0x04)] {
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+                 VALUES (?1, ?2, ?3, 'T', 'T', 18)",
+                params![id, CHAIN, Address::repeat_byte(token).to_checksum(None)],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (1, ?1, ?2, 'uniswap_v2', 1, 2, ?3), (2, ?4, ?2, 'pancakeswap_v2', 3, 4, ?5)",
+            params![
+                pair_one.to_checksum(None),
+                CHAIN,
+                one.id,
+                pair_two.to_checksum(None),
+                two.id
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+             VALUES (1, 3, 3, 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pancakeswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+             VALUES (2, 3, 3, 1000)",
+            [],
+        )
+        .unwrap();
+        (one.id, two.id)
+    };
+    let mut pool_one = stub_pool();
+    pool_one.pool = pair_one;
+    pool_one.factory = factory_one;
+    let mut pool_two = stub_pool();
+    pool_two.pool = pair_two;
+    pool_two.factory = factory_two;
+    pool_two.token0 = Address::repeat_byte(0x03);
+    pool_two.token1 = Address::repeat_byte(0x04);
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![pool_one, pool_two]));
+    let mut spec_one = spec(exchange_one);
+    spec_one.factory = factory_one;
+    let mut spec_two = spec(exchange_two);
+    spec_two.name = String::from("pancakeswap_v2");
+    spec_two.factory = factory_two;
+    let cancel = AtomicBool::new(false);
+    let projection_one = v2_projection(&path, exchange_one);
+    let projection_two = v2_projection(&path, exchange_two);
+    let reports = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchanges_sync(
+            &updater,
+            provider(&stub),
+            &[spec_two.clone(), spec_one.clone()],
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(reports.len(), 2);
+    assert!(reports
+        .iter()
+        .all(|report| report.stop == RunStop::Complete));
+    let record_one = load_run_record(&path, &projection_one);
+    let record_two = load_run_record(&path, &projection_two);
+    assert_eq!(record_one.run_id, record_two.run_id);
+    assert_eq!(record_one.writer_epoch, record_two.writer_epoch);
+    assert_eq!(record_one.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(record_two.stop_reason, Some(StopReason::TargetComplete));
+
+    // Acquisition sorts the scopes regardless of caller order and holds the
+    // whole set; a peer naming the same scopes in the opposite order is
+    // refused by the bounded acquisition instead of deadlocking or partially
+    // acquiring.
+    let started = std::time::Instant::now();
+    let guard =
+        ProjectionWriterGuard::acquire(&path, &[projection_two.clone(), projection_one.clone()])
+            .unwrap();
+    let keys: Vec<String> = guard
+        .scopes()
+        .iter()
+        .map(|scope| scope.projection.key())
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(
+        keys, sorted,
+        "multi-exchange guards are acquired in sorted order"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let refused = ProjectionWriterGuard::acquire(&path, &[projection_one, projection_two]);
+    assert!(matches!(refused, Err(SyncError::MarketHeld { .. })));
+    drop(guard);
+}
+
+#[test]
+fn forever_run_reaches_idle_records_checkpoint_and_stops_cooperatively() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let stopper = std::sync::Arc::clone(&cancel);
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        stopper.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let projection = v2_projection(&path, exchange_id);
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_forever(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            cancel.as_ref(),
+            plan(),
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap()
+    };
+    thread.join().unwrap();
+    assert_eq!(report.stop, RunStop::Cancelled);
+    let record = load_run_record(&path, &projection);
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+    assert!(
+        record
+            .evidence
+            .checkpoint
+            .as_deref()
+            .is_some_and(|checkpoint| {
+                checkpoint.starts_with("idle:")
+                    || checkpoint.starts_with("snapshot:")
+                    || checkpoint.starts_with("coverage:")
+                    || checkpoint.starts_with("caught_up:")
+            }),
+        "Forever records a step or idle checkpoint: {:?}",
+        record.evidence
+    );
+    assert!(record.observed_head.is_some());
+    assert!(record.record_version >= 4);
+    // The fence is released after the cooperative stop, so a later one-shot
+    // run is admitted immediately.
+    let cancel = AtomicBool::new(false);
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_sync(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            Some(88),
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(report.stop, RunStop::Complete);
+}
+
+#[test]
+fn forever_preparation_error_terminalizes_record_and_releases_fence() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("forever-prep-v4.db");
+    let exchange_id = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        db.upsert_exchange(CHAIN, "uniswap_v4", Address::repeat_byte(0x44), None)
+            .unwrap()
+            .id
+    };
+    let projection = ProjectionId::pool_exchange(&path, CHAIN, exchange_id).unwrap();
+    let exchange = ExchangeSpec {
+        id: exchange_id,
+        chain_id: CHAIN,
+        name: String::from("uniswap_v4"),
+        factory: Address::repeat_byte(0x44),
+        family: PoolFamily::V4,
+        event_topic: B256::ZERO,
+        fee_denominator: 1_000_000,
+        v2_fee_token: None,
+        rpc_fee_call: None,
+        last_update_block: None,
+        cursor_origin: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![]));
+    let error = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_forever(
+            &updater,
+            provider(&stub),
+            &exchange,
+            &cancel,
+            plan(),
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(
+        error,
+        CoordinatorRunError::MissingPoolManager { .. }
+    ));
+    let record = load_run_record(&path, &projection);
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.stop_reason, Some(StopReason::ObservationUnavailable));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    assert!(
+        record
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("PoolManager")),
+        "terminal error evidence is recorded: {:?}",
+        record.last_error
+    );
+    let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+    drop(guard);
+}
+
+#[test]
+fn forever_family_preparation_error_terminalizes_and_releases_fence() {
+    for family in [PoolFamily::V2, PoolFamily::V3] {
+        let (_dir, path, exchange_id) = seeded_v2();
+        let projection = v2_projection(&path, exchange_id);
+        let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+        state.factory_deployments.push((FACTORY, 100));
+        let stub = StubNode::spawn(state);
+        let mut exchange_spec = spec(exchange_id);
+        exchange_spec.family = family;
+        let cancel = AtomicBool::new(false);
+        let error = {
+            let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+            run_exchange_forever(
+                &updater,
+                provider(&stub),
+                &exchange_spec,
+                &cancel,
+                plan(),
+                std::time::Duration::from_millis(5),
+            )
+            .unwrap_err()
+        };
+        assert!(
+            matches!(error, CoordinatorRunError::Census { .. }),
+            "family {family:?} census failure: {error}"
+        );
+        let record = load_run_record(&path, &projection);
+        assert_eq!(record.lifecycle, Lifecycle::Stopped);
+        assert_eq!(record.stop_reason, Some(StopReason::AnchorUnavailable));
+        assert_eq!(record.disposition, TerminalDisposition::Retryable);
+        assert!(!record.is_active());
+        assert!(record.last_error.is_some());
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        drop(guard);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the two-exchange Forever scenario seeds both exchanges, a stub, a stopper observation, and the chain assertions as one evidence flow"
+)]
+fn multi_exchange_forever_interleaves_later_exchange_until_cancel() {
+    const SECOND_POOLS: usize = 64;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("multi-forever.db");
+    let factory_one = Address::repeat_byte(0xa1);
+    let factory_two = Address::repeat_byte(0xa2);
+    let (exchange_one, exchange_two) = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let one = db
+            .upsert_exchange(CHAIN, "uniswap_v2", factory_one, None)
+            .unwrap();
+        let two = db
+            .upsert_exchange(CHAIN, "pancakeswap_v2", factory_two, None)
+            .unwrap();
+        let conn = db.lock();
+        let token_count = 2 * (1 + SECOND_POOLS);
+        for token in 1..=token_count {
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+                 VALUES (?1, ?2, ?3, 'T', 'T', 18)",
+                params![
+                    token as i64,
+                    CHAIN,
+                    Address::repeat_byte((0x10 + token) as u8).to_checksum(None)
+                ],
+            )
+            .unwrap();
+        }
+        for index in 0..(1 + SECOND_POOLS) {
+            let pool_id = (index + 1) as i64;
+            let token0 = (2 * index + 1) as i64;
+            let token1 = (2 * index + 2) as i64;
+            let (exchange_id, kind, detail_table) = if index == 0 {
+                (one.id, "uniswap_v2", "uniswap_v2_pools")
+            } else {
+                (two.id, "pancakeswap_v2", "pancakeswap_v2_pools")
+            };
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    pool_id,
+                    Address::repeat_byte((0x80 + index) as u8).to_checksum(None),
+                    CHAIN,
+                    kind,
+                    token0,
+                    token1,
+                    exchange_id
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                &format!(
+                    "INSERT INTO {detail_table} (pool_id, fee_token0, fee_token1, fee_denominator) \
+                     VALUES (?1, 3, 3, 1000)"
+                ),
+                params![pool_id],
+            )
+            .unwrap();
+        }
+        (one.id, two.id)
+    };
+    let stub_pools = |factory: Address, offset: usize, count: usize| -> Vec<StubPool> {
+        (0..count)
+            .map(|index| {
+                let global = offset + index;
+                StubPool {
+                    pool: Address::repeat_byte((0x80 + global) as u8),
+                    token0: Address::repeat_byte((0x10 + 2 * global + 1) as u8),
+                    token1: Address::repeat_byte((0x10 + 2 * global + 2) as u8),
+                    factory,
+                    reserves: (1_000, 2_000, 1_700_000_100),
+                    solidly: None,
+                    ticks: vec![],
+                    tick_spacing: 60,
+                    sqrt_price: 1_u128 << 96,
+                    v3_fee: None,
+                }
+            })
+            .collect()
+    };
+    let mut pools = stub_pools(factory_one, 0, 1);
+    pools.extend(stub_pools(factory_two, 1, SECOND_POOLS));
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, pools));
+    let mut spec_one = spec(exchange_one);
+    spec_one.factory = factory_one;
+    let mut spec_two = spec(exchange_two);
+    spec_two.name = String::from("pancakeswap_v2");
+    spec_two.factory = factory_two;
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let projection_one = v2_projection(&path, exchange_one);
+    let stopper_cancel = std::sync::Arc::clone(&cancel);
+    let stopper_path = path.clone();
+    let stopper_projection = projection_one.clone();
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let first_idle = RunRegistry::new(&stopper_path)
+                .ok()
+                .and_then(|registry| {
+                    let conn = Connection::open(&stopper_path).ok()?;
+                    registry.load(&conn, &stopper_projection).ok().flatten()
+                })
+                .is_some_and(|record| {
+                    record
+                        .evidence
+                        .checkpoint
+                        .as_deref()
+                        .is_some_and(|checkpoint| checkpoint.starts_with("idle:"))
+                });
+            let second_snapshots: i64 = Connection::open(&stopper_path)
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM pool_sync_cursors c \
+                     JOIN pools p ON p.id = c.subject_id \
+                     WHERE p.exchange_id = ?1 AND c.snapshot_block IS NOT NULL",
+                    params![exchange_two],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if (first_idle && second_snapshots > 0) || std::time::Instant::now() >= deadline {
+                stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+                return second_snapshots;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+    let reports = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchanges_forever(
+            &updater,
+            provider(&stub),
+            &[spec_one, spec_two],
+            cancel.as_ref(),
+            plan(),
+            std::time::Duration::from_millis(1),
+        )
+        .unwrap()
+    };
+    let second_snapshots = stopper.join().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports
+        .iter()
+        .all(|report| report.stop == RunStop::Cancelled));
+    assert!(
+        second_snapshots > 0 && second_snapshots < SECOND_POOLS as i64,
+        "the later exchange committed while the first was idle and still had work: {second_snapshots}/{SECOND_POOLS}"
+    );
+    let record_one = load_run_record(&path, &projection_one);
+    let record_two = load_run_record(&path, &v2_projection(&path, exchange_two));
+    assert_eq!(record_one.stop_reason, Some(StopReason::Cancelled));
+    assert_eq!(record_two.stop_reason, Some(StopReason::Cancelled));
+    assert_eq!(record_one.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record_two.lifecycle, Lifecycle::Stopped);
+    assert!(
+        record_one
+            .evidence
+            .checkpoint
+            .as_deref()
+            .is_some_and(|checkpoint| checkpoint.starts_with("idle:")),
+        "the idle exchange keeps its own truthful evidence: {:?}",
+        record_one.evidence
+    );
+}
+
+#[test]
+fn an_empty_factory_with_explicit_ceiling_completes() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        Some(88),
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(report.view.total(), 0);
+    assert_eq!(
+        report.stop,
+        RunStop::Complete,
+        "an empty factory completes for an explicit ceiling"
+    );
+}
+
+#[test]
+fn empty_forever_records_idle_and_waits_for_poll_interval() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let projection = v2_projection(&path, exchange_id);
+    let stopper_path = path.clone();
+    let stopper_projection = projection.clone();
+    let stopper_cancel = std::sync::Arc::clone(&cancel);
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let idle = RunRegistry::new(&stopper_path)
+                .ok()
+                .and_then(|registry| {
+                    let conn = Connection::open(&stopper_path).ok()?;
+                    registry.load(&conn, &stopper_projection).ok().flatten()
+                })
+                .is_some_and(|record| {
+                    record
+                        .evidence
+                        .checkpoint
+                        .as_deref()
+                        .is_some_and(|checkpoint| checkpoint.starts_with("idle:"))
+                });
+            if idle || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let started = std::time::Instant::now();
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_forever(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            cancel.as_ref(),
+            plan(),
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap()
+    };
+    let elapsed = started.elapsed();
+    stopper.join().unwrap();
+    assert_eq!(report.stop, RunStop::Cancelled);
+    assert!(
+        elapsed >= std::time::Duration::from_millis(80),
+        "empty Forever entered the polling sleep instead of busy-spinning: {elapsed:?}"
+    );
+    let requests = stub.state().requests;
+    assert!(
+        requests < 50,
+        "empty Forever stopped issuing continuous head RPCs while idle: {requests} requests"
+    );
+    let record = load_run_record(&path, &projection);
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert!(
+        record
+            .evidence
+            .checkpoint
+            .as_deref()
+            .is_some_and(|checkpoint| checkpoint.starts_with("idle:")),
+        "empty Forever records Following/idle checkpoint evidence: {:?}",
+        record.evidence
+    );
+}
+
+#[test]
+fn chain_empty_forever_members_share_idle_poll_sleep() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("empty-chain-forever.db");
+    let factory_one = Address::repeat_byte(0xa1);
+    let factory_two = Address::repeat_byte(0xa2);
+    let (exchange_one, exchange_two) = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let one = db
+            .upsert_exchange(CHAIN, "uniswap_v2", factory_one, None)
+            .unwrap();
+        let two = db
+            .upsert_exchange(CHAIN, "pancakeswap_v2", factory_two, None)
+            .unwrap();
+        (one.id, two.id)
+    };
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, Vec::new()));
+    let mut spec_one = spec(exchange_one);
+    spec_one.factory = factory_one;
+    let mut spec_two = spec(exchange_two);
+    spec_two.name = String::from("pancakeswap_v2");
+    spec_two.factory = factory_two;
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let projection_one = v2_projection(&path, exchange_one);
+    let projection_two = v2_projection(&path, exchange_two);
+    let stopper_path = path.clone();
+    let stopper_one = projection_one.clone();
+    let stopper_two = projection_two.clone();
+    let stopper_cancel = std::sync::Arc::clone(&cancel);
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let idle = |projection: &ProjectionId| {
+                RunRegistry::new(&stopper_path)
+                    .ok()
+                    .and_then(|registry| {
+                        let conn = Connection::open(&stopper_path).ok()?;
+                        registry.load(&conn, projection).ok().flatten()
+                    })
+                    .is_some_and(|record| {
+                        record
+                            .evidence
+                            .checkpoint
+                            .as_deref()
+                            .is_some_and(|checkpoint| checkpoint.starts_with("idle:"))
+                    })
+            };
+            if (idle(&stopper_one) && idle(&stopper_two)) || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let started = std::time::Instant::now();
+    let reports = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchanges_forever(
+            &updater,
+            provider(&stub),
+            &[spec_one, spec_two],
+            cancel.as_ref(),
+            plan(),
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap()
+    };
+    let elapsed = started.elapsed();
+    stopper.join().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports
+        .iter()
+        .all(|report| report.stop == RunStop::Cancelled));
+    assert!(
+        elapsed >= std::time::Duration::from_millis(80),
+        "all-idle empty chain entered the polling sleep: {elapsed:?}"
+    );
+    let requests = stub.state().requests;
+    assert!(
+        requests < 80,
+        "all-idle empty chain stopped issuing continuous head RPCs: {requests} requests"
+    );
+    for projection in [&projection_one, &projection_two] {
+        let record = load_run_record(&path, projection);
+        assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
+        assert_eq!(record.lifecycle, Lifecycle::Stopped);
+        assert!(
+            record
+                .evidence
+                .checkpoint
+                .as_deref()
+                .is_some_and(|checkpoint| checkpoint.starts_with("idle:")),
+            "empty chain member records idle evidence: {:?}",
+            record.evidence
         );
     }
 }

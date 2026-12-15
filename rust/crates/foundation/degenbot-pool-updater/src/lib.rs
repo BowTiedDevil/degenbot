@@ -61,8 +61,9 @@ pub use coordinator::{
     SyncReportView, RECEIPT_RETENTION_WINDOW_BLOCKS,
 };
 pub use coordinator_run::{
-    assemble_v2_run, drive_assembled, run_exchange_sync, BatchTiming, CoordinatorRunError,
-    CoordinatorRunReport, RunContext, RunStop,
+    assemble_v2_run, drive_assembled, run_exchange_forever, run_exchange_sync,
+    run_exchanges_forever, run_exchanges_sync, BatchTiming, CoordinatorRunError,
+    CoordinatorRunReport, RunContext, RunStop, FOREVER_MAX_RETAINED_BATCH_TIMINGS,
 };
 pub use family_sync::{
     V2AdapterSpec, V2Creation, V2EventPayload, V2Observed, V2ObservedKind, V2PoolAdapter,

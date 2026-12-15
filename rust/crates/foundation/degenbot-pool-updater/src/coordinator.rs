@@ -31,12 +31,13 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use alloy::primitives::B256;
 use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
 use degenbot_db::sync::{
-    BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncReport, PoolSyncState,
-    ReceiptVerdict, RECEIPT_RETENTION_BLOCKS,
+    BlockCoordinate, EventPosition, PoolCoordinatorRun, PoolSubject, PoolSyncError, PoolSyncReport,
+    PoolSyncState, ReceiptVerdict, SyncError, RECEIPT_RETENTION_BLOCKS,
 };
 use degenbot_db::{DbError, PoolUpdaterDb};
 use rusqlite::Connection;
@@ -322,6 +323,9 @@ pub enum CoordinatorError {
     /// door's own open or commit).
     #[error(transparent)]
     Db(#[from] DbError),
+    /// The coordinator's held projection fence or run record refused.
+    #[error(transparent)]
+    Fence(#[from] SyncError),
     /// An adapter call failed outside the scoped retry cases.
     #[error(transparent)]
     Adapter(#[from] AdapterError),
@@ -746,10 +750,15 @@ impl SyncReportView {
         self.min_synced_through
     }
 
-    /// Whether the exchange is complete for `target` (ADR-119 D8): no
-    /// pending pool remains and minimum coverage reaches the target.
+    /// Whether the exchange is complete for `target` (ADR-119 D8): a
+    /// legitimately empty exchange is complete once discovery has passed the
+    /// caller's checks, while a non-empty exchange has no pending pool and its
+    /// minimum coverage reaches the target.
     #[must_use]
     pub fn is_complete_for(&self, target: BlockCoordinate) -> bool {
+        if self.total == 0 {
+            return true;
+        }
         self.pending_count() == 0
             && self
                 .min_synced_through
@@ -938,6 +947,10 @@ pub struct DbPoolSyncStore<'db> {
     db: &'db PoolUpdaterDb<'db>,
     exchange_id: i64,
     receipt_cache: RefCell<Option<ReceiptCache>>,
+    /// The coordinator run capability whose fences this store reconciles
+    /// inside its atomic commits. `None` for the unfenced fixture/test store
+    /// constructor; the coordinator entry always installs the admitted run.
+    fence: Option<Rc<RefCell<PoolCoordinatorRun<'db>>>>,
 }
 
 impl<'db> DbPoolSyncStore<'db> {
@@ -948,6 +961,23 @@ impl<'db> DbPoolSyncStore<'db> {
             db,
             exchange_id,
             receipt_cache: RefCell::new(None),
+            fence: None,
+        }
+    }
+
+    /// A store whose atomic commits reconcile the coordinator run's held
+    /// projection fences before and after their relational work.
+    #[must_use]
+    pub(crate) fn new_fenced(
+        db: &'db PoolUpdaterDb<'db>,
+        exchange_id: i64,
+        fence: Rc<RefCell<PoolCoordinatorRun<'db>>>,
+    ) -> Self {
+        Self {
+            db,
+            exchange_id,
+            receipt_cache: RefCell::new(None),
+            fence: Some(fence),
         }
     }
 
@@ -981,10 +1011,57 @@ impl<'db> DbPoolSyncStore<'db> {
     }
 }
 
+fn reconcile_store_fence(
+    fence: Option<&Rc<RefCell<PoolCoordinatorRun<'_>>>>,
+) -> Result<(), PoolSyncError> {
+    if let Some(fence) = fence {
+        fence.borrow().reconcile_guard()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FENCE_FAULT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn arm_fence_fault_hook(hook: impl FnOnce() + 'static) {
+    FENCE_FAULT_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_fence_fault_hook() {
+    FENCE_FAULT_HOOK.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn run_fence_fault_hook() {
+    FENCE_FAULT_HOOK.with(|slot| {
+        let hook = slot.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+pub(crate) fn run_fence_fault_hook() {}
+
 impl PoolSyncStore for DbPoolSyncStore<'_> {
     fn register(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
-        self.db
-            .register_pool_sync_subjects(self.exchange_id, subjects)
+        let fence = self.fence.as_ref();
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            reconcile_store_fence(fence)?;
+            let moved = tx.register(subjects)?;
+            run_fence_fault_hook();
+            reconcile_store_fence(fence)?;
+            Ok(moved)
+        })
     }
 
     fn cursors_among(&self, subjects: &[PoolSubject]) -> Result<Vec<StoredCursor>, PoolSyncError> {
@@ -1009,8 +1086,14 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
     }
 
     fn begin_snapshot(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
-        self.db
-            .begin_pool_snapshot_batch(self.exchange_id, subjects)
+        let fence = self.fence.as_ref();
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            reconcile_store_fence(fence)?;
+            let moved = tx.begin_snapshot(subjects)?;
+            run_fence_fault_hook();
+            reconcile_store_fence(fence)?;
+            Ok(moved)
+        })
     }
 
     fn commit_snapshot(
@@ -1019,8 +1102,14 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         subjects: &[PoolSubject],
     ) -> Result<u64, PoolSyncError> {
         self.invalidate_receipt_cache();
-        self.db
-            .commit_pool_snapshot_batch(self.exchange_id, pin, subjects)
+        let fence = self.fence.as_ref();
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            reconcile_store_fence(fence)?;
+            let moved = tx.commit_snapshot(pin, subjects)?;
+            run_fence_fault_hook();
+            reconcile_store_fence(fence)?;
+            Ok(moved)
+        })
     }
 
     fn advance_coverage(
@@ -1030,14 +1119,26 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         target: BlockCoordinate,
     ) -> Result<u64, PoolSyncError> {
         self.invalidate_receipt_cache();
-        self.db
-            .advance_pool_coverage(self.exchange_id, subjects, through, target)
+        let fence = self.fence.as_ref();
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            reconcile_store_fence(fence)?;
+            let moved = tx.advance_coverage(subjects, through, target)?;
+            run_fence_fault_hook();
+            reconcile_store_fence(fence)?;
+            Ok(moved)
+        })
     }
 
     fn mark_resnapshot_required(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
         self.invalidate_receipt_cache();
-        self.db
-            .mark_pool_sync_resnapshot_required(self.exchange_id, subjects)
+        let fence = self.fence.as_ref();
+        self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            reconcile_store_fence(fence)?;
+            let moved = tx.mark_resnapshot_required(subjects)?;
+            run_fence_fault_hook();
+            reconcile_store_fence(fence)?;
+            Ok(moved)
+        })
     }
 
     fn report(&self) -> Result<SyncReportView, PoolSyncError> {
@@ -1121,9 +1222,18 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         persist: &mut FamilyWrite<'_>,
     ) -> Result<u64, CoordinatorError> {
         self.invalidate_receipt_cache();
+        let fence = self.fence.as_ref();
         self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            if let Some(fence) = fence {
+                fence.borrow().reconcile_guard()?;
+            }
             persist(Some(tx.connection()))?;
-            Ok(tx.commit_snapshot(pin, subjects)?)
+            let committed = tx.commit_snapshot(pin, subjects)?;
+            run_fence_fault_hook();
+            if let Some(fence) = fence {
+                fence.borrow().reconcile_guard()?;
+            }
+            Ok(committed)
         })
     }
 
@@ -1136,7 +1246,11 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError> {
         self.invalidate_receipt_cache();
+        let fence = self.fence.as_ref();
         self.db.pool_sync_transaction(self.exchange_id, |tx| {
+            if let Some(fence) = fence {
+                fence.borrow().reconcile_guard()?;
+            }
             apply(Some(tx.connection()))?;
             // B4-C3: the row the apply just wrote is what makes the
             // subject registrable, so the registration belongs to THIS
@@ -1157,6 +1271,10 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
             // effect, receipt and coverage coordinate it proves (RRR2AK).
             if let Some(advance) = frontier {
                 tx.advance_scan_frontier(advance)?;
+            }
+            run_fence_fault_hook();
+            if let Some(fence) = fence {
+                fence.borrow().reconcile_guard()?;
             }
             Ok(recorded)
         })
@@ -1374,6 +1492,15 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     #[must_use]
     pub fn trace(&self) -> &[CoordinatorTrace] {
         &self.trace
+    }
+
+    /// Drain the sequencing trace this coordinator accumulated since the last
+    /// drain. A continuous follower calls this after every step so its
+    /// lifetime memory stays bounded; one-shot callers keep using
+    /// [`Self::trace`] for the whole bounded run.
+    #[must_use]
+    pub fn drain_trace(&mut self) -> Vec<CoordinatorTrace> {
+        std::mem::take(&mut self.trace)
     }
 
     /// The last canonical head a catch-up pass selected.
@@ -2324,5 +2451,226 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 reason: ResnapshotReason::BatchAborted(reason),
             });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod fence_order_tests {
+    use super::*;
+    use alloy::primitives::{Address, B256};
+    use degenbot_db::fixture::FixtureDb;
+    use degenbot_db::sync::{Mode, ProjectionId, RunStart};
+    use rusqlite::{params, Connection};
+    use tempfile::TempDir;
+
+    fn seed(path: &std::path::Path) -> (i64, ProjectionId, PoolSubject) {
+        let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
+        let exchange = db
+            .upsert_exchange(1, "uniswap_v2", Address::repeat_byte(0xf3), None)
+            .unwrap();
+        let conn = db.lock();
+        conn.execute_batch(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, 1, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18), \
+                    (2, 1, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (1, ?1, 1, 'uniswap_v2', 1, 2, ?2)",
+            params![Address::repeat_byte(0xb1).to_checksum(None), exchange.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+             VALUES (1, 3, 3, 1000)",
+            [],
+        )
+        .unwrap();
+        (
+            exchange.id,
+            ProjectionId::pool_exchange(path, 1, exchange.id).unwrap(),
+            PoolSubject::Pool { id: 1 },
+        )
+    }
+
+    fn state(conn: &Connection) -> (String, Option<i64>, Option<i64>) {
+        conn.query_row(
+            "SELECT state, snapshot_block, synced_through_block FROM pool_sync_cursors \
+             WHERE subject_kind = 'pool' AND subject_id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    fn run_case(
+        prepare: impl FnOnce(&PoolUpdaterDb<'_>, i64, &PoolSubject),
+        mutate: impl FnOnce(&mut DbPoolSyncStore<'_>, &PoolSubject) -> Result<u64, PoolSyncError>,
+        check: impl FnOnce(&Connection),
+    ) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("fence-order.db");
+        let (exchange_id, projection, subject) = seed(&path);
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        prepare(&updater, exchange_id, &subject);
+        let fence = PoolCoordinatorRun::acquire(
+            &updater,
+            std::slice::from_ref(&projection),
+            &RunStart {
+                mode: Mode::Continuous,
+                target_spec: Some(String::from("one_shot:test")),
+                family: Some(String::from("pool")),
+                pending_action_resolved: false,
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+        let lock_path = fence.lock_paths()[0].clone();
+        let mut store =
+            DbPoolSyncStore::new_fenced(&updater, exchange_id, Rc::new(RefCell::new(fence)));
+        arm_fence_fault_hook(move || {
+            let _ = std::fs::remove_file(lock_path);
+        });
+        let result = mutate(&mut store, &subject);
+        clear_fence_fault_hook();
+        assert!(
+            matches!(
+                result,
+                Err(PoolSyncError::Fence(ref error))
+                    if matches!(error.as_ref(), SyncError::FenceCompromised { .. })
+            ),
+            "expected a pre-commit FenceCompromised refusal, got {result:?}"
+        );
+        let conn = Connection::open(&path).unwrap();
+        check(&conn);
+    }
+
+    #[test]
+    fn register_reconciles_before_commit() {
+        run_case(
+            |_, _, _| {},
+            |store, subject| store.register(std::slice::from_ref(subject)),
+            |conn| {
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM pool_sync_cursors", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "a compromised register commits no row");
+            },
+        );
+    }
+
+    #[test]
+    fn begin_snapshot_reconciles_before_commit() {
+        run_case(
+            |updater, exchange_id, subject| {
+                updater
+                    .register_pool_sync_subjects(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+            },
+            |store, subject| store.begin_snapshot(std::slice::from_ref(subject)),
+            |conn| {
+                assert_eq!(
+                    state(conn),
+                    (String::from("discovered"), None, None),
+                    "a compromised begin_snapshot leaves Discovered"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn commit_snapshot_reconciles_before_commit() {
+        run_case(
+            |updater, exchange_id, subject| {
+                updater
+                    .register_pool_sync_subjects(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+                updater
+                    .begin_pool_snapshot_batch(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+            },
+            |store, subject| {
+                store.commit_snapshot(
+                    BlockCoordinate::new(10, B256::ZERO),
+                    std::slice::from_ref(subject),
+                )
+            },
+            |conn| {
+                assert_eq!(
+                    state(conn),
+                    (String::from("snapshotting"), None, None),
+                    "a compromised commit_snapshot leaves the batch in Snapshotting"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn advance_coverage_reconciles_before_commit() {
+        run_case(
+            |updater, exchange_id, subject| {
+                updater
+                    .register_pool_sync_subjects(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+                updater
+                    .begin_pool_snapshot_batch(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+                updater
+                    .commit_pool_snapshot_batch(
+                        exchange_id,
+                        BlockCoordinate::new(10, B256::ZERO),
+                        std::slice::from_ref(subject),
+                    )
+                    .unwrap();
+            },
+            |store, subject| {
+                store.advance_coverage(
+                    std::slice::from_ref(subject),
+                    BlockCoordinate::new(20, B256::repeat_byte(0x20)),
+                    BlockCoordinate::new(20, B256::repeat_byte(0x20)),
+                )
+            },
+            |conn| {
+                assert_eq!(
+                    state(conn),
+                    (String::from("catching_up"), Some(10), Some(10)),
+                    "a compromised advance_coverage leaves the cursor at 10"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn mark_resnapshot_required_reconciles_before_commit() {
+        run_case(
+            |updater, exchange_id, subject| {
+                updater
+                    .register_pool_sync_subjects(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+                updater
+                    .begin_pool_snapshot_batch(exchange_id, std::slice::from_ref(subject))
+                    .unwrap();
+                updater
+                    .commit_pool_snapshot_batch(
+                        exchange_id,
+                        BlockCoordinate::new(10, B256::ZERO),
+                        std::slice::from_ref(subject),
+                    )
+                    .unwrap();
+            },
+            |store, subject| store.mark_resnapshot_required(std::slice::from_ref(subject)),
+            |conn| {
+                assert_eq!(
+                    state(conn),
+                    (String::from("catching_up"), Some(10), Some(10)),
+                    "a compromised mark_resnapshot_required leaves the cursor unmarked"
+                );
+            },
+        );
     }
 }

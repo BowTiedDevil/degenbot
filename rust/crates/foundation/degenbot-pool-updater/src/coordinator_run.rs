@@ -10,16 +10,20 @@
 //! pool reaches it through its own coverage. Batch pins stay per batch (ADR-119
 //! D2), so a run can legitimately report different snapshot heights per pool.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::Address;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::pool_updater::V4PoolBootstrapState;
-use degenbot_db::sync::{BlockCoordinate, PoolSubject};
-use degenbot_db::PoolUpdaterDb;
+use degenbot_db::sync::{
+    BlockCoordinate, EvidenceUsage, Lifecycle, Mode, PoolCoordinatorRun, PoolSubject, ProjectionId,
+    RunOutcome, RunStart, StatusUpdate, StopReason, SyncError,
+};
+use degenbot_db::{DbError, PoolUpdaterDb};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::factory_enumeration::{enumerate_factory_pools, FactoryEnumerator};
 use degenbot_rpc::provider::AlloyProvider;
@@ -28,7 +32,7 @@ use thiserror::Error;
 
 use crate::coordinator::{
     CoordinatorError, CoordinatorTrace, DbPoolSyncStore, PoolSyncAdapter, PoolSyncCoordinator,
-    PoolSyncStore, SyncReportView,
+    PoolSyncStore, StepOutcome, SyncReportView,
 };
 use crate::family_sync::{V2AdapterSpec, V2PoolAdapter, V3AdapterSpec, V3PoolAdapter};
 use crate::fetch::PoolFamily;
@@ -98,7 +102,14 @@ pub enum CoordinatorRunError {
         /// Why the row could not be used.
         reason: String,
     },
+    /// The coordinator's projection fence or run record refused.
+    #[error(transparent)]
+    Fence(#[from] SyncError),
 }
+
+/// The shared coordinator run capability: the outer entry records lifecycle
+/// evidence and the store reconciles the same held fences inside commits.
+type CoordinatorFence<'db> = Rc<RefCell<PoolCoordinatorRun<'db>>>;
 
 /// One snapshot batch's wall-clock cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,16 +202,104 @@ impl CoordinatorRunReport {
 /// the census, [`CoordinatorRunError::Ceiling`] when the node cannot resolve the
 /// ceiling's block, [`CoordinatorRunError::Db`] for a store read failure, and
 /// [`CoordinatorRunError::Coordinator`] for any coordinator refusal.
-pub fn run_exchange_sync(
-    db: &PoolUpdaterDb<'_>,
+pub fn run_exchange_sync<'db>(
+    db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
     exchange: &ExchangeSpec,
     ceiling: Option<u64>,
     cancel: &AtomicBool,
     plan: V4SnapshotReadPlan,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+    let fence = begin_fence(db, std::slice::from_ref(exchange), ceiling, false)?;
+    let result = run_exchange_with_fence(db, provider, exchange, ceiling, cancel, plan, &fence);
+    finalize_fence(&fence, result)
+}
+
+/// Drive every selected exchange under ONE sorted multi-exchange guard and one
+/// admitted chain-level run, before any exchange RPC or write. The returned
+/// reports are in selection order and stop at the first cancellation or error.
+///
+/// # Errors
+///
+/// The fence/registry refusal before any exchange work, or the first exchange
+/// failure; every selected exchange's record receives that terminal outcome.
+pub fn run_exchanges_sync<'db>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchanges: &[ExchangeSpec],
+    ceiling: Option<u64>,
+    cancel: &AtomicBool,
+    plan: V4SnapshotReadPlan,
+) -> Result<Vec<CoordinatorRunReport>, CoordinatorRunError> {
+    if exchanges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fence = begin_fence(db, exchanges, ceiling, false)?;
+    let result = (|| {
+        let mut reports = Vec::with_capacity(exchanges.len());
+        for exchange in exchanges {
+            if cancel.load(Ordering::Acquire) {
+                record_stopping(&fence)?;
+                break;
+            }
+            let report = run_exchange_with_fence(
+                db,
+                provider.clone(),
+                exchange,
+                ceiling,
+                cancel,
+                plan,
+                &fence,
+            )?;
+            let cancelled = report.stop == RunStop::Cancelled;
+            reports.push(report);
+            if cancelled {
+                break;
+            }
+        }
+        Ok(reports)
+    })();
+    match result {
+        Ok(reports) => {
+            let stop = fold_report_stop(&reports, cancel);
+            let outcome = RunOutcome {
+                reason: report_stop_reason(&stop),
+                last_error: report_stop_error(&stop),
+            };
+            if let Err(error) = fence.borrow_mut().stop(outcome, now_ms()) {
+                return Err(CoordinatorRunError::Fence(error));
+            }
+            Ok(reports)
+        }
+        Err(error) => {
+            let reason = error_stop_reason(&error);
+            let last_error = error.to_string();
+            let _ = record_stopping(&fence);
+            if let Err(stop_error) = fence.borrow_mut().stop(
+                RunOutcome {
+                    reason,
+                    last_error: Some(last_error),
+                },
+                now_ms(),
+            ) {
+                return Err(CoordinatorRunError::Fence(stop_error));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn run_exchange_with_fence<'db>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchange: &ExchangeSpec,
+    ceiling: Option<u64>,
+    cancel: &AtomicBool,
+    plan: V4SnapshotReadPlan,
+    fence: &CoordinatorFence<'db>,
+) -> Result<CoordinatorRunReport, CoordinatorRunError> {
     match exchange.family {
-        PoolFamily::V4 => run_v4(db, provider, exchange, ceiling, cancel, plan),
+        PoolFamily::V4 => run_v4(db, provider, exchange, ceiling, cancel, plan, fence),
         PoolFamily::V2 => run_v2(
             db,
             provider,
@@ -209,6 +308,7 @@ pub fn run_exchange_sync(
             cancel,
             plan,
             FactoryEnumerator::AllPairs,
+            fence,
         ),
         PoolFamily::AerodromeV2 => run_v2(
             db,
@@ -218,24 +318,824 @@ pub fn run_exchange_sync(
             cancel,
             plan,
             FactoryEnumerator::AllPools,
+            fence,
         ),
         PoolFamily::V3 | PoolFamily::AerodromeV3 => {
-            run_v3(db, provider, exchange, ceiling, cancel, plan)
+            run_v3(db, provider, exchange, ceiling, cancel, plan, fence)
         }
     }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn exchange_projection<'db>(
+    db: &'db PoolUpdaterDb<'db>,
+    exchange: &ExchangeSpec,
+) -> Result<ProjectionId, CoordinatorRunError> {
+    let database = db.main_database_file().ok_or_else(|| {
+        CoordinatorRunError::Db(DbError::Decode(
+            "a coordinator run needs a file-backed database: its fences name a path".to_string(),
+        ))
+    })?;
+    Ok(ProjectionId::pool_exchange(
+        database,
+        exchange.chain_id,
+        exchange.id,
+    )?)
+}
+
+fn run_target_spec(ceiling: Option<u64>, forever: bool) -> String {
+    if forever {
+        "forever".to_string()
+    } else {
+        match ceiling {
+            Some(number) => format!("one_shot:{number}"),
+            None => "one_shot:head".to_string(),
+        }
+    }
+}
+
+fn begin_fence<'db>(
+    db: &'db PoolUpdaterDb<'db>,
+    exchanges: &[ExchangeSpec],
+    ceiling: Option<u64>,
+    forever: bool,
+) -> Result<CoordinatorFence<'db>, CoordinatorRunError> {
+    let projections = exchanges
+        .iter()
+        .map(|exchange| exchange_projection(db, exchange))
+        .collect::<Result<Vec<_>, _>>()?;
+    let started = now_ms();
+    let request = RunStart {
+        mode: Mode::Continuous,
+        target_spec: Some(run_target_spec(ceiling, forever)),
+        family: Some("pool".to_string()),
+        pending_action_resolved: false,
+        now_ms: started,
+    };
+    let fence = Rc::new(RefCell::new(PoolCoordinatorRun::acquire(
+        db,
+        &projections,
+        &request,
+    )?));
+    if let Err(error) = fence.borrow_mut().record_status(
+        &StatusUpdate {
+            lifecycle: Some(Lifecycle::CatchingUp),
+            ..StatusUpdate::default()
+        },
+        started,
+    ) {
+        let reason = error.stop_reason();
+        let _ = fence.borrow_mut().stop(
+            RunOutcome {
+                reason,
+                last_error: Some(error.to_string()),
+            },
+            now_ms(),
+        );
+        return Err(CoordinatorRunError::Fence(error));
+    }
+    Ok(fence)
+}
+
+fn record_stopping(fence: &CoordinatorFence<'_>) -> Result<(), CoordinatorRunError> {
+    fence
+        .borrow_mut()
+        .record_status(
+            &StatusUpdate {
+                lifecycle: Some(Lifecycle::Stopping),
+                ..StatusUpdate::default()
+            },
+            now_ms(),
+        )
+        .map(|_| ())
+        .map_err(CoordinatorRunError::Fence)
+}
+
+fn finalize_fence(
+    fence: &CoordinatorFence<'_>,
+    result: Result<CoordinatorRunReport, CoordinatorRunError>,
+) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+    match result {
+        Ok(report) => {
+            let outcome = RunOutcome {
+                reason: report_stop_reason(&report.stop),
+                last_error: report_stop_error(&report.stop),
+            };
+            fence
+                .borrow_mut()
+                .stop(outcome, now_ms())
+                .map_err(CoordinatorRunError::Fence)?;
+            Ok(report)
+        }
+        Err(error) => {
+            let reason = error_stop_reason(&error);
+            let last_error = error.to_string();
+            let _ = record_stopping(fence);
+            if let Err(stop_error) = fence.borrow_mut().stop(
+                RunOutcome {
+                    reason,
+                    last_error: Some(last_error),
+                },
+                now_ms(),
+            ) {
+                return Err(CoordinatorRunError::Fence(stop_error));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn report_stop_reason(stop: &RunStop) -> StopReason {
+    match stop {
+        RunStop::Complete => StopReason::TargetComplete,
+        RunStop::Cancelled => StopReason::Cancelled,
+        RunStop::StepBudget { .. } | RunStop::DiscoveryIncomplete { .. } => {
+            StopReason::AdministrativeStop
+        }
+    }
+}
+
+fn report_stop_error(stop: &RunStop) -> Option<String> {
+    match stop {
+        RunStop::Complete | RunStop::Cancelled => None,
+        RunStop::StepBudget { steps, target } => Some(format!(
+            "step budget exhausted after {steps} step(s); target {target:?}"
+        )),
+        RunStop::DiscoveryIncomplete {
+            candidates,
+            covered_history,
+            range_unavailable,
+        } => Some(format!(
+            "discovery incomplete: {candidates} candidate(s) unreconciled; covered_history={covered_history}; range_unavailable={range_unavailable}"
+        )),
+    }
+}
+
+fn fold_report_stops(reports: &[CoordinatorRunReport]) -> RunStop {
+    if reports.is_empty() {
+        return RunStop::Complete;
+    }
+    let mut folded = RunStop::Complete;
+    for report in reports {
+        let rank = |stop: &RunStop| match stop {
+            RunStop::DiscoveryIncomplete { .. } => 3,
+            RunStop::StepBudget { .. } => 2,
+            RunStop::Cancelled => 1,
+            RunStop::Complete => 0,
+        };
+        if rank(&report.stop) > rank(&folded) {
+            folded = report.stop.clone();
+        }
+    }
+    folded
+}
+
+fn fold_report_stop(reports: &[CoordinatorRunReport], cancel: &AtomicBool) -> RunStop {
+    if reports.is_empty() {
+        return if cancel.load(Ordering::Acquire) {
+            RunStop::Cancelled
+        } else {
+            RunStop::Complete
+        };
+    }
+    let mut folded = if cancel.load(Ordering::Acquire) {
+        RunStop::Cancelled
+    } else {
+        RunStop::Complete
+    };
+    let report_stop = fold_report_stops(reports);
+    let rank = |stop: &RunStop| match stop {
+        RunStop::DiscoveryIncomplete { .. } => 3,
+        RunStop::StepBudget { .. } => 2,
+        RunStop::Cancelled => 1,
+        RunStop::Complete => 0,
+    };
+    if rank(&report_stop) > rank(&folded) {
+        folded = report_stop;
+    }
+    folded
+}
+
+fn error_stop_reason(error: &CoordinatorRunError) -> StopReason {
+    match error {
+        CoordinatorRunError::Fence(error) => error.stop_reason(),
+        CoordinatorRunError::Db(error) => error.stop_reason(),
+        CoordinatorRunError::Coordinator(CoordinatorError::Fence(error)) => error.stop_reason(),
+        CoordinatorRunError::Coordinator(CoordinatorError::Db(error)) => error.stop_reason(),
+        CoordinatorRunError::Coordinator(CoordinatorError::Store(error)) => match error {
+            degenbot_db::sync::PoolSyncError::Db(error) => error.stop_reason(),
+            degenbot_db::sync::PoolSyncError::Fence(error) => error.stop_reason(),
+            _ => StopReason::InternalFailure,
+        },
+        CoordinatorRunError::Coordinator(CoordinatorError::Adapter(_))
+        | CoordinatorRunError::Coordinator(CoordinatorError::Incomplete { .. })
+        | CoordinatorRunError::Ceiling(_)
+        | CoordinatorRunError::Census { .. } => StopReason::AnchorUnavailable,
+        CoordinatorRunError::Coordinator(CoordinatorError::ZeroBatchLimit)
+        | CoordinatorRunError::Coordinator(CoordinatorError::StalePin { .. })
+        | CoordinatorRunError::Coordinator(CoordinatorError::PinMismatch { .. })
+        | CoordinatorRunError::Coordinator(CoordinatorError::PinReorg { .. })
+        | CoordinatorRunError::Coordinator(CoordinatorError::SnapshotSubjectsMismatch)
+        | CoordinatorRunError::MalformedPool { .. }
+        | CoordinatorRunError::Assembly { .. } => StopReason::InternalFailure,
+        CoordinatorRunError::MissingPoolManager { .. } => StopReason::ObservationUnavailable,
+    }
+}
+
+/// The retained snapshot-batch timing window for a continuous `Forever` run.
+/// One-shot runs keep all timings (bounded by `MAX_STEPS`); a Forever run only
+/// reports its most recent bounded tail so process memory cannot grow with
+/// lifetime snapshot count.
+pub const FOREVER_MAX_RETAINED_BATCH_TIMINGS: usize = 64;
+
+/// Drive one exchange as a continuous `Forever` follower.
+///
+/// # Errors
+///
+/// The same assembly, fence, coordinator, and database failures as
+/// [`run_exchange_sync`]; the held fence is released on every exit while a
+/// crash leaves the active record for stale-run recovery.
+pub fn run_exchange_forever<'db>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchange: &ExchangeSpec,
+    cancel: &AtomicBool,
+    plan: V4SnapshotReadPlan,
+    poll_interval: Duration,
+) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+    let mut reports = run_exchanges_forever(
+        db,
+        provider,
+        std::slice::from_ref(exchange),
+        cancel,
+        plan,
+        poll_interval,
+    )?;
+    reports.pop().ok_or_else(|| CoordinatorRunError::Assembly {
+        exchange_id: exchange.id,
+        reason: String::from("the Forever run produced no report"),
+    })
+}
+
+/// Drive every selected exchange as one chain-level continuous `Forever` run
+/// under ONE sorted multi-exchange guard and one admitted run identity.
+///
+/// Each outer round advances every non-idle exchange by one bounded
+/// `coordinator.step()` in round-robin order. An exchange that reaches the head
+/// becomes idle without blocking later exchanges; later exchanges continue to
+/// catch up and commit until the shared cancellation flag ends the chain. Every
+/// scope records its own lifecycle/checkpoint evidence through the shared run
+/// record, and the whole chain is terminalized on cancel or any error.
+///
+/// # Errors
+///
+/// The fence/registry refusal before any exchange work, or the first exchange
+/// assembly/step failure; every selected exchange's record receives that
+/// terminal outcome. Preparation and stepping share one closure so every
+/// post-acquisition error is finalized.
+pub fn run_exchanges_forever<'db, 'ctx>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchanges: &[ExchangeSpec],
+    cancel: &'ctx AtomicBool,
+    plan: V4SnapshotReadPlan,
+    poll_interval: Duration,
+) -> Result<Vec<CoordinatorRunReport>, CoordinatorRunError>
+where
+    'db: 'ctx,
+{
+    if exchanges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fence = begin_fence(db, exchanges, None, true)?;
+    let result = (|| -> Result<Vec<CoordinatorRunReport>, CoordinatorRunError> {
+        let mut members: Vec<ChainForeverMember<'db, 'ctx>> = Vec::with_capacity(exchanges.len());
+        for exchange in exchanges {
+            let projection = exchange_projection(db, exchange)?;
+            let member = match exchange.family {
+                PoolFamily::V4 => {
+                    let (coordinator, context) =
+                        prepare_v4_fenced(db, provider.clone(), exchange, &plan, cancel, &fence)?;
+                    ChainForeverMember::V4(ForeverMember::new(projection, coordinator, context))
+                }
+                PoolFamily::V2 => {
+                    let (coordinator, context) = assemble_v2_run_with_fence(
+                        db,
+                        provider.clone(),
+                        exchange,
+                        None,
+                        &plan,
+                        cancel,
+                        FactoryEnumerator::AllPairs,
+                        Some(&fence),
+                    )?;
+                    ChainForeverMember::V2(ForeverMember::new(projection, coordinator, context))
+                }
+                PoolFamily::AerodromeV2 => {
+                    let (coordinator, context) = assemble_v2_run_with_fence(
+                        db,
+                        provider.clone(),
+                        exchange,
+                        None,
+                        &plan,
+                        cancel,
+                        FactoryEnumerator::AllPools,
+                        Some(&fence),
+                    )?;
+                    ChainForeverMember::V2(ForeverMember::new(projection, coordinator, context))
+                }
+                PoolFamily::V3 | PoolFamily::AerodromeV3 => {
+                    let (coordinator, context) =
+                        prepare_v3_fenced(db, provider.clone(), exchange, &plan, cancel, &fence)?;
+                    ChainForeverMember::V3(ForeverMember::new(projection, coordinator, context))
+                }
+            };
+            members.push(member);
+        }
+        for member in &mut members {
+            member.recover_stale()?;
+        }
+        let chain_exchange_id = exchanges.first().map_or(0, |exchange| exchange.id);
+        let stop;
+        'cycles: loop {
+            if cancel.load(Ordering::Acquire) {
+                record_stopping(&fence)?;
+                stop = RunStop::Cancelled;
+                break;
+            }
+            let head = resolve_forever_head(&provider, chain_exchange_id)?;
+            let mut all_idle = true;
+            for member in &mut members {
+                if cancel.load(Ordering::Acquire) {
+                    record_stopping(&fence)?;
+                    stop = RunStop::Cancelled;
+                    break 'cycles;
+                }
+                if member.idle_at(head) {
+                    member.record_idle(&fence, head)?;
+                    continue;
+                }
+                match member.step(&fence, head)? {
+                    MemberStep::Progress => all_idle = false,
+                    MemberStep::Idle => {}
+                    MemberStep::DiscoveryIncomplete(reason) => {
+                        stop = reason;
+                        break 'cycles;
+                    }
+                }
+            }
+            if all_idle {
+                if cancel.load(Ordering::Acquire) {
+                    record_stopping(&fence)?;
+                    stop = RunStop::Cancelled;
+                    break;
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+        let mut reports = Vec::with_capacity(members.len());
+        for member in &members {
+            reports.push(member.report(stop.clone())?);
+        }
+        Ok(reports)
+    })();
+    finalize_chain_fence(&fence, result)
+}
+
+fn resolve_forever_head(
+    provider: &AlloyProvider,
+    exchange_id: i64,
+) -> Result<BlockCoordinate, CoordinatorRunError> {
+    let number = bridged_block_on(provider.get_block_number()).map_err(|error| {
+        CoordinatorRunError::Census {
+            exchange_id,
+            reason: format!("the head read failed: {error}"),
+        }
+    })?;
+    let anchor = bridged_block_on(resolve_anchor_at(provider, number))?;
+    Ok(BlockCoordinate::new(anchor.number(), anchor.hash()))
+}
+
+fn finalize_chain_fence(
+    fence: &CoordinatorFence<'_>,
+    result: Result<Vec<CoordinatorRunReport>, CoordinatorRunError>,
+) -> Result<Vec<CoordinatorRunReport>, CoordinatorRunError> {
+    match result {
+        Ok(reports) => {
+            let stop = fold_report_stops(&reports);
+            let outcome = RunOutcome {
+                reason: report_stop_reason(&stop),
+                last_error: report_stop_error(&stop),
+            };
+            fence
+                .borrow_mut()
+                .stop(outcome, now_ms())
+                .map_err(CoordinatorRunError::Fence)?;
+            Ok(reports)
+        }
+        Err(error) => {
+            let reason = error_stop_reason(&error);
+            let last_error = error.to_string();
+            let _ = record_stopping(fence);
+            if let Err(stop_error) = fence.borrow_mut().stop(
+                RunOutcome {
+                    reason,
+                    last_error: Some(last_error),
+                },
+                now_ms(),
+            ) {
+                return Err(CoordinatorRunError::Fence(stop_error));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn retain_batch_timing(batches: &mut Vec<BatchTiming>, timing: BatchTiming) {
+    if batches.len() >= FOREVER_MAX_RETAINED_BATCH_TIMINGS {
+        let overflow = batches.len() + 1 - FOREVER_MAX_RETAINED_BATCH_TIMINGS;
+        batches.drain(0..overflow);
+    }
+    batches.push(timing);
+}
+
+#[derive(Debug)]
+enum MemberStep {
+    Progress,
+    Idle,
+    DiscoveryIncomplete(RunStop),
+}
+
+struct ForeverMember<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> {
+    coordinator: PoolSyncCoordinator<A, S>,
+    projection: ProjectionId,
+    reported: u64,
+    candidates: Vec<Address>,
+    recheck: Box<dyn Fn(&[Address]) -> Result<Vec<Address>, CoordinatorRunError> + 'ctx>,
+    durable_coverage: Box<dyn Fn(bool) -> Result<bool, CoordinatorRunError> + 'ctx>,
+    discovery_refused: bool,
+    head_unverified: bool,
+    unreconciled: Vec<Address>,
+    batches: Vec<BatchTiming>,
+    aborted_batches: u64,
+    resnapshot_marks: u64,
+    idle_head: Option<BlockCoordinate>,
+}
+
+impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
+    fn new(
+        projection: ProjectionId,
+        coordinator: PoolSyncCoordinator<A, S>,
+        context: RunContext<'ctx>,
+    ) -> Self {
+        let RunContext {
+            target: _,
+            reported,
+            cancel: _,
+            candidates,
+            recheck,
+            durable_coverage,
+        } = context;
+        Self {
+            coordinator,
+            projection,
+            reported,
+            candidates,
+            recheck,
+            durable_coverage,
+            discovery_refused: false,
+            head_unverified: false,
+            unreconciled: Vec::new(),
+            batches: Vec::new(),
+            aborted_batches: 0,
+            resnapshot_marks: 0,
+            idle_head: None,
+        }
+    }
+
+    fn recover_stale(&mut self) -> Result<(), CoordinatorRunError> {
+        self.coordinator.recover_stale_snapshotting()?;
+        Ok(())
+    }
+
+    fn idle_at(&self, head: BlockCoordinate) -> bool {
+        self.idle_head == Some(head)
+    }
+
+    fn update_status(
+        &self,
+        fence: &CoordinatorFence<'_>,
+        update: &StatusUpdate,
+    ) -> Result<(), CoordinatorRunError> {
+        fence
+            .borrow_mut()
+            .record_scope_status(&self.projection, update, now_ms())
+            .map(|_| ())
+            .map_err(CoordinatorRunError::Fence)
+    }
+
+    fn record_idle(
+        &mut self,
+        fence: &CoordinatorFence<'_>,
+        head: BlockCoordinate,
+    ) -> Result<(), CoordinatorRunError> {
+        self.idle_head = Some(head);
+        self.update_status(
+            fence,
+            &StatusUpdate {
+                lifecycle: Some(Lifecycle::Following),
+                observed_head: i64::try_from(head.block_number()).ok(),
+                evidence: Some(EvidenceUsage {
+                    rows: None,
+                    bytes: None,
+                    checkpoint: Some(format!(
+                        "idle:{}:{}",
+                        head.block_number(),
+                        head.block_hash()
+                    )),
+                }),
+                ..StatusUpdate::default()
+            },
+        )
+    }
+
+    fn step(
+        &mut self,
+        fence: &CoordinatorFence<'_>,
+        head: BlockCoordinate,
+    ) -> Result<MemberStep, CoordinatorRunError> {
+        let started = Instant::now();
+        let step_outcome = self.coordinator.step()?;
+        let elapsed = started.elapsed();
+        let trace_entries = self.coordinator.drain_trace();
+        let mut checkpoint: Option<(BlockCoordinate, &'static str)> = None;
+        for trace_entry in trace_entries {
+            match trace_entry {
+                CoordinatorTrace::DiscoveryRangeUnavailable { head } => {
+                    self.discovery_refused = true;
+                    checkpoint = Some((head, "discovery_range_unavailable"));
+                }
+                CoordinatorTrace::CatchUpHeadUnverified { head } => {
+                    self.head_unverified = true;
+                    checkpoint = Some((head, "unverified_head"));
+                }
+                CoordinatorTrace::SnapshotBatchAborted { pin, .. } => {
+                    self.aborted_batches += 1;
+                    checkpoint = Some((pin, "snapshot_aborted"));
+                }
+                CoordinatorTrace::PoolsMarkedResnapshotRequired { subjects, .. } => {
+                    self.resnapshot_marks += u64::try_from(subjects.len()).unwrap_or(0);
+                }
+                CoordinatorTrace::SnapshotCommitted { pin, subjects } => {
+                    retain_batch_timing(
+                        &mut self.batches,
+                        BatchTiming {
+                            pin,
+                            subjects: subjects.len(),
+                            elapsed,
+                        },
+                    );
+                    checkpoint = Some((pin, "snapshot"));
+                }
+                CoordinatorTrace::CoverageAdvanced { through, .. } => {
+                    checkpoint = Some((through, "coverage"));
+                }
+                _ => {}
+            }
+        }
+        if checkpoint.is_none() {
+            checkpoint = match step_outcome {
+                StepOutcome::CaughtUpOnly { head } => Some((head, "caught_up")),
+                StepOutcome::Snapshotted { pin, .. } => Some((pin, "snapshot")),
+                StepOutcome::SnapshotAborted { pin, .. } => Some((pin, "snapshot_aborted")),
+            };
+        }
+        let view = self.coordinator.report()?;
+        let scan_from_genesis = self.coordinator.verified_scanned_from() == Some(0);
+        let covered_from_scan = (self.durable_coverage)(
+            scan_from_genesis && !self.discovery_refused && !self.head_unverified,
+        )?;
+        let missing = (self.recheck)(self.candidates.as_slice())?;
+        let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
+        let discovery_incomplete = !covered_from_scan
+            || self.discovery_refused
+            || self.head_unverified
+            || !missing.is_empty();
+        let complete = !discovery_incomplete && view.is_complete_for(head);
+        let lifecycle = if discovery_incomplete || view.pending_count() > 0 || !complete {
+            Lifecycle::CatchingUp
+        } else {
+            Lifecycle::Following
+        };
+        let mut update = StatusUpdate {
+            lifecycle: Some(lifecycle),
+            ..StatusUpdate::default()
+        };
+        if let Some((coordinate, kind)) = checkpoint {
+            update.observed_head = i64::try_from(coordinate.block_number()).ok();
+            update.evidence = Some(EvidenceUsage {
+                rows: None,
+                bytes: None,
+                checkpoint: Some(format!(
+                    "{kind}:{}:{}",
+                    coordinate.block_number(),
+                    coordinate.block_hash()
+                )),
+            });
+        }
+        self.update_status(fence, &update)?;
+        if discovery_incomplete {
+            self.unreconciled = missing;
+            return Ok(MemberStep::DiscoveryIncomplete(
+                RunStop::DiscoveryIncomplete {
+                    candidates: unreconciled_count,
+                    covered_history: covered_from_scan,
+                    range_unavailable: self.discovery_refused,
+                },
+            ));
+        }
+        if complete {
+            self.record_idle(fence, head)?;
+            return Ok(MemberStep::Idle);
+        }
+        self.idle_head = None;
+        Ok(MemberStep::Progress)
+    }
+
+    fn report(&self, stop: RunStop) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+        let final_view = self.coordinator.report()?;
+        let reconciliation_overshoot = final_view.total().saturating_sub(self.reported);
+        Ok(CoordinatorRunReport {
+            view: final_view,
+            reconciliation_overshoot,
+            stop,
+            batches: self.batches.clone(),
+            aborted_batches: self.aborted_batches,
+            resnapshot_marks: self.resnapshot_marks,
+            unreconciled: self.unreconciled.clone(),
+        })
+    }
+}
+
+enum ChainForeverMember<'db, 'ctx>
+where
+    'db: 'ctx,
+{
+    V2(ForeverMember<'ctx, V2PoolAdapter<'db>, DbPoolSyncStore<'db>>),
+    V3(ForeverMember<'ctx, V3PoolAdapter<'db>, DbPoolSyncStore<'db>>),
+    V4(ForeverMember<'ctx, V4ChainAdapter<V4PoolEvents<'db>>, DbPoolSyncStore<'db>>),
+}
+
+impl<'db, 'ctx> ChainForeverMember<'db, 'ctx>
+where
+    'db: 'ctx,
+{
+    fn recover_stale(&mut self) -> Result<(), CoordinatorRunError> {
+        match self {
+            Self::V2(member) => member.recover_stale(),
+            Self::V3(member) => member.recover_stale(),
+            Self::V4(member) => member.recover_stale(),
+        }
+    }
+
+    fn idle_at(&self, head: BlockCoordinate) -> bool {
+        match self {
+            Self::V2(member) => member.idle_at(head),
+            Self::V3(member) => member.idle_at(head),
+            Self::V4(member) => member.idle_at(head),
+        }
+    }
+
+    fn record_idle(
+        &mut self,
+        fence: &CoordinatorFence<'_>,
+        head: BlockCoordinate,
+    ) -> Result<(), CoordinatorRunError> {
+        match self {
+            Self::V2(member) => member.record_idle(fence, head),
+            Self::V3(member) => member.record_idle(fence, head),
+            Self::V4(member) => member.record_idle(fence, head),
+        }
+    }
+
+    fn step(
+        &mut self,
+        fence: &CoordinatorFence<'_>,
+        head: BlockCoordinate,
+    ) -> Result<MemberStep, CoordinatorRunError> {
+        match self {
+            Self::V2(member) => member.step(fence, head),
+            Self::V3(member) => member.step(fence, head),
+            Self::V4(member) => member.step(fence, head),
+        }
+    }
+
+    fn report(&self, stop: RunStop) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+        match self {
+            Self::V2(member) => member.report(stop),
+            Self::V3(member) => member.report(stop),
+            Self::V4(member) => member.report(stop),
+        }
+    }
+}
+
+fn prepare_v4_fenced<'db, 'ctx>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchange: &ExchangeSpec,
+    plan: &V4SnapshotReadPlan,
+    cancel: &'ctx AtomicBool,
+    fence: &CoordinatorFence<'db>,
+) -> Result<
+    (
+        PoolSyncCoordinator<V4ChainAdapter<V4PoolEvents<'db>>, DbPoolSyncStore<'db>>,
+        RunContext<'ctx>,
+    ),
+    CoordinatorRunError,
+>
+where
+    'db: 'ctx,
+{
+    let manager = db
+        .pool_manager_for_exchange(exchange.chain_id, exchange.id)?
+        .ok_or(CoordinatorRunError::MissingPoolManager {
+            exchange_id: exchange.id,
+            chain_id: exchange.chain_id,
+        })?;
+    let states = db.v4_pool_bootstrap_states_for_manager(exchange.chain_id, manager)?;
+    let identities = v4_census(&states, manager)?;
+    let known: Vec<PoolSubject> = identities
+        .iter()
+        .map(|identity| PoolSubject::ManagedPool {
+            id: identity.managed_pool_id(),
+        })
+        .collect();
+    let events = V4PoolEvents::from_manager_states(
+        db,
+        Arc::new(provider.clone()),
+        exchange.id,
+        exchange.chain_id,
+        manager,
+        exchange.fee_denominator,
+        MAX_BLOCKS_PER_REQUEST,
+        &states,
+    )
+    .map_err(|error| CoordinatorRunError::MalformedPool {
+        managed_pool_id: 0,
+        reason: format!("the V4 event half could not be built: {error}"),
+    })?;
+    let adapter = V4ChainAdapter::new(
+        provider,
+        exchange.chain_id.cast_unsigned(),
+        *plan,
+        identities,
+        events,
+    )
+    .map_err(|error| CoordinatorRunError::MalformedPool {
+        managed_pool_id: 0,
+        reason: format!("the V4 read half could not be built: {error}"),
+    })?;
+    let chain_id = exchange.chain_id;
+    let exchange_id = exchange.id;
+    let store = DbPoolSyncStore::new_fenced(db, exchange_id, Rc::clone(fence));
+    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?;
+    Ok((
+        coordinator,
+        RunContext {
+            target: None,
+            reported: 0,
+            cancel,
+            candidates: Vec::new(),
+            recheck: Box::new(empty_recheck),
+            durable_coverage: Box::new(durable_coverage_reader(
+                db,
+                chain_id,
+                exchange_id,
+                Some(Rc::clone(fence)),
+            )),
+        },
+    ))
 }
 
 #[expect(
     clippy::needless_pass_by_value,
     reason = "the entry point owns the provider and hands a clone to the adapter, which consumes it"
 )]
-fn run_v4(
-    db: &PoolUpdaterDb<'_>,
+fn run_v4<'db>(
+    db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
     exchange: &ExchangeSpec,
     ceiling: Option<u64>,
     cancel: &AtomicBool,
     plan: V4SnapshotReadPlan,
+    fence: &CoordinatorFence<'db>,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
     let manager = db
         .pool_manager_for_exchange(exchange.chain_id, exchange.id)?
@@ -278,7 +1178,7 @@ fn run_v4(
         managed_pool_id: 0,
         reason: format!("the V4 read half could not be built: {error}"),
     })?;
-    let store = DbPoolSyncStore::new(db, exchange.id);
+    let store = DbPoolSyncStore::new_fenced(db, exchange.id, Rc::clone(fence));
     // The ceiling is a TARGET, resolved by ONE header read; no pin is forced.
     let target = resolve_target(&provider, ceiling)?;
     // No enumeration-based reconciliation for V4: the `PoolManager` singleton does
@@ -286,7 +1186,7 @@ fn run_v4(
     // The uniform rule therefore leans on `covered_history` here: a V4 run whose
     // scan window was truncated cannot claim an empty registry is complete.
     let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
-    drive_assembled(
+    drive_assembled_observed(
         coordinator,
         RunContext {
             target,
@@ -294,8 +1194,14 @@ fn run_v4(
             cancel,
             candidates: Vec::new(),
             recheck: Box::new(empty_recheck),
-            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
+            durable_coverage: Box::new(durable_coverage_reader(
+                db,
+                exchange.chain_id,
+                exchange.id,
+                Some(Rc::clone(fence)),
+            )),
         },
+        Some(fence),
     )
 }
 
@@ -375,7 +1281,12 @@ pub fn assemble_v4_run<'a>(
             cancel,
             candidates: Vec::new(),
             recheck: Box::new(empty_recheck),
-            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
+            durable_coverage: Box::new(durable_coverage_reader(
+                db,
+                exchange.chain_id,
+                exchange.id,
+                None,
+            )),
         },
     ))
 }
@@ -411,6 +1322,38 @@ pub struct RunContext<'a> {
     pub durable_coverage: Box<dyn Fn(bool) -> Result<bool, CoordinatorRunError> + 'a>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static DISCOVERY_FENCE_FAULT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn arm_discovery_fence_fault_hook(hook: impl FnOnce() + 'static) {
+    DISCOVERY_FENCE_FAULT_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_discovery_fence_fault_hook() {
+    DISCOVERY_FENCE_FAULT_HOOK.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
+#[cfg(test)]
+fn run_discovery_fence_fault_hook() {
+    DISCOVERY_FENCE_FAULT_HOOK.with(|slot| {
+        let hook = slot.borrow_mut().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_discovery_fence_fault_hook() {}
+
 /// The durable coverage closure for one exchange: records the claim when a scan
 /// really began at block 0, then answers what the database holds. The answer is
 /// cached for the run, so a multi-step run issues at most one claim write and one
@@ -419,17 +1362,34 @@ fn durable_coverage_reader<'a>(
     db: &'a PoolUpdaterDb<'a>,
     chain_id: i64,
     exchange_id: i64,
+    fence: Option<CoordinatorFence<'a>>,
 ) -> impl Fn(bool) -> Result<bool, CoordinatorRunError> + 'a {
     let recorded = Cell::new(false);
     let covered = Cell::new(None::<bool>);
     move |scan_from_genesis| {
         if scan_from_genesis && !recorded.get() {
             if covered.get() != Some(true) {
-                db.mark_exchange_discovered_from_genesis(chain_id, exchange_id)
-                    .map_err(|error| CoordinatorRunError::Census {
-                        exchange_id,
-                        reason: format!("recording discovery coverage failed: {error}"),
+                if let Some(fence) = fence.as_ref() {
+                    db.pool_sync_transaction::<(), CoordinatorError>(exchange_id, |tx| {
+                        fence.borrow().reconcile_guard()?;
+                        run_discovery_fence_fault_hook();
+                        tx.mark_exchange_discovered_from_genesis(chain_id)?;
+                        fence.borrow().reconcile_guard()?;
+                        Ok(())
+                    })
+                    .map_err(|error| match error {
+                        CoordinatorError::Fence(error) => CoordinatorRunError::Fence(error),
+                        other => CoordinatorRunError::Coordinator(other),
                     })?;
+                } else {
+                    // Low-level test-composition path only: runtime entries always
+                    // install the admitted fence and take the transaction branch.
+                    db.mark_exchange_discovered_from_genesis(chain_id, exchange_id)
+                        .map_err(|error| CoordinatorRunError::Census {
+                            exchange_id,
+                            reason: format!("recording discovery coverage failed: {error}"),
+                        })?;
+                }
                 covered.set(Some(true));
             }
             recorded.set(true);
@@ -477,8 +1437,16 @@ fn assemble<A: PoolSyncAdapter, S: PoolSyncStore>(
 ///
 /// [`CoordinatorRunError`] when a step fails.
 pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
+    coordinator: PoolSyncCoordinator<A, S>,
+    context: RunContext<'_>,
+) -> Result<CoordinatorRunReport, CoordinatorRunError> {
+    drive_assembled_observed(coordinator, context, None)
+}
+
+fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
     mut coordinator: PoolSyncCoordinator<A, S>,
     context: RunContext<'_>,
+    fence: Option<&CoordinatorFence<'_>>,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
     let RunContext {
         target,
@@ -503,18 +1471,32 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
     for step_index in 0..MAX_STEPS {
         if cancel.load(Ordering::Acquire) {
             stop = RunStop::Cancelled;
+            if let Some(fence) = fence {
+                record_stopping(fence)?;
+            }
             break;
         }
         let started = Instant::now();
-        coordinator.step()?;
+        let step = coordinator.step()?;
         let elapsed = started.elapsed();
         // The trace is append-only across steps: count only what this step added.
         let trace = coordinator.trace();
-        for entry in &trace[counted..] {
+        let new_entries = &trace[counted..];
+        let mut checkpoint: Option<(BlockCoordinate, &'static str)> = None;
+        for entry in new_entries {
             match entry {
-                CoordinatorTrace::DiscoveryRangeUnavailable { .. } => discovery_refused = true,
-                CoordinatorTrace::CatchUpHeadUnverified { .. } => head_unverified = true,
-                CoordinatorTrace::SnapshotBatchAborted { .. } => aborted_batches += 1,
+                CoordinatorTrace::DiscoveryRangeUnavailable { head } => {
+                    discovery_refused = true;
+                    checkpoint = Some((*head, "discovery_range_unavailable"));
+                }
+                CoordinatorTrace::CatchUpHeadUnverified { head } => {
+                    head_unverified = true;
+                    checkpoint = Some((*head, "unverified_head"));
+                }
+                CoordinatorTrace::SnapshotBatchAborted { pin, .. } => {
+                    aborted_batches += 1;
+                    checkpoint = Some((*pin, "snapshot_aborted"));
+                }
                 CoordinatorTrace::PoolsMarkedResnapshotRequired { subjects, .. } => {
                     resnapshot_marks += u64::try_from(subjects.len()).unwrap_or(0);
                 }
@@ -524,9 +1506,20 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
                         subjects: subjects.len(),
                         elapsed,
                     });
+                    checkpoint = Some((*pin, "snapshot"));
+                }
+                CoordinatorTrace::CoverageAdvanced { through, .. } => {
+                    checkpoint = Some((*through, "coverage"));
                 }
                 _ => {}
             }
+        }
+        if checkpoint.is_none() {
+            checkpoint = match step {
+                StepOutcome::CaughtUpOnly { head } => Some((head, "caught_up")),
+                StepOutcome::Snapshotted { pin, .. } => Some((pin, "snapshot")),
+                StepOutcome::SnapshotAborted { pin, .. } => Some((pin, "snapshot_aborted")),
+            };
         }
         counted = trace.len();
         let view = coordinator.report()?;
@@ -548,10 +1541,48 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
         // factory candidate that still has no row, so no subtraction can absorb one.
         let missing = (recheck)(candidates.as_slice())?;
         let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
+        let discovery_incomplete =
+            !covered_from_scan || discovery_refused || head_unverified || !missing.is_empty();
+        let reached = !discovery_incomplete
+            && target.map_or_else(
+                || view.total() == 0 || view.pending_count() == 0,
+                |target| view.is_complete_for(target),
+            );
+        if let Some(fence) = fence {
+            let lifecycle = if discovery_incomplete
+                || view.pending_count() > 0
+                || target.is_some_and(|target| !view.is_complete_for(target))
+            {
+                Lifecycle::CatchingUp
+            } else {
+                Lifecycle::Following
+            };
+            let mut update = StatusUpdate {
+                lifecycle: Some(lifecycle),
+                ..StatusUpdate::default()
+            };
+            if let Some((coordinate, kind)) = checkpoint {
+                update.observed_head = i64::try_from(coordinate.block_number()).ok();
+                update.evidence = Some(EvidenceUsage {
+                    rows: None,
+                    bytes: None,
+                    checkpoint: Some(format!(
+                        "{kind}:{}:{}",
+                        coordinate.block_number(),
+                        coordinate.block_hash()
+                    )),
+                });
+            }
+            fence
+                .borrow_mut()
+                .record_status(&update, now_ms())
+                .map(|_| ())
+                .map_err(CoordinatorRunError::Fence)?;
+        }
         // Identities gate completion: every factory candidate must hold a row. An
         // overshoot (a row outside the census) is disclosure only and is recomputed on
         // the final report below, never a refusal by itself.
-        if !covered_from_scan || discovery_refused || head_unverified || !missing.is_empty() {
+        if discovery_incomplete {
             unreconciled = missing;
             stop = RunStop::DiscoveryIncomplete {
                 candidates: unreconciled_count,
@@ -560,10 +1591,6 @@ pub fn drive_assembled<A: PoolSyncAdapter, S: PoolSyncStore>(
             };
             break;
         }
-        let reached = target.map_or_else(
-            || view.total() == 0 || view.pending_count() == 0,
-            |target| view.is_complete_for(target),
-        );
         if reached {
             stop = RunStop::Complete;
             break;
@@ -677,15 +1704,91 @@ fn factory_census(
 
 #[expect(
     clippy::needless_pass_by_value,
+    reason = "the prepared fenced assembler takes the provider by value from the run entry"
+)]
+fn prepare_v3_fenced<'db, 'ctx>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchange: &ExchangeSpec,
+    plan: &V4SnapshotReadPlan,
+    cancel: &'ctx AtomicBool,
+    fence: &CoordinatorFence<'db>,
+) -> Result<
+    (
+        PoolSyncCoordinator<V3PoolAdapter<'db>, DbPoolSyncStore<'db>>,
+        RunContext<'ctx>,
+    ),
+    CoordinatorRunError,
+>
+where
+    'db: 'ctx,
+{
+    let (census, candidates) =
+        factory_census(db, exchange, &provider, FactoryEnumerator::AllPools)?;
+    let known: Vec<PoolSubject> = census
+        .iter()
+        .map(|(pool_id, _)| PoolSubject::Pool { id: *pool_id })
+        .collect();
+    let adapter = V3PoolAdapter::new(
+        db,
+        Arc::new(provider.clone()),
+        V3AdapterSpec {
+            exchange_id: exchange.id,
+            chain_id: exchange.chain_id,
+            factory: exchange.factory,
+            kind: exchange.name.clone(),
+            fee_denominator: exchange.fee_denominator,
+        },
+        &census,
+    )
+    .map_err(|error| CoordinatorRunError::Assembly {
+        exchange_id: exchange.id,
+        reason: format!("the V3 adapter could not be built: {error}"),
+    })?;
+    let chain_id = exchange.chain_id;
+    let exchange_id = exchange.id;
+    let store = DbPoolSyncStore::new_fenced(db, exchange_id, Rc::clone(fence));
+    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?;
+    let reconciled = u64::try_from(known.len()).unwrap_or(0);
+    let recheck = move |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
+        let mut missing = Vec::new();
+        for address in addresses {
+            if db.pool_by_address(*address, chain_id)?.is_none() {
+                missing.push(*address);
+            }
+        }
+        Ok(missing)
+    };
+    Ok((
+        coordinator,
+        RunContext {
+            target: None,
+            reported: reconciled.saturating_add(u64::try_from(candidates.len()).unwrap_or(0)),
+            cancel,
+            candidates,
+            recheck: Box::new(recheck),
+            durable_coverage: Box::new(durable_coverage_reader(
+                db,
+                chain_id,
+                exchange_id,
+                Some(Rc::clone(fence)),
+            )),
+        },
+    ))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
     reason = "the entry point owns the provider and hands a clone to the adapter, which consumes it"
 )]
-fn run_v3(
-    db: &PoolUpdaterDb<'_>,
+fn run_v3<'db>(
+    db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
     exchange: &ExchangeSpec,
     ceiling: Option<u64>,
     cancel: &AtomicBool,
     plan: V4SnapshotReadPlan,
+    fence: &CoordinatorFence<'db>,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
     let (census, candidates) =
         factory_census(db, exchange, &provider, FactoryEnumerator::AllPools)?;
@@ -711,7 +1814,7 @@ fn run_v3(
         exchange_id: exchange.id,
         reason: format!("the V3 adapter could not be built: {error}"),
     })?;
-    let store = DbPoolSyncStore::new(db, exchange.id);
+    let store = DbPoolSyncStore::new_fenced(db, exchange.id, Rc::clone(fence));
     let target = resolve_target(&provider, ceiling)?;
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
     let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
@@ -725,7 +1828,7 @@ fn run_v3(
     };
     let reported = reconciled.saturating_add(u64::try_from(candidates.len()).unwrap_or(0));
     let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
-    drive_assembled(
+    drive_assembled_observed(
         coordinator,
         RunContext {
             target,
@@ -733,23 +1836,38 @@ fn run_v3(
             cancel,
             candidates,
             recheck: Box::new(recheck),
-            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
+            durable_coverage: Box::new(durable_coverage_reader(
+                db,
+                exchange.chain_id,
+                exchange.id,
+                Some(Rc::clone(fence)),
+            )),
         },
+        Some(fence),
     )
 }
 
-fn run_v2(
-    db: &PoolUpdaterDb<'_>,
+fn run_v2<'db>(
+    db: &'db PoolUpdaterDb<'db>,
     provider: AlloyProvider,
     exchange: &ExchangeSpec,
     ceiling: Option<u64>,
     cancel: &AtomicBool,
     plan: V4SnapshotReadPlan,
     enumerator: FactoryEnumerator,
+    fence: &CoordinatorFence<'db>,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
-    let (coordinator, context) =
-        assemble_v2_run(db, provider, exchange, ceiling, &plan, cancel, enumerator)?;
-    drive_assembled(coordinator, context)
+    let (coordinator, context) = assemble_v2_run_with_fence(
+        db,
+        provider,
+        exchange,
+        ceiling,
+        &plan,
+        cancel,
+        enumerator,
+        Some(fence),
+    )?;
+    drive_assembled_observed(coordinator, context, Some(fence))
 }
 
 /// Assemble the V2 run WITHOUT driving it.
@@ -776,6 +1894,30 @@ pub fn assemble_v2_run<'a>(
     ),
     CoordinatorRunError,
 > {
+    assemble_v2_run_with_fence(
+        db, provider, exchange, ceiling, plan, cancel, enumerator, None,
+    )
+}
+
+fn assemble_v2_run_with_fence<'db, 'ctx>(
+    db: &'db PoolUpdaterDb<'db>,
+    provider: AlloyProvider,
+    exchange: &ExchangeSpec,
+    ceiling: Option<u64>,
+    plan: &V4SnapshotReadPlan,
+    cancel: &'ctx AtomicBool,
+    enumerator: FactoryEnumerator,
+    fence: Option<&CoordinatorFence<'db>>,
+) -> Result<
+    (
+        PoolSyncCoordinator<V2PoolAdapter<'db>, DbPoolSyncStore<'db>>,
+        RunContext<'ctx>,
+    ),
+    CoordinatorRunError,
+>
+where
+    'db: 'ctx,
+{
     let (census, candidates) = factory_census(db, exchange, &provider, enumerator)?;
     let known: Vec<PoolSubject> = census
         .iter()
@@ -799,14 +1941,19 @@ pub fn assemble_v2_run<'a>(
         exchange_id: exchange.id,
         reason: format!("the V2 adapter could not be built: {error}"),
     })?;
-    let store = DbPoolSyncStore::new(db, exchange.id);
+    let store = match fence {
+        Some(fence) => DbPoolSyncStore::new_fenced(db, exchange.id, Rc::clone(fence)),
+        None => DbPoolSyncStore::new(db, exchange.id),
+    };
+    let chain_id = exchange.chain_id;
+    let exchange_id = exchange.id;
     let target = resolve_target(&provider, ceiling)?;
-    let coordinator = assemble(adapter, store, exchange.id, plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?;
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
-    let recheck = |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
+    let recheck = move |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
         let mut missing = Vec::new();
         for address in addresses {
-            if db.pool_by_address(*address, exchange.chain_id)?.is_none() {
+            if db.pool_by_address(*address, chain_id)?.is_none() {
                 missing.push(*address);
             }
         }
@@ -820,7 +1967,12 @@ pub fn assemble_v2_run<'a>(
             cancel,
             candidates,
             recheck: Box::new(recheck),
-            durable_coverage: Box::new(durable_coverage_reader(db, exchange.chain_id, exchange.id)),
+            durable_coverage: Box::new(durable_coverage_reader(
+                db,
+                chain_id,
+                exchange_id,
+                fence.map(Rc::clone),
+            )),
         },
     ))
 }
@@ -849,6 +2001,7 @@ mod tests {
     use super::*;
     use crate::coordinator::{AdapterError, PoolSyncEvent, ScanReceipt, SnapshotRead};
     use degenbot_db::fixture::FixtureDb;
+    use degenbot_db::sync::{Mode, PoolCoordinatorRun, ProjectionId, RunStart, SyncError};
     use tempfile::TempDir;
 
     pub(super) struct ReceiptedScanAdapter {
@@ -922,7 +2075,7 @@ mod tests {
             .unwrap()
             .id;
         let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
-        let durable_coverage = durable_coverage_reader(&updater, 1, exchange_id);
+        let durable_coverage = durable_coverage_reader(&updater, 1, exchange_id, None);
 
         assert!(
             !durable_coverage(false).unwrap(),
@@ -981,7 +2134,7 @@ mod tests {
                 cancel: &cancel,
                 candidates: Vec::new(),
                 recheck: Box::new(empty_recheck),
-                durable_coverage: Box::new(durable_coverage_reader(&updater, 1, exchange_id)),
+                durable_coverage: Box::new(durable_coverage_reader(&updater, 1, exchange_id, None)),
             };
             let report = drive_assembled(coordinator, context).unwrap();
             assert_eq!(
@@ -1014,5 +2167,214 @@ mod tests {
                 "actual bound {receipt_from:?} writes no genesis claim"
             );
         }
+    }
+
+    #[test]
+    fn forever_batch_retention_keeps_only_a_bounded_recent_tail() {
+        let mut batches = Vec::new();
+        for number in 0..500_u64 {
+            retain_batch_timing(
+                &mut batches,
+                BatchTiming {
+                    pin: BlockCoordinate::new(number, B256::repeat_byte(0xab)),
+                    subjects: 1,
+                    elapsed: Duration::from_millis(1),
+                },
+            );
+        }
+        assert_eq!(batches.len(), FOREVER_MAX_RETAINED_BATCH_TIMINGS);
+        assert_eq!(
+            batches.first().map(|batch| batch.pin.block_number()),
+            Some(500 - 64)
+        );
+        assert_eq!(
+            batches.last().map(|batch| batch.pin.block_number()),
+            Some(499)
+        );
+    }
+
+    #[test]
+    fn draining_the_trace_prevents_cross_step_retention() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("trace-drain.db");
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange_id = fixture
+            .upsert_exchange(1, "uniswap_v2", Address::repeat_byte(0xf3), None)
+            .unwrap()
+            .id;
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let requested = Rc::new(Cell::new(None));
+        let adapter = ReceiptedScanAdapter {
+            head: BlockCoordinate::new(100, B256::repeat_byte(0xab)),
+            receipt_from: Some(0),
+            requested,
+        };
+        let mut coordinator = PoolSyncCoordinator::new(
+            adapter,
+            DbPoolSyncStore::new(&updater, exchange_id),
+            exchange_id,
+            4,
+            &[],
+        )
+        .unwrap();
+        for _ in 0..20 {
+            let _ = coordinator.step().unwrap();
+            let drained = coordinator.drain_trace();
+            assert!(
+                coordinator.trace().is_empty(),
+                "a drained trace retains nothing between steps"
+            );
+            drop(drained);
+        }
+    }
+    #[test]
+    fn one_shot_discovery_claim_rolls_back_on_fence_compromise() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("one-shot-discovery-fence.db");
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange_id = fixture
+            .upsert_exchange(1, "uniswap_v2", Address::repeat_byte(0xf3), None)
+            .unwrap()
+            .id;
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let projection = ProjectionId::pool_exchange(&path, 1, exchange_id).unwrap();
+        let fence = Rc::new(RefCell::new(
+            PoolCoordinatorRun::acquire(
+                &updater,
+                std::slice::from_ref(&projection),
+                &RunStart {
+                    mode: Mode::Continuous,
+                    target_spec: Some(String::from("one_shot:100")),
+                    family: Some(String::from("pool")),
+                    pending_action_resolved: false,
+                    now_ms: 1,
+                },
+            )
+            .unwrap(),
+        ));
+        let lock_path = fence.borrow().lock_paths()[0].clone();
+        let store = DbPoolSyncStore::new_fenced(&updater, exchange_id, Rc::clone(&fence));
+        let adapter = ReceiptedScanAdapter {
+            head: BlockCoordinate::new(100, B256::repeat_byte(0xab)),
+            receipt_from: Some(0),
+            requested: Rc::new(Cell::new(None)),
+        };
+        let coordinator = PoolSyncCoordinator::new(adapter, store, exchange_id, 4, &[]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let context = RunContext {
+            target: Some(BlockCoordinate::new(100, B256::repeat_byte(0xab))),
+            reported: 0,
+            cancel: &cancel,
+            candidates: Vec::new(),
+            recheck: Box::new(empty_recheck),
+            durable_coverage: Box::new(durable_coverage_reader(
+                &updater,
+                1,
+                exchange_id,
+                Some(Rc::clone(&fence)),
+            )),
+        };
+        arm_discovery_fence_fault_hook(move || {
+            let _ = std::fs::remove_file(lock_path);
+        });
+        let result = drive_assembled(coordinator, context);
+        clear_discovery_fence_fault_hook();
+        assert!(
+            matches!(
+                result,
+                Err(CoordinatorRunError::Fence(
+                    SyncError::FenceCompromised { .. }
+                ))
+            ),
+            "expected FenceCompromised on the discovery claim, got {result:?}"
+        );
+        let claim: Option<i64> = fixture
+            .lock()
+            .query_row(
+                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                [exchange_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            claim, None,
+            "a compromised discovery claim must roll back with its transaction"
+        );
+    }
+
+    #[test]
+    fn forever_discovery_claim_rolls_back_on_fence_compromise() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("forever-discovery-fence.db");
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let exchange_id = fixture
+            .upsert_exchange(1, "uniswap_v2", Address::repeat_byte(0xf3), None)
+            .unwrap()
+            .id;
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let projection = ProjectionId::pool_exchange(&path, 1, exchange_id).unwrap();
+        let fence = Rc::new(RefCell::new(
+            PoolCoordinatorRun::acquire(
+                &updater,
+                std::slice::from_ref(&projection),
+                &RunStart {
+                    mode: Mode::Continuous,
+                    target_spec: Some(String::from("forever")),
+                    family: Some(String::from("pool")),
+                    pending_action_resolved: false,
+                    now_ms: 1,
+                },
+            )
+            .unwrap(),
+        ));
+        let lock_path = fence.borrow().lock_paths()[0].clone();
+        let store = DbPoolSyncStore::new_fenced(&updater, exchange_id, Rc::clone(&fence));
+        let adapter = ReceiptedScanAdapter {
+            head: BlockCoordinate::new(100, B256::repeat_byte(0xab)),
+            receipt_from: Some(0),
+            requested: Rc::new(Cell::new(None)),
+        };
+        let coordinator = PoolSyncCoordinator::new(adapter, store, exchange_id, 4, &[]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let context = RunContext {
+            target: None,
+            reported: 0,
+            cancel: &cancel,
+            candidates: Vec::new(),
+            recheck: Box::new(empty_recheck),
+            durable_coverage: Box::new(durable_coverage_reader(
+                &updater,
+                1,
+                exchange_id,
+                Some(Rc::clone(&fence)),
+            )),
+        };
+        let mut member = ForeverMember::new(projection, coordinator, context);
+        arm_discovery_fence_fault_hook(move || {
+            let _ = std::fs::remove_file(lock_path);
+        });
+        let result = member.step(&fence, BlockCoordinate::new(100, B256::repeat_byte(0xab)));
+        clear_discovery_fence_fault_hook();
+        assert!(
+            matches!(
+                result,
+                Err(CoordinatorRunError::Fence(
+                    SyncError::FenceCompromised { .. }
+                ))
+            ),
+            "expected FenceCompromised on the Forever discovery claim, got {result:?}"
+        );
+        let claim: Option<i64> = fixture
+            .lock()
+            .query_row(
+                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                [exchange_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            claim, None,
+            "a compromised Forever discovery claim must roll back with its transaction"
+        );
     }
 }

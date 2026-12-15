@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::spec::load_active_exchange_specs;
 use degenbot_pool_updater::{
-    run_exchange_sync, BatchTiming, CoordinatorRunError, CoordinatorRunReport, RunStop,
+    run_exchanges_sync, BatchTiming, CoordinatorRunError, CoordinatorRunReport, RunStop,
     V4SnapshotReadPlan,
 };
 
@@ -89,29 +89,28 @@ pub(crate) fn run_coordinated_update(
         .map_err(|error| {
             CliError::InvalidArgument(format!("the coordinator batch plan was refused: {error}"))
         })?;
-    let mut runs: Vec<ExchangeRun> = Vec::with_capacity(specs.len());
-    for spec in &specs {
-        if cancel.load(Ordering::Acquire) {
-            break;
-        }
-        let report = run_exchange_sync(database, provider.clone(), spec, ceiling, cancel, plan)
-            .map_err(|error| coordinated_failure(database, chain_id, rpc_url, &error))?;
-        let cancelled = report.stop == RunStop::Cancelled;
-        runs.push(ExchangeRun {
+    let reports = run_exchanges_sync(database, provider, &specs, ceiling, cancel, plan)
+        .map_err(|error| coordinated_failure(database, chain_id, rpc_url, &error))?;
+    let runs: Vec<ExchangeRun> = specs
+        .iter()
+        .zip(reports)
+        .map(|(spec, report)| ExchangeRun {
             name: spec.name.clone(),
             report,
-        });
-        if cancelled {
-            break;
-        }
-    }
+        })
+        .collect();
     // The same latch read again after the sweep: a cancel that arrived while the
     // spec list was being loaded stopped the loop before any exchange ran, and an
     // empty aggregate there would read as a completed update.
     if runs.is_empty() && cancel.load(Ordering::Acquire) {
         return Ok(CoordinatedSync::cancelled(ceiling));
     }
-    Ok(aggregate(ceiling, runs))
+    let cancel_between = cancel.load(Ordering::Acquire) && runs.len() < specs.len();
+    let mut sync = aggregate(ceiling, runs);
+    if cancel_between && sync.outcome == CoordinatedOutcome::Complete {
+        sync.outcome = CoordinatedOutcome::Cancelled;
+    }
+    Ok(sync)
 }
 
 /// The derived per-exchange state a rerun picks up from, as report lines.

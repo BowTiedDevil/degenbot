@@ -63,6 +63,27 @@ impl<'conn> PoolSyncTransaction<'conn> {
         pool_sync::register_on(self.connection, self.exchange_id, subjects)
     }
 
+    /// Record that this exchange's discovery scan began at genesis. The write
+    /// participates in the caller's transaction, so a fenced coordinator can
+    /// reconcile its held projection fence before and after this UPDATE and
+    /// commit only when both checks pass.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError::Db`] when the exchange row is missing or the update
+    /// fails.
+    pub fn mark_exchange_discovered_from_genesis(
+        &self,
+        chain_id: i64,
+    ) -> Result<(), PoolSyncError> {
+        crate::discovery_coverage::mark_covered_on_conn(
+            self.connection,
+            chain_id,
+            self.exchange_id,
+        )?;
+        Ok(())
+    }
+
     /// One pool's cursor, or `None` when no row registers it.
     ///
     /// # Errors

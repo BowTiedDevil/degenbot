@@ -26,6 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 use crate::error::DbError;
+use crate::sync::error::SyncError;
 use crate::sync::pool_continuous::PoolSubject;
 
 /// The relation's DDL: the schema head's copy and the v17 migration step's
@@ -592,6 +593,15 @@ pub enum PoolSyncError {
     /// A stored value does not decode under the schema's own rules.
     #[error("pool sync decode error: {0}")]
     Decode(String),
+    /// The coordinator's held projection fence or run record refused.
+    #[error(transparent)]
+    Fence(#[from] Box<SyncError>),
+}
+
+impl From<SyncError> for PoolSyncError {
+    fn from(error: SyncError) -> Self {
+        Self::Fence(Box::new(error))
+    }
 }
 
 fn subject_label(subject: PoolSubject) -> String {
