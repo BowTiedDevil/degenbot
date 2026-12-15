@@ -750,6 +750,28 @@ activation writes neither the flag nor the cursor, and deactivation
 (`deactivate_named`) changes the flag alone, keeping an ambiguous cursor for
 the operator's reset.
 
+### Unified pool-sync contract (deferred; ADR-119 amendment 2026-12-15)
+
+The unified target makes `pool_sync_cursors` (per-pool snapshot and
+synced-through block + hash, state), `pool_sync_event_receipts`, and
+snapshot/resnapshot state the only liquidity progress and completeness truth.
+Exchange rows (`last_update_block`, `last_update_block_hash`, `cursor_origin`)
+are configuration/metadata, not liquidity cursors; run records and
+`ProjectionWriterGuard` fences are single-writer exclusion only.
+
+A dedicated durable per-exchange scan frontier
+`(last_scanned_block, last_scanned_hash, origin)` records discovery/event
+scanning separately from per-pool coverage and is never a liquidity stamp;
+its coordinates are canonical-hash-verified and rewind only after canonical
+verification. `discovered_from_genesis` remains historical coverage evidence,
+and `pool_sync_migration_checkpoints` is the legacy migration table, not
+coordinator progress. Snapshot seed/bot resume consumers currently read
+`exchanges.last_update_block`; the schema/coordinator follow-up card migrates
+them to a conservative per-family minimum over per-pool coverage/snapshot
+coordinates. The forward-only pool follower and exchange-marker restart
+semantics retire at cutover (ADR-119 U10); shared Aave continuous machinery and
+shared transaction primitives stay.
+
 ## Dependencies
 
 - **Database**: SQLite 3.x

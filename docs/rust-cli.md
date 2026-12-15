@@ -118,6 +118,19 @@ to the observed finalized watermark and reports blocks above that watermark as
 deferred follow-phase work; a provider that cannot answer `finalized` refuses
 that forward run instead of falling back to a tip-relative target.
 
+**Planned unified cutover (ADR-119 amendment 2026-12-15, not yet implemented):**
+the pool surface moves to one coordinator entry with `UntilTarget` (one-shot
+`pool update`) and `Forever` (continuous, preferably `pool update --follow`)
+policies and one durable hash-bearing scan frontier distinct from per-pool
+coverage. The legacy `pool sync` engine and its knobs are removed or become an
+explicit thin alias; Python and stubtest use the same coordinator entry point
+and policy; reports derive from per-pool rows; `UntilTarget` scopes completion
+to pools discovered at or before its target and leaves post-target creations
+pending for the next run/follow. Pool-only follower/exchange-marker/fences/modes
+and the `ColdBootRequired` split retire per ADR-087; shared Aave continuous
+machinery and shared transaction primitives stay. The table above describes the
+current interim split until ADR-119 U11's cards land.
+
 ### `degenbot aave`
 
 | Command | Flags | Behaviour |

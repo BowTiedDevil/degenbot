@@ -562,7 +562,7 @@ fn read_reset_facts(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use alloy::primitives::{address, Address};
+    use alloy::primitives::{address, Address, B256};
     use rusqlite::types::ValueRef;
     use rusqlite::Connection;
     use tempfile::TempDir;
@@ -571,8 +571,10 @@ mod tests {
     use crate::exchange_config::{ExchangeConfigWriter, PoolManagerRegistration};
     use crate::maintenance::ParticipantGuard;
     use crate::pool_updater::PoolUpdaterDb;
+    use crate::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
     use crate::sync::{
-        Mode, ProjectionWriterGuard, RecordedMode, RunOutcome, RunStart, StopReason,
+        BlockCoordinate, Mode, ProjectionWriterGuard, RecordedMode, RunOutcome, RunStart,
+        StopReason,
     };
 
     const CHAIN: i64 = 1;
@@ -768,6 +770,7 @@ mod tests {
             "pool_exchange_continuous_deltas",
             "pool_exchange_continuous_frames",
             "pool_exchange_continuous_checkpoints",
+            "exchange_scan_frontiers",
         ] {
             dump.push((
                 table.to_string(),
@@ -1131,6 +1134,110 @@ mod tests {
             row_count(&path, "SELECT COUNT(*) FROM erc20_tokens", []),
             2,
             "the chain's shared token rows survive"
+        );
+    }
+
+    /// Boundary-15 C1: a pool reset must retire the exchange's durable scan
+    /// frontier with the rest of its projection, and a dry-run must count it.
+    /// Another exchange's frontier row survives byte-identically.
+    #[test]
+    fn reset_purges_only_the_target_exchange_scan_frontier_and_plan_counts_it() {
+        let dir = TempDir::new().unwrap();
+        let (path, v3, v4) = two_exchange_database(dir.path());
+        let target_coordinate =
+            BlockCoordinate::new(u64::try_from(WARM).unwrap(), B256::repeat_byte(0xAA));
+        let sibling_coordinate =
+            BlockCoordinate::new(u64::try_from(WARM).unwrap(), B256::repeat_byte(0xBB));
+        {
+            let (updater, _state) = PoolUpdaterDb::open(&path).unwrap();
+            updater
+                .advance_exchange_scan_frontier(
+                    v3,
+                    &ScanFrontierAdvance::advance(target_coordinate, ScanFrontierOrigin::Genesis),
+                )
+                .unwrap();
+            updater
+                .advance_exchange_scan_frontier(
+                    v4,
+                    &ScanFrontierAdvance::advance(sibling_coordinate, ScanFrontierOrigin::Windowed),
+                )
+                .unwrap();
+        }
+        let sibling_row = rows(
+            &path,
+            "SELECT * FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+            params![v4],
+        );
+        assert_eq!(sibling_row.len(), 1, "the sibling frontier row is seeded");
+        let sibling_projection_before = projection_of(&path, v4);
+        let before = whole_database(&path);
+
+        let writer = PoolLifecycleWriter::open(&path).unwrap();
+        let plan = writer.plan(v3).unwrap();
+        let counts = plan.counts().to_vec();
+        drop(writer);
+        assert_eq!(
+            whole_database(&path),
+            before,
+            "the dry-run preview writes nothing"
+        );
+        assert!(
+            counts
+                .iter()
+                .any(|count| count.table == "exchange_scan_frontiers" && count.rows == 1),
+            "the dry-run counts the target exchange's frontier row: {counts:?}"
+        );
+
+        let writer = PoolLifecycleWriter::open(&path).unwrap();
+        let reset = writer
+            .reset(v3, &seed(V3_NAME), &clear_request(&path, v3, None))
+            .unwrap();
+        drop(writer);
+        assert_eq!(counts, reset.removed);
+        assert!(
+            reset
+                .removed
+                .iter()
+                .any(|count| count.table == "exchange_scan_frontiers" && count.rows == 1),
+            "the reset removed exactly the target frontier row: {:?}",
+            reset.removed
+        );
+        assert_eq!(
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            0,
+            "the target exchange's scan frontier is gone"
+        );
+        assert_eq!(
+            rows(
+                &path,
+                "SELECT * FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+                params![v4]
+            ),
+            sibling_row,
+            "the sibling exchange's frontier row is byte-identical"
+        );
+        assert_eq!(
+            projection_of(&path, v4),
+            sibling_projection_before,
+            "the whole sibling projection, including its frontier, is byte-identical"
+        );
+        let (restarted, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+        assert_eq!(
+            restarted.exchange_scan_frontier(v3).unwrap(),
+            None,
+            "the production scan-frontier read door answers None for the reset exchange"
+        );
+        assert_eq!(
+            restarted.exchange_scan_frontier(v4).unwrap(),
+            Some(ScanFrontier::new(
+                sibling_coordinate,
+                ScanFrontierOrigin::Windowed
+            )),
+            "the sibling frontier remains readable through the production door"
         );
     }
 

@@ -1,6 +1,6 @@
 # ADR-120 — Discovery completeness is a two-sided predicate
 
-- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4)**
+- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4); amended 2026-12-15 to bind the durable scan frontier and target-scoped UntilTarget completeness (ADR-119 amendment U4/U9; implementation deferred to the named follow-up cards)**
 - Decided: during `ITMPEG` boundary 6
 - Supersedes: nothing
 - Related: [ADR-119](ADR-119-moving-pin-pool-synchronization.md) (the coordinator this predicate governs), [ADR-073](ADR-073-central-dispatch-census.md) (the census whose scan is broader than its rule)
@@ -54,6 +54,33 @@ Written as a property matrix — parameterised over family and scope case — ra
 - Scope must be computable **per address**, not as a raw factory total. A raw total is undecidable against a shared factory: it cannot say whose candidate an address is.
 - A consistency contradiction becomes visible rather than absorbed. `saturating_sub` hides overshoot; recording it does not.
 - The cells no test can close are named here, not implied by a test list: the three `SilentlyTruncatedRange` cells (limit 1, once per family) and the five V4 factory-scoped cells (limit 4 — `P1`/`SharedFactory`, `P1`/`RowLessCandidate`, `P2`/`SharedFactoryBothReconciled`, `P3`/`SharedFactory`, `P3`/`SharedFactoryBothReconciled`). The matrix fails if a cell is marked `permanent` without a limit stated here to match it.
+
+## Amendment (2026-12-15) — durable scan frontier and target-scoped completeness
+
+The predicate P1–P4 is unchanged. The unified pool-sync contract in
+[ADR-119](ADR-119-moving-pin-pool-synchronization.md)'s 2026-12-15 amendment
+binds how it is evaluated:
+
+- **Durable scan frontier.** Discovery completeness is evaluated against one
+durable, canonical-hash-bearing per-exchange scan frontier
+`(last_scanned_block, last_scanned_hash, origin)`, not a process-local scan
+receipt. The frontier is separate from per-pool coverage and is never a
+liquidity completeness stamp; `discovered_from_genesis` remains the historical
+start-of-history fact. A frontier rewind/reorg is accepted only after canonical
+verification and classifies affected pools per pool.
+- **Target-scoped `UntilTarget`.** One-shot completion considers only pools
+discovered at or before the resolved target. Post-target creations remain
+durable pending work for the next invocation/follow and are reported truthfully;
+they must not block `UntilTarget` indefinitely. `Forever` is the policy that
+absorbs continuous new pools.
+- **Unchanged limits.** Known limits 1–5 below still apply, including V4's lack
+of factory enumeration and the undetectable withheld `Initialize`; the durable
+frontier records what was scanned, not proof about what the chain withheld.
+
+The current tree implements the boundary-14 predicate over process-local scan
+receipts and the legacy exchange marker split; the frontier and policy changes
+land in the schema/coordinator and cutover follow-up cards named in ADR-119 U11.
+No code is implemented by this amendment.
 
 ## Known limits
 

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use alloy::primitives::B256;
+use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
 use degenbot_db::sync::{
     BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncState, ReceiptVerdict,
     RECEIPT_RETENTION_BLOCKS,
@@ -105,6 +106,7 @@ impl ReceiptProbe {
 struct FakeStore {
     cursors: BTreeMap<PoolSubject, StoredCursor>,
     receipts: BTreeSet<(PoolSubject, u64, u64)>,
+    frontier: Option<ScanFrontier>,
     receipt_probe: ReceiptProbe,
     /// The family rows the fake adapter's writer doors have produced: a
     /// subject is registrable only once its own `pools` /
@@ -124,6 +126,7 @@ impl FakeStore {
             rows,
             cursors: cursors.into_iter().map(|c| (c.subject(), c)).collect(),
             receipts: BTreeSet::new(),
+            frontier: None,
             receipt_probe: ReceiptProbe::default(),
         }
     }
@@ -163,6 +166,7 @@ impl FakeStore {
         receipts: &[(PoolSubject, Vec<EventPosition>)],
         coverage: &CoverageAdvance,
         discoveries: &[PoolSubject],
+        frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError> {
         apply(None)?;
         // No door here writes a family row: only the adapter's apply did, so
@@ -183,7 +187,64 @@ impl FakeStore {
         if !coverage.is_empty() {
             store.advance_coverage(coverage.subjects(), coverage.through(), coverage.target())?;
         }
+        if let Some(advance) = frontier {
+            store.advance_scan_frontier(advance)?;
+        }
         Ok(recorded)
+    }
+
+    /// The db lane's frontier door semantics mirrored in memory: monotonic
+    /// advance with a sticky genesis origin, or the explicit rewind door.
+    fn advance_scan_frontier(
+        &mut self,
+        advance: &ScanFrontierAdvance,
+    ) -> Result<ScanFrontier, PoolSyncError> {
+        let origin = |existing: Option<ScanFrontierOrigin>| {
+            if existing == Some(ScanFrontierOrigin::Genesis)
+                || advance.origin() == ScanFrontierOrigin::Genesis
+            {
+                ScanFrontierOrigin::Genesis
+            } else {
+                ScanFrontierOrigin::Windowed
+            }
+        };
+        if advance.rewinds() {
+            let current = self.frontier.ok_or(PoolSyncError::ScanFrontierMissing {
+                exchange_id: EXCHANGE,
+            })?;
+            let next = ScanFrontier::new(advance.coordinate(), origin(Some(current.origin())));
+            self.frontier = Some(next);
+            return Ok(next);
+        }
+        if let Some(current) = self.frontier {
+            let current_coordinate = current.coordinate();
+            if advance.coordinate().block_number() == current_coordinate.block_number() {
+                if advance.coordinate().block_hash() != current_coordinate.block_hash() {
+                    return Err(PoolSyncError::ScanFrontierConflict {
+                        exchange_id: EXCHANGE,
+                        block: advance.coordinate().block_number(),
+                        current: current_coordinate,
+                        attempted: advance.coordinate(),
+                    });
+                }
+                let next = ScanFrontier::new(advance.coordinate(), origin(Some(current.origin())));
+                self.frontier = Some(next);
+                return Ok(next);
+            }
+            if advance.coordinate().block_number() < current_coordinate.block_number() {
+                return Err(PoolSyncError::ScanFrontierRegression {
+                    exchange_id: EXCHANGE,
+                    current: current_coordinate,
+                    attempted: advance.coordinate(),
+                });
+            }
+            let next = ScanFrontier::new(advance.coordinate(), origin(Some(current.origin())));
+            self.frontier = Some(next);
+            return Ok(next);
+        }
+        let next = ScanFrontier::new(advance.coordinate(), origin(None));
+        self.frontier = Some(next);
+        Ok(next)
     }
 
     /// The receipt positions stored for one pool, ordered.
@@ -455,6 +516,10 @@ impl PoolSyncStore for FakeStore {
         Ok(self.cursors.keys().copied().collect())
     }
 
+    fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError> {
+        Ok(self.frontier)
+    }
+
     fn receipt_verdict(
         &self,
         subject: PoolSubject,
@@ -518,10 +583,18 @@ impl PoolSyncStore for FakeStore {
         receipts: &[(PoolSubject, Vec<EventPosition>)],
         coverage: &CoverageAdvance,
         discoveries: &[PoolSubject],
+        frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError> {
         let rows_before = self.rows.snapshot();
         let mut scratch = self.clone();
-        match Self::apply_events_in(&mut scratch, apply, receipts, coverage, discoveries) {
+        match Self::apply_events_in(
+            &mut scratch,
+            apply,
+            receipts,
+            coverage,
+            discoveries,
+            frontier,
+        ) {
             Ok(recorded) => {
                 *self = scratch;
                 Ok(recorded)
@@ -1352,6 +1425,7 @@ fn receipt_makes_a_redelivery_a_duplicate_across_a_restart() {
             &[(subject, vec![EventPosition::new(105, 4)])],
             &CoverageAdvance::none(coord(100)),
             &[],
+            None,
         )
         .expect("receipt committed");
     assert_eq!(
@@ -1936,6 +2010,7 @@ fn fake_store_invalidates_receipts_like_the_shipped_doors() {
             ],
             &CoverageAdvance::none(coord(100)),
             &[],
+            None,
         )
         .expect("receipts recorded");
     assert_eq!(store.receipt_positions(a), vec![(101, 1), (102, 1)]);
@@ -2419,6 +2494,185 @@ fn bounded_catch_up_resumes_from_a_committed_chunk_without_reapplying() {
         Some(coord(250_000))
     );
     assert_eq!(second.store().cursor(subject).state(), PoolSyncState::Ready);
+}
+
+/// RRR2AK: an empty-registry scan has no events and no pools, yet its
+/// verified scan frontier still persists atomically on every step.
+#[test]
+fn an_empty_registry_scan_advances_the_durable_frontier() {
+    let adapter = FakeAdapter::new(&[100, 105]);
+    let mut coordinator = coordinator(adapter, FakeStore::default(), 16, &[]);
+
+    coordinator.step().expect("first empty scan");
+    assert_eq!(
+        coordinator.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis))
+    );
+    coordinator.step().expect("second empty scan");
+    assert_eq!(
+        coordinator.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(105), ScanFrontierOrigin::Genesis))
+    );
+}
+
+/// RRR2AK: a live no-event scan advances coverage AND the frontier in one
+/// atomic commit; a later windowed scan keeps the frontier's sticky genesis
+/// origin.
+#[test]
+fn a_no_event_live_scan_commits_coverage_and_frontier_with_sticky_genesis() {
+    let subject = pool(1);
+    let adapter = FakeAdapter::new(&[100, 110]);
+    let store = FakeStore::seeded(vec![snapshotted(subject, 0)]);
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+    coordinator.step().expect("first chunk");
+    assert_eq!(
+        coordinator.store().cursor(subject).synced_through(),
+        Some(coord(100))
+    );
+    assert_eq!(
+        coordinator.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis))
+    );
+    coordinator.step().expect("next head");
+    assert_eq!(
+        coordinator.store().cursor(subject).synced_through(),
+        Some(coord(110))
+    );
+    assert_eq!(
+        coordinator.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(110), ScanFrontierOrigin::Genesis)),
+        "the later scan starts at coverage > 0 but never downgrades the origin"
+    );
+    assert_eq!(coordinator.adapter().applied, []);
+}
+
+/// RRR2AK: a stored frontier above the selected head or with a noncanonical
+/// hash is explicitly rewound to the newly verified coordinate. Unaffected
+/// pools are not resnapshotted by the frontier mismatch alone.
+#[test]
+fn a_stale_frontier_rewinds_without_resnapshotting_unaffected_pools() {
+    let above_head = pool(1);
+    let adapter = FakeAdapter::new(&[100]);
+    let mut store = FakeStore::seeded(vec![snapshotted(above_head, 90)]);
+    store.frontier = Some(ScanFrontier::new(coord(120), ScanFrontierOrigin::Windowed));
+    let mut above = coordinator(adapter, store, 16, &[above_head]);
+
+    above.step().expect("rewound head");
+    assert_eq!(
+        above.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Windowed))
+    );
+    assert_eq!(
+        above.store().cursor(above_head).state(),
+        PoolSyncState::Ready
+    );
+    assert!(
+        !above.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolsMarkedResnapshotRequired { .. }
+        )),
+        "a frontier above head rewinds only the frontier, not canonical pools"
+    );
+
+    let bad_hash = pool(2);
+    let adapter = FakeAdapter::new(&[120]);
+    let mut store = FakeStore::seeded(vec![snapshotted(bad_hash, 100)]);
+    store.frontier = Some(ScanFrontier::new(
+        BlockCoordinate::new(100, B256::repeat_byte(0xEE)),
+        ScanFrontierOrigin::Windowed,
+    ));
+    let mut mismatched = coordinator(adapter, store, 16, &[bad_hash]);
+
+    mismatched.step().expect("hash mismatch rewinds");
+    assert_eq!(
+        mismatched.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(120), ScanFrontierOrigin::Windowed))
+    );
+    assert_eq!(
+        mismatched.store().cursor(bad_hash).state(),
+        PoolSyncState::Ready
+    );
+    assert!(
+        !mismatched.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolsMarkedResnapshotRequired { .. }
+        )),
+        "a noncanonical frontier hash rewinds only the frontier"
+    );
+}
+
+/// RRR2AK: a refused unavailable range and an unverified head never advance
+/// (or rewrite) the durable frontier.
+#[test]
+fn unavailable_range_and_unverified_head_leave_the_frontier_unchanged() {
+    let stored = ScanFrontier::new(coord(100), ScanFrontierOrigin::Windowed);
+
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[110]);
+    adapter.faults.scan_error = Some(AdapterError::EventRangeUnavailable);
+    let mut store = FakeStore::seeded(vec![snapshotted(subject, 100)]);
+    store.frontier = Some(stored);
+    let mut refused = coordinator(adapter, store, 16, &[subject]);
+    refused
+        .step()
+        .expect("unavailable range is a scoped outcome");
+    assert_eq!(
+        refused.store().scan_frontier().expect("frontier"),
+        Some(stored)
+    );
+
+    let mut empty_adapter = FakeAdapter::new(&[100]);
+    empty_adapter.faults.scan_error = Some(AdapterError::EventRangeUnavailable);
+    let mut empty = coordinator(empty_adapter, FakeStore::default(), 16, &[]);
+    empty.step().expect("empty unavailable range is scoped");
+    assert_eq!(empty.store().scan_frontier().expect("frontier"), None);
+
+    let unverified = pool(2);
+    let mut adapter = FakeAdapter::new(&[110]);
+    adapter.hash_overrides.insert(110, B256::repeat_byte(0xEE));
+    let mut store = FakeStore::seeded(vec![snapshotted(unverified, 100)]);
+    store.frontier = Some(stored);
+    let mut unverified_run = coordinator(adapter, store, 16, &[unverified]);
+    unverified_run.step().expect("unverified head is scoped");
+    assert_eq!(
+        unverified_run.store().scan_frontier().expect("frontier"),
+        Some(stored)
+    );
+    assert_eq!(
+        unverified_run.store().cursor(unverified).synced_through(),
+        Some(coord(100)),
+        "no scan evidence commits under an unverified head"
+    );
+}
+
+/// RRR2AK: a family apply refusal rolls the frontier back with the chunk's
+/// family rows, receipts and coverage.
+#[test]
+fn a_refused_family_apply_rolls_back_the_frontier_with_the_chunk() {
+    let subject = pool(1);
+    let stored = ScanFrontier::new(coord(100), ScanFrontierOrigin::Windowed);
+    let mut adapter = FakeAdapter::new(&[110]);
+    adapter.events = vec![FakeAdapter::event(subject, 105, 1, 9)];
+    adapter.faults.apply = true;
+    let mut store = FakeStore::seeded(vec![snapshotted(subject, 100)]);
+    store.frontier = Some(stored);
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+    let error = coordinator.step().expect_err("apply refusal surfaces");
+    assert!(matches!(error, CoordinatorError::Adapter(_)));
+    assert_eq!(
+        coordinator.store().scan_frontier().expect("frontier"),
+        Some(stored)
+    );
+    assert_eq!(
+        coordinator.store().cursor(subject).synced_through(),
+        Some(coord(100))
+    );
+    assert_eq!(
+        coordinator.store().cursor(subject).state(),
+        PoolSyncState::CatchingUp
+    );
 }
 
 #[test]

@@ -301,6 +301,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "exchange_discovery_coverage_repair",
         body: MigrationBody::DiscoveryCoverageRepair,
     },
+    MigrationStep {
+        version: 23,
+        name: "exchange_scan_frontiers",
+        body: MigrationBody::Sql(crate::sync::pool_sync::EXCHANGE_SCAN_FRONTIERS_DDL),
+    },
 ];
 
 /// The v18 step's table DDL — the same text the schema head states, so a fresh
@@ -1417,6 +1422,8 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         crate::migrate::ensure_schema(&conn).unwrap();
         conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS exchange_scan_frontiers;")
+            .unwrap();
         for ddl in legacy {
             conn.execute_batch(ddl).unwrap();
         }
@@ -1550,6 +1557,68 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         );
     }
 
+    /// RRR2AK: a v22 release fixture gains the durable scan frontier table
+    /// with the head's exact DDL and keeps the historical
+    /// `exchanges.discovered_from_genesis` fact untouched.
+    #[test]
+    fn a_v22_file_gains_the_scan_frontier_and_preserves_discovery_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v22.db");
+        old_version_file(&path, 22, &[]);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'exchange_scan_frontiers'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0,
+            "the v22 fixture starts without the v23 relation"
+        );
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+             last_update_block_hash, cursor_origin, factory, discovered_from_genesis) \
+             VALUES (7, 8453, 'uniswap_v4', 1, 100, ?1, 'continuous', '0xf1', 1)",
+            rusqlite::params![format!("0x{}", "11".repeat(32))],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(
+            upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 22,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
+
+        let fresh_path = dir.path().join("fresh.db");
+        crate::ops::create_new_database(&fresh_path).unwrap();
+        let fresh = Connection::open(&fresh_path).unwrap();
+        let upgraded = Connection::open(&path).unwrap();
+        assert_eq!(
+            table_sql(&upgraded, "exchange_scan_frontiers"),
+            table_sql(&fresh, "exchange_scan_frontiers"),
+            "the v23 migration DDL equals the fresh head"
+        );
+        let preserved: (Option<i64>, Option<String>, Option<String>, Option<i64>) = upgraded
+            .query_row(
+                "SELECT discovered_from_genesis, last_update_block_hash, cursor_origin, \
+                 last_update_block FROM exchanges WHERE id = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let expected_hash = format!("0x{}", "11".repeat(32));
+        assert_eq!(preserved.0, Some(1));
+        assert_eq!(preserved.1.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(preserved.2.as_deref(), Some("continuous"));
+        assert_eq!(preserved.3, Some(100));
+    }
+
     #[test]
     fn every_old_version_fixture_upgrades_to_the_head_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -1558,7 +1627,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         let fresh = Connection::open(&fresh_path).unwrap();
         let head_tables = table_names(&fresh);
 
-        let fixtures: [(u32, &[&str]); 8] = [
+        let fixtures: [(u32, &[&str]); 9] = [
             (3, &[]),
             (4, &[PROJECTION_PERSISTENCE_DDL]),
             (5, &[PROJECTION_PERSISTENCE_DDL, PROJECTION_CHECKPOINTS_DDL]),
@@ -1575,6 +1644,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
             (11, &[]),
             (15, &[RUN_REGISTRY_V15_DROP, RUN_REGISTRY_DDL]),
             (21, &[]),
+            (22, &[]),
         ];
         for (stamp, legacy) in fixtures {
             let path = dir.path().join(format!("v{stamp}.db"));

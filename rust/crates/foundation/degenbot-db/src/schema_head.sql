@@ -172,6 +172,16 @@ CREATE TABLE IF NOT EXISTS exchanges (
 	discovered_from_genesis BOOLEAN CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1),
 	PRIMARY KEY (id)
 );
+CREATE TABLE IF NOT EXISTS exchange_scan_frontiers (
+	exchange_id INTEGER NOT NULL,
+	last_scanned_block INTEGER NOT NULL,
+	last_scanned_hash VARCHAR(66) NOT NULL,
+	origin TEXT NOT NULL CHECK (origin IN ('genesis', 'windowed')),
+	PRIMARY KEY (exchange_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK (last_scanned_block >= 0),
+	CHECK (substr(last_scanned_hash, 1, 2) = '0x' AND length(last_scanned_hash) = 66)
+);
 CREATE TABLE IF NOT EXISTS lfj_pools (
 	pool_id INTEGER NOT NULL,
 	bin_step INTEGER NOT NULL,

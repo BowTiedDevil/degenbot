@@ -1,6 +1,8 @@
 # ADR-111: Updater durability is one engine — a journal-free advance below the finalized watermark, evidence above it
 
-**Status: accepted, and amended 2026-12-04 into accepted design whose implementation is pending (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`; WP5b consolidated the console, the concurrent soak, and the evidence lane's canonical reference pass onto the one reusable runner at `FTUL7Z`; the 2026-12-04 amendment replaces the mode-scoped engine with one engine per family and `update`/`sync` as stopping policies on it — accepted design, implemented by epic `YOCYZH`'s later cards `IMFA7P`, `HVVLV4`, `OAATZ7`, `JBG5LY`, `QC2CKB`, `GYR56F`, and `RVGIA4`).**
+**Status: accepted, and amended 2026-12-04 into accepted design whose implementation is pending (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`; WP5b consolidated the console, the concurrent soak, and the evidence lane's canonical reference pass onto the one reusable runner at `FTUL7Z`; the 2026-12-04 amendment replaces the mode-scoped engine with one engine per family and `update`/`sync` as stopping policies on it — accepted design, implemented by epic `YOCYZH`'s later cards `IMFA7P`, `HVVLV4`, `OAATZ7`, `JBG5LY`, `QC2CKB`, `GYR56F`, and `RVGIA4`). Amended 2026-12-15: the pool-only follow engine retirement is governed by ADR-119's unified pool-sync amendment; shared Aave continuous machinery is retained.**
+
+**Amendment (2026-12-15) — pool-only follow retires, shared Aave durability stays.** ADR-119's 2026-12-15 unified contract supersedes the pool-only side of the 2026-12-04 "pool sync is first class" clause: the forward pool follower (`run_pool_sync`), exchange-marker restart semantics, old follow fences/modes, and the `ColdBootRequired` command split retire per ADR-087 under ADR-119's U11 cards. This record's shared Aave continuous machinery remains: `ContinuousSyncRunner`, continuous recovery/evidence/checkpoint/caps, Aave reset/backfill, shared fetch/decode/apply/prune/transaction primitives, and the `ProjectionWriterGuard`/run registry as single-writer exclusion only. D12 identity evidence is unaffected.
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -741,8 +743,9 @@ and delta semantics are untouched by this record.
 
 - No generic event-sourcing framework and no shared recovery storage: scopes, status, fences, and
   read policies are generic, while recovery evidence stays each family's own projection rows until
-  a card proves one shared shape. Pool `sync` is first class in both families in the same cutover
-  (D1) — that is a second engine over the same contract, not a second framework.
+  a card proves one shared shape. Pool follow is unified into the ADR-119 coordinator under that
+  ADR's 2026-12-15 amendment; the pool-only forward follower retires while the shared Aave
+  continuous machinery stays (D1). D12 identity evidence is unchanged.
 - No physical before-image undo log, copy-on-write overlay, dirty-row checkpoint, or
   resolution-seed-only checkpoint.
 - No permanent dual-mode API or compatibility toggle; each family hard-cuts over once, and `update`

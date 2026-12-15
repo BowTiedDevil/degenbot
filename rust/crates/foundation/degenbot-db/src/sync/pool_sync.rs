@@ -65,6 +65,23 @@ CREATE TABLE IF NOT EXISTS pool_sync_event_receipts (\n\
 CREATE INDEX IF NOT EXISTS ix_pool_sync_event_receipts_exchange ON pool_sync_event_receipts (exchange_id, subject_kind, subject_id, block_number, log_index);\n\
 ";
 
+/// The durable per-exchange scan-frontier relation: last successfully scanned
+/// discovery/event coordinate and the origin its verified interval is anchored
+/// to (ADR-119 amendment U4). This relation is NOT a completeness stamp — the
+/// per-pool cursors remain the only liquidity truth and
+/// `exchanges.discovered_from_genesis` remains the historical discovery fact.
+pub const EXCHANGE_SCAN_FRONTIERS_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS exchange_scan_frontiers (\n\
+\texchange_id INTEGER NOT NULL,\n\
+\tlast_scanned_block INTEGER NOT NULL,\n\
+\tlast_scanned_hash VARCHAR(66) NOT NULL,\n\
+\torigin TEXT NOT NULL CHECK (origin IN ('genesis', 'windowed')),\n\
+\tPRIMARY KEY (exchange_id),\n\
+\tFOREIGN KEY(exchange_id) REFERENCES exchanges (id),\n\
+\tCHECK (last_scanned_block >= 0),\n\
+\tCHECK (substr(last_scanned_hash, 1, 2) = '0x' AND length(last_scanned_hash) = 66)\n\
+);\n";
+
 /// Apply the v17 step inside the caller's transaction: create the relation
 /// and indexes, then register every pool the registry already holds as
 /// `Discovered` with no coordinates. A legacy pool carries no per-pool
@@ -195,6 +212,127 @@ impl BlockCoordinate {
 impl std::fmt::Display for BlockCoordinate {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}:{}", self.block_number, self.block_hash)
+    }
+}
+
+/// How a durable scan frontier's verified interval is anchored (ADR-119
+/// amendment U4). This is provenance for the scan high-water mark, never a
+/// liquidity or completeness stamp: `exchanges.discovered_from_genesis`
+/// remains the durable historical discovery-coverage fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScanFrontierOrigin {
+    /// A verified successful scan whose actual lower bound was block 0.
+    Genesis,
+    /// A frontier established or advanced only by a scan starting above genesis.
+    Windowed,
+}
+
+impl ScanFrontierOrigin {
+    /// Every stored origin.
+    pub const ALL: &'static [Self] = &[Self::Genesis, Self::Windowed];
+
+    /// The stored spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Genesis => "genesis",
+            Self::Windowed => "windowed",
+        }
+    }
+
+    /// The inverse of [`Self::as_str`]; `None` for a spelling the schema refuses.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|origin| origin.as_str() == text)
+    }
+}
+
+impl std::fmt::Display for ScanFrontierOrigin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One exchange's durable discovery/event scan frontier: the last canonical
+/// coordinate a verified scan covered, plus that frontier's origin provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanFrontier {
+    coordinate: BlockCoordinate,
+    origin: ScanFrontierOrigin,
+}
+
+impl ScanFrontier {
+    /// A frontier at `coordinate` with `origin`.
+    #[must_use]
+    pub const fn new(coordinate: BlockCoordinate, origin: ScanFrontierOrigin) -> Self {
+        Self { coordinate, origin }
+    }
+
+    /// The last verified scanned coordinate.
+    #[must_use]
+    pub const fn coordinate(&self) -> BlockCoordinate {
+        self.coordinate
+    }
+
+    /// The origin provenance of the frontier's interval.
+    #[must_use]
+    pub const fn origin(&self) -> ScanFrontierOrigin {
+        self.origin
+    }
+}
+
+/// What one already-canonical-verified scan writes to the frontier. A plain
+/// advance is monotonic; a rewind is the explicit door a reorg or a stale
+/// stored frontier needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanFrontierAdvance {
+    coordinate: BlockCoordinate,
+    origin: ScanFrontierOrigin,
+    rewind: bool,
+}
+
+impl ScanFrontierAdvance {
+    /// A monotonic advance to a canonical-verified coordinate. Refuses a
+    /// regression or a same-block hash conflict.
+    #[must_use]
+    pub const fn advance(coordinate: BlockCoordinate, origin: ScanFrontierOrigin) -> Self {
+        Self {
+            coordinate,
+            origin,
+            rewind: false,
+        }
+    }
+
+    /// An explicit rewrite after canonical verification of a stale frontier
+    /// (reorg, above-head, or noncanonical stored hash).
+    #[must_use]
+    pub const fn rewind(coordinate: BlockCoordinate, origin: ScanFrontierOrigin) -> Self {
+        Self {
+            coordinate,
+            origin,
+            rewind: true,
+        }
+    }
+
+    /// The verified coordinate this scan proves through.
+    #[must_use]
+    pub const fn coordinate(&self) -> BlockCoordinate {
+        self.coordinate
+    }
+
+    /// The origin provenance the scan offers.
+    #[must_use]
+    pub const fn origin(&self) -> ScanFrontierOrigin {
+        self.origin
+    }
+
+    /// Whether this is an explicit rewind.
+    #[must_use]
+    pub const fn rewinds(&self) -> bool {
+        self.rewind
     }
 }
 
@@ -415,6 +553,42 @@ pub enum PoolSyncError {
         /// What the row fails to state.
         detail: String,
     },
+    /// A scan frontier was offered a coordinate behind the stored one without
+    /// an explicit rewind.
+    #[error(
+        "exchange {exchange_id} scan frontier at {current} cannot regress to {attempted} without an explicit rewind"
+    )]
+    ScanFrontierRegression {
+        /// The exchange the frontier belongs to.
+        exchange_id: i64,
+        /// The stored frontier coordinate.
+        current: BlockCoordinate,
+        /// The refused coordinate.
+        attempted: BlockCoordinate,
+    },
+    /// A scan frontier was offered the stored block with a different hash
+    /// without an explicit rewind: the stored interval is noncanonical and
+    /// must be rewritten through the rewind door.
+    #[error(
+        "exchange {exchange_id} scan frontier conflict at block {block}: stored {current}, offered {attempted}"
+    )]
+    ScanFrontierConflict {
+        /// The exchange the frontier belongs to.
+        exchange_id: i64,
+        /// The block both coordinates name.
+        block: u64,
+        /// The stored frontier coordinate.
+        current: BlockCoordinate,
+        /// The refused coordinate.
+        attempted: BlockCoordinate,
+    },
+    /// An explicit frontier rewind was asked for an exchange with no stored
+    /// frontier row.
+    #[error("exchange {exchange_id} has no scan frontier row to rewind")]
+    ScanFrontierMissing {
+        /// The exchange that carries no frontier row.
+        exchange_id: i64,
+    },
     /// A stored value does not decode under the schema's own rules.
     #[error("pool sync decode error: {0}")]
     Decode(String),
@@ -476,6 +650,225 @@ fn decode_coordinate(
             subject: subject_label(subject),
             detail: format!("{field} states only one of block and hash"),
         }),
+    }
+}
+
+fn require_exchange_row_on(conn: &Connection, exchange_id: i64) -> Result<(), PoolSyncError> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM exchanges WHERE id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if found.is_none() {
+        return Err(PoolSyncError::Db(DbError::MissingRow(format!(
+            "exchanges row for exchange {exchange_id}"
+        ))));
+    }
+    Ok(())
+}
+
+fn read_scan_frontier_row(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Option<ScanFrontier>, PoolSyncError> {
+    let row = conn
+        .query_row(
+            "SELECT last_scanned_block, last_scanned_hash, origin \
+             FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(block, hash, origin)| decode_scan_frontier(block, &hash, &origin))
+        .transpose()
+}
+
+fn decode_scan_frontier(
+    block: i64,
+    hash: &str,
+    origin: &str,
+) -> Result<ScanFrontier, PoolSyncError> {
+    let block_number = u64::try_from(block).map_err(|_| {
+        PoolSyncError::Decode(format!("scan frontier block {block} is not a block height"))
+    })?;
+    let block_hash = hash.parse::<B256>().map_err(|_| {
+        PoolSyncError::Decode(format!("scan frontier hash {hash:?} is not a block hash"))
+    })?;
+    let origin = ScanFrontierOrigin::parse(origin)
+        .ok_or_else(|| PoolSyncError::Decode(format!("unknown scan frontier origin {origin:?}")))?;
+    Ok(ScanFrontier::new(
+        BlockCoordinate::new(block_number, block_hash),
+        origin,
+    ))
+}
+
+fn merged_scan_frontier_origin(
+    existing: Option<ScanFrontierOrigin>,
+    requested: ScanFrontierOrigin,
+) -> ScanFrontierOrigin {
+    if existing == Some(ScanFrontierOrigin::Genesis) || requested == ScanFrontierOrigin::Genesis {
+        ScanFrontierOrigin::Genesis
+    } else {
+        ScanFrontierOrigin::Windowed
+    }
+}
+
+fn write_scan_frontier_row_on(
+    conn: &Connection,
+    exchange_id: i64,
+    through: BlockCoordinate,
+    origin: ScanFrontierOrigin,
+) -> Result<ScanFrontier, PoolSyncError> {
+    let block = encode_block(through.block_number())?;
+    let hash = through.block_hash().to_string();
+    let changed = conn.execute(
+        "UPDATE exchange_scan_frontiers \
+         SET last_scanned_block = ?2, last_scanned_hash = ?3, origin = ?4 \
+         WHERE exchange_id = ?1",
+        params![exchange_id, block, hash, origin.as_str()],
+    )?;
+    if changed == 0 {
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers \
+             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![exchange_id, block, hash, origin.as_str()],
+        )?;
+    }
+    Ok(ScanFrontier::new(through, origin))
+}
+
+/// Read one exchange's durable scan frontier, or `None` when no verified scan
+/// has recorded one yet.
+///
+/// # Errors
+///
+/// [`PoolSyncError::Db`] when the exchange row does not exist, or
+/// [`PoolSyncError::Decode`] when a stored row does not decode.
+pub(crate) fn scan_frontier_on(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Option<ScanFrontier>, PoolSyncError> {
+    require_exchange_row_on(conn, exchange_id)?;
+    read_scan_frontier_row(conn, exchange_id)
+}
+
+/// Advance one exchange's scan frontier to a canonical-verified coordinate.
+/// Monotonic: a lower block or a same-block different hash is refused and the
+/// caller must state an explicit rewind when the stored frontier is stale.
+/// A genesis origin is sticky once a verified scan covered block 0.
+///
+/// # Errors
+///
+/// [`PoolSyncError::Db`] for a missing exchange, or
+/// [`PoolSyncError::ScanFrontierRegression`] /
+/// [`PoolSyncError::ScanFrontierConflict`] for a non-monotonic coordinate.
+pub(crate) fn advance_scan_frontier_on(
+    conn: &Connection,
+    exchange_id: i64,
+    through: BlockCoordinate,
+    origin: ScanFrontierOrigin,
+) -> Result<ScanFrontier, PoolSyncError> {
+    require_exchange_row_on(conn, exchange_id)?;
+    let Some(current) = read_scan_frontier_row(conn, exchange_id)? else {
+        return write_scan_frontier_row_on(conn, exchange_id, through, origin);
+    };
+    let current_coordinate = current.coordinate();
+    if through.block_number() == current_coordinate.block_number() {
+        if through.block_hash() != current_coordinate.block_hash() {
+            return Err(PoolSyncError::ScanFrontierConflict {
+                exchange_id,
+                block: through.block_number(),
+                current: current_coordinate,
+                attempted: through,
+            });
+        }
+        let merged = merged_scan_frontier_origin(Some(current.origin()), origin);
+        if merged == current.origin() {
+            return Ok(current);
+        }
+        return write_scan_frontier_row_on(conn, exchange_id, through, merged);
+    }
+    if through.block_number() < current_coordinate.block_number() {
+        return Err(PoolSyncError::ScanFrontierRegression {
+            exchange_id,
+            current: current_coordinate,
+            attempted: through,
+        });
+    }
+    let merged = merged_scan_frontier_origin(Some(current.origin()), origin);
+    write_scan_frontier_row_on(conn, exchange_id, through, merged)
+}
+
+/// Explicitly rewrite an exchange's scan frontier after canonical verification
+/// of a reorg, an above-head stored frontier, or a noncanonical stored hash.
+/// The stored genesis origin stays sticky.
+///
+/// # Errors
+///
+/// [`PoolSyncError::Db`] for a missing exchange,
+/// [`PoolSyncError::ScanFrontierMissing`] when no frontier row exists, or a
+/// decode failure.
+pub(crate) fn rewind_scan_frontier_on(
+    conn: &Connection,
+    exchange_id: i64,
+    through: BlockCoordinate,
+    origin: ScanFrontierOrigin,
+) -> Result<ScanFrontier, PoolSyncError> {
+    require_exchange_row_on(conn, exchange_id)?;
+    let current = read_scan_frontier_row(conn, exchange_id)?
+        .ok_or(PoolSyncError::ScanFrontierMissing { exchange_id })?;
+    let merged = merged_scan_frontier_origin(Some(current.origin()), origin);
+    write_scan_frontier_row_on(conn, exchange_id, through, merged)
+}
+
+/// Apply one caller-verified frontier update, choosing the monotonic advance
+/// or the explicit rewind door the update states.
+///
+/// # Errors
+///
+/// The door's `PoolSyncError`.
+pub(crate) fn apply_scan_frontier_advance_on(
+    conn: &Connection,
+    exchange_id: i64,
+    advance: &ScanFrontierAdvance,
+) -> Result<ScanFrontier, PoolSyncError> {
+    if advance.rewinds() {
+        rewind_scan_frontier_on(conn, exchange_id, advance.coordinate(), advance.origin())
+    } else {
+        advance_scan_frontier_on(conn, exchange_id, advance.coordinate(), advance.origin())
+    }
+}
+
+impl crate::sync::pool_sync_tx::PoolSyncTransaction<'_> {
+    /// Read this exchange's durable scan frontier inside the transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a missing exchange or a stored row that does not decode.
+    pub fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError> {
+        scan_frontier_on(self.connection(), self.exchange_id())
+    }
+
+    /// Record this exchange's canonical-verified scan frontier inside the
+    /// transaction, using the monotonic advance or explicit rewind the update names.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a refused frontier transition.
+    pub fn advance_scan_frontier(
+        &self,
+        advance: &ScanFrontierAdvance,
+    ) -> Result<ScanFrontier, PoolSyncError> {
+        apply_scan_frontier_advance_on(self.connection(), self.exchange_id(), advance)
     }
 }
 
@@ -1723,5 +2116,169 @@ mod tests {
         // Replaying the step invents and overwrites nothing.
         apply_pool_sync_step(&conn).unwrap();
         assert_eq!(report_on(&conn, 1).unwrap().total(), 2);
+    }
+
+    fn frontier_coord(block: u64, seed: u8) -> BlockCoordinate {
+        BlockCoordinate::new(block, hash(seed))
+    }
+
+    fn frontier_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::SCHEMA_HEAD).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; \
+             INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (1, 1, 'uniswap_v3', 1, '0xf1'), \
+                    (2, 1, 'sushiswap_v3', 1, '0xf2');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn scan_frontier_round_trips_and_enforces_its_column_contract() {
+        let conn = frontier_conn();
+        assert_eq!(scan_frontier_on(&conn, 1).unwrap(), None);
+
+        let at_100 = ScanFrontier::new(frontier_coord(100, 0xAA), ScanFrontierOrigin::Windowed);
+        assert_eq!(
+            advance_scan_frontier_on(&conn, 1, at_100.coordinate(), ScanFrontierOrigin::Windowed)
+                .unwrap(),
+            at_100
+        );
+        assert_eq!(scan_frontier_on(&conn, 1).unwrap(), Some(at_100));
+
+        let at_110 = ScanFrontier::new(frontier_coord(110, 0xBB), ScanFrontierOrigin::Windowed);
+        assert_eq!(
+            advance_scan_frontier_on(&conn, 1, at_110.coordinate(), ScanFrontierOrigin::Windowed)
+                .unwrap(),
+            at_110,
+            "a monotonic advance replaces the coordinate"
+        );
+        assert_eq!(
+            advance_scan_frontier_on(&conn, 1, at_110.coordinate(), ScanFrontierOrigin::Windowed)
+                .unwrap(),
+            at_110,
+            "re-delivery of the identical coordinate is idempotent"
+        );
+        assert!(matches!(
+            advance_scan_frontier_on(
+                &conn,
+                1,
+                frontier_coord(110, 0xCC),
+                ScanFrontierOrigin::Windowed
+            ),
+            Err(PoolSyncError::ScanFrontierConflict {
+                exchange_id: 1,
+                block: 110,
+                ..
+            })
+        ));
+        assert!(matches!(
+            advance_scan_frontier_on(
+                &conn,
+                1,
+                frontier_coord(105, 0xDD),
+                ScanFrontierOrigin::Windowed
+            ),
+            Err(PoolSyncError::ScanFrontierRegression { exchange_id: 1, .. })
+        ));
+
+        let declared_genesis = advance_scan_frontier_on(
+            &conn,
+            1,
+            frontier_coord(120, 0xEE),
+            ScanFrontierOrigin::Genesis,
+        )
+        .unwrap();
+        assert_eq!(declared_genesis.origin(), ScanFrontierOrigin::Genesis);
+        let still_genesis = advance_scan_frontier_on(
+            &conn,
+            1,
+            frontier_coord(130, 0x11),
+            ScanFrontierOrigin::Windowed,
+        )
+        .unwrap();
+        assert_eq!(
+            still_genesis.origin(),
+            ScanFrontierOrigin::Genesis,
+            "a genesis-anchored frontier never downgrades on advance"
+        );
+        let rewound = rewind_scan_frontier_on(
+            &conn,
+            1,
+            frontier_coord(115, 0x22),
+            ScanFrontierOrigin::Windowed,
+        )
+        .unwrap();
+        assert_eq!(rewound.coordinate(), frontier_coord(115, 0x22));
+        assert_eq!(rewound.origin(), ScanFrontierOrigin::Genesis);
+        assert!(matches!(
+            rewind_scan_frontier_on(
+                &conn,
+                2,
+                frontier_coord(10, 0x33),
+                ScanFrontierOrigin::Windowed
+            ),
+            Err(PoolSyncError::ScanFrontierMissing { exchange_id: 2 })
+        ));
+        assert!(matches!(
+            scan_frontier_on(&conn, 999),
+            Err(PoolSyncError::Db(DbError::MissingRow(_)))
+        ));
+
+        for bad in [
+            "UPDATE exchange_scan_frontiers SET last_scanned_block = -1 WHERE exchange_id = 1",
+            "UPDATE exchange_scan_frontiers SET last_scanned_hash = '0x1234' WHERE exchange_id = 1",
+            "UPDATE exchange_scan_frontiers SET origin = 'cold_boot' WHERE exchange_id = 1",
+            "INSERT INTO exchange_scan_frontiers \
+             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+             VALUES (999, 1, '0x01', 'windowed')",
+        ] {
+            assert!(
+                conn.execute_batch(bad).is_err(),
+                "schema check must refuse: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_sync_transaction_rolls_back_frontier_with_scan_evidence() {
+        let mut conn = frontier_conn();
+        let start = advance_scan_frontier_on(
+            &conn,
+            1,
+            frontier_coord(100, 0xAA),
+            ScanFrontierOrigin::Windowed,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, 1, '0x01', 'T0', 'T0', 18), (2, 1, '0x02', 'T1', 'T1', 18); \
+             INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (7, '0xaa', 1, 'uniswap_v3', 1, 2, 1);",
+        )
+        .unwrap();
+        let transaction = conn.transaction().unwrap();
+        let scoped = crate::sync::pool_sync_tx::PoolSyncTransaction::new(&transaction, 1);
+        let subject = PoolSubject::Pool { id: 7 };
+        assert_eq!(scoped.register(&[subject]).unwrap(), 1);
+        scoped
+            .advance_scan_frontier(&ScanFrontierAdvance::advance(
+                frontier_coord(120, 0xCC),
+                ScanFrontierOrigin::Windowed,
+            ))
+            .unwrap();
+        assert!(matches!(
+            scoped.advance_scan_frontier(&ScanFrontierAdvance::advance(
+                frontier_coord(110, 0xDD),
+                ScanFrontierOrigin::Windowed,
+            )),
+            Err(PoolSyncError::ScanFrontierRegression { .. })
+        ));
+        transaction.rollback().unwrap();
+
+        assert_eq!(scan_frontier_on(&conn, 1).unwrap(), Some(start));
+        assert_eq!(cursor_on(&conn, subject).unwrap(), None);
     }
 }

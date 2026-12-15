@@ -51,6 +51,25 @@ A verification RED never opens the transaction. The observable contract is a tri
 
 **Aave.** The chunk's projection writes travel through `updater::apply_canonical_deltas` over the chunk's `degenbot_db::sync::AaveChunkApply` — a typed surface over the one transaction the catch-up or continuous chunk opened. Identity rows the projections need are interned synchronously by the chunk seed inside that same transaction, so a rollback removes them with the rest of the chunk.
 
+## Unified pool-sync contract (deferred; ADR-119 amendment 2026-12-15)
+
+The unified target is one coordinator step with two run policies (`UntilTarget`
+one-shot `pool update`; `Forever` continuous `pool update --follow`) and one
+durable hash-bearing per-exchange scan frontier, distinct from per-pool coverage.
+Each step commits family rows + per-pool cursors/coverage + receipts + the scan
+frontier atomically; canonical head/pin/frontier verification is mandatory.
+Optional on-chain-truth verification, if retained, is a shared coordinator commit
+guard (red writes zero rows, cursor unadvanced) or post-run `pool verify`, never
+a second engine. Writer fences and run records are single-writer exclusion and
+maintenance only, never liquidity authority. Reorg invalidation is per-pool
+`ResnapshotRequired`; `UntilTarget` counts only pools discovered at or before
+the target for completion, while post-target creations stay durable pending work
+for the next invocation/follow. The two engines described above remain in the
+tree until ADR-119 U11's cutover lands; at cutover the pool-only forward
+follower, exchange-marker restart semantics, old branch/follow fences/modes and
+the `ColdBootRequired` command split retire, while shared Aave continuous
+machinery and shared fetch/decode/apply/prune/transaction primitives stay.
+
 ## Executable evidence
 
 | Contract | Test |

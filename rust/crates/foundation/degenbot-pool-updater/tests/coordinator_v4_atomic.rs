@@ -9,6 +9,7 @@
 use alloy::primitives::{Address, B256};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::pool_updater::PoolUpdaterDb;
+use degenbot_db::sync::pool_sync::{ScanFrontierAdvance, ScanFrontierOrigin};
 use degenbot_db::sync::{BlockCoordinate, EventPosition, PoolSubject};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet};
 use degenbot_pool_updater::{
@@ -447,6 +448,7 @@ fn seed_receipt(
             &[(subject, vec![position])],
             &CoverageAdvance::none(pin(position.block_number())),
             &[],
+            None,
         )
         .expect("receipt seeded");
 }
@@ -591,6 +593,22 @@ fn v4_event_delta_receipt_and_coverage_commit_together() {
         synced_through(&path),
         Some(100),
         "coverage advanced with it"
+    );
+    let (frontier_block, frontier_hash, frontier_origin): (i64, String, String) =
+        Connection::open(&path)
+            .expect("open")
+            .query_row(
+                "SELECT last_scanned_block, last_scanned_hash, origin \
+                 FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+                params![exchange_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("the scan frontier committed beside the chunk");
+    assert_eq!(frontier_block, 100);
+    assert_eq!(frontier_hash, pin(100).block_hash().to_string());
+    assert_eq!(
+        frontier_origin, "genesis",
+        "a genesis-anchored frontier remains genesis across later scans"
     );
 }
 
@@ -767,18 +785,26 @@ fn coverage_refusal_rolls_back_family_rows_and_receipts() {
         let mut apply = |family: Option<&Connection>| -> Result<(), AdapterError> {
             apply_v4_delta(&delta, family)
         };
+        let frontier_before = store.scan_frontier().expect("frontier");
+        let frontier = ScanFrontierAdvance::rewind(pin(100), ScanFrontierOrigin::Windowed);
         let error = store
             .apply_events_atomically(
                 &mut apply,
                 &[(MANAGED_ONE, vec![EventPosition::new(95, 1)])],
                 &CoverageAdvance::new(vec![MANAGED_ONE, MANAGED_TWO], pin(100), pin(100)),
                 &[],
+                Some(&frontier),
             )
             .expect_err("the coverage refusal surfaces");
         assert!(matches!(
             error,
             CoordinatorError::Store(degenbot_db::sync::PoolSyncError::CoverageRegression { .. })
         ));
+        assert_eq!(
+            store.scan_frontier().expect("frontier"),
+            frontier_before,
+            "the frontier stays unchanged with the rolled-back chunk"
+        );
     }
     assert_eq!(live_ticks(&path), vec![150], "the delta was rolled back");
     assert_eq!(receipt_count(&path), 0, "the receipt was rolled back");
@@ -820,6 +846,74 @@ fn a_refused_v4_delta_rolls_back_its_receipt_and_coverage() {
     }
     assert_eq!(live_ticks(&path), vec![150], "no delta row landed");
     assert_eq!(receipt_count(&path), 0, "no receipt landed");
+    assert_eq!(synced_through(&path), Some(90), "coverage did not move");
+}
+
+/// RRR2AK: the scan frontier is part of the same atomic chunk. A frontier
+/// refusal after the family delta, receipt and coverage writes roll all of
+/// them back and leave the stored frontier unchanged.
+#[test]
+fn a_refused_frontier_update_rolls_back_family_receipt_and_coverage() {
+    let (_dir, path, exchange_id) = seeded();
+    snapshot_pool(&path, exchange_id, MANAGED_ONE, 90, &[150]);
+    assert_eq!(synced_through(&path), Some(90));
+
+    {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).expect("reopen");
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+        let frontier_before = store.scan_frontier().expect("frontier");
+        let mut ticks: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
+        ticks.insert(
+            120,
+            ApplyLiquidityAtTick {
+                liquidity_net: 500i128,
+                liquidity_gross: alloy::primitives::U128::from(500u64),
+                block: 95,
+            },
+        );
+        let delta = LiquidityWriteSet {
+            pool_id: 1,
+            tick_spacing: 60,
+            tick_data: ticks,
+            drained_ticks: Vec::new(),
+            drained_pool: false,
+            last_event: Some(BlockLog {
+                block: 95,
+                log_index: 1,
+            }),
+        };
+        let mut apply = |family: Option<&Connection>| -> Result<(), AdapterError> {
+            apply_v4_delta(&delta, family)
+        };
+        let frontier = ScanFrontierAdvance::advance(pin(80), ScanFrontierOrigin::Windowed);
+        let error = store
+            .apply_events_atomically(
+                &mut apply,
+                &[(MANAGED_ONE, vec![EventPosition::new(95, 1)])],
+                &CoverageAdvance::new(vec![MANAGED_ONE], pin(100), pin(100)),
+                &[],
+                Some(&frontier),
+            )
+            .expect_err("the frontier regression surfaces last");
+        assert!(matches!(
+            error,
+            CoordinatorError::Store(
+                degenbot_db::sync::PoolSyncError::ScanFrontierRegression { .. }
+            )
+        ));
+        assert_eq!(
+            store.scan_frontier().expect("frontier"),
+            frontier_before,
+            "the frontier stays unchanged"
+        );
+    }
+    assert_eq!(
+        live_ticks(&path),
+        vec![150],
+        "the delta was rolled back with the frontier refusal"
+    );
+    assert_eq!(receipt_count(&path), 0, "the receipt was rolled back");
     assert_eq!(synced_through(&path), Some(90), "coverage did not move");
 }
 

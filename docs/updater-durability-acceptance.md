@@ -26,6 +26,27 @@ acceptance soak.
 Reproduce every row with the recipe it names; the gate ledger at the end records this audit's own
 run.
 
+## Unified pool-sync follow-up (deferred; ADR-119 amendment 2026-12-15)
+
+Boundary 14 accepted and evidenced the coordinator plus fixed-pin/bootstrap
+retirement; the unified contract amends ADR-119 to make one coordinator with
+`UntilTarget`/`Forever` policies and a durable per-exchange scan frontier the
+sole pool-sync engine. Until those follow-up cards land, the accepted pool
+evidence above remains scoped to the current split (`pool update` coordinator;
+forward `pool sync`/Python `run_pool_update` for initialized exchanges, refusing
+coordinator cold starts with `ColdBootRequired`). The follow-up sequence is:
+(1) schema/coordinator foundation — durable scan frontier, coordinator
+single-writer fences/run records, chain-level multi-exchange stepping,
+`UntilTarget` step-budget and post-target creation scoping, snapshot-seed
+consumer migration, verification placement; (2) core retirement/cutover — delete
+the pool-only forward follower, exchange-marker restart semantics, old
+branch/follow fences/modes, and the `ColdBootRequired` split per ADR-087, while
+preserving shared Aave continuous machinery and shared primitives; (3) CLI/Python
+surface cutover — `pool update --follow` preferred, remove or explicitly alias
+`pool sync` and its knobs, update stubs/docs; (4) live validation and ADR
+closeout. The nine foreign dirty paths on the boundary-14 rollout card remain
+out of scope and preserved byte-for-byte.
+
 ## How to run the evidence
 
 ```bash

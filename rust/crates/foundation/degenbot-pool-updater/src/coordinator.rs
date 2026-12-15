@@ -33,6 +33,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use alloy::primitives::B256;
+use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
 use degenbot_db::sync::{
     BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncReport, PoolSyncState,
     ReceiptVerdict, RECEIPT_RETENTION_BLOCKS,
@@ -841,6 +842,15 @@ pub trait PoolSyncStore {
     /// [`PoolSyncError`] on a decode or underlying failure.
     fn subjects(&self) -> Result<Vec<PoolSubject>, PoolSyncError>;
 
+    /// The exchange's durable discovery/event scan frontier, or `None` when
+    /// no verified scan has recorded one yet. Distinct from per-pool coverage
+    /// and never a completeness stamp (ADR-119 amendment U4).
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError>;
+
     /// Classify `position` against `subject`'s durable receipts at its
     /// `synced_through` coordinate: the restart-surviving duplicate
     /// evidence (ADR-119 D4), narrowed to the bounded retention window.
@@ -892,17 +902,22 @@ pub trait PoolSyncStore {
     /// discovery outside the transaction that created its row could never
     /// admit a newly discovered pool.
     ///
+    /// `frontier` is the scan frontier this verified scan proves; when
+    /// present it lands in the SAME transaction as the scan's family rows,
+    /// receipts and coverage, including a no-event or empty-registry scan.
+    ///
     /// # Errors
     ///
     /// [`CoordinatorError::Adapter`] when an apply refuses, or
-    /// [`CoordinatorError::Store`] when a registration, receipt or
-    /// coverage write refuses; none of them leaves anything behind.
+    /// [`CoordinatorError::Store`] when a registration, receipt, coverage
+    /// or frontier write refuses; none of them leaves anything behind.
     fn apply_events_atomically(
         &mut self,
         apply: &mut FamilyWrite<'_>,
         receipts: &[(PoolSubject, Vec<EventPosition>)],
         coverage: &CoverageAdvance,
         discoveries: &[PoolSubject],
+        frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError>;
 }
 
@@ -1035,6 +1050,10 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         self.db.pool_sync_subjects(self.exchange_id)
     }
 
+    fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError> {
+        self.db.exchange_scan_frontier(self.exchange_id)
+    }
+
     fn receipt_verdict(
         &self,
         subject: PoolSubject,
@@ -1114,6 +1133,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         receipts: &[(PoolSubject, Vec<EventPosition>)],
         coverage: &CoverageAdvance,
         discoveries: &[PoolSubject],
+        frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError> {
         self.invalidate_receipt_cache();
         self.db.pool_sync_transaction(self.exchange_id, |tx| {
@@ -1132,6 +1152,11 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
             // effects and receipts it certifies (B2-S1).
             if !coverage.is_empty() {
                 tx.advance_coverage(coverage.subjects(), coverage.through(), coverage.target())?;
+            }
+            // The verified scan frontier lands in the same commit as every
+            // effect, receipt and coverage coordinate it proves (RRR2AK).
+            if let Some(advance) = frontier {
+                tx.advance_scan_frontier(advance)?;
             }
             Ok(recorded)
         })
@@ -1634,11 +1659,30 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// catch-up chunk of live coverage. Returns the selected fresh head and
     /// whether this pass reached it (a bounded chunk leaves `complete` false
     /// so `step` skips snapshotting until the live cohort catches up).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one serialized catch-up pass names both empty-registry and live scan verification and atomic commit"
+    )]
     fn catch_up_to_fresh_head(&mut self) -> Result<CatchUpPass, CoordinatorError> {
         let head = self.adapter.canonical_head()?;
         self.last_head = Some(head);
         self.trace
             .push(CoordinatorTrace::CatchUpHeadSelected { head });
+        let stored_frontier = self.store.scan_frontier()?;
+        let frontier_stale = match stored_frontier {
+            None => false,
+            Some(frontier) => {
+                let coordinate = frontier.coordinate();
+                if coordinate.block_number() > head.block_number() {
+                    true
+                } else if coordinate == head {
+                    false
+                } else {
+                    self.adapter.canonical_hash_at(coordinate.block_number())?
+                        != coordinate.block_hash()
+                }
+            }
+        };
         let known = self.known_subjects();
         let cursors: Vec<StoredCursor> = self
             .store
@@ -1693,8 +1737,10 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 });
             }
             let (events, scanned_from) = receipt.into_parts();
+            let frontier =
+                Self::scan_frontier_advance(stored_frontier, frontier_stale, head, scanned_from);
             let empty: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
-            self.apply_scan(&empty, events, head, head)?;
+            self.apply_scan(&empty, events, head, head, &frontier)?;
             self.commit_verified_scan_from(scanned_from);
             return Ok(CatchUpPass {
                 head,
@@ -1769,12 +1815,44 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             });
         }
         let (events, scanned_from) = receipt.into_parts();
-        self.apply_scan(&by_subject, events, through, head)?;
+        let frontier =
+            Self::scan_frontier_advance(stored_frontier, frontier_stale, through, scanned_from);
+        self.apply_scan(&by_subject, events, through, head, &frontier)?;
         self.commit_verified_scan_from(scanned_from);
         Ok(CatchUpPass {
             head,
             complete: catch_up_complete,
         })
+    }
+
+    /// The frontier update one verified scan proves: monotonic advance when
+    /// the stored frontier is canonical and not ahead of `through`, explicit
+    /// rewind when a reorg, above-head stored frontier, or noncanonical hash
+    /// invalidated it. `Genesis` is offered only when the receipt's ACTUAL
+    /// scanned lower bound is block 0.
+    fn scan_frontier_advance(
+        stored_frontier: Option<ScanFrontier>,
+        frontier_stale: bool,
+        through: BlockCoordinate,
+        scanned_from: Option<u64>,
+    ) -> ScanFrontierAdvance {
+        let origin = if scanned_from == Some(0) {
+            ScanFrontierOrigin::Genesis
+        } else {
+            ScanFrontierOrigin::Windowed
+        };
+        let rewinds = frontier_stale
+            || stored_frontier.is_some_and(|frontier| {
+                let current = frontier.coordinate();
+                through.block_number() < current.block_number()
+                    || (through.block_number() == current.block_number()
+                        && through.block_hash() != current.block_hash())
+            });
+        if rewinds {
+            ScanFrontierAdvance::rewind(through, origin)
+        } else {
+            ScanFrontierAdvance::advance(through, origin)
+        }
     }
 
     /// Verify `head`'s hash is canonical before its scan evidence may commit.
@@ -1834,6 +1912,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         mut events: Vec<PoolSyncEvent<A::EventPayload>>,
         through: BlockCoordinate,
         target: BlockCoordinate,
+        frontier: &ScanFrontierAdvance,
     ) -> Result<(), CoordinatorError> {
         events.sort_by(|left, right| {
             (left.block_number(), left.log_index()).cmp(&(right.block_number(), right.log_index()))
@@ -1970,6 +2049,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             through,
             target,
             &discoveries,
+            frontier,
         )
     }
 
@@ -2035,9 +2115,14 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     }
 
     /// Commit one scan's sequenced work: mark late arrivals for a
-    /// resnapshot, then land the family effects, their receipts and the
-    /// coverage advance as one unit (B2-S1). A chunk with no family
-    /// effects moves coverage alone.
+    /// resnapshot, then land the family effects, their receipts, the
+    /// coverage advance and the verified scan frontier as ONE unit (B2-S1,
+    /// RRR2AK). A chunk with no family effects still commits its coverage
+    /// and frontier atomically, including an empty-registry scan.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the atomic scan commit names every durable effect it lands together"
+    )]
     fn commit_scan(
         &mut self,
         to_apply: &[&PoolSyncEvent<A::EventPayload>],
@@ -2047,42 +2132,35 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         through: BlockCoordinate,
         target: BlockCoordinate,
         discoveries: &[PoolSubject],
+        frontier: &ScanFrontierAdvance,
     ) -> Result<(), CoordinatorError> {
         if !late.is_empty() {
             let late_subjects: Vec<PoolSubject> = late.iter().copied().collect();
             self.mark_resnapshot_quietly(&late_subjects, ResnapshotReason::LateEventArrival)?;
             advancing.retain(|subject| !late.contains(subject));
         }
-        if !to_apply.is_empty() || !discoveries.is_empty() {
-            let applied_events = to_apply;
-            let receipt_list: Vec<(PoolSubject, Vec<EventPosition>)> =
-                receipts.into_iter().collect();
-            let coverage = CoverageAdvance::new(advancing.clone(), through, target);
-            let mut apply = |family: Option<&Connection>| -> Result<(), AdapterError> {
-                for event in applied_events {
-                    self.adapter.apply_event(event, family)?;
-                }
-                Ok(())
-            };
-            self.store.apply_events_atomically(
-                &mut apply,
-                &receipt_list,
-                &coverage,
-                discoveries,
-            )?;
-            for subject in discoveries {
-                self.known.insert(*subject);
-                self.trace
-                    .push(CoordinatorTrace::PoolDiscovered { subject: *subject });
+        let applied_events = to_apply;
+        let receipt_list: Vec<(PoolSubject, Vec<EventPosition>)> = receipts.into_iter().collect();
+        let coverage = CoverageAdvance::new(advancing.clone(), through, target);
+        let mut apply = |family: Option<&Connection>| -> Result<(), AdapterError> {
+            for event in applied_events {
+                self.adapter.apply_event(event, family)?;
             }
-            self.trace.push(CoordinatorTrace::CoverageAdvanced {
-                through,
-                subjects: advancing,
-            });
-        } else if !advancing.is_empty() {
-            // No family effects in this chunk (D3: a pool no event touched
-            // still advances), so only coverage moves.
-            self.store.advance_coverage(&advancing, through, target)?;
+            Ok(())
+        };
+        self.store.apply_events_atomically(
+            &mut apply,
+            &receipt_list,
+            &coverage,
+            discoveries,
+            Some(frontier),
+        )?;
+        for subject in discoveries {
+            self.known.insert(*subject);
+            self.trace
+                .push(CoordinatorTrace::PoolDiscovered { subject: *subject });
+        }
+        if !to_apply.is_empty() || !discoveries.is_empty() || !advancing.is_empty() {
             self.trace.push(CoordinatorTrace::CoverageAdvanced {
                 through,
                 subjects: advancing,

@@ -92,6 +92,7 @@ use crate::sync::identity::ProjectionId;
 use crate::sync::pool_continuous::PoolSubject;
 use crate::sync::pool_sync::{
     BlockCoordinate, EventPosition, PoolSyncCursor, PoolSyncError, PoolSyncReport, ReceiptVerdict,
+    ScanFrontier, ScanFrontierAdvance,
 };
 use crate::sync::pool_sync_tx::PoolSyncTransaction;
 use crate::sync::registry::{DiagnosticWrite, RunRecord, RunRegistry};
@@ -382,6 +383,46 @@ impl<'db> PoolUpdaterDb<'db> {
     ) -> Result<bool, DbError> {
         let conn = self.db().lock();
         crate::discovery_coverage::covers_genesis_on_conn(&conn, chain_id, exchange_id)
+    }
+
+    /// The durable discovery/event scan frontier for `exchange_id`, or `None`
+    /// when no verified scan has recorded one yet. Distinct from per-pool
+    /// liquidity cursors: this is never a completeness stamp.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError::Db`] for a missing exchange, a decode failure, or
+    /// the underlying SQLite failure.
+    pub fn exchange_scan_frontier(
+        &self,
+        exchange_id: i64,
+    ) -> Result<Option<ScanFrontier>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::scan_frontier_on(&connection, exchange_id)
+    }
+
+    /// Advance (or explicitly rewind) the durable scan frontier for
+    /// `exchange_id` in one transaction. Callers pass only a coordinate they
+    /// already verified canonical.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] for a refused non-monotonic advance, conflict,
+    /// missing exchange, or the underlying SQLite failure.
+    pub fn advance_exchange_scan_frontier(
+        &self,
+        exchange_id: i64,
+        advance: &ScanFrontierAdvance,
+    ) -> Result<ScanFrontier, PoolSyncError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let frontier = crate::sync::pool_sync::apply_scan_frontier_advance_on(
+            &transaction,
+            exchange_id,
+            advance,
+        )?;
+        transaction.commit()?;
+        Ok(frontier)
     }
 
     /// The `pools` row at `address` on `chain`, read through this handle.
@@ -1572,6 +1613,67 @@ impl PoolUpdaterConnection<'_> {
 #[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_scan_frontier_doors_round_trip_advance_and_explicitly_rewind() {
+        use crate::sync::pool_sync::ScanFrontierOrigin;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frontier.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v3", Address::repeat_byte(0xf1), None)
+            .unwrap();
+        let handle = PoolUpdaterDb::borrow_fixture(db.handle());
+        assert_eq!(handle.exchange_scan_frontier(exchange.id).unwrap(), None);
+
+        let at_100 = BlockCoordinate::new(100, B256::repeat_byte(0xAA));
+        let at_120 = BlockCoordinate::new(120, B256::repeat_byte(0xBB));
+        let at_110 = BlockCoordinate::new(110, B256::repeat_byte(0xCC));
+        assert_eq!(
+            handle
+                .advance_exchange_scan_frontier(
+                    exchange.id,
+                    &ScanFrontierAdvance::advance(at_100, ScanFrontierOrigin::Windowed),
+                )
+                .unwrap(),
+            ScanFrontier::new(at_100, ScanFrontierOrigin::Windowed)
+        );
+        assert_eq!(
+            handle.exchange_scan_frontier(exchange.id).unwrap(),
+            Some(ScanFrontier::new(at_100, ScanFrontierOrigin::Windowed))
+        );
+        handle
+            .advance_exchange_scan_frontier(
+                exchange.id,
+                &ScanFrontierAdvance::advance(at_120, ScanFrontierOrigin::Genesis),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                handle.advance_exchange_scan_frontier(
+                    exchange.id,
+                    &ScanFrontierAdvance::advance(at_110, ScanFrontierOrigin::Windowed)
+                ),
+                Err(PoolSyncError::ScanFrontierRegression { .. })
+            ),
+            "a monotonic advance refuses a lower coordinate"
+        );
+        assert_eq!(
+            handle
+                .advance_exchange_scan_frontier(
+                    exchange.id,
+                    &ScanFrontierAdvance::rewind(at_110, ScanFrontierOrigin::Windowed),
+                )
+                .unwrap(),
+            ScanFrontier::new(at_110, ScanFrontierOrigin::Genesis),
+            "an explicit rewind lands and keeps the genesis origin"
+        );
+        assert_eq!(
+            handle.exchange_scan_frontier(exchange.id).unwrap(),
+            Some(ScanFrontier::new(at_110, ScanFrontierOrigin::Genesis))
+        );
+    }
 
     #[test]
     fn an_owned_handle_names_the_file_it_writes_and_reads_that_file() {

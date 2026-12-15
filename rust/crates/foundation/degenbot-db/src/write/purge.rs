@@ -69,15 +69,17 @@
 //! 1. `pool_exchange_continuous_deltas` — the frames' own evidence.
 //! 2. `pool_exchange_continuous_frames` and `pool_exchange_continuous_checkpoints`
 //!    — exchange-keyed.
-//! 3. `managed_pool_liquidity_positions` — the V4 tick map, referencing
+//! 3. `exchange_scan_frontiers` — the exchange-keyed discovery/event scan
+//!    frontier, so a reset restores a clean cold boot (no durable scan evidence).
+//! 4. `managed_pool_liquidity_positions` — the V4 tick map, referencing
 //!    `managed_pools`.
-//! 4. `liquidity_positions` — the V3 tick map, referencing `pools`.
-//! 5. `uniswap_v4_pools` — referencing `managed_pools`.
-//! 6. every V2/V3 subclass table
+//! 5. `liquidity_positions` — the V3 tick map, referencing `pools`.
+//! 6. `uniswap_v4_pools` — referencing `managed_pools`.
+//! 7. every V2/V3 subclass table
 //!    ([`crate::schema::table::V2_V3_SUBCLASS_TABLES`])
 //!    — referencing `pools`.
-//! 7. `managed_pools` — referencing `pool_managers` (kept).
-//! 8. `pools` — referencing `exchanges` (kept) and `erc20_tokens` (kept).
+//! 8. `managed_pools` — referencing `pool_managers` (kept).
+//! 9. `pools` — referencing `exchanges` (kept) and `erc20_tokens` (kept).
 //!
 //! # Atomicity
 //!
@@ -316,6 +318,10 @@ fn pool_purge_steps() -> Vec<PurgeStep> {
         },
         PurgeStep {
             table: "pool_exchange_continuous_checkpoints",
+            predicate: EXCHANGE_ROWS,
+        },
+        PurgeStep {
+            table: "exchange_scan_frontiers",
             predicate: EXCHANGE_ROWS,
         },
         PurgeStep {

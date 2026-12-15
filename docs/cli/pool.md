@@ -184,6 +184,36 @@ Interrupted coordinator runs leave per-pool cursors and committed batches
 durable. Rerunning `pool update` resumes from those rows; it does not rescan or
 recreate pools that already committed a snapshot.
 
+### Planned unified follow-up contract (not yet implemented)
+
+[ADR-119](../adr/ADR-119-moving-pin-pool-synchronization.md)'s 2026-12-15 amendment
+records the unified end state that replaces today's coordinator/forward split:
+
+- **One progress authority and one scan frontier.** Per-pool
+  `pool_sync_cursors`, receipts, and snapshot/resnapshot state are the only
+  liquidity progress authority; exchange rows are configuration/metadata, not
+  liquidity stamps. A separate durable hash-bearing per-exchange scan frontier
+  records discovery scanning and is never a completeness stamp.
+- **One bounded step, two policies.** `UntilTarget` is one-shot `pool update`;
+  `Forever` is continuous follow (`pool update --follow` preferred). Both use
+  the same bounded coordinator step; `UntilTarget` scopes completion to pools
+  discovered at or before its target (post-target creations remain durable
+  pending work for the next run/follow and are reported truthfully), while
+  `Forever` absorbs continuous creations. `Forever` never returns a false
+  `StepBudget`.
+- **Hard cutover.** The legacy `pool sync` forward engine and its knobs are
+  removed or become an explicitly decided thin alias; Python and stubtest use
+  the same coordinator entry point and stop policy; reports derive from
+  per-pool rows. Per AGENTS there is no permanent parallel implementation.
+- **Retirement split.** Pool-only pieces retire per ADR-087: the `run_pool_sync`
+  forward follower, exchange-marker restart semantics, old follow
+  fences/modes, and the `ColdBootRequired` command split. Shared Aave continuous
+  machinery and shared fetch/decode/apply/prune/transaction primitives are kept.
+
+The sections above document the current interim split (coordinator update,
+forward `pool sync`/Python `run_pool_update`) until the follow-up cards named in
+ADR-119 U11 land.
+
 ### `degenbot pool reset`
 
 Reset ONE exchange: the pool family's disaster door (ADR-111 D15).

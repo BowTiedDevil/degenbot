@@ -1,6 +1,6 @@
 # ADR-119: Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator
 
-**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091).** Pool
+**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091). Amended 2026-12-15: the unified pool-sync contract below records the deferred one-coordinator / two-policy / durable-scan-frontier end state; the current tree retains the split `pool sync`/Python forward engine until the named cutover cards land.** Pool
 bootstrap and catch-up against a pruned node use fresh explicit pins per
 snapshot batch and authoritative per-pool sync cursors, sequenced by one
 coordinator. A fixed exchange-wide pin is retired as the bootstrap mechanism:
@@ -398,6 +398,64 @@ The bounded receipt window (D4) is the opposite arrangement and does not
 pre-empt that decision: receipts prove *that* a position was applied and are
 pruned behind a horizon, whereas a journal would retain the events themselves
 for replay. Nothing in this ADR's correctness rests on stored events.
+
+## Amendment (2026-12-15) — unified pool-sync contract: one coordinator, two run policies, one scan frontier
+
+**Status of this amendment: accepted design; implementation deferred to the follow-up cards in U11.** Boundary 14 accepted the coordinator and retired the fixed-pin bootstrap, but left a split: CLI `pool update` uses the coordinator while CLI `pool sync` and Python `run_pool_update` still run the retained forward chunk follower (`run_pool_sync`). `EL3NBR`'s scope named both `pool update` and `pool sync`; its landed commits moved only the coordinator core and CLI `pool update`, deliberately retaining `pool sync` and Python on the forward engine. This amendment closes that remaining cutover as a contract; where it disagrees with current code, the code is right until the follow-up cards land.
+
+### U1 — One progress authority
+
+`pool_sync_cursors` (per-pool snapshot and synced-through block + hash, state), `pool_sync_event_receipts`, and snapshot/resnapshot state are the only liquidity progress and completeness truth. `exchanges.last_update_block`, `last_update_block_hash`, and `cursor_origin` are configuration/metadata rows, not liquidity cursors; no exchange-wide liquidity stamp may decide completion, snapshot seeding, or resume. Run records and `ProjectionWriterGuard` fences remain only for single-writer exclusion and maintenance and never carry liquidity progress. `exchanges.discovered_from_genesis` stays a historical discovery-coverage fact, not a liquidity stamp. The legacy fixed-pin→cursor migration table `pool_sync_migration_checkpoints` is not coordinator progress.
+
+### U2 — One bounded coordinator step shared by both policies
+
+Both policies run the same bounded step: refresh the canonical head; reconcile and discover creations; catch up Ready pools through bounded scan chunks (`CATCH_UP_SCAN_CHUNK_BLOCKS = 100_000`); snapshot pending pools in bounded fresh-pin batches; verify the canonical head/pin and bounded scan coordinate; commit family rows + per-pool cursors/coverage + receipts atomically. A step that completes catch-up only does not snapshot until the live cohort reaches the fresh head; aborts leave zero writes, and the existing per-pool contract above is preserved, not rebuilt.
+
+### U3 — Two run policies
+
+- **`UntilTarget(ceiling)`** — one-shot `pool update`. Completion is derived from per-pool rows: no pending pool and minimum coverage reaches the resolved target, with the discovery predicate holding. The fixed `MAX_STEPS = 256` ceiling is not a healthy finite-backlog failure: it must be removed, raised, or made resumable/derived so a 3.6M-row / 9.3M-cursor backlog (~1,136 batches at 8,192) completes or returns a truthful resumable partial report.
+- **`Forever`** is continuous follow: it re-observes the fresh head after catch-up and uses the same step transitions. It never returns a false `StepBudget`; cooperative cancellation is terminal, leaves durable progress, and reports a truthful partial report.
+- **One-shot target scoping (live finding, 2026-12-15).** `UntilTarget` must not let post-target creations block completion indefinitely. It considers only pools discovered at or before the resolved target for completion; creations above the target remain durable pending work for the next invocation/follow, are never silently dropped, and are reported truthfully. `Forever` absorbs continuous creation churn. Deterministic tests must cover creation events above target and steady-state creation churn.
+- **Chain-level follow.** Multiple active exchanges must step interleaved (or an explicit equivalent) so a `Forever` exchange cannot starve later exchanges; cancellation is shared across the chain loop.
+
+### U4 — Separate durable hash-bearing scan frontier
+
+One durable per-exchange scan frontier `(last_scanned_block, last_scanned_hash, origin)` records discovery/event scanning. It is distinct from per-pool coverage and can never serve as a completeness stamp. Prefer a dedicated table over overloading `exchanges.last_update_block` (still read as a legacy snapshot seed; `cursor_origin` is a label). Every committed frontier coordinate is canonical-hash-verified; a rewind/reorg advances it only after canonical verification and classifies affected pools per pool. Pools first discovered in `Forever` are registered and snapshotted/caught up by later bounded steps. The schema/migration shape and rollback rules are fixed by the schema/coordinator follow-up card; `discovered_from_genesis` remains historical coverage evidence.
+
+### U5 — Reorg and failure semantics
+
+Validate canonical hashes at every commit. A non-canonical stored pool coordinate routes only the affected pools to `ResnapshotRequired`, and `Forever` automatically resnapshots them on later steps. No exchange-wide branch cursor or follow anchor is required for correctness. An unverified head or failed family write aborts the whole chunk with zero writes and no cursor movement (acceptance example 15 above).
+
+### U6 — Verification and maintenance
+
+Canonical head/pin (and frontier) verification remains mandatory on every coordinator commit. If optional per-chunk on-chain-truth or market-wide verification is retained, it must be a shared coordinator commit guard (red writes zero rows and leaves cursors unadvanced) or a post-run `pool verify`, never a second engine. SQLite/WAL checkpoint cadence is maintenance, not progress; `pool_sync_migration_checkpoints` is the legacy migration table, not coordinator progress.
+
+### U7 — Single-writer exclusion and run records
+
+The coordinator path currently acquires no writer fence; the unified contract requires per-exchange scope `pool-exchange:<chain>:<exchange>`, sorted `ProjectionWriterGuard` acquisition, and a run record (run id, heartbeat, lifecycle, outcome, cancel, stale-record recovery) for both policies. These records/fences are exclusion and maintenance only, never liquidity authority.
+
+### U8 — Snapshot seed and bot-resume consumer migration
+
+Current consumer doors derive the bot resume anchor `S` from `exchanges.last_update_block` (`snapshot.rs`, `read.rs`, `held_read.rs`, `read_session/pool_chain.rs`, bot `lifecycle.rs`/`bot.rs`, and exchange-resume helpers). After the cutover, derive the anchor conservatively from loaded pools' per-pool snapshot/synced-through coordinates (e.g. the per-family minimum via one shared helper); migrate every consumer in the schema/coordinator card so no stale/null bot anchor survives while per-pool coverage is correct.
+
+### U9 — Hard cutover surface
+
+One-shot is `pool update`; continuous follow is `pool update --follow` (preferred). Remove the legacy `pool sync` engine and its chunk/max-range/checkpoint/verify knobs, or make `pool sync` a thin explicitly-decided alias. Python and stubtest use the same coordinator entry point and run policy. Reports derive from per-pool rows, never one exchange stamp. Per AGENTS' backwards-compatibility rule there is no permanent parallel implementation: a temporary flag is allowed only if removed in the cutover card.
+
+### U10 — Retirement plan (ADR-087) and preserved shared machinery
+
+**Pool-only deletion at cutover:** `crate::backfill::run_pool_sync` forward follower and its exchange-marker restart semantics; branch-cursor/follow fences and old run modes; the `ColdBootRequired` command split (coordinator cold start becomes the only cold-start path); `pool sync` knobs/flags/aliases per U9; Python's forward-only entry/plumbing; pool-only tests, tripwires, and stale docs.
+
+**Keep (shared with Aave):** `ContinuousSyncRunner` and the shared Aave continuous recovery/evidence/checkpoint/cap model; shared fetch/decode/apply/prune/transaction and WAL/SQLite maintenance primitives; `ProjectionWriterGuard`/run-registry machinery for exclusion; Aave reset/backfill; historical discovery-coverage fact and legacy migration commands until separately retired. The nine foreign dirty paths named on the boundary-14 rollout card stay outside every card in this sequence and are preserved byte-for-byte.
+
+### U11 — Deferred follow-up sequence (dependency-ordered)
+
+1. **Schema + coordinator foundation:** durable scan frontier table/migration with canonical/rewind rules; coordinator single-writer fences/run records; chain-level multi-exchange stepping; `UntilTarget` step-budget and post-target creation scoping; snapshot-seed consumer migration; verification placement/tests.
+2. **Core retirement/cutover:** move Python/core/API to the coordinator; delete the pool-only forward follower, exchange-marker restart semantics, old branch/follow fences/modes, and `ColdBootRequired` split; keep shared Aave machinery; delete retired tests/tripwires.
+3. **CLI/Python surface cutover:** implement `pool update --follow`; remove or explicitly alias `pool sync` and its knobs; regenerate stubs; update docs; no permanent parallel implementation.
+4. **Live validation and ADR closeout:** Base V4 follow, V2/V3 paths, post-target creation churn, reorg/resume/fences, final gates, and ADR status/evidence updates.
+
+This task changes documentation only; no code is implemented here.
 
 ## Acceptance examples
 
