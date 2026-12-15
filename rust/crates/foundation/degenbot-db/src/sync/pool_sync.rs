@@ -19,7 +19,7 @@
 //! rolls the whole batch back, which is what makes a crashed batch leave
 //! no new cursor evidence behind (ADR-119 D9).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use alloy::primitives::B256;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1883,12 +1883,129 @@ pub(crate) fn cursors_among_on(
     if subjects.is_empty() {
         return Ok(Vec::new());
     }
-    let wanted: HashSet<PoolSubject> = subjects.iter().copied().collect();
-    let cursors = all_cursors_on(conn, exchange_id)?;
-    Ok(cursors
-        .into_iter()
-        .filter(|cursor| wanted.contains(&cursor.subject()))
-        .collect())
+    let mut wanted: Vec<PoolSubject> = subjects.to_vec();
+    wanted.sort_by_key(subject_sort_key);
+    wanted.dedup();
+    let mut cursors = Vec::new();
+    for chunk in wanted.chunks(900) {
+        let mut pools: Vec<i64> = Vec::new();
+        let mut managed: Vec<i64> = Vec::new();
+        for subject in chunk {
+            match subject {
+                PoolSubject::Pool { id } => pools.push(*id),
+                PoolSubject::ManagedPool { id } => managed.push(*id),
+            }
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        if !pools.is_empty() {
+            let placeholders = vec!["?"; pools.len()].join(",");
+            clauses.push(format!(
+                "(subject_kind = 'pool' AND subject_id IN ({placeholders}))"
+            ));
+        }
+        if !managed.is_empty() {
+            let placeholders = vec!["?"; managed.len()].join(",");
+            clauses.push(format!(
+                "(subject_kind = 'managed_pool' AND subject_id IN ({placeholders}))"
+            ));
+        }
+        let sql = format!(
+            "{SELECT_CURSOR} WHERE exchange_id = ?1 AND ({}) \
+             ORDER BY subject_kind, subject_id",
+            clauses.join(" OR ")
+        );
+        let mut statement = conn.prepare(sql.as_str())?;
+        let params: Vec<i64> = std::iter::once(exchange_id)
+            .chain(pools.iter().copied())
+            .chain(managed.iter().copied())
+            .collect();
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in rows {
+            cursors.push(decode_cursor(row)?);
+        }
+    }
+    cursors.sort_by_key(|cursor| subject_sort_key(&cursor.subject()));
+    Ok(cursors)
+}
+
+pub(crate) fn live_cursors_on(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Vec<PoolSyncCursor>, PoolSyncError> {
+    let sql = format!(
+        "{SELECT_CURSOR} WHERE exchange_id = ?1 AND state IN ('catching_up', 'ready') \
+         ORDER BY subject_kind, subject_id"
+    );
+    let mut statement = conn.prepare(sql.as_str())?;
+    let rows = statement
+        .query_map(params![exchange_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(decode_cursor).collect()
+}
+
+pub(crate) fn stale_snapshotting_on(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Vec<PoolSubject>, PoolSyncError> {
+    let mut statement = conn.prepare(
+        "SELECT subject_kind, subject_id FROM pool_sync_cursors \
+         WHERE exchange_id = ?1 AND state = 'snapshotting' ORDER BY subject_kind, subject_id",
+    )?;
+    let rows = statement
+        .query_map(params![exchange_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(kind, id)| decode_subject(&kind, id))
+        .collect()
+}
+
+pub(crate) fn cursor_exists_on(
+    conn: &Connection,
+    exchange_id: i64,
+    subject: PoolSubject,
+) -> Result<bool, PoolSyncError> {
+    let present: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM pool_sync_cursors \
+             WHERE exchange_id = ?1 AND subject_kind = ?2 AND subject_id = ?3 LIMIT 1",
+            params![exchange_id, subject_kind(subject), subject.id()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(present.is_some())
+}
+
+fn subject_sort_key(subject: &PoolSubject) -> (u8, i64) {
+    match subject {
+        PoolSubject::ManagedPool { id } => (0, *id),
+        PoolSubject::Pool { id } => (1, *id),
+    }
 }
 
 /// Every durable receipt position for one exchange, ordered by subject and

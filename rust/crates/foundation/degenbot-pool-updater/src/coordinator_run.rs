@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use alloy::primitives::Address;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::pool_updater::V4PoolBootstrapState;
+use degenbot_db::sync::pool_sync::ScanFrontier;
 use degenbot_db::sync::{
     BlockCoordinate, EvidenceUsage, Lifecycle, Mode, PoolCoordinatorRun, PoolSubject, ProjectionId,
     RunOutcome, RunStart, StatusUpdate, StopReason, SyncError,
@@ -177,6 +178,11 @@ pub struct CoordinatorRunReport {
     /// The factory's candidate addresses still without a committed row when the run
     /// stopped. Identities, so an operator sees WHICH pools were not reconciled.
     pub unreconciled: Vec<Address>,
+    /// The exchange's durable verified discovery/event scan frontier at report
+    /// time, distinct from per-pool liquidity coverage.
+    pub scan_frontier: Option<ScanFrontier>,
+    /// The last canonical head this run selected.
+    pub last_head: Option<BlockCoordinate>,
 }
 
 impl CoordinatorRunReport {
@@ -980,6 +986,10 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
             aborted_batches: self.aborted_batches,
             resnapshot_marks: self.resnapshot_marks,
             unreconciled: self.unreconciled.clone(),
+            scan_frontier: self.coordinator.store().scan_frontier().map_err(|error| {
+                CoordinatorRunError::Coordinator(CoordinatorError::Store(error))
+            })?,
+            last_head: self.coordinator.last_head(),
         })
     }
 }
@@ -1612,6 +1622,11 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
         aborted_batches,
         resnapshot_marks,
         unreconciled,
+        scan_frontier: coordinator
+            .store()
+            .scan_frontier()
+            .map_err(|error| CoordinatorRunError::Coordinator(CoordinatorError::Store(error)))?,
+        last_head: coordinator.last_head(),
     })
 }
 /// The exchange's committed V4 pools as read identities, projected from the

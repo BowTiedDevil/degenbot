@@ -2482,6 +2482,11 @@ fn forever_run_reaches_idle_records_checkpoint_and_stops_cooperatively() {
     );
     assert!(record.observed_head.is_some());
     assert!(record.record_version >= 4);
+    assert!(
+        report.scan_frontier.is_some(),
+        "Forever report exposes the durable scan frontier"
+    );
+    assert!(report.last_head.is_some());
     // The fence is released after the cooperative stop, so a later one-shot
     // run is admitted immediately.
     let cancel = AtomicBool::new(false);
@@ -2793,6 +2798,11 @@ fn an_empty_factory_with_explicit_ceiling_completes() {
     )
     .unwrap();
     assert_eq!(report.view.total(), 0);
+    assert!(
+        report.scan_frontier.is_some(),
+        "the report exposes the durable scan frontier"
+    );
+    assert!(report.last_head.is_some());
     assert_eq!(
         report.stop,
         RunStop::Complete,
@@ -2972,5 +2982,299 @@ fn chain_empty_forever_members_share_idle_poll_sleep() {
             "empty chain member records idle evidence: {:?}",
             record.evidence
         );
+    }
+}
+
+#[test]
+fn forever_discovers_snapshots_and_catches_up_a_new_v2_pool() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let new_pair = pair();
+    let token0 = Address::repeat_byte(0x01);
+    let token1 = Address::repeat_byte(0x02);
+    let mut state = StubState::new(
+        CHAIN as u64,
+        88,
+        vec![StubPool {
+            pool: new_pair,
+            token0,
+            token1,
+            factory: FACTORY,
+            reserves: (1_000, 2_000, 1_700_000_100),
+            solidly: None,
+            ticks: vec![],
+            tick_spacing: 60,
+            sqrt_price: 1_u128 << 96,
+            v3_fee: None,
+        }],
+    );
+    state.honor_log_address_filter = true;
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        FACTORY, new_pair, token0, token1, 85, 1,
+    ));
+    let stub = StubNode::spawn(state);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let stopper_cancel = std::sync::Arc::clone(&cancel);
+    let stopper_path = path.clone();
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ready: i64 = Connection::open(&stopper_path)
+                .ok()
+                .and_then(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM pool_sync_cursors \
+                         WHERE subject_kind = 'pool' AND state = 'ready' \
+                           AND snapshot_block IS NOT NULL AND synced_through_block IS NOT NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                })
+                .unwrap_or(0);
+            if ready > 0 || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_forever(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            cancel.as_ref(),
+            plan(),
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap()
+    };
+    stopper.join().unwrap();
+    assert_eq!(report.stop, RunStop::Cancelled);
+    assert_eq!(report.view.total(), 1, "the created pool was discovered");
+    assert_eq!(report.view.ready(), 1, "the new pool reached Ready");
+    assert_eq!(
+        report.view.pending_count(),
+        0,
+        "the followed pool is fully caught up"
+    );
+    assert!(
+        report.batches.iter().any(|batch| batch.subjects == 1),
+        "the new pool committed through a bounded snapshot batch: {:?}",
+        report.batches
+    );
+    assert!(report.scan_frontier.is_some());
+}
+
+#[test]
+fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_genesis() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    let head_block = 90_u64;
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers \
+             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+             VALUES (?1, ?2, ?3, 'genesis')",
+            params![
+                exchange_id,
+                i64::try_from(head_block).unwrap(),
+                common::bootstrap_node::block_hash(head_block)
+            ],
+        )
+        .unwrap();
+        let claim: Option<i64> = conn
+            .query_row(
+                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
+                params![CHAIN, exchange_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(claim, None, "precondition: frontier exists with NULL claim");
+    }
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let stopper_cancel = std::sync::Arc::clone(&cancel);
+    let stopper_path = path.clone();
+    let stopper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let repaired: Option<i64> = Connection::open(&stopper_path).ok().and_then(|conn| {
+                conn.query_row(
+                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                    params![exchange_id],
+                    |row| row.get(0),
+                )
+                .ok()
+            });
+            if repaired == Some(1) || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_exchange_forever(
+            &updater,
+            provider(&stub),
+            &spec(exchange_id),
+            cancel.as_ref(),
+            plan(),
+            std::time::Duration::from_millis(5),
+        )
+        .unwrap()
+    };
+    stopper.join().unwrap();
+    assert_eq!(
+        report.stop,
+        RunStop::Cancelled,
+        "the run repaired the claim and entered steady state rather than stopping DiscoveryIncomplete"
+    );
+    let claim: Option<i64> = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        claim,
+        Some(1),
+        "a Genesis frontier with NULL claim recovers by rescanning genesis and recording the claim"
+    );
+    assert!(report.unreconciled.is_empty());
+    assert!(report.scan_frontier.is_some());
+}
+
+#[test]
+fn forever_repairs_live_cursor_null_claim_from_genesis_for_v2_v3_and_v4() {
+    let head_block = 10_000_u64;
+    let head_hash = common::bootstrap_node::block_hash(head_block);
+    for family in [PoolFamily::V2, PoolFamily::V3, PoolFamily::V4] {
+        let (dir, path, exchange_id, stub, exchange_spec) = match family {
+            PoolFamily::V2 => {
+                let (dir, path, exchange_id) = seeded_v2();
+                let mut state = StubState::new(CHAIN as u64, 9_998, vec![stub_pool()]);
+                state.honor_log_address_filter = true;
+                let stub = StubNode::spawn(state);
+                (dir, path, exchange_id, stub, spec(exchange_id))
+            }
+            PoolFamily::V3 => {
+                let (dir, path, exchange_id) = seeded_v3();
+                let mut state = StubState::new(CHAIN as u64, 9_998, vec![v3_stub_pool()]);
+                state.honor_log_address_filter = true;
+                let stub = StubNode::spawn(state);
+                (dir, path, exchange_id, stub, v3_spec(exchange_id))
+            }
+            _ => {
+                let (dir, path, exchange_id) = seeded_v4();
+                let mut state = StubState::new(CHAIN as u64, 9_998, Vec::new());
+                state.honor_log_address_filter = true;
+                state.v4_pools.push(v4_stub_pool());
+                let stub = StubNode::spawn(state);
+                (dir, path, exchange_id, stub, v4_spec(exchange_id))
+            }
+        };
+        let subject_kind = if matches!(family, PoolFamily::V4) {
+            "managed_pool"
+        } else {
+            "pool"
+        };
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO pool_sync_cursors \
+                 (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                  synced_through_block, synced_through_hash) \
+                 VALUES (?1, 1, ?2, 'catching_up', ?3, ?4, ?3, ?4)",
+                params![
+                    subject_kind,
+                    exchange_id,
+                    i64::try_from(head_block).unwrap(),
+                    head_hash
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exchange_scan_frontiers \
+                 (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+                 VALUES (?1, ?2, ?3, 'genesis')",
+                params![exchange_id, i64::try_from(head_block).unwrap(), head_hash],
+            )
+            .unwrap();
+            let claim: Option<i64> = conn
+                .query_row(
+                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
+                    params![CHAIN, exchange_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(claim, None, "precondition: live cursor with NULL claim");
+        }
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let stopper_cancel = std::sync::Arc::clone(&cancel);
+        let stopper_path = path.clone();
+        let stopper = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let repaired: Option<i64> = Connection::open(&stopper_path)
+                    .ok()
+                    .and_then(|conn| {
+                        conn.query_row(
+                            "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                            params![exchange_id],
+                            |row| row.get(0),
+                        )
+                        .ok()
+                    });
+                if repaired == Some(1) || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let report = {
+            let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+            run_exchange_forever(
+                &updater,
+                provider(&stub),
+                &exchange_spec,
+                cancel.as_ref(),
+                plan(),
+                std::time::Duration::from_millis(5),
+            )
+            .unwrap()
+        };
+        stopper.join().unwrap();
+        assert_eq!(
+            report.stop,
+            RunStop::Cancelled,
+            "{family:?} repaired the live-cursor claim and entered steady state"
+        );
+        let claim: Option<i64> = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                params![exchange_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            claim,
+            Some(1),
+            "{family:?} live-cursor genesis rescan recorded the durable claim"
+        );
+        assert_eq!(report.view.total(), 1);
+        drop(dir);
     }
 }

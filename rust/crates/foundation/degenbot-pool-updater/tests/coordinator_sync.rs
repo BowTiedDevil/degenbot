@@ -107,6 +107,7 @@ struct FakeStore {
     cursors: BTreeMap<PoolSubject, StoredCursor>,
     receipts: BTreeSet<(PoolSubject, u64, u64)>,
     frontier: Option<ScanFrontier>,
+    genesis_claimed: bool,
     receipt_probe: ReceiptProbe,
     /// The family rows the fake adapter's writer doors have produced: a
     /// subject is registrable only once its own `pools` /
@@ -127,6 +128,7 @@ impl FakeStore {
             cursors: cursors.into_iter().map(|c| (c.subject(), c)).collect(),
             receipts: BTreeSet::new(),
             frontier: None,
+            genesis_claimed: false,
             receipt_probe: ReceiptProbe::default(),
         }
     }
@@ -520,6 +522,10 @@ impl PoolSyncStore for FakeStore {
         Ok(self.frontier)
     }
 
+    fn discovery_covered_from_genesis(&self) -> Result<bool, PoolSyncError> {
+        Ok(self.genesis_claimed)
+    }
+
     fn receipt_verdict(
         &self,
         subject: PoolSubject,
@@ -685,6 +691,9 @@ struct FakeAdapter {
     /// name blocks that no longer exist.
     strict_heads: bool,
     hash_queries: Vec<u64>,
+    scan_afters: Vec<u64>,
+    lookback_blocks: u64,
+    filter_events_after_block: bool,
     scan_throughs: Vec<BlockCoordinate>,
     read_pins: Vec<BlockCoordinate>,
     applied: Vec<(PoolSubject, u64, u64, u64)>,
@@ -704,6 +713,9 @@ impl FakeAdapter {
             rows: FamilyRows::default(),
             strict_heads: false,
             hash_queries: Vec::new(),
+            scan_afters: Vec::new(),
+            lookback_blocks: 0,
+            filter_events_after_block: false,
             scan_throughs: Vec::new(),
             read_pins: Vec::new(),
             applied: Vec::new(),
@@ -722,6 +734,10 @@ impl PoolSyncAdapter for FakeAdapter {
 
     fn scanned_from(&self) -> Option<u64> {
         None
+    }
+
+    fn discovery_lookback_blocks(&self) -> u64 {
+        self.lookback_blocks
     }
 
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
@@ -770,11 +786,20 @@ impl PoolSyncAdapter for FakeAdapter {
         if let Some(error) = self.faults.scan_error.take() {
             return Err(error);
         }
+        self.scan_afters.push(after_block);
         self.scan_throughs.push(through);
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
         Ok(ScanReceipt::new(
             self.events
                 .iter()
                 .filter(|event| event.block_number() <= through.block_number())
+                .filter(|event| {
+                    !self.filter_events_after_block || event.block_number() >= from_block
+                })
                 .cloned()
                 .collect(),
             Some(after_block),
@@ -1080,12 +1105,13 @@ fn an_unverified_scan_bound_is_not_promoted_by_a_later_verified_scan() {
     let subject = pool(1);
     let mut adapter = FakeAdapter::new(&[100, 100]);
     adapter.hash_overrides.insert(100, B256::repeat_byte(0xEE));
-    let store = FakeStore::seeded(vec![StoredCursor::new(
+    let mut store = FakeStore::seeded(vec![StoredCursor::new(
         subject,
         PoolSyncState::CatchingUp,
         Some(coord(0)),
         Some(coord(0)),
     )]);
+    store.genesis_claimed = true;
     let mut coordinator = coordinator(adapter, store, 16, &[subject]);
 
     coordinator
@@ -2555,6 +2581,7 @@ fn a_stale_frontier_rewinds_without_resnapshotting_unaffected_pools() {
     let above_head = pool(1);
     let adapter = FakeAdapter::new(&[100]);
     let mut store = FakeStore::seeded(vec![snapshotted(above_head, 90)]);
+    store.genesis_claimed = true;
     store.frontier = Some(ScanFrontier::new(coord(120), ScanFrontierOrigin::Windowed));
     let mut above = coordinator(adapter, store, 16, &[above_head]);
 
@@ -2578,6 +2605,7 @@ fn a_stale_frontier_rewinds_without_resnapshotting_unaffected_pools() {
     let bad_hash = pool(2);
     let adapter = FakeAdapter::new(&[120]);
     let mut store = FakeStore::seeded(vec![snapshotted(bad_hash, 100)]);
+    store.genesis_claimed = true;
     store.frontier = Some(ScanFrontier::new(
         BlockCoordinate::new(100, B256::repeat_byte(0xEE)),
         ScanFrontierOrigin::Windowed,
@@ -2686,4 +2714,183 @@ fn zero_batch_limit_is_refused_at_construction() {
     );
     assert!(matches!(result, Err(CoordinatorError::ZeroBatchLimit)));
     drop(result.err());
+}
+
+#[test]
+fn frontier_anchors_empty_and_live_scans_without_genesis_or_lookback_rescan() {
+    // Empty exchange restarting with a durable frontier at head scans from that
+    // frontier, not from genesis.
+    let mut empty_store = FakeStore::default();
+    empty_store.genesis_claimed = true;
+    empty_store.frontier = Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis));
+    let adapter = FakeAdapter::new(&[100]);
+    let mut empty = coordinator(adapter, empty_store, 16, &[]);
+    empty.step().expect("steady empty step");
+    assert_eq!(
+        empty.adapter().scan_afters,
+        vec![100],
+        "an empty exchange anchored at the frontier does not rescan genesis"
+    );
+    assert_eq!(
+        empty.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis))
+    );
+
+    // A V4-style lookback anchored at a high frontier scans only its bounded
+    // lookback window, never genesis, on a fresh/empty coordinator.
+    let mut lookback_store = FakeStore::default();
+    lookback_store.genesis_claimed = true;
+    lookback_store.frontier = Some(ScanFrontier::new(
+        coord(100_000),
+        ScanFrontierOrigin::Genesis,
+    ));
+    let mut adapter = FakeAdapter::new(&[100_000]);
+    adapter.lookback_blocks = 5_000;
+    let mut lookback = coordinator(adapter, lookback_store, 16, &[]);
+    lookback.step().expect("bounded lookback step");
+    assert_eq!(
+        lookback.adapter().scan_afters,
+        vec![95_000],
+        "a lookback scan anchors at frontier-lookback, not genesis"
+    );
+}
+
+#[test]
+fn mixed_height_catch_up_does_not_regress_a_pool_ahead_of_the_chunk() {
+    let (a, b) = (pool(1), pool(2));
+    let cursors = vec![
+        StoredCursor::new(
+            a,
+            PoolSyncState::CatchingUp,
+            Some(coord(100_000)),
+            Some(coord(100_000)),
+        ),
+        StoredCursor::new(
+            b,
+            PoolSyncState::CatchingUp,
+            Some(coord(300_000)),
+            Some(coord(300_000)),
+        ),
+    ];
+    let store = FakeStore::seeded(cursors);
+    let adapter = FakeAdapter::new(&[500_000]);
+    let mut coordinator = coordinator(adapter, store, 16, &[a, b]);
+
+    let report = coordinator.run_until_complete(12).expect("converges");
+    assert!(
+        report.is_complete_for(coord(500_000)),
+        "mixed-height cohorts converge without CoverageRegression: {:?}",
+        report.min_synced_through()
+    );
+    assert_eq!(
+        coordinator.store().cursor(a).synced_through(),
+        Some(coord(500_000))
+    );
+    assert_eq!(
+        coordinator.store().cursor(b).synced_through(),
+        Some(coord(500_000))
+    );
+    assert_eq!(coordinator.store().cursor(a).state(), PoolSyncState::Ready);
+    assert_eq!(coordinator.store().cursor(b).state(), PoolSyncState::Ready);
+}
+
+#[test]
+fn windowed_frontier_without_genesis_claim_scans_unscanned_history_from_genesis() {
+    let discovered = pool(1);
+    let mut store = FakeStore::default();
+    store.frontier = Some(ScanFrontier::new(
+        coord(100_000),
+        ScanFrontierOrigin::Windowed,
+    ));
+    let mut adapter = FakeAdapter::new(&[100_000, 100_000]);
+    adapter.lookback_blocks = 5_000;
+    adapter.filter_events_after_block = true;
+    adapter.events = vec![FakeAdapter::event(discovered, 80_000, 1, 7).with_discovery(discovered)];
+    let mut coordinator = coordinator(adapter, store, 16, &[]);
+
+    coordinator.step().expect("windowed empty step");
+    assert_eq!(
+        coordinator.adapter().scan_afters,
+        vec![0],
+        "a Windowed frontier with no durable genesis claim must not skip older discovery history"
+    );
+    assert!(
+        coordinator.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolDiscovered { subject } if *subject == discovered
+        )),
+        "the Initialize below the windowed frontier must be discovered: {:?}",
+        coordinator.trace()
+    );
+}
+
+#[test]
+fn genesis_frontier_without_durable_claim_rescans_from_genesis_to_repair() {
+    let mut store = FakeStore::default();
+    store.frontier = Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis));
+    let adapter = FakeAdapter::new(&[100]);
+    let mut coordinator = coordinator(adapter, store, 16, &[]);
+
+    coordinator.step().expect("genesis repair scan");
+    assert_eq!(
+        coordinator.adapter().scan_afters,
+        vec![0],
+        "a Genesis frontier without the separate durable claim must rescan from genesis"
+    );
+    assert_eq!(
+        coordinator.store().scan_frontier().expect("frontier"),
+        Some(ScanFrontier::new(coord(100), ScanFrontierOrigin::Genesis))
+    );
+}
+
+#[test]
+fn live_cursor_without_durable_claim_scans_genesis_for_v2_v3_and_v4() {
+    for lookback in [0_u64, 5_000_u64] {
+        let subject = pool(1);
+        let mut store = FakeStore::seeded(vec![snapshotted(subject, 100_000)]);
+        store.frontier = Some(ScanFrontier::new(
+            coord(100_000),
+            ScanFrontierOrigin::Genesis,
+        ));
+        let mut adapter = FakeAdapter::new(&[100_000]);
+        adapter.lookback_blocks = lookback;
+        let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+        coordinator.step().expect("live genesis repair scan");
+        assert_eq!(
+            coordinator.adapter().scan_afters,
+            vec![0],
+            "a live cursor with no durable claim scans from genesis (lookback {lookback})"
+        );
+    }
+}
+
+#[test]
+fn live_cursor_with_windowed_frontier_without_claim_discovers_unscanned_initialize() {
+    let (known, discovered) = (pool(1), pool(2));
+    let mut store = FakeStore::seeded(vec![snapshotted(known, 100_000)]);
+    store.frontier = Some(ScanFrontier::new(
+        coord(100_000),
+        ScanFrontierOrigin::Windowed,
+    ));
+    let mut adapter = FakeAdapter::new(&[100_000, 100_000]);
+    adapter.lookback_blocks = 5_000;
+    adapter.filter_events_after_block = true;
+    adapter.events = vec![FakeAdapter::event(discovered, 80_000, 1, 9).with_discovery(discovered)];
+    let mut coordinator = coordinator(adapter, store, 16, &[known]);
+
+    coordinator.step().expect("live windowed history scan");
+    assert_eq!(
+        coordinator.adapter().scan_afters,
+        vec![0],
+        "a Windowed frontier with a live cursor and no claim must scan earlier history"
+    );
+    assert!(
+        coordinator.trace().iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolDiscovered { subject } if *subject == discovered
+        )),
+        "the old Initialize below the live cursor/frontier is discovered: {:?}",
+        coordinator.trace()
+    );
 }

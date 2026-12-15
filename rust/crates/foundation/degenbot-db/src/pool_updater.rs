@@ -1067,6 +1067,52 @@ impl<'db> PoolUpdaterDb<'db> {
         crate::sync::pool_sync::cursors_among_on(&connection, exchange_id, subjects)
     }
 
+    /// Every live (`catching_up` / `ready`) cursor for one exchange, scoped by
+    /// the state index rather than loading all cursor rows on every step.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the underlying
+    /// `SQLite` failure.
+    pub fn pool_sync_live_cursors(
+        &self,
+        exchange_id: i64,
+    ) -> Result<Vec<PoolSyncCursor>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::live_cursors_on(&connection, exchange_id)
+    }
+
+    /// Subjects left in `Snapshotting` for one exchange by a crashed
+    /// predecessor, read from the state index.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when a stored row does not decode, or the underlying
+    /// `SQLite` failure.
+    pub fn pool_sync_stale_snapshotting(
+        &self,
+        exchange_id: i64,
+    ) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::stale_snapshotting_on(&connection, exchange_id)
+    }
+
+    /// Whether one subject already has a durable sync cursor on this exchange.
+    /// Discovery identity checks use this indexed point read instead of
+    /// materializing every registered subject at startup.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on the underlying `SQLite` failure.
+    pub fn pool_sync_has_cursor(
+        &self,
+        exchange_id: i64,
+        subject: PoolSubject,
+    ) -> Result<bool, PoolSyncError> {
+        let connection = self.lock();
+        crate::sync::pool_sync::cursor_exists_on(&connection, exchange_id, subject)
+    }
+
     /// Every durable receipt position for one exchange, ordered by subject
     /// and position. Used by the coordinator's scan-level receipt cache.
     ///

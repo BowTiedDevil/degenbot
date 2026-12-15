@@ -851,6 +851,65 @@ pub trait PoolSyncStore {
     /// [`PoolSyncError`] on a decode or underlying failure.
     fn subjects(&self) -> Result<Vec<PoolSubject>, PoolSyncError>;
 
+    /// Every live (`CatchingUp` / `Ready`) cursor for this exchange. The
+    /// default keeps small/fake stores simple; indexed stores scope this to
+    /// live rows instead of materializing every cursor on each step.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn live_cursors(&self) -> Result<Vec<StoredCursor>, PoolSyncError> {
+        let subjects = self.subjects()?;
+        Ok(self
+            .cursors_among(&subjects)?
+            .into_iter()
+            .filter(|cursor| {
+                matches!(
+                    cursor.state(),
+                    PoolSyncState::CatchingUp | PoolSyncState::Ready
+                )
+            })
+            .collect())
+    }
+
+    /// Subjects a crashed predecessor left in `Snapshotting`.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn stale_snapshotting(&self) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        let subjects = self.subjects()?;
+        Ok(self
+            .cursors_among(&subjects)?
+            .into_iter()
+            .filter(|cursor| cursor.state() == PoolSyncState::Snapshotting)
+            .map(|cursor| cursor.subject())
+            .collect())
+    }
+
+    /// Whether one subject already has a durable cursor on this exchange.
+    /// Discovery identity checks use a point lookup instead of loading every
+    /// registered subject into process memory.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn contains_subject(&self, subject: PoolSubject) -> Result<bool, PoolSyncError> {
+        Ok(self.subjects()?.contains(&subject))
+    }
+
+    /// Whether the durable ADR-120 discovery-completeness fact
+    /// (`exchanges.discovered_from_genesis`) is already recorded. This is
+    /// separate from the scan-range frontier: a frontier never proves the
+    /// earlier history was covered by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn discovery_covered_from_genesis(&self) -> Result<bool, PoolSyncError> {
+        Ok(false)
+    }
+
     /// The exchange's durable discovery/event scan frontier, or `None` when
     /// no verified scan has recorded one yet. Distinct from per-pool coverage
     /// and never a completeness stamp (ADR-119 amendment U4).
@@ -1151,6 +1210,39 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         self.db.pool_sync_subjects(self.exchange_id)
     }
 
+    fn live_cursors(&self) -> Result<Vec<StoredCursor>, PoolSyncError> {
+        let cursors = self.db.pool_sync_live_cursors(self.exchange_id)?;
+        Ok(cursors
+            .into_iter()
+            .map(|cursor| {
+                StoredCursor::new(
+                    cursor.subject(),
+                    cursor.state(),
+                    cursor.snapshot(),
+                    cursor.synced_through(),
+                )
+            })
+            .collect())
+    }
+
+    fn stale_snapshotting(&self) -> Result<Vec<PoolSubject>, PoolSyncError> {
+        self.db.pool_sync_stale_snapshotting(self.exchange_id)
+    }
+
+    fn contains_subject(&self, subject: PoolSubject) -> Result<bool, PoolSyncError> {
+        self.db.pool_sync_has_cursor(self.exchange_id, subject)
+    }
+
+    fn discovery_covered_from_genesis(&self) -> Result<bool, PoolSyncError> {
+        let chain_id = self
+            .db
+            .exchange_chain_id(self.exchange_id)
+            .map_err(PoolSyncError::Db)?;
+        self.db
+            .exchange_discovered_from_genesis(chain_id, self.exchange_id)
+            .map_err(PoolSyncError::Db)
+    }
+
     fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError> {
         self.db.exchange_scan_frontier(self.exchange_id)
     }
@@ -1398,7 +1490,6 @@ pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
     store: S,
     exchange_id: i64,
     batch_limit: usize,
-    known: BTreeSet<PoolSubject>,
     discarded_through: BTreeMap<PoolSubject, u64>,
     trace: Vec<CoordinatorTrace>,
     last_head: Option<BlockCoordinate>,
@@ -1429,17 +1520,11 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         }
         let mut store = store;
         store.register(known_subjects)?;
-        // Durable enumeration: the store's persisted rows are the
-        // authority on which pools this exchange manages, so a restart
-        // catches up pools this process never saw registered.
-        let mut known: BTreeSet<PoolSubject> = store.subjects()?.into_iter().collect();
-        known.extend(known_subjects.iter().copied());
         Ok(Self {
             adapter,
             store,
             exchange_id,
             batch_limit,
-            known,
             discarded_through: BTreeMap::new(),
             trace: Vec::new(),
             last_head: None,
@@ -1537,7 +1622,6 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         subjects: &[PoolSubject],
     ) -> Result<u64, CoordinatorError> {
         let inserted = self.store.register(subjects)?;
-        self.known.extend(subjects.iter().copied());
         Ok(inserted)
     }
 
@@ -1551,14 +1635,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     ///
     /// [`CoordinatorError::Store`] when the store refuses.
     pub fn recover_stale_snapshotting(&mut self) -> Result<u64, CoordinatorError> {
-        let known: Vec<PoolSubject> = self.known.iter().copied().collect();
-        let stale: Vec<PoolSubject> = self
-            .store
-            .cursors_among(&known)?
-            .into_iter()
-            .filter(|cursor| cursor.state() == PoolSyncState::Snapshotting)
-            .map(|cursor| cursor.subject())
-            .collect();
+        let stale: Vec<PoolSubject> = self.store.stale_snapshotting()?;
         if stale.is_empty() {
             return Ok(0);
         }
@@ -1640,10 +1717,6 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             max_steps,
             report: self.store.report()?,
         })
-    }
-
-    fn known_subjects(&self) -> Vec<PoolSubject> {
-        self.known.iter().copied().collect()
     }
 
     /// Partition snapshotted cursors into the live set catch-up may
@@ -1810,10 +1883,19 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 }
             }
         };
-        let known = self.known_subjects();
+        // A scan-range frontier never proves earlier discovery history by
+        // itself: only the separate durable ADR-120 completeness claim allows
+        // anchoring above genesis. Without it (Windowed frontier, or a Genesis
+        // frontier whose claim write crashed) scan from genesis to establish or
+        // repair the claim.
+        let durable_discovery_covered = self.store.discovery_covered_from_genesis()?;
+        let frontier_anchor = stored_frontier
+            .filter(|_| !frontier_stale && durable_discovery_covered)
+            .filter(|frontier| frontier.coordinate().block_number() <= head.block_number())
+            .map(|frontier| frontier.coordinate());
         let cursors: Vec<StoredCursor> = self
             .store
-            .cursors_among(&known)?
+            .live_cursors()?
             .into_iter()
             .filter(|cursor| {
                 matches!(
@@ -1840,7 +1922,14 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // anything commits: a reorg between head selection and the scan must
             // not let discovery rows, coverage, or a durable claim land from a
             // now-noncanonical head.
-            let after_block = 0;
+            //
+            // A durable canonical frontier anchors a restart/steady-state empty
+            // scan above genesis instead of rescanning the whole history on every
+            // fresh coordinator or pending-only step.
+            let lookback = self.adapter.discovery_lookback_blocks();
+            let after_block = frontier_anchor.map_or(0, |coordinate| {
+                coordinate.block_number().saturating_sub(lookback)
+            });
             let receipt = match self.adapter.scan_events(after_block, head) {
                 Ok(receipt) => receipt,
                 // A range the node no longer serves cannot discover anything.
@@ -1880,7 +1969,24 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             .map(BlockCoordinate::block_number)
             .min()
             .unwrap_or(head.block_number());
-        let after_block = coverage_floor.saturating_sub(self.adapter.discovery_lookback_blocks());
+        let default_after = if durable_discovery_covered {
+            coverage_floor.saturating_sub(self.adapter.discovery_lookback_blocks())
+        } else {
+            0
+        };
+        // Enumeration-backed families (lookback 0) may anchor a caught-up
+        // cohort at the durable frontier instead of over their coverage; a
+        // family with a discovery lookback (V4) must keep rescanning that
+        // lookback window because a creation log can arrive below coverage.
+        let after_block = match frontier_anchor {
+            Some(frontier)
+                if self.adapter.discovery_lookback_blocks() == 0
+                    && coverage_floor >= frontier.block_number() =>
+            {
+                coverage_floor.max(frontier.block_number())
+            }
+            _ => default_after,
+        };
         let chunk_end = coverage_floor.saturating_add(CATCH_UP_SCAN_CHUNK_BLOCKS);
         let catch_up_complete = chunk_end >= head.block_number();
         let through = if catch_up_complete {
@@ -2059,7 +2165,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // allowed to reach a pool with no cursor row. Its apply writes
             // the family row the registration door demands, and the row,
             // the `Discovered` cursor and the receipt are ONE commit (D2).
-            let creates = self.creates_unregistered(event);
+            let creates = self.creates_unregistered(event)?;
             let Some(cursor) = snapshotted.get(&subject) else {
                 if creates {
                     self.sequence_discovery(
@@ -2166,8 +2272,20 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 });
             }
         }
-        let discoveries = self.unregistered_discoveries(&to_apply);
-        let advancing: Vec<PoolSubject> = snapshotted.keys().copied().collect();
+        let discoveries = self.unregistered_discoveries(&to_apply)?;
+        // Mixed-height cohorts: only pools at or behind this chunk's `through`
+        // advance. A pool already ahead of `through` (for example after a
+        // restart/migration or a lower ceiling) is not regressed and joins when
+        // a later chunk reaches its coordinate.
+        let advancing: Vec<PoolSubject> = snapshotted
+            .iter()
+            .filter(|(_, cursor)| {
+                cursor
+                    .synced_through()
+                    .is_some_and(|coord| coord.block_number() <= through.block_number())
+            })
+            .map(|(subject, _)| *subject)
+            .collect();
         self.commit_scan(
             &to_apply,
             receipts,
@@ -2214,10 +2332,14 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// Whether `event` creates a pool this coordinator has not registered:
     /// the one case where an event may reach a subject with no cursor row,
     /// because its own apply writes the family row (B4-C3).
-    fn creates_unregistered(&self, event: &PoolSyncEvent<A::EventPayload>) -> bool {
-        event
-            .discovers()
-            .is_some_and(|discovered| !self.known.contains(&discovered))
+    fn creates_unregistered(
+        &self,
+        event: &PoolSyncEvent<A::EventPayload>,
+    ) -> Result<bool, CoordinatorError> {
+        let Some(discovered) = event.discovers() else {
+            return Ok(false);
+        };
+        Ok(!self.store.contains_subject(discovered)?)
     }
 
     /// The unregistered pools the just-sequenced events CREATE, in canonical
@@ -2228,17 +2350,17 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     fn unregistered_discoveries(
         &self,
         applied: &[&PoolSyncEvent<A::EventPayload>],
-    ) -> Vec<PoolSubject> {
+    ) -> Result<Vec<PoolSubject>, CoordinatorError> {
         let mut discoveries: Vec<PoolSubject> = Vec::new();
         let mut seen: BTreeSet<PoolSubject> = BTreeSet::new();
         for event in applied {
             if let Some(discovered) = event.discovers() {
-                if !self.known.contains(&discovered) && seen.insert(discovered) {
+                if !self.store.contains_subject(discovered)? && seen.insert(discovered) {
                     discoveries.push(discovered);
                 }
             }
         }
-        discoveries
+        Ok(discoveries)
     }
 
     /// Commit one scan's sequenced work: mark late arrivals for a
@@ -2283,7 +2405,6 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             Some(frontier),
         )?;
         for subject in discoveries {
-            self.known.insert(*subject);
             self.trace
                 .push(CoordinatorTrace::PoolDiscovered { subject: *subject });
         }
