@@ -1,5 +1,5 @@
 //! `degenbot._ffi.cancel.CancelHandle` — the cooperative cancel flag for the
-//! long-running updater chunk loops (`run_aave_update`).
+//! long-running updater run loops (`run_pool_update` / `run_aave_update`).
 //!
 //! The cancel flag is a generic primitive (an `Arc<AtomicBool>`-backed
 //! handle), NOT pool-specific: the pool and Aave updater seams reuse it
@@ -15,20 +15,24 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 /// `degenbot._ffi.cancel.CancelHandle` — the cooperative cancel flag for the
-/// long-running updater loops (`run_aave_update`).
+/// long-running updater loops (`run_pool_update` / `run_aave_update`).
 ///
-/// Construct up front; pass to `run_aave_update`; a
-/// `signal.SIGINT` handler (installed by the CLI driver) calls `.cancel()` to
-/// stop the run at the next chunk boundary. The loop polls the flag between
-/// chunks (NOT mid-chunk) so a cancel never breaks the chunk's atomicity — the
-/// in-flight chunk completes (commit or rollback) before the run returns, the
-/// committed chunks stay durable.
+/// Construct up front; pass to `run_pool_update` or `run_aave_update`. The
+/// pool continuous-follow entry installs a process SIGINT-to-cancel bridge for
+/// the detached run (a Python signal handler cannot execute while the GIL is
+/// detached inside Rust), so Ctrl+C sets this flag at the next safe boundary.
+/// A caller-installed `signal.SIGINT` handler may also call `.cancel()`; Python's
+/// own handler runs when control returns to Python, so a handler that wants the
+/// cancelled report returned must not raise `KeyboardInterrupt`. The loop polls
+/// the flag between chunks (NOT mid-chunk) so a cancel never breaks the chunk's
+/// atomicity — the in-flight chunk completes (commit or rollback) before the run
+/// returns, the committed chunks stay durable.
 ///
 /// This is preferred over a module-level `set_cancel()` accessor (a
 /// `OnceLock<Arc<AtomicBool>>`): the handle is per-run (no global mutable
 /// state, no race between concurrent runs, no stale global stuck "set" after
 /// a run), + Python owns the lifetime (drop after the run). Mirrors the
-/// `Arc<AtomicBool>` the core `run_aave_update` take.
+/// `Arc<AtomicBool>` the updater cores take.
 #[pyclass(name = "CancelHandle", module = "degenbot._ffi.cancel")]
 pub struct CancelHandle {
     /// The shared flag the chunk loop polls between chunks. `Arc`-cloned into

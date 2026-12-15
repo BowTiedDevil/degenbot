@@ -40,9 +40,14 @@ def test_public_db_mirror_matches_authoritative_stub() -> None:
     assert "Erc20TokenRow" in _stub_exports(ROOT_STUB)
 
 
-def test_updater_exports_only_retained_verification_and_cancel() -> None:
-    assert set(public_updater.__all__) == {"CancelHandle", "verify_liquidity_map"}
+def test_updater_exports_coordinator_run_verification_and_cancel() -> None:
+    assert set(public_updater.__all__) == {
+        "CancelHandle",
+        "run_pool_update",
+        "verify_liquidity_map",
+    }
     assert public_updater.CancelHandle is FFI.cancel.CancelHandle
+    assert public_updater.run_pool_update is FFI.pool.run_pool_update
     assert public_updater.verify_liquidity_map is FFI.pool.verify_liquidity_map
 
 

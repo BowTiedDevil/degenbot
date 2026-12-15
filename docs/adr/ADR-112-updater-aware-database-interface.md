@@ -56,8 +56,9 @@ surface: the pool coordinator (``run_exchange_sync`` / ``run_exchange_forever``)
 is the sole pool writer, per-pool ``pool_sync_cursors`` plus
 ``pool_sync_event_receipts`` and ``exchange_scan_frontiers`` are the progress
 truth, legacy ``exchanges`` markers are metadata only, and no Python pool-chunk,
-exchange-marker, row-input, or pool-run entry remains. M1.7h made exchange and
-pool-manager configuration D9's shared-participation
+exchange-marker, or row-input entry remains; the coordinator-backed
+``run_pool_update`` entry routes the same shared one-shot/follow run. M1.7h made
+exchange and pool-manager configuration D9's shared-participation
 capability: `ExchangeConfigWriter` owns one write handle and the shared maintenance hold for its
 lifetime (exclusive maintenance is refused while it lives and it is refused while one runs),
 writes each operation in one transaction, creates a new exchange `cold_boot`/no-marker/inactive,

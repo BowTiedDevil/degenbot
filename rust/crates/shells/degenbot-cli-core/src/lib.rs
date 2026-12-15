@@ -94,9 +94,9 @@ pub use report::{
     schema_state_label, AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry,
     AaveUpdateOutcome, ActivateOutcome, ClearUpdaterOutcome, CommandOutcome, CommandReport,
     ConfigReport, ConfigValue, CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome,
-    CoordinatedSync, CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind,
-    ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport, PoolReinit,
-    PoolReport, StrategyReport,
+    CoordinatedPolicy, CoordinatedSync, CutoverOutcome, DatabaseReport, DeactivateOutcome,
+    DryRunKind, ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport,
+    PoolReinit, PoolReport, StrategyReport,
 };
 pub use strategy::{
     descriptor, descriptors, EndpointSummary, MutationOutcome, StrategyCommand, StrategyFacet,

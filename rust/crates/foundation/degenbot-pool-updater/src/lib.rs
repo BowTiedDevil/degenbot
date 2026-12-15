@@ -27,6 +27,7 @@
 //! live in `degenbot-python` (a later task).
 
 pub mod boot_gap;
+pub mod chain_sync;
 pub mod coordinator;
 pub mod coordinator_run;
 pub mod family_sync;
@@ -51,6 +52,11 @@ pub use boot_gap::{
     BootClocks, BootGapDisposition, BootGapInflation, BootGapPolicy, BootGapReading,
     BootGapRefusal, FamilyClock, OverrideSource, BOOT_GAP_OVERRIDE_ENV, BOOT_GAP_OVERRIDE_FLAG,
     DEFAULT_MAX_BOOT_GAP,
+};
+pub use chain_sync::{
+    production_plan, run_chain_sync, ChainSyncBatch, ChainSyncExchange, ChainSyncOutcome,
+    ChainSyncPolicy, ChainSyncReport, COORDINATED_BATCH_SIZE, COORDINATED_MAX_IN_FLIGHT,
+    DEFAULT_FOLLOW_POLL_MS,
 };
 pub use coordinator::{
     AbortReason, AdapterError, CoordinatorError, CoordinatorTrace, CoverageAdvance,

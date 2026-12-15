@@ -96,7 +96,7 @@ one data-driven pair.
 
 | Command | Flags | Behaviour |
 |---|---|---|
-| `pool update` | `--to-block <BLOCK>`, `--chunk <BLOCKS>` (default only; non-default refused), `--max-block-range <BLOCKS>` (default only; non-default refused), `--verify-all` / `--no-verify-all` (default: off; `--verify-all` is refused), `--verify-all-interval <BLOCKS>` | Coordinator-driven: every activated exchange advances through per-pool snapshot/synced-through cursors toward the target ceiling, with fresh per-batch pins. Catch-up scans commit in bounded 100,000-block chunks (`CATCH_UP_SCAN_CHUNK_BLOCKS`); snapshot batches follow once catch-up reaches the head. Discovery uses each family’s factory census and creation-event scan; no bootstrap command or registry manifest exists. |
+| `pool update` | `--to-block <BLOCK>`, `--follow` (mutually exclusive with `--to-block`) | Shared coordinator-driven: one-shot advances every activated exchange through per-pool snapshot/synced-through cursors toward the target ceiling with fresh per-batch pins; `--follow` follows continuously until cooperative cancel/SIGINT and returns a truthful durable partial report. Reports derive from per-pool rows, coverage floor, committed batches, exchange scan frontier, and last head; no exchange-wide stamp. Retired `--chunk`, `--max-block-range`, `--checkpoint-cadence`, verification flags, and `pool sync` are unknown argv. Discovery uses each family’s factory census and creation-event scan; no bootstrap command or registry manifest exists. |
 | `pool reset` | `--chain <CHAIN>` and `--name <NAME>` (both required), `--dry-run` | Reset exactly ONE exchange: purge its pools, liquidity maps, and continuous evidence, then re-seed the cold-boot substrate a fresh activation writes, in one transaction under the exclusive maintenance fence. There is no all-exchanges form. |
 | `pool verify` | `--rpc-url <URL>`, `--chain <CHAIN_ID>`, `--block <BLOCK>`, `--pool <POOL>`, `--family <v3\|v4>` (all required), `--pool-manager <ADDRESS>` (V4 only) | Compare a pool's committed liquidity map against on-chain truth at `--block`; prints GREEN/RED with named divergences. |
 
@@ -104,12 +104,17 @@ one data-driven pair.
 `<number>`) with an optional `:offset`, e.g. `latest:-64` or `safe:128`.
 `aave update` accepts the same vocabulary.
 
-`pool update` is coordinator-driven: an omitted `--to-block` (or a bare
-`latest`, which states no ceiling) drives until no pool is pending; a numeric
-target or other tag resolves to an exact target ceiling. The coordinator owns
-cold start and follow; the legacy forward pool-sync engine, its knobs, and the
-exchange-marker liquidity authority are gone. Shared Aave continuous machinery
-and shared transaction primitives stay; reports derive from per-pool rows.
+`pool update` is coordinator-driven through the shared `run_chain_sync` entry:
+one-shot (an omitted `--to-block` or a bare `latest` drives until no pool is
+pending; a numeric target or other tag resolves to an exact target ceiling) and
+`--follow` (continuous until cooperative cancel/SIGINT, returning the durable
+partial report; exit 0 on operator cancel, typed nonzero on a coordinator
+failure). The Python `degenbot.updater.run_pool_update` entry routes the same
+one-shot/follow policies through that shared entry and installs a Unix
+SIGINT-to-cancel bridge around detached follow runs. The legacy forward pool-sync
+engine, its knobs, and the exchange-marker liquidity authority are gone; reports
+derive from per-pool rows plus scan frontier/last-head evidence. Shared Aave
+continuous machinery and shared transaction primitives stay.
 
 ### `degenbot aave`
 

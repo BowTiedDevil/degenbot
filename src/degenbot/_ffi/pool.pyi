@@ -3,16 +3,61 @@
 
 """
 The `degenbot._ffi.pool` Python submodule (declarative `#[pymodule]`),
-exposing only the read-only liquidity-map verification function
-`verify_liquidity_map`. No Python pool-run entry remains: the pool
-coordinator is driven from Rust/CLI. The parent module registers the
-submodule itself and its `sys.modules` entry. `CancelHandle` is registered
-by `crate::cancel::cancel` (shared with the Aave updater seam).
+exposing the shared coordinator's `run_pool_update` (one-shot and
+continuous-follow policies) and the read-only liquidity-map verification
+function `verify_liquidity_map`. The parent
+module registers the submodule itself and its `sys.modules` entry.
+`CancelHandle` is registered by `crate::cancel::cancel` (shared with the
+Aave updater seam).
 """
 
 from typing import SupportsIndex
 
-__all__ = ["verify_liquidity_map"]
+from .cancel import CancelHandle
+
+__all__ = ["run_pool_update", "verify_liquidity_map"]
+
+def run_pool_update(
+    database_path: str,
+    chain_id: SupportsIndex,
+    to_block: SupportsIndex | None,
+    rpc_url: str,
+    cancel_handle: CancelHandle,
+    *,
+    follow: bool = False,
+    poll_interval_ms: SupportsIndex = ...,
+) -> dict:
+    """
+    `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,
+    rpc_url, cancel_handle, *, follow=False, poll_interval_ms=250) -> dict`
+
+    Drive the shared Rust pool coordinator for every active exchange on
+    `chain_id`. One-shot mode drives toward the `to_block` target ceiling
+    (`None` drives until no pool is pending) and returns only a complete or
+    cancelled report; an incomplete run raises `ValueError`. `follow=True`
+    follows every active exchange until `cancel_handle.cancel()` or SIGINT and
+    returns the durable partial report with `outcome == "cancelled"`; `follow`
+    and `to_block` are mutually exclusive. Retired legacy width and
+    verification kwargs are not accepted.
+
+    On Unix the binding installs a SIGINT-to-cancel bridge for the duration of a
+    follow run (a Python signal handler cannot execute while the GIL is detached
+    inside the Rust loop). Ctrl+C therefore stops the next safe boundary instead
+    of appearing stuck. Python's own SIGINT handler still runs when control
+    returns to Python; the default raises `KeyboardInterrupt` after the run
+    stops, while a handler that returns normally (for example one calling
+    `cancel_handle.cancel()`) lets the cancelled report dict be returned.
+
+    The report dict carries the derived per-pool state counts, target, coverage
+    floor, committed batches, per-exchange terminal state, scan frontier, and
+    last head — no exchange-wide liquidity stamp. A cooperative cancel returns a
+    report rather than raising; only a real coordinator/transport failure or an
+    incomplete one-shot raises `ValueError`.
+
+    The GIL is released across the whole run (`py.detach`). This entry must not
+    be called from within an existing tokio runtime; the core drives the shared
+    runtime.
+    """
 
 def verify_liquidity_map(
     database_path: str,
@@ -67,5 +112,6 @@ def verify_liquidity_map(
     """
 
 __all__ = [
+    "run_pool_update",
     "verify_liquidity_map",
 ]

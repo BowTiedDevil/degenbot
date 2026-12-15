@@ -61,11 +61,8 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
     let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: Some("bogus".to_string()),
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -98,11 +95,8 @@ fn pool_update_default_and_latest_take_no_target_read() {
         let prompter = NoPrompt::new();
         let outcome = run(
             &Command::Pool(PoolCommand::Update {
-                chunk_size: 10_000,
-                max_block_range: 10_000,
+                follow: false,
                 to_block: to_block.clone(),
-                verify_all: false,
-                verify_all_interval: 1_000_000,
             }),
             &ctx,
             &prompter,
@@ -125,62 +119,23 @@ fn pool_update_default_and_latest_take_no_target_read() {
 }
 
 #[test]
-fn pool_update_refuses_the_retired_chunk_loop_inputs() {
-    // The coordinator commits one snapshot batch at one explicit pin, discovers
-    // through the family's own census and creation events, and performs no
-    // pre-commit verification. Each retired input is refused before any dial
-    // rather than accepted and ignored.
+fn pool_follow_and_to_block_are_mutually_exclusive() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = env_with_rpc();
     let ctx = CliContext::new(&e).with_database(db.display().to_string());
-    let prompter = NoPrompt::new();
-    let cases = [
-        (
-            PoolCommand::Update {
-                chunk_size: 500,
-                max_block_range: 10_000,
-                to_block: Some("100".to_string()),
-                verify_all: false,
-                verify_all_interval: 1_000_000,
-            },
-            "--chunk 500",
-        ),
-        (
-            PoolCommand::Update {
-                chunk_size: 10_000,
-                max_block_range: 512,
-                to_block: Some("100".to_string()),
-                verify_all: false,
-                verify_all_interval: 1_000_000,
-            },
-            "--max-block-range 512",
-        ),
-        (
-            PoolCommand::Update {
-                chunk_size: 10_000,
-                max_block_range: 10_000,
-                to_block: Some("100".to_string()),
-                verify_all: true,
-                verify_all_interval: 1_000_000,
-            },
-            "--verify-all",
-        ),
-    ];
-    for (command, expected) in cases {
-        let outcome = run(&Command::Pool(command), &ctx, &prompter);
-        assert_eq!(outcome.exit_code, ExitCode::Failure, "{expected}");
-        match outcome.error() {
-            Some(CliError::InvalidArgument(message)) => {
-                assert!(
-                    message.contains(expected),
-                    "{expected}: the refusal names the flag: {message}"
-                );
-            }
-            other => panic!("{expected}: expected the typed refusal, got {other:?}"),
-        }
-    }
-    assert_eq!(*prompter.calls.borrow(), 0);
+    let outcome = run(
+        &Command::Pool(PoolCommand::Update {
+            follow: true,
+            to_block: Some("100".to_string()),
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(
+        matches!(outcome.error(), Some(CliError::InvalidArgument(message)) if message.contains("--follow"))
+    );
 }
 
 #[test]
@@ -197,11 +152,8 @@ fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
     cancel.cancel();
     let outcome = run_with_cancel(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: Some("100".to_string()),
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -234,6 +186,50 @@ fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
 }
 
 #[test]
+fn pool_follow_cancel_is_a_truthful_follow_cancelled_report() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    {
+        let (handle, _state) = FixtureDb::open_for_writes(&db).unwrap();
+        let exchange = handle
+            .upsert_exchange(8453, "uniswap_v3", Address::repeat_byte(0xf2), None)
+            .unwrap();
+        handle.set_exchange_active(exchange.id, true).unwrap();
+    }
+    let e = env_with_rpc();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let outcome = run_with_cancel(
+        &Command::Pool(PoolCommand::Update {
+            follow: true,
+            to_block: None,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+        &cancel,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { sync, .. })) = outcome.report()
+    else {
+        panic!("expected UpdatedCoordinated, got {:?}", outcome.report());
+    };
+    assert_eq!(
+        sync.outcome,
+        degenbot_cli_core::CoordinatedOutcome::Cancelled
+    );
+    assert!(sync.policy.is_follow());
+    assert!(!sync.is_complete());
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(lines[0].contains("follow cancelled"), "{lines:?}");
+    assert!(!lines[0].contains("complete —"), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("policy follow")),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
     // A numeric target takes no chain read, the CLI's live-provider wrapper
     // builds an HTTP transport WITHOUT dialing (connection-pool construction is
@@ -246,11 +242,8 @@ fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
     let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: Some("100".to_string()),
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -295,11 +288,8 @@ fn pool_update_cancel_is_a_truthful_incomplete_report() {
     cancel.cancel();
     let outcome = run_with_cancel(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: Some("100".to_string()),
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -335,6 +325,107 @@ fn pool_update_cancel_is_a_truthful_incomplete_report() {
 }
 
 #[test]
+fn pool_update_pre_cancel_reports_durable_pending_pool_without_rpc() {
+    // B21-C2: a cancelled report is derived from durable state, not from the
+    // (empty) list of runs the coordinator happened to start. A pending pool
+    // seeded before the run must appear in the cancelled report even though the
+    // handle was already cancelled and no client was dialed.
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let exchange_id = {
+        let (handle, _state) = FixtureDb::open_for_writes(&db).unwrap();
+        let exchange = handle
+            .upsert_exchange(8453, "uniswap_v2", Address::repeat_byte(0xf1), None)
+            .unwrap();
+        handle.set_exchange_active(exchange.id, true).unwrap();
+        exchange.id
+    };
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 8453, ?1), (2, 8453, ?2)",
+        rusqlite::params![
+            Address::repeat_byte(0x01).to_checksum(None),
+            Address::repeat_byte(0x02).to_checksum(None),
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+         VALUES (1, ?1, 8453, 'uniswap_v2', 1, 2, ?2)",
+        rusqlite::params![Address::repeat_byte(0x81).to_checksum(None), exchange_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+         VALUES (1, 3, 3, 1000)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+         VALUES ('pool', 1, ?1, 'discovered')",
+        rusqlite::params![exchange_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+         VALUES (?1, 80, ?2, 'windowed')",
+        rusqlite::params![exchange_id, alloy::primitives::B256::repeat_byte(0xab).to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let e = env_with_rpc();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let outcome = run_with_cancel(
+        &Command::Pool(PoolCommand::Update {
+            follow: false,
+            to_block: Some("100".to_string()),
+        }),
+        &ctx,
+        &NoPrompt::new(),
+        &cancel,
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { sync, .. })) = outcome.report()
+    else {
+        panic!("expected UpdatedCoordinated, got {:?}", outcome.report());
+    };
+    assert_eq!(
+        sync.outcome,
+        degenbot_cli_core::CoordinatedOutcome::Cancelled
+    );
+    assert_eq!(sync.total, 1);
+    assert_eq!(sync.discovered, 1);
+    assert_eq!(sync.pending(), 1);
+    assert_eq!(sync.exchanges.len(), 1);
+    assert_eq!(sync.exchanges[0].name, "uniswap_v2");
+    assert_eq!(
+        sync.exchanges[0].stop,
+        degenbot_pool_updater::RunStop::Cancelled
+    );
+    assert_eq!(sync.exchanges[0].pending, 1);
+    assert_eq!(sync.exchanges[0].coverage, None);
+    assert_eq!(sync.exchanges[0].last_head, None);
+    assert!(sync.exchanges[0].scan_frontier.is_some());
+    assert!(!sync.is_complete());
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(lines[0].contains("cancelled"), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("pending 1")),
+        "{lines:?}"
+    );
+    assert!(!lines[0].contains("complete —"), "{lines:?}");
+}
+
+#[test]
 fn pool_update_without_a_chain_id_is_a_config_failure() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
@@ -343,11 +434,8 @@ fn pool_update_without_a_chain_id_is_a_config_failure() {
     let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: None,
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -437,11 +525,8 @@ fn prompt_plans_are_none_for_both_pool_arms() {
     let ctx = CliContext::new(&e);
     assert_eq!(
         PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: None,
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }
         .prompt_plan(&ctx),
         PromptPlan::None
@@ -665,11 +750,8 @@ fn drop_failure_message(db_path: &Path) -> String {
     let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block: Some("100".to_string()),
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -782,6 +864,14 @@ struct StubNode {
 
 impl StubNode {
     fn spawn(refuse_finalized: bool) -> Self {
+        Self::spawn_with(refuse_finalized, false)
+    }
+
+    fn spawn_empty_factory(refuse_finalized: bool) -> Self {
+        Self::spawn_with(refuse_finalized, true)
+    }
+
+    fn spawn_with(refuse_finalized: bool, empty_factory: bool) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -791,7 +881,7 @@ impl StubNode {
             while !flag.load(std::sync::atomic::Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _addr)) => {
-                        let _ = answer(&mut stream, refuse_finalized);
+                        let _ = answer(&mut stream, refuse_finalized, empty_factory);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -811,7 +901,11 @@ impl Drop for StubNode {
     }
 }
 
-fn answer(stream: &mut std::net::TcpStream, refuse_finalized: bool) -> std::io::Result<()> {
+fn answer(
+    stream: &mut std::net::TcpStream,
+    refuse_finalized: bool,
+    empty_factory: bool,
+) -> std::io::Result<()> {
     use std::io::{Read, Write};
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
     let mut buf = Vec::new();
@@ -849,6 +943,36 @@ fn answer(stream: &mut std::net::TcpStream, refuse_finalized: bool) -> std::io::
     let response = match request["method"].as_str().unwrap_or_default() {
         "eth_getLogs" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": []}),
         "eth_chainId" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"}),
+        "eth_blockNumber" if empty_factory => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": format!("0x{:x}", STUB_LATEST),
+        }),
+        "eth_call" if empty_factory => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": format!("0x{}", alloy::hex::encode([0u8; 32])),
+        }),
+        "eth_getBlockByNumber" if empty_factory => {
+            let tag = request["params"][0].as_str().unwrap_or_default();
+            let number = match tag {
+                "latest" => Some(STUB_LATEST),
+                "finalized" => Some(STUB_FINALIZED),
+                _ => tag
+                    .strip_prefix("0x")
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok()),
+            };
+            match number {
+                Some(number) => {
+                    serde_json::json!({"jsonrpc": "2.0", "id": id, "result": block(number)})
+                }
+                None => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32602, "message": "unexpected block id"},
+                }),
+            }
+        }
         "eth_getBlockByNumber" => match request["params"][0].as_str().unwrap_or_default() {
             "latest" => {
                 serde_json::json!({"jsonrpc": "2.0", "id": id, "result": block(STUB_LATEST)})
@@ -942,11 +1066,8 @@ fn run_coordinated_update_against(
     let prompter = NoPrompt::new();
     run(
         &Command::Pool(PoolCommand::Update {
-            chunk_size: 10_000,
-            max_block_range: 10_000,
+            follow: false,
             to_block,
-            verify_all: false,
-            verify_all_interval: 1_000_000,
         }),
         &ctx,
         &prompter,
@@ -980,6 +1101,47 @@ fn pool_update_no_longer_reads_the_finalized_tag() {
              read rather than on the finalized tag: {other:?}"
         ),
     }
+}
+
+#[test]
+fn pool_update_empty_exchange_with_explicit_ceiling_is_complete_and_exits_zero() {
+    // B21-C1: an active exchange whose discovery census finds zero pools has no
+    // coverage floor to state, but an explicit one-shot ceiling over a completed
+    // scan is complete — not a false INCOMPLETE / failing update.
+    let node = StubNode::spawn_empty_factory(false);
+    let outcome = run_coordinated_update_against(&node.url, Some("100".to_string()));
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { sync, .. })) = outcome.report()
+    else {
+        panic!("expected UpdatedCoordinated, got {:?}", outcome.report());
+    };
+    assert_eq!(
+        sync.outcome,
+        degenbot_cli_core::CoordinatedOutcome::Complete
+    );
+    assert_eq!(sync.target, Some(100));
+    assert_eq!(sync.total, 0);
+    assert_eq!(sync.min_synced_through, None);
+    assert_eq!(sync.exchanges.len(), 1);
+    assert_eq!(
+        sync.exchanges[0].stop,
+        degenbot_pool_updater::RunStop::Complete
+    );
+    assert!(
+        sync.is_complete(),
+        "empty exchange reaches explicit ceiling"
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(
+        lines[0].contains("complete — target 100 reached"),
+        "{lines:?}"
+    );
+    assert!(!lines[0].contains("INCOMPLETE"), "{lines:?}");
 }
 
 /// A registry row the deleted backfill mode wrote for one exchange. Only a

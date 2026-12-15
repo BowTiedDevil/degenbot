@@ -22,9 +22,11 @@ use degenbot_db::sync::{
 };
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    assemble_v2_run, drive_assembled, run_exchange_forever, run_exchange_sync,
-    run_exchanges_forever, run_exchanges_sync, CoordinatorRunError, CoordinatorRunReport,
-    ExchangeSpec, PoolFamily, RunStop, V4SnapshotReadPlan,
+    assemble_v2_run,
+    chain_sync::{run_chain_sync, ChainSyncOutcome, ChainSyncPolicy},
+    drive_assembled, run_exchange_forever, run_exchange_sync, run_exchanges_forever,
+    run_exchanges_sync, CoordinatorRunError, CoordinatorRunReport, ExchangeSpec, PoolFamily,
+    RunStop, V4SnapshotReadPlan,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -3277,4 +3279,204 @@ fn forever_repairs_live_cursor_null_claim_from_genesis_for_v2_v3_and_v4() {
         assert_eq!(report.view.total(), 1);
         drop(dir);
     }
+}
+
+#[test]
+fn chain_follow_cancels_with_durable_partial_and_restarts_to_completion() {
+    let (_dir, path, exchange_id) = seeded_v2();
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            params![exchange_id],
+        )
+        .unwrap();
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let stopper_cancel = std::sync::Arc::clone(&cancel);
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stopper_cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let report = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_chain_sync(
+            &updater,
+            provider(&stub),
+            CHAIN,
+            ChainSyncPolicy::Follow {
+                poll_interval: std::time::Duration::from_millis(5),
+            },
+            cancel.as_ref(),
+            plan(),
+        )
+        .unwrap()
+    };
+    stopper.join().unwrap();
+    assert_eq!(report.outcome, ChainSyncOutcome::Cancelled);
+    assert!(report.policy.is_follow());
+    assert!(!report.is_complete());
+    assert_eq!(report.total, 1);
+    assert!(
+        !report.batches.is_empty(),
+        "follow committed a snapshot batch"
+    );
+    assert!(report.exchanges[0].scan_frontier.is_some());
+    assert!(report.exchanges[0].last_head.is_some());
+
+    // Restarting the same coordinator-backed chain resumes from the durable rows
+    // and completes one-shot.
+    let cancel = AtomicBool::new(false);
+    let restarted = {
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        run_chain_sync(
+            &updater,
+            provider(&stub),
+            CHAIN,
+            ChainSyncPolicy::OneShot { ceiling: Some(88) },
+            &cancel,
+            plan(),
+        )
+        .unwrap()
+    };
+    assert_eq!(restarted.outcome, ChainSyncOutcome::Complete);
+    assert!(restarted.is_complete());
+    assert_eq!(restarted.target, Some(88));
+}
+
+#[test]
+fn chain_one_shot_empty_factory_with_explicit_ceiling_is_complete() {
+    let (_dir, path, exchange_id) = empty_exchange_v2();
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            params![exchange_id],
+        )
+        .unwrap();
+    let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_chain_sync(
+        &updater,
+        provider(&stub),
+        CHAIN,
+        ChainSyncPolicy::OneShot { ceiling: Some(88) },
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(report.outcome, ChainSyncOutcome::Complete);
+    assert_eq!(report.total, 0);
+    assert_eq!(report.min_synced_through, None);
+    assert_eq!(report.exchanges.len(), 1);
+    assert_eq!(report.exchanges[0].stop, RunStop::Complete);
+    assert!(
+        report.is_complete(),
+        "empty exchange completes for explicit ceiling"
+    );
+}
+
+#[test]
+fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
+    let (_dir, path, first) = seeded_v2();
+    {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let second = db
+            .upsert_exchange(CHAIN, "pancakeswap_v2", Address::repeat_byte(0xf4), None)
+            .unwrap()
+            .id;
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+                params![first],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+                params![second],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address) VALUES (3, 1, ?1), (4, 1, ?2)",
+                params![
+                    Address::repeat_byte(0x03).to_checksum(None),
+                    Address::repeat_byte(0x04).to_checksum(None),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (2, ?1, 1, 'pancakeswap_v2', 3, 4, ?2)",
+                params![Address::repeat_byte(0x82).to_checksum(None), second],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pancakeswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) VALUES (2, 3, 3, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+                 VALUES ('pool', 1, ?1, 'discovered'), ('pool', 2, ?2, 'discovered')",
+                params![first, second],
+            )
+            .unwrap();
+        }
+        let hash = B256::repeat_byte(0xab).to_string();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+             VALUES (?1, 80, ?3, 'windowed'), (?2, 80, ?3, 'windowed')",
+            params![first, second, hash],
+        )
+        .unwrap();
+    }
+    let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, Vec::new()));
+    let cancel = AtomicBool::new(true);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_chain_sync(
+        &updater,
+        provider(&stub),
+        CHAIN,
+        ChainSyncPolicy::OneShot { ceiling: Some(88) },
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(report.outcome, ChainSyncOutcome::Cancelled);
+    assert_eq!(report.total, 2);
+    assert_eq!(report.pending(), 2);
+    assert_eq!(report.discovered, 2);
+    assert_eq!(report.exchanges.len(), 2);
+    assert!(report
+        .exchanges
+        .iter()
+        .all(|exchange| exchange.stop == RunStop::Cancelled));
+    assert!(report
+        .exchanges
+        .iter()
+        .all(|exchange| exchange.pending == 1));
+    assert!(report
+        .exchanges
+        .iter()
+        .all(|exchange| exchange.last_head.is_none()));
+    assert!(report
+        .exchanges
+        .iter()
+        .all(|exchange| exchange.scan_frontier.is_some()));
+    let names: Vec<&str> = report
+        .exchanges
+        .iter()
+        .map(|exchange| exchange.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["uniswap_v2", "pancakeswap_v2"]);
+    assert!(!report.is_complete());
 }

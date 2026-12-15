@@ -61,18 +61,20 @@ contract.
 Update pool metadata and liquidity positions for all activated exchanges.
 
 ```bash
-degenbot pool update [--to-block BLOCK] [--chunk SIZE] [--max-block-range BLOCKS] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
+degenbot pool update [--to-block BLOCK] [--follow]
 ```
 
 #### Parameters
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--to-block` | none (drive until no pool is pending) | A target CEILING, not one exchange-wide pin: each pool reaches it through its own snapshot and synced-through coverage. Accepts a block number or tag/offset (`latest:-64`, `safe:128`, …) |
-| `--chunk` | 10,000 | Retired chunk-loop width. The coordinator commits per-batch pins, so any non-default value is refused before a transport is built |
-| `--max-block-range` | 10,000 | Retired chunk-loop log width. The coordinator sizes its own pinned ranges, so any non-default value is refused before a transport is built |
-| `--verify-all` / `--no-verify-all` | off | The coordinator runs no pre-commit market-wide verification. `--verify-all` is refused; use `pool verify` after the run for a spot check |
-| `--verify-all-interval` | 1,000,000 | Parsed with the verification gate; it has no effect on the coordinator path because that gate is refused |
+| `--to-block` | none (drive until no pool is pending) | One-shot target CEILING, not one exchange-wide pin: each pool reaches it through its own snapshot and synced-through coverage. Accepts a block number or tag/offset (`latest:-64`, `safe:128`, …). Mutually exclusive with `--follow` |
+| `--follow` | off | Follow every active exchange continuously until cooperative cancel/SIGINT; no target ceiling. Runs the same shared coordinator and returns a truthful durable partial report on cancellation |
+
+Retired legacy width/verification/cadence flags (`--chunk`, `--max-block-range`,
+`--checkpoint-cadence`, `--verify-all`, `--no-verify-all`,
+`--verify-all-interval`, `--verify-chunk`, `--no-verify-chunk`) and the `pool
+sync` command are unknown argv at the boundary and exit 2 loudly.
 
 #### Behavior
 
@@ -104,24 +106,36 @@ target, the fresh pin, the minimum synced-through coverage, committed batch pins
 and costs, and each exchange's terminal state. Differing pins are normal; a
 single exchange stamp would misstate the registry.
 
-A cooperative cancel is a terminal success: committed batches stay durable and
-the report says what remains. A step-budget exhaustion or unreconciled discovery
-census is a typed failure (exit `1`), never a completed report.
+A one-shot cooperative cancel is a terminal success: committed batches stay
+durable and the report says what remains. A `--follow` run runs until cooperative
+cancel/SIGINT (poll cadence 250 ms while idle), then exits 0 with the durable
+partial report (`follow cancelled`, pending counts, coverage floor, exchange
+terminal states, scan frontiers, last heads); committed batches stay durable and
+a restart resumes from per-pool cursors. A one-shot step-budget exhaustion or
+unreconciled discovery census is a typed failure (exit `1`), never a completed
+report.
 
 #### Entry points
 
-- **Rust**: `degenbot_pool_updater::run_exchange_sync` is the per-exchange
-  coordinator; `degenbot-cli-core` aggregates the active exchanges through
-  `run_coordinated_update`.
-- **Python**: no forward-only pool updater entry remains; the coordinator is
-  driven from Rust/`pool update`. Python DB fixture chunk doors are a separate
-  maintenance/fixture surface.
+- **Rust**: `degenbot_pool_updater::run_chain_sync` is the shared chain-level
+  coordinator entry with `ChainSyncPolicy::OneShot`/`Follow`; the console's
+  `run_coordinated_update` delegates to it.
+- **Python**: `degenbot.updater.run_pool_update` routes one-shot/follow through
+  the same shared coordinator entry via `py.detach` (one implementation; no
+  Python co-implementation). Retired width/verification kwargs are rejected at
+  the Python call boundary. On Unix the binding installs a SIGINT-to-cancel
+  bridge for detached follow runs, so Ctrl+C cancels at the next safe boundary
+  rather than appearing stuck; the cancelled report dict is returned when
+  Python's SIGINT handler returns normally (install a handler that calls
+  `CancelHandle.cancel()` or returns), while the default handler raises
+  `KeyboardInterrupt` after the run has stopped.
 
 #### Example usage
 
 ```bash
 degenbot pool update
 degenbot pool update --to-block "latest:-128"
+degenbot pool update --follow
 ```
 
 #### Failure output

@@ -429,8 +429,8 @@ mod _ffi {
     #[pymodule_export]
     use crate::cancel::cancel;
 
-    // Pool-verification seam (feature = "pool") — `verify_liquidity_map`; the
-    // forward Python pool-run entry is retired.
+    // Pool seam (feature = "pool") — coordinator `run_pool_update` and
+    // read-only `verify_liquidity_map`.
     #[cfg(feature = "pool")]
     #[pymodule_export]
     use crate::pool::pool;

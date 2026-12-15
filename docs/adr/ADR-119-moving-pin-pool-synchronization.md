@@ -440,7 +440,7 @@ Current consumer doors derive the bot resume anchor `S` from `exchanges.last_upd
 
 ### U9 — Hard cutover surface
 
-One-shot is `pool update`; continuous follow is `pool update --follow` (preferred). Remove the legacy `pool sync` engine and its chunk/max-range/checkpoint/verify knobs, or make `pool sync` a thin explicitly-decided alias. Python and stubtest use the same coordinator entry point and run policy. Reports derive from per-pool rows, never one exchange stamp. Per AGENTS' backwards-compatibility rule there is no permanent parallel implementation: a temporary flag is allowed only if removed in the cutover card.
+One-shot is `pool update`; continuous follow is `pool update --follow`. The legacy `pool sync` engine and its chunk/max-range/checkpoint/verify knobs are removed with no alias; retired flags exit 2 loudly at argv. Python `degenbot.updater.run_pool_update` and its stubtest surface route the same one-shot/follow policies through the shared `run_chain_sync` entry. Reports derive from per-pool rows plus scan frontier/last head, never one exchange stamp. Per AGENTS' backwards-compatibility rule there is no permanent parallel implementation.
 
 ### U10 — Retirement plan (ADR-087) and preserved shared machinery
 

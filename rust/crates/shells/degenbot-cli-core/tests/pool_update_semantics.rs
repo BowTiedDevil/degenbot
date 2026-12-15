@@ -5,7 +5,8 @@
 #![expect(clippy::panic)]
 
 use degenbot_cli_core::{
-    CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome, CoordinatedSync, PoolReport,
+    CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome, CoordinatedPolicy, CoordinatedSync,
+    PoolReport,
 };
 use degenbot_pool_updater::RunStop;
 
@@ -33,6 +34,7 @@ fn report(
         chain_id: 8453,
         verified: None,
         sync: CoordinatedSync {
+            policy: CoordinatedPolicy::OneShot { ceiling: target },
             target,
             total: discovered + snapshotting + catching_up + resnapshot_required + ready,
             discovered,
@@ -50,6 +52,8 @@ fn report(
                 stop: RunStop::Complete,
                 pending: discovered + snapshotting + catching_up + resnapshot_required,
                 coverage,
+                scan_frontier: None,
+                last_head: None,
             }],
             outcome,
         },
@@ -224,4 +228,50 @@ fn an_interrupted_run_never_renders_as_complete() {
         assert!(text.contains("INCOMPLETE"), "{text}");
         assert!(!text.contains("complete —"), "{text}");
     }
+}
+
+#[test]
+fn follow_cancelled_report_renders_policy_frontier_and_last_head_truthfully() {
+    use std::time::Duration;
+
+    use alloy::primitives::B256;
+    use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierOrigin};
+    use degenbot_db::sync::BlockCoordinate;
+
+    let mut report = report(
+        Some(100),
+        (0, 0, 1, 0),
+        47,
+        Some(94),
+        &[96],
+        CoordinatedOutcome::Cancelled,
+    );
+    let complete = {
+        let PoolReport::UpdatedCoordinated { sync, .. } = &mut report else {
+            panic!("expected the coordinated report, got {report:?}");
+        };
+        sync.policy = CoordinatedPolicy::Follow {
+            poll_interval: Duration::from_millis(250),
+        };
+        sync.target = None;
+        sync.exchanges[0].scan_frontier = Some(ScanFrontier::new(
+            BlockCoordinate::new(96, B256::repeat_byte(0xab)),
+            ScanFrontierOrigin::Windowed,
+        ));
+        sync.exchanges[0].last_head = Some(BlockCoordinate::new(97, B256::repeat_byte(0xcd)));
+        sync.is_complete()
+    };
+
+    let text = rendered(&report);
+    assert!(text.contains("policy follow (poll 250 ms)"), "{text}");
+    assert!(text.contains("scan frontier 96 (windowed)"), "{text}");
+    assert!(text.contains("last head 97"), "{text}");
+    assert!(text.contains("follow cancelled"), "{text}");
+    assert!(
+        text.contains("minimum synced-through coverage 94"),
+        "{text}"
+    );
+    assert!(text.contains("pending 1"), "{text}");
+    assert!(!text.contains("complete —"), "{text}");
+    assert!(!complete);
 }

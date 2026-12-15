@@ -2,10 +2,10 @@
 //!
 //! - `pool update` — the coordinator-driven hand-off to
 //!   [`run_coordinated_update`](crate::coordinated::run_coordinated_update),
-//!   with `--to-block` as a target ceiling. The retired chunk-loop inputs are
-//!   refused at the boundary; the run commits per-batch pins and performs no
-//!   pre-commit market-wide verification. A cooperative cancel returns a
-//!   friendly cancelled report (exit 0).
+//!   with `--to-block` as a one-shot target ceiling or `--follow` for
+//!   continuous following until cooperative cancel. The run commits per-batch
+//!   pins and performs no pre-commit market-wide verification. A cooperative
+//!   cancel returns a friendly cancelled/partial report (exit 0).
 //! - `pool reset` — the disaster door (ADR-111 D15): ONE exchange named
 //!   explicitly by `--chain`/`--name`, purged and re-seeded in one transaction
 //!   under the exclusive maintenance fence, with a `--dry-run` purge plan.
@@ -16,6 +16,7 @@
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
@@ -24,7 +25,7 @@ use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
 };
-use degenbot_pool_updater::{verify_liquidity_map_on_chain, RunError};
+use degenbot_pool_updater::{verify_liquidity_map_on_chain, RunError, DEFAULT_FOLLOW_POLL_MS};
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
 use crate::block::{resolve_block_target, BlockTag, BlockTargetRequest, ToBlockSpec};
@@ -36,6 +37,9 @@ use crate::report::{PoolReinit, PoolReport};
 
 /// The RPC retry budget the verify arm's spot reads use.
 const RPC_MAX_RETRIES: u32 = 5;
+
+/// Idle polling cadence for `pool update --follow`.
+const POOL_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(DEFAULT_FOLLOW_POLL_MS);
 
 /// The pool family `--family` selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,23 +64,14 @@ impl PoolFamily {
 /// The `pool` command group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolCommand {
-    /// Advance every active exchange's liquidity state to `to_block`.
+    /// Advance every active exchange's liquidity state.
     Update {
-        /// Retired chunk-loop commit width: a non-default value is refused before
-        /// a transport is built.
-        chunk_size: u64,
-        /// Retired chunk-loop log width: a non-default value is refused before a
-        /// transport is built.
-        max_block_range: u64,
+        /// Follow every active exchange until cooperative cancellation.
+        follow: bool,
         /// The raw `--to-block` identifier (tag / tag:offset / integer);
-        /// `None` drives the coordinator until no pool is pending.
+        /// `None` drives a one-shot coordinator run until no pool is pending.
+        /// Mutually exclusive with `follow`.
         to_block: Option<String>,
-        /// Parsed with the market-wide verification gate. The coordinator runs no
-        /// such gate, so `--verify-all` is refused on this arm.
-        verify_all: bool,
-        /// Parsed with the `--verify-all` gate; it has no effect on this arm because
-        /// that gate is refused.
-        verify_all_interval: u64,
     },
     /// Reset ONE exchange: purge it and re-seed its cold-boot substrate.
     Reset {
@@ -123,20 +118,9 @@ pub(crate) fn execute(
     cancel: &CancelHandle,
 ) -> Result<PoolReport, CliError> {
     match command {
-        PoolCommand::Update {
-            chunk_size,
-            max_block_range,
-            to_block,
-            verify_all,
-            verify_all_interval: _,
-        } => update(
-            ctx,
-            cancel,
-            *chunk_size,
-            *max_block_range,
-            to_block.as_deref(),
-            *verify_all,
-        ),
+        PoolCommand::Update { follow, to_block } => {
+            update(ctx, cancel, *follow, to_block.as_deref())
+        }
         PoolCommand::Reset {
             chain,
             name,
@@ -165,32 +149,29 @@ pub(crate) fn execute(
 fn update(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
-    chunk_size: u64,
-    max_block_range: u64,
+    follow: bool,
     to_block: Option<&str>,
-    verify_all: bool,
 ) -> Result<PoolReport, CliError> {
-    for (flag, width) in [
-        ("--chunk", chunk_size),
-        ("--max-block-range", max_block_range),
-    ] {
-        if width == 0 {
-            return Err(CliError::InvalidArgument(format!(
-                "{flag} must be at least one block"
-            )));
-        }
+    if follow && to_block.is_some() {
+        return Err(CliError::InvalidArgument(
+            concat!(
+                "--follow and --to-block are mutually exclusive: --follow runs until ",
+                "cooperative cancellation and has no target ceiling"
+            )
+            .to_string(),
+        ));
     }
-    // The retired chunk-loop inputs are refused before any transport is built, so
-    // an operator learns a flag has no effect on the coordinator path without a
-    // dial, and a verification gate can never be silently skipped.
-    refuse_retired_update_inputs(chunk_size, max_block_range, verify_all)?;
     let database_path = ctx.database_path()?.value;
     let chain_id = ctx.chain_id()?.value;
     let rpc_url = ctx.node_request_uri()?.value;
     // Self-serve registration: every supported exchange pair not found in the
     // DB registers inactive, so the update never depends on prior CREATEs.
     crate::registrations::ensure_supported_registrations(&database_path)?;
-    let requested = requested_stop(to_block, &rpc_url)?;
+    let requested = if follow {
+        None
+    } else {
+        requested_stop(to_block, &rpc_url)?
+    };
     let chain = i64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
     // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
@@ -221,6 +202,8 @@ fn update(
         chain,
         &rpc_url,
         requested,
+        follow,
+        POOL_FOLLOW_POLL_INTERVAL,
         &cancel.flag(),
     )?;
     match sync.outcome {
@@ -276,46 +259,6 @@ fn coordinated_outcome_text(sync: &crate::report::CoordinatedSync) -> String {
              unavailable: {range_unavailable})"
         ),
     }
-}
-
-/// Refuse the retired chunk-loop inputs on the coordinator-driven update path.
-///
-/// The coordinator commits one snapshot batch at one explicit pin per family and
-/// discovers through each family's factory census and creation events, so it
-/// consumes none of the chunk loop's knobs. A flag that would silently do nothing
-/// is refused at the boundary (ADR-087) rather than accepted and ignored, and a
-/// pre-commit verification gate the run does not perform can never be skipped
-/// without the operator knowing.
-fn refuse_retired_update_inputs(
-    chunk_size: u64,
-    max_block_range: u64,
-    verify_all: bool,
-) -> Result<(), CliError> {
-    if verify_all {
-        return Err(CliError::InvalidArgument(
-            "--verify-all is not available on the coordinator-driven update path: the run \
-             commits per-batch snapshots and runs no pre-commit market-wide verification; \
-             verify with `pool verify` after the run"
-                .to_string(),
-        ));
-    }
-    if chunk_size != crate::block::DEFAULT_CHUNK_SIZE {
-        return Err(CliError::InvalidArgument(format!(
-            "--chunk {chunk_size} has no effect on the coordinator-driven update path: \
-             commits follow per-batch pins, not a block chunk (drop the flag to use the \
-             default {})",
-            crate::block::DEFAULT_CHUNK_SIZE
-        )));
-    }
-    if max_block_range != crate::block::DEFAULT_MAX_BLOCK_RANGE {
-        return Err(CliError::InvalidArgument(format!(
-            "--max-block-range {max_block_range} has no effect on the coordinator-driven \
-             update path: every snapshot subcall is pinned to the batch coordinate and the \
-             run sizes its own log ranges (drop the flag to use the default {})",
-            crate::block::DEFAULT_MAX_BLOCK_RANGE
-        )));
-    }
-    Ok(())
 }
 
 /// The block an `update` stops at. `--to-block` is absent or names a bare

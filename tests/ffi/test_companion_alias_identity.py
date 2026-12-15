@@ -45,6 +45,7 @@ _SIM = "degenbot._ffi.simulation"
 _SUBMIT = "degenbot._ffi.submission"
 _UPDATER = "degenbot.updater"
 _CANCEL = "degenbot._ffi.cancel"
+_POOL = "degenbot._ffi.pool"
 _DB = "degenbot._ffi.db"
 _EXCEPTIONS = "degenbot.exceptions"
 _FFI = "degenbot._ffi"
@@ -109,6 +110,8 @@ ALIAS_TABLE: list[tuple[str, str, str, str]] = [
     (_DISPATCH, "fetch_fee_history", _SUBMIT, "fetch_fee_history_py"),
     # degenbot.updater
     (_UPDATER, "CancelHandle", _CANCEL, "CancelHandle"),
+    (_UPDATER, "run_pool_update", _POOL, "run_pool_update"),
+    (_UPDATER, "verify_liquidity_map", _POOL, "verify_liquidity_map"),
     # degenbot.exceptions — the companion root must alias the seam submodules
     (_EXCEPTIONS, "VerificationRpcError", _VERIF, "VerificationRpcError"),
     (_EXCEPTIONS, "VerificationMismatchError", _VERIF, "VerificationMismatchError"),

@@ -261,21 +261,14 @@ pub enum PoolSub {
     /// Update liquidity pool information for activated exchanges.
     ///
     /// The run is driven by the pool-sync coordinator: each pool carries its own
-    /// snapshot and synced-through coordinate, so `--to-block` is a target
-    /// CEILING that pools reach through their own coverage rather than one
-    /// exchange-wide pin.
+    /// snapshot and synced-through coordinate. One-shot runs accept `--to-block`
+    /// as a target CEILING; `--follow` runs until interrupted with no target.
     Update {
-        /// The retired chunk loop's commit width. The coordinator commits one
-        /// snapshot batch at one explicit pin, so a non-default value is refused
-        /// rather than silently ignored.
-        #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
-        chunk_size: u64,
-        /// The retired chunk loop's log-range width. The coordinator pins every
-        /// snapshot subcall to its batch coordinate and sizes its own ranges, so a
-        /// non-default value is refused rather than silently ignored.
-        #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
-        max_block_range: u64,
-        /// The update's target CEILING. Must be a valid block identifier:
+        /// Follow every active exchange until cooperative cancellation
+        /// (Ctrl+C). Mutually exclusive with `--to-block`.
+        #[arg(long = "follow", action = ArgAction::SetTrue, conflicts_with = "to_block")]
+        follow: bool,
+        /// The one-shot run's target CEILING. Must be a valid block identifier:
         /// 'earliest', 'finalized', 'safe', 'latest', 'pending', with an optional
         /// offset (e.g. 'latest:-64'). Every pool reaches the ceiling through its
         /// own coverage, so pools legitimately end at different snapshot heights;
@@ -283,20 +276,6 @@ pub enum PoolSub {
         /// pool is pending.
         #[arg(long = "to-block", value_name = "BLOCK")]
         to_block: Option<String>,
-        /// The pre-commit market-wide verification policy. The coordinator run
-        /// performs no pre-commit verification, so `--verify-all` is refused on
-        /// this arm; verify with `pool verify` after the run.
-        #[command(flatten)]
-        verify: MarketVerifyFlags,
-        /// Block interval for the `--verify-all` full-verification gate. Ignored
-        /// unless `--verify-all` is set.
-        #[arg(
-            long = "verify-all-interval",
-            value_name = "BLOCKS",
-            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL,
-            value_parser = clap::value_parser!(u64).range(1..)
-        )]
-        verify_all_interval: u64,
     },
     /// Reset ONE exchange: purge its pools, liquidity maps, and continuous
     /// evidence, then re-seed the cold-boot substrate a fresh activation writes.
@@ -1005,18 +984,9 @@ fn exchange(command: &ExchangeSub) -> ExchangeCommand {
 
 fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
     match command {
-        PoolSub::Update {
-            chunk_size,
-            max_block_range,
-            to_block,
-            verify,
-            verify_all_interval,
-        } => Ok(PoolCommand::Update {
-            chunk_size: *chunk_size,
-            max_block_range: *max_block_range,
+        PoolSub::Update { follow, to_block } => Ok(PoolCommand::Update {
+            follow: *follow,
             to_block: to_block.clone(),
-            verify_all: verify.all_gate(),
-            verify_all_interval: *verify_all_interval,
         }),
         PoolSub::Reset {
             chain,

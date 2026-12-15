@@ -62,7 +62,11 @@ EXPECTED_PUBLIC_DB_EXPORTS = frozenset({
     "db_schema_version",
     "db_upgrade_database",
 })
-EXPECTED_UPDATER_EXPORTS = frozenset({"CancelHandle", "verify_liquidity_map"})
+EXPECTED_UPDATER_EXPORTS = frozenset({
+    "CancelHandle",
+    "run_pool_update",
+    "verify_liquidity_map",
+})
 EXPECTED_WRITER_METHODS = (
     "upsert_exchange",
     "activate",

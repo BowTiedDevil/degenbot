@@ -5,8 +5,7 @@ submodule. Importers should use::
 
     from degenbot.db import db_backup_database
 
-    (the pool-updater row-input/event types now live exclusively in
-    ``degenbot.updater``)
+    (the retired Python pool row-input/event types are no longer exported)
 
 rather than reaching into ``degenbot._ffi`` directly — this path is stable
 across future Rust reshuffles, and lets the Rust crate structure

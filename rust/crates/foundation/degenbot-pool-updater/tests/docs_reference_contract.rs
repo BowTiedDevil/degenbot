@@ -580,7 +580,7 @@ fn facade_pool_updater_guidance_matches_public_call_shape() {
 }
 
 #[test]
-fn pyo3_pool_module_docs_describe_verify_only_surface() {
+fn pyo3_pool_module_docs_describe_coordinator_and_verify_surface() {
     let root = expect_root();
     let source =
         fs::read_to_string(root.join("rust/crates/shells/degenbot-python/src/pool/mod.rs"));
@@ -592,9 +592,10 @@ fn pyo3_pool_module_docs_describe_verify_only_surface() {
     };
     for (label, text) in [("source", source.as_str()), ("stub", stub.as_str())] {
         for required in [
-            "exposing only the read-only liquidity-map verification function",
+            "run_pool_update",
             "verify_liquidity_map",
-            "No Python pool-run entry remains",
+            "one-shot",
+            "continuous-follow",
         ] {
             assert!(
                 text.contains(required),
@@ -602,8 +603,8 @@ fn pyo3_pool_module_docs_describe_verify_only_surface() {
             );
         }
         for retired in [
-            "chunk-loop",
             "liquidity-map verify pyfunctions",
+            "No Python pool-run entry remains",
             "status: \"cancelled\"",
             "run RETURNS its report",
         ] {
@@ -615,15 +616,14 @@ fn pyo3_pool_module_docs_describe_verify_only_surface() {
     }
     assert_eq!(
         source.matches("#[pymodule_export]").count(),
-        1,
-        "the pool submodule must export exactly one pyfunction"
+        2,
+        "the pool submodule must export run_pool_update and verify_liquidity_map"
     );
+    assert!(source.contains("use super::run_pool_update;"));
+    assert!(source.contains("use super::verify_liquidity_map;"));
     assert!(
-        source.contains("use super::verify_liquidity_map;"),
-        "the sole pool submodule export must be verify_liquidity_map"
-    );
-    assert!(
-        stub.contains("__all__ = [\"verify_liquidity_map\"]"),
-        "the generated stub must export only verify_liquidity_map"
+        stub.contains("__all__ = [\"run_pool_update\", \"verify_liquidity_map\"]")
+            || stub.contains("__all__ = [\"verify_liquidity_map\", \"run_pool_update\"]"),
+        "the generated stub must export both pool functions"
     );
 }

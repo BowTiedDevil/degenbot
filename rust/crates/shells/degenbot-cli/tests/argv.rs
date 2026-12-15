@@ -158,68 +158,45 @@ fn exchange_arms_round_trip() {
 }
 
 #[test]
-fn pool_update_defaults_and_gates() {
+fn pool_update_defaults_and_follow_spelling() {
     assert_eq!(
         resolve(&["degenbot", "pool", "update"]),
         Command::Pool(PoolCommand::Update {
-            chunk_size: DEFAULT_CHUNK_SIZE,
-            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
+            follow: false,
             to_block: None,
-            verify_all: false,
-            verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
         })
     );
     assert_eq!(
-        resolve(&[
-            "degenbot",
-            "pool",
-            "update",
-            "--chunk",
-            "5",
-            "--to-block",
-            "1000",
-            "--verify-all",
-            "--verify-all-interval",
-            "7"
-        ]),
+        resolve(&["degenbot", "pool", "update", "--to-block", "1000"]),
         Command::Pool(PoolCommand::Update {
-            chunk_size: 5,
-            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
+            follow: false,
             to_block: Some("1000".to_string()),
-            verify_all: true,
-            verify_all_interval: 7,
         })
     );
-    // The market-wide gate's off switch still exists (it is an operator
-    // policy, not the per-chunk gate).
     assert_eq!(
-        resolve(&[
-            "degenbot",
-            "pool",
-            "update",
-            "--verify-all",
-            "--no-verify-all"
-        ]),
+        resolve(&["degenbot", "pool", "update", "--follow"]),
         Command::Pool(PoolCommand::Update {
-            chunk_size: DEFAULT_CHUNK_SIZE,
-            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
+            follow: true,
             to_block: None,
-            verify_all: false,
-            verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
         })
     );
-    // `--max-block-range` is the per-request RPC clamp, independent of
-    // `--chunk`.
-    assert_eq!(
-        resolve(&["degenbot", "pool", "update", "--max-block-range", "250"]),
-        Command::Pool(PoolCommand::Update {
-            chunk_size: DEFAULT_CHUNK_SIZE,
-            max_block_range: 250,
-            to_block: None,
-            verify_all: false,
-            verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
-        })
+    let conflict = Cli::try_parse_from([
+        "degenbot",
+        "pool",
+        "update",
+        "--follow",
+        "--to-block",
+        "1000",
+    ]);
+    assert!(
+        conflict.is_err(),
+        "--follow and --to-block are mutually exclusive"
     );
+    let error = match conflict {
+        Err(error) => error,
+        Ok(_) => return,
+    };
+    assert_eq!(error.exit_code(), 2, "ambiguous follow target exits 2");
 }
 
 #[test]
@@ -274,12 +251,24 @@ fn pool_reset_names_exactly_one_exchange() {
     clippy::expect_used,
     reason = "test fixture: the refusal must fail the test loudly"
 )]
-fn pool_update_refuses_the_retired_verify_chunk_flag() {
-    // The per-chunk gate has no off switch: the `--verify-chunk` /
-    // `--no-verify-chunk` spellings are unknown arguments at the boundary
-    // (clap's exit code 2), never silently accepted inputs. A driver that
-    // still sends one fails loud instead of running unverified.
-    for flag in ["--verify-chunk", "--no-verify-chunk"] {
+fn pool_update_refuses_retired_sync_surface_and_flags() {
+    // Hard cutover: the retired chunk-loop, verification, cadence, and pool-sync
+    // spellings are unknown argv at the boundary (clap exit 2), never accepted as
+    // inert defaults.
+    assert!(
+        Cli::try_parse_from(["degenbot", "pool", "sync"]).is_err(),
+        "pool sync must not parse"
+    );
+    for flag in [
+        "--chunk",
+        "--max-block-range",
+        "--checkpoint-cadence",
+        "--verify-all",
+        "--no-verify-all",
+        "--verify-all-interval",
+        "--verify-chunk",
+        "--no-verify-chunk",
+    ] {
         let refused = Cli::try_parse_from(["degenbot", "pool", "update", flag]);
         assert!(
             refused.is_err(),
@@ -291,8 +280,7 @@ fn pool_update_refuses_the_retired_verify_chunk_flag() {
             "flag {flag} must exit 2"
         );
     }
-    // The aave updater keeps its own per-chunk policy (out of this lane's
-    // scope): the same spelling still parses there.
+    // The aave updater keeps its own per-chunk policy (out of this lane's scope).
     assert!(
         Cli::try_parse_from(["degenbot", "aave", "update", "--no-verify-chunk"]).is_ok(),
         "the aave arm keeps its per-chunk verify flag"
