@@ -189,6 +189,9 @@ pub struct StubState {
     /// Whether `eth_getLogs` refuses every range as unavailable (a node past its
     /// log-retention window).
     pub log_range_unavailable: bool,
+    /// Node-side maximum addresses per `eth_getLogs` filter (`None` = unlimited).
+    /// A request over the cap answers the Reth -32602 shape.
+    pub max_log_addresses: Option<usize>,
     /// Whether `eth_getLogs` answers HTTP 503 directly (a transient endpoint
     /// failure, not a JSON-RPC historical refusal).
     pub log_http_503: bool,
@@ -226,6 +229,7 @@ impl StubState {
             eth_calls: 0,
             call_pins: Vec::new(),
             log_range_unavailable: false,
+            max_log_addresses: None,
             log_http_503: false,
             requests: 0,
         }
@@ -496,6 +500,26 @@ fn answer(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) -> std::io::Res
                 );
             }
             held.get_logs.push(params.clone());
+            let requested_addresses = match params.get(0).and_then(|filter| filter.get("address")) {
+                Some(Value::String(_)) => 1,
+                Some(Value::Array(addresses)) => addresses.len(),
+                _ => 0,
+            };
+            if let Some(cap) = held.max_log_addresses {
+                if requested_addresses > cap {
+                    return write_response(
+                        stream,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": format!("query exceeds max addresses {cap}"),
+                            },
+                        }),
+                    );
+                }
+            }
             // A node answers the RANGE it was asked for; the address/topic filters are
             // the client's to apply to what comes back, exactly as a real endpoint's
             // leftovers would be.

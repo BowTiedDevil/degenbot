@@ -96,7 +96,13 @@ target or no pool is pending; it does not mint one exchange-wide stamp.
 4. **Discovery is part of the run.** Creations come from each family's factory
 census and creation-event scan. The V4 `PoolManager` exposes no factory census,
 so V4 discovery rests on its `Initialize` scan and the scanned interval
-(ADR-120 known limit 5: a withheld `Initialize` is not detectable).
+(ADR-120 known limit 5: a withheld `Initialize` is not detectable). Canonical
+   V3 factories expose no `allPools` enumerator; V3 falls back to its committed
+   rows on that revert. V2/V3 discovery scans filter on the factory alone, and
+   live pool-event scans omit the per-pool address filter and match emitters
+   locally; pending pools need no historical pool events because their fresh
+   snapshot includes that history. `LogFetcher` also splits address filters into
+   chunks of at most 1000 and halves them on a node address-cap refusal.
 5. **No separate bootstrap step exists.** A cold start is the first coordinator
 run for that exchange; there is no bootstrap command, preparation pass, or
 registry manifest.

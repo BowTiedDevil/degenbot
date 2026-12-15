@@ -37,6 +37,21 @@ const RESULT_CAP_MARKERS: [&str; 13] = [
     "block range exceeds",
 ];
 
+/// Maximum addresses one client-side `eth_getLogs` filter carries before the
+/// fetcher chunks it proactively (Reth's default cap is 1000).
+const DEFAULT_MAX_ADDRESSES_PER_FILTER: usize = 1000;
+
+/// Node errors that mean the filter carried too many addresses; the address
+/// set is split and retried instead of failing the scan.
+const ADDRESS_CAP_MARKERS: [&str; 6] = [
+    "max addresses",
+    "maximum addresses",
+    "too many addresses",
+    "address limit",
+    "address count limit",
+    "maximum number of addresses",
+];
+
 /// Whether `error` is a node result-cap/response-size refusal that a narrower
 /// block range can satisfy.
 fn is_log_result_cap_error(error: &ProviderError) -> bool {
@@ -46,32 +61,60 @@ fn is_log_result_cap_error(error: &ProviderError) -> bool {
         .any(|marker| text.contains(marker))
 }
 
-/// Fetch one chunk, recursively splitting on result-cap errors until each
-/// request fits the node's answer limit. A single-block range that still
-/// fails propagates its error unchanged instead of dropping logs.
+/// Whether `error` is a node address-count refusal that a smaller address set
+/// can satisfy.
+fn is_log_address_cap_error(error: &ProviderError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    ADDRESS_CAP_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
+/// Fetch one chunk, recursively splitting on address-cap or result-cap errors
+/// until each request fits the node's limits. A leaf request that still fails
+/// propagates its error unchanged instead of dropping logs.
 async fn fetch_chunk_with_split(
     provider: &AlloyProvider,
     base_filter: &LogFilter,
+    address_chunks: &[Arc<[Address]>],
     start_block: u64,
     end_block: u64,
 ) -> ProviderResult<Vec<Log>> {
-    let mut pending = vec![(start_block, end_block)];
+    let mut pending: Vec<(u64, u64, Arc<[Address]>)> = address_chunks
+        .iter()
+        .rev()
+        .map(|addresses| (start_block, end_block, Arc::clone(addresses)))
+        .collect();
     let mut logs = Vec::new();
-    while let Some((from_block, to_block)) = pending.pop() {
+    while let Some((from_block, to_block, addresses)) = pending.pop() {
         let chunk_filter = LogFilter {
             from_block: Some(from_block),
             to_block: Some(to_block),
-            addresses: Arc::clone(&base_filter.addresses),
+            addresses: Arc::clone(&addresses),
             topics: Arc::clone(&base_filter.topics),
         };
         match provider.get_logs(&chunk_filter).await {
             Ok(mut chunk_logs) => logs.append(&mut chunk_logs),
+            Err(error) if is_log_address_cap_error(&error) && addresses.len() > 1 => {
+                let midpoint = addresses.len() / 2;
+                let left: Arc<[Address]> = Arc::from(&addresses[..midpoint]);
+                let right: Arc<[Address]> = Arc::from(&addresses[midpoint..]);
+                pending.push((from_block, to_block, right));
+                pending.push((from_block, to_block, left));
+            }
             Err(error) if is_log_result_cap_error(&error) && from_block < to_block => {
                 let midpoint = from_block + (to_block - from_block) / 2;
                 // Push the right half first so the left half is visited next
                 // (deterministic request order within the permit).
-                pending.push((midpoint + 1, to_block));
-                pending.push((from_block, midpoint));
+                pending.push((midpoint + 1, to_block, Arc::clone(&addresses)));
+                pending.push((from_block, midpoint, addresses));
+            }
+            Err(error) if is_log_result_cap_error(&error) && addresses.len() > 1 => {
+                let midpoint = addresses.len() / 2;
+                let left: Arc<[Address]> = Arc::from(&addresses[..midpoint]);
+                let right: Arc<[Address]> = Arc::from(&addresses[midpoint..]);
+                pending.push((from_block, to_block, right));
+                pending.push((from_block, to_block, left));
             }
             Err(error) => return Err(error),
         }
@@ -314,6 +357,18 @@ impl LogFetcher {
         // Resolve the filter once and share it across chunk tasks via Arc.
         // All string→typed parsing happens here, not per-chunk.
         let base_filter = Arc::new(LogFilter::new(from_block, to_block, addresses, topics)?);
+        let address_chunks: Arc<Vec<Arc<[Address]>>> =
+            if base_filter.addresses.len() <= DEFAULT_MAX_ADDRESSES_PER_FILTER {
+                Arc::new(vec![Arc::clone(&base_filter.addresses)])
+            } else {
+                Arc::new(
+                    base_filter
+                        .addresses
+                        .chunks(DEFAULT_MAX_ADDRESSES_PER_FILTER)
+                        .map(Arc::from)
+                        .collect(),
+                )
+            };
 
         // Build list of chunk ranges
         let mut chunks = Vec::new();
@@ -334,6 +389,7 @@ impl LogFetcher {
             let sem = Arc::clone(&sem);
             let provider = Arc::clone(&self.provider);
             let base_filter = Arc::clone(&base_filter);
+            let address_chunks = Arc::clone(&address_chunks);
 
             join_set.spawn(async move {
                 // Acquire permit inside the task so all tasks can be spawned first
@@ -341,7 +397,14 @@ impl LogFetcher {
                     message: "Semaphore acquisition failed".to_string(),
                 })?;
 
-                fetch_chunk_with_split(&provider, &base_filter, chunk_start, chunk_end).await
+                fetch_chunk_with_split(
+                    &provider,
+                    &base_filter,
+                    &address_chunks,
+                    chunk_start,
+                    chunk_end,
+                )
+                .await
             });
         }
 
@@ -734,20 +797,20 @@ mod tests {
     use alloy::transports::{TransportError, TransportFut};
     use serde_json::Value;
 
-    type LogScript = dyn Fn(u64, u64) -> Result<Vec<Log>, (i64, String)> + Send + Sync;
-    type RecordedRanges = Arc<Mutex<VecDeque<(u64, u64)>>>;
+    type LogScript = dyn Fn(u64, u64, usize) -> Result<Vec<Log>, (i64, String)> + Send + Sync;
+    type RecordedRanges = Arc<Mutex<VecDeque<(u64, u64, usize)>>>;
 
     /// A scripted JSON-RPC transport for `eth_getLogs`: records each requested
     /// `(from_block, to_block)` and answers from a range-keyed script.
     #[derive(Clone)]
     struct ScriptedLogsStub {
         script: Arc<LogScript>,
-        requests: Arc<Mutex<VecDeque<(u64, u64)>>>,
+        requests: Arc<Mutex<VecDeque<(u64, u64, usize)>>>,
     }
 
     impl ScriptedLogsStub {
         fn provider(
-            script: impl Fn(u64, u64) -> Result<Vec<Log>, (i64, String)> + Send + Sync + 'static,
+            script: impl Fn(u64, u64, usize) -> Result<Vec<Log>, (i64, String)> + Send + Sync + 'static,
         ) -> (AlloyProvider, RecordedRanges) {
             let requests = Arc::new(Mutex::new(VecDeque::new()));
             let stub = Self {
@@ -759,7 +822,7 @@ mod tests {
             (AlloyProvider::from_provider(Arc::new(root)), requests)
         }
 
-        fn requested_range(req: &SerializedRequest) -> (u64, u64) {
+        fn requested_range(req: &SerializedRequest) -> (u64, u64, usize) {
             let raw = req.params().expect("eth_getLogs params");
             let params: Value = serde_json::from_str(raw.get()).expect("params json");
             let filter = params.get(0).expect("filter object");
@@ -771,16 +834,21 @@ mod tests {
                 let digits = text.strip_prefix("0x").expect("0x-prefixed block quantity");
                 u64::from_str_radix(digits, 16).expect("hex block quantity")
             };
-            (parse("fromBlock"), parse("toBlock"))
+            let address_count = match filter.get("address") {
+                Some(Value::String(_)) => 1,
+                Some(Value::Array(addresses)) => addresses.len(),
+                _ => 0,
+            };
+            (parse("fromBlock"), parse("toBlock"), address_count)
         }
 
         fn respond(&self, req: &SerializedRequest) -> Response {
-            let (from_block, to_block) = Self::requested_range(req);
+            let (from_block, to_block, address_count) = Self::requested_range(req);
             self.requests
                 .lock()
                 .unwrap()
-                .push_back((from_block, to_block));
-            let payload = match (self.script)(from_block, to_block) {
+                .push_back((from_block, to_block, address_count));
+            let payload = match (self.script)(from_block, to_block, address_count) {
                 Ok(logs) => ResponsePayload::Success(
                     serde_json::value::to_raw_value(&logs).expect("logs encode"),
                 ),
@@ -856,9 +924,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn address_cap_markers_match_node_cap_messages_only() {
+        for message in [
+            "query exceeds max addresses 1000",
+            "too many addresses for this filter",
+            "address limit exceeded",
+            "maximum number of addresses is 1000",
+        ] {
+            let error = ProviderError::RpcError {
+                code: -32602,
+                message: message.to_string(),
+            };
+            assert!(is_log_address_cap_error(&error), "address cap: {message}");
+            assert!(
+                !is_log_result_cap_error(&error),
+                "not a result cap: {message}"
+            );
+        }
+        for message in [
+            "query exceeds max results 20000",
+            "method not found",
+            "missing trie node deadbeef",
+        ] {
+            let error = ProviderError::RpcError {
+                code: -32602,
+                message: message.to_string(),
+            };
+            assert!(
+                !is_log_address_cap_error(&error),
+                "not address cap: {message}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn fetch_logs_chunked_splits_result_cap_children_and_sorts() {
-        let (provider, requests) = ScriptedLogsStub::provider(|from, to| {
+        let (provider, requests) = ScriptedLogsStub::provider(|from, to, _addresses| {
             if from == 100 && to == 2_099 {
                 return Err((
                     -32_602,
@@ -874,10 +976,10 @@ mod tests {
             .await
             .expect("the split children supply every log");
 
-        let recorded: Vec<(u64, u64)> = requests.lock().unwrap().iter().copied().collect();
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
         assert_eq!(
             recorded,
-            vec![(100, 2_099), (100, 1_099), (1_100, 2_099)],
+            vec![(100, 2_099, 0), (100, 1_099, 0), (1_100, 2_099, 0)],
             "the parent cap error splits into both halves once"
         );
         let pairs: Vec<(u64, u64)> = logs
@@ -900,7 +1002,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_logs_chunked_recursively_splits_nested_cap_errors() {
-        let (provider, requests) = ScriptedLogsStub::provider(|from, to| {
+        let (provider, requests) = ScriptedLogsStub::provider(|from, to, _addresses| {
             if to - from + 1 > 2 {
                 return Err((-32_602, "query exceeds max results 20000".to_string()));
             }
@@ -913,10 +1015,18 @@ mod tests {
             .await
             .expect("nested splits reach two-block leaves");
 
-        let recorded: Vec<(u64, u64)> = requests.lock().unwrap().iter().copied().collect();
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
         assert_eq!(
             recorded,
-            vec![(0, 7), (0, 3), (0, 1), (2, 3), (4, 7), (4, 5), (6, 7),],
+            vec![
+                (0, 7, 0),
+                (0, 3, 0),
+                (0, 1, 0),
+                (2, 3, 0),
+                (4, 7, 0),
+                (4, 5, 0),
+                (6, 7, 0),
+            ],
             "each cap error splits its own range until children succeed"
         );
         let blocks: Vec<u64> = logs.iter().map(|log| log.block_number.unwrap()).collect();
@@ -925,7 +1035,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_logs_chunked_single_block_cap_error_propagates_once() {
-        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to| {
+        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to, _addresses| {
             Err((-32_602, "query exceeds max results 20000".to_string()))
         });
         let fetcher = LogFetcher::new(Arc::new(provider), 2_000).with_concurrency(1);
@@ -942,18 +1052,19 @@ mod tests {
             }
             other => panic!("expected unchanged RpcError, got {other:?}"),
         }
-        let recorded: Vec<(u64, u64)> = requests.lock().unwrap().iter().copied().collect();
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
         assert_eq!(
             recorded,
-            vec![(100, 101), (100, 100)],
+            vec![(100, 101, 0), (100, 100, 0)],
             "the failing single-block range is requested exactly once"
         );
     }
 
     #[tokio::test]
     async fn fetch_logs_chunked_does_not_split_non_cap_errors() {
-        let (provider, requests) =
-            ScriptedLogsStub::provider(|_from, _to| Err((-32_601, "method not found".to_string())));
+        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to, _addresses| {
+            Err((-32_601, "method not found".to_string()))
+        });
         let fetcher = LogFetcher::new(Arc::new(provider), 2_000).with_concurrency(1);
 
         let error = fetcher
@@ -965,11 +1076,106 @@ mod tests {
             error,
             ProviderError::RpcError { code: -32_601, .. }
         ));
-        let recorded: Vec<(u64, u64)> = requests.lock().unwrap().iter().copied().collect();
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
         assert_eq!(
             recorded,
-            vec![(100, 299)],
+            vec![(100, 299, 0)],
             "a non-cap error is not narrowed or retried as a split"
+        );
+    }
+
+    fn addresses(count: usize) -> Vec<String> {
+        (0_u64..count as u64)
+            .map(|i| {
+                let mut bytes = [0_u8; 20];
+                bytes[12..].copy_from_slice(&i.to_be_bytes());
+                Address::from_slice(&bytes).to_checksum(None)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_logs_chunked_chunks_addresses_at_the_default_cap() {
+        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to, address_count| {
+            assert!(
+                address_count <= DEFAULT_MAX_ADDRESSES_PER_FILTER,
+                "a chunk over the default cap was sent: {address_count}"
+            );
+            Ok(vec![log_at(1, address_count as u64)])
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 2_000).with_concurrency(1);
+
+        let logs = fetcher
+            .fetch_logs_chunked(1, 1, Some(addresses(1_001)), None)
+            .await
+            .expect("proactive address chunks avoid the node cap");
+
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            recorded,
+            vec![(1, 1, 1_000), (1, 1, 1)],
+            "addresses over 1000 are split before the first request"
+        );
+        let indices: Vec<u64> = logs
+            .iter()
+            .map(|log| log.log_index.expect("log index"))
+            .collect();
+        assert_eq!(indices, vec![1, 1_000], "chunk logs sort deterministically");
+    }
+
+    #[tokio::test]
+    async fn fetch_logs_chunked_splits_address_cap_children() {
+        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to, address_count| {
+            if address_count > 1 {
+                return Err((-32_602, "query exceeds max addresses 1".to_string()));
+            }
+            Ok(vec![log_at(100, address_count as u64)])
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 2_000).with_concurrency(1);
+
+        let logs = fetcher
+            .fetch_logs_chunked(100, 100, Some(addresses(4)), None)
+            .await
+            .expect("the address-cap error splits down to singletons");
+
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            recorded,
+            vec![
+                (100, 100, 4),
+                (100, 100, 2),
+                (100, 100, 1),
+                (100, 100, 1),
+                (100, 100, 2),
+                (100, 100, 1),
+                (100, 100, 1),
+            ],
+            "each address-cap refusal splits the address set in half"
+        );
+        assert_eq!(logs.len(), 4, "every leaf supplies its log");
+    }
+
+    #[tokio::test]
+    async fn fetch_logs_chunked_single_address_cap_error_propagates_once() {
+        let (provider, requests) = ScriptedLogsStub::provider(|_from, _to, _addresses| {
+            Err((-32_602, "query exceeds max addresses 0".to_string()))
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 2_000).with_concurrency(1);
+
+        let error = fetcher
+            .fetch_logs_chunked(100, 100, Some(addresses(1)), None)
+            .await
+            .expect_err("a singleton address cap failure is not dropped");
+
+        assert!(matches!(
+            error,
+            ProviderError::RpcError { code: -32_602, .. }
+        ));
+        let recorded: Vec<(u64, u64, usize)> = requests.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            recorded,
+            vec![(100, 100, 1)],
+            "the singleton request is tried exactly once"
         );
     }
 }

@@ -34,7 +34,7 @@ use alloy::rpc::types::Log;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::discovery::{V2PoolRowInput, V3PoolRowInput};
-use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncError};
+use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncError, PoolSyncState};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_math::concentrated_liquidity::liquidity_map::{
     ChainPosition, Feeder, LiquidityDelta, LiquidityMap,
@@ -200,29 +200,79 @@ fn classify_scan(error: &ProviderError) -> AdapterError {
     AdapterError::Other(format!("the pool event scan failed: {error}"))
 }
 
-/// One fetch of a family's logs over a range: the emitters (the family's pools
-/// plus its factory) and the family's topic group.
+/// One fetch of a family's logs over a range: the optional emitter filter and
+/// the family's topic group.
 fn fetch_family_logs(
     fetcher: &LogFetcher,
     from_block: u64,
     to_block: u64,
-    emitters: &[Address],
+    emitters: Option<&[Address]>,
     topics: &[B256],
 ) -> Result<Vec<Log>, AdapterError> {
-    bridged_block_on(
-        fetcher.fetch_logs_chunked(
-            from_block,
-            to_block,
-            Some(
-                emitters
-                    .iter()
-                    .map(|address| address.to_checksum(None))
-                    .collect(),
-            ),
-            Some(vec![topics.iter().map(B256::to_string).collect()]),
-        ),
-    )
-    .map_err(|error| classify_scan(&error))
+    let addresses = emitters.map(|emitters| {
+        emitters
+            .iter()
+            .map(|address| address.to_checksum(None))
+            .collect()
+    });
+    let logs = bridged_block_on(fetcher.fetch_logs_chunked(
+        from_block,
+        to_block,
+        addresses,
+        Some(vec![topics.iter().map(B256::to_string).collect()]),
+    ))
+    .map_err(|error| classify_scan(&error))?;
+    // A node must honor the topic filter; keep that invariant local too so a
+    // split discovery/event fetch cannot re-process a log another query sent.
+    Ok(logs
+        .into_iter()
+        .filter(|log| {
+            log.topics()
+                .first()
+                .is_some_and(|topic| topics.contains(topic))
+        })
+        .collect())
+}
+
+/// Combine the creation-log and pool-event fetches into one deterministic
+/// log order, the same order a single combined request returned.
+fn merge_family_logs(mut creation: Vec<Log>, mut pool_events: Vec<Log>) -> Vec<Log> {
+    creation.append(&mut pool_events);
+    creation.sort_by_key(|log| (log.block_number.unwrap_or(0), log.log_index.unwrap_or(0)));
+    creation
+}
+
+/// The committed cursors' fold floors and whether any pool is live
+/// (`CatchingUp` / `Ready`). A pending-only exchange performs discovery only:
+/// pending pools get a fresh snapshot, which already includes their history.
+struct ExchangeCursorState {
+    floors: BTreeMap<i64, u64>,
+    has_live: bool,
+}
+
+fn exchange_cursor_state(
+    db: &PoolUpdaterDb<'_>,
+    exchange_id: i64,
+) -> Result<ExchangeCursorState, AdapterError> {
+    let cursors = db.pool_sync_cursors(exchange_id).map_err(|error| {
+        AdapterError::Other(format!("reading pool sync cursors failed: {error}"))
+    })?;
+    let mut floors = BTreeMap::new();
+    let mut has_live = false;
+    for cursor in cursors {
+        if matches!(
+            cursor.state(),
+            PoolSyncState::CatchingUp | PoolSyncState::Ready
+        ) {
+            has_live = true;
+        }
+        if let PoolSubject::Pool { id } = cursor.subject() {
+            if let Some(coordinate) = cursor.synced_through() {
+                floors.insert(id, coordinate.block_number());
+            }
+        }
+    }
+    Ok(ExchangeCursorState { floors, has_live })
 }
 
 /// The canonical head as one coordinate, refusing another chain's block.
@@ -725,25 +775,6 @@ impl<'db> V3PoolAdapter<'db> {
         Ok(())
     }
 
-    /// Every pool's committed coverage block, for the fold's floor.
-    fn coverage_floors(&self) -> Result<BTreeMap<i64, u64>, AdapterError> {
-        let cursors = self
-            .db
-            .pool_sync_cursors(self.exchange_id)
-            .map_err(|error| {
-                AdapterError::Other(format!("reading pool sync cursors failed: {error}"))
-            })?;
-        Ok(cursors
-            .into_iter()
-            .filter_map(|cursor| match cursor.subject() {
-                PoolSubject::Pool { id } => cursor
-                    .synced_through()
-                    .map(|coordinate| (id, coordinate.block_number())),
-                PoolSubject::ManagedPool { .. } => None,
-            })
-            .collect())
-    }
-
     /// The family write one applied movement certifies.
     fn write_set(map: &LiquidityMap, pool_id: i64, delta: &LiquidityDelta) -> LiquidityWriteSet {
         let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
@@ -817,21 +848,41 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
             record_scanned_from(&mut self.scanned_from, after_block);
             return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
         }
-        let floors = self.coverage_floors()?;
-        let mut emitters: Vec<Address> = self.pools.values().map(|pool| pool.address).collect();
-        emitters.push(self.factory);
-        let logs = fetch_family_logs(
-            &self.fetcher,
-            from_block,
-            through_block,
-            &emitters,
-            &[
+        let ExchangeCursorState { floors, has_live } =
+            exchange_cursor_state(self.db, self.exchange_id)?;
+        let creation_topics = [degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC];
+        let pool_topics = [
+            degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
+            degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
+            degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC,
+        ];
+        let factory = [self.factory];
+        let logs = if has_live {
+            let creation = fetch_family_logs(
+                &self.fetcher,
+                from_block,
+                through_block,
+                Some(&factory),
+                &creation_topics,
+            )?;
+            let pool_events =
+                fetch_family_logs(&self.fetcher, from_block, through_block, None, &pool_topics)?;
+            merge_family_logs(creation, pool_events)
+        } else {
+            let discovery_topics = [
                 degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC,
                 degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
                 degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
                 degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC,
-            ],
-        )?;
+            ];
+            fetch_family_logs(
+                &self.fetcher,
+                from_block,
+                through_block,
+                Some(&factory),
+                &discovery_topics,
+            )?
+        };
         let mut events = Vec::with_capacity(logs.len());
         for log in logs {
             let emitter = log.address();
@@ -1545,20 +1596,43 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
             record_scanned_from(&mut self.scanned_from, after_block);
             return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
         }
-        let mut emitters: Vec<Address> = self.pools.values().map(|pool| pool.address).collect();
-        emitters.push(self.spec.factory);
-        let logs = fetch_family_logs(
-            &self.fetcher,
-            from_block,
-            through_block,
-            &emitters,
-            &[
+        let ExchangeCursorState { has_live, .. } =
+            exchange_cursor_state(self.db, self.spec.exchange_id)?;
+        let creation_topics = [
+            degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
+            degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC,
+        ];
+        let pool_topics = [
+            degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC,
+            degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC,
+        ];
+        let factory = [self.spec.factory];
+        let logs = if has_live {
+            let creation = fetch_family_logs(
+                &self.fetcher,
+                from_block,
+                through_block,
+                Some(&factory),
+                &creation_topics,
+            )?;
+            let pool_events =
+                fetch_family_logs(&self.fetcher, from_block, through_block, None, &pool_topics)?;
+            merge_family_logs(creation, pool_events)
+        } else {
+            let discovery_topics = [
                 degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
                 degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC,
                 degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC,
                 degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC,
-            ],
-        )?;
+            ];
+            fetch_family_logs(
+                &self.fetcher,
+                from_block,
+                through_block,
+                Some(&factory),
+                &discovery_topics,
+            )?
+        };
         let mut events = Vec::with_capacity(logs.len());
         for log in logs {
             let emitter = log.address();

@@ -317,6 +317,55 @@ fn refused_family_scans_do_not_record_scanned_from() {
     }
 }
 
+/// A node enforcing Reth's 1000-address `eth_getLogs` cap (modeled at cap 1)
+/// must not fail either the cold discovery scan or the live catch-up scan: the
+/// family scans never combine every known pool with the factory in one filter.
+#[test]
+fn family_scans_respect_a_node_address_cap() {
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id) = seeded(family);
+        let mut state = StubState::new(CHAIN as u64, 88, vec![stub_pool()]);
+        state.honor_log_address_filter = true;
+        state.max_log_addresses = Some(1);
+        let stub = StubNode::spawn(state);
+        let outcome = step(&path, &stub, exchange_id, family, 1).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Snapshotted { .. }),
+            "{family:?}: cold discovery/snapshot respects the cap: {outcome:?}"
+        );
+        {
+            let mut state = stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            let log = match family {
+                Family::V2 => v2_sync_log(pair(), 1_500, 2_500, 95, 1),
+                Family::V3 => v3_mint_log(pair(), Address::repeat_byte(0x11), -60, 60, 500, 95, 1),
+            };
+            state.logs.push(log);
+        }
+        let outcome = step(&path, &stub, exchange_id, family, 1).unwrap();
+        assert_eq!(
+            outcome,
+            StepOutcome::CaughtUpOnly {
+                head: coordinate(100)
+            },
+            "{family:?}: live catch-up respects the cap"
+        );
+        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert!(
+            stub.state().get_logs.iter().all(|params| {
+                let count = match params.get(0).and_then(|filter| filter.get("address")) {
+                    Some(serde_json::Value::String(_)) => 1,
+                    Some(serde_json::Value::Array(addresses)) => addresses.len(),
+                    _ => 0,
+                };
+                count <= 1
+            }),
+            "{family:?}: no eth_getLogs filter exceeds the node address cap"
+        );
+    }
+}
+
 /// 1 — no-event coverage: a pool the scan did not touch advances its coverage.
 #[test]
 fn no_event_coverage_advances_for_both_families() {
