@@ -87,8 +87,8 @@
 //! capture suite's instrumented handle. Its typed read doors are the run's own
 //! reads on that one connection (the read pass's planned maps and the pre-commit
 //! gate's committed maps), and it exposes no lock, connection, or transaction:
-//! [`sync::PoolChunkWriter`] borrows it and takes the lock inside each of its
-//! synchronous windows (see [`pool_updater`]).
+//! the coordinator's chunk transaction borrows it and takes the lock inside
+//! each of its synchronous windows (see [`pool_updater`]).
 //!
 //! [`aave_diagnostics`] is the operational read boundary over that handle: the
 //! market lookup, the active-market catalog, a purge plan and the market row it
@@ -135,6 +135,9 @@ pub mod error;
 /// and this crate's writer-fence section (ADR-070).
 #[cfg(any(test, feature = "writer"))]
 pub mod exchange_config;
+/// The derived exchange status read over `exchange_sync_status`; see
+/// [`exchange_status`].
+pub mod exchange_status;
 /// The fixture/test lane's raw database capability; see [`fixture`] for the
 /// `sql-ledger` gate that keeps it out of every production shape.
 #[cfg(any(test, feature = "sql-ledger"))]
@@ -164,6 +167,8 @@ pub mod read_session;
 /// one-transaction composition and the writer-fence gate.
 #[cfg(any(test, feature = "writer"))]
 pub mod registration;
+/// The failure-atomic restore and interrupted-recovery engine.
+pub mod restore;
 pub mod rows;
 pub mod schema;
 pub mod snapshot;
@@ -225,6 +230,10 @@ pub use exchange_config::{
     ExchangeActivation, ExchangeActivationSeed, ExchangeConfigWriter, ExchangeDeactivation,
     PoolManagerRegistration,
 };
+pub use exchange_status::{
+    read_exchange_status, DiscoveryState, DiscoveryStatus, ExchangeStatusEntry,
+    ExchangeStatusSnapshot, ExchangeSyncStatus, LiquidityStatus,
+};
 pub use heal::{heal_database, HealReport};
 pub use held_read::{HeldRead, HeldReadCloseError, HeldReadHolder, HOLDER_DRAIN_BUDGET};
 pub use identity::{
@@ -245,7 +254,8 @@ pub use migrate::SchemaState;
 pub use migrations::{MigrationBody, MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
 pub use ops::{
     backup_database, compact_database, convert_alembic_to_rust_owned, create_new_database,
-    inspect_schema_state, upgrade_database, UpgradeOutcome,
+    inspect_schema_state, recover_interrupted_restore, restore_database, upgrade_database,
+    RecoverOutcome, RestoreReport, RestoreRequest, RowProbe, UpgradeOutcome,
 };
 pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
 #[cfg(any(test, feature = "writer"))]
@@ -270,6 +280,10 @@ pub use read_session::{
 pub use registration::{
     AaveMarketRegistration, ExchangeRegistration, RegisteredSupported, SupportedRegistrationReport,
     SupportedRegistrationWriter, SupportedRegistrations,
+};
+pub use restore::{
+    has_unresolved_restore_manifest, read_restore_manifest, restore_manifest_path, RestoreManifest,
+    RestorePhase, RESTORE_MANIFEST_SUFFIX,
 };
 pub use rows::{
     AaveV3MarketRow, LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,

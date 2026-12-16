@@ -5582,7 +5582,6 @@ fn identity_db(kind: &str, factory: Address) -> FakeIdentityDb {
             chain_id: 1,
             name: "test exchange".to_owned(),
             active: true,
-            last_update_block: None,
             factory,
             deployer: None,
         }),

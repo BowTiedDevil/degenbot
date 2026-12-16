@@ -598,8 +598,8 @@ fn v4_event_delta_receipt_and_coverage_commit_together() {
         Connection::open(&path)
             .expect("open")
             .query_row(
-                "SELECT last_scanned_block, last_scanned_hash, origin \
-                 FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+                "SELECT scanned_block, scanned_hash, scanned_origin \
+                 FROM exchange_discovery_state WHERE exchange_id = ?1",
                 params![exchange_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -1000,7 +1000,7 @@ fn a_discovered_pool_commits_its_family_row_and_its_cursor_together() {
         let mut adapter = V4Adapter::new(pin(110), &[120, 180]);
         adapter.events = vec![V4Event::discovering(3, 120, 95, 1)];
         // One pool per batch, so pool 2 snapshots before pool 3 and the
-        // discovered pool's `Discovered` state is observable.
+        // discovered pool's `Pending` state is observable.
         let mut coordinator =
             PoolSyncCoordinator::new(adapter, store, exchange_id, 1, &[MANAGED_ONE, MANAGED_TWO])
                 .expect("coordinator");
@@ -1016,14 +1016,14 @@ fn a_discovered_pool_commits_its_family_row_and_its_cursor_together() {
         assert_eq!(cursors.len(), 1);
         assert_eq!(
             cursors[0].state(),
-            degenbot_db::sync::PoolSyncState::Discovered
+            degenbot_db::sync::PoolSyncState::Pending
         );
         assert_eq!(cursors[0].snapshot(), None);
 
         let report = coordinator
             .run_until_complete(6)
             .expect("the discovered pool completes");
-        assert_eq!(report.pending_count(), 0);
+        assert_eq!(report.incomplete_count(), 0);
         assert!(report.is_complete_for(pin(110)));
     }
     assert_eq!(managed_pool_rows(&path), vec![1, 2, 3]);

@@ -56,10 +56,10 @@ const SEEDED: &str = "
     INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
         (1, 8453, '0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b', 'TokA', 'TKA', 18),
         (2, 8453, '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA', 'TokB', 'TKB', 18);
-    INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-        (1, 8453, 'uniswap_v3', 1, 100, '{exchange_factory}'),
-        (2, 8453, 'aerodrome_v3', 1, 300, '{aerodrome_factory}'),
-        (3, 8453, 'uniswap_v4', 1, 250, '{exchange_factory}');
+    INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+        (1, 8453, 'uniswap_v3', 1, '{exchange_factory}'),
+        (2, 8453, 'aerodrome_v3', 1, '{aerodrome_factory}'),
+        (3, 8453, 'uniswap_v4', 1, '{exchange_factory}');
     INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
         (10, '{pool_a}', 8453, 'uniswap_v3', 1, 2, 1),
         (11, '{pool_b}', 8453, 'aerodrome_v3', 1, 2, 2),
@@ -275,7 +275,6 @@ fn each_chain_door_is_one_cut_across_a_concurrent_writer_commit() {
                     "INSERT INTO liquidity_positions (id, pool_id, tick, liquidity_net, liquidity_gross)
                        VALUES (5, 11, 0, '250', '250');
                      UPDATE aerodrome_v3_pools SET liquidity_update_block = 900 WHERE pool_id = 11;
-                     UPDATE exchanges SET last_update_block = 900 WHERE id = 2;
                      UPDATE pool_sync_cursors SET synced_through_block = 900 WHERE exchange_id IN (1, 2);",
                 )
                 .unwrap();
@@ -555,11 +554,11 @@ const TWO_CHAINS: &str = "
         (2, 8453, '0x2222222222222222222222222222222222222222', 'A1', 'A1', 18),
         (3, 10, '0x3333333333333333333333333333333333333333', 'B0', 'B0', 18),
         (4, 10, '0x4444444444444444444444444444444444444444', 'B1', 'B1', 18);
-    INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-        (1, 8453, 'uniswap_v3', 1, 100, '{factory}'),
-        (2, 8453, 'uniswap_v4', 1, 250, '{factory}'),
-        (3, 10, 'uniswap_v3', 1, 700, '{factory}'),
-        (4, 10, 'uniswap_v4', 1, 800, '{factory}');
+    INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+        (1, 8453, 'uniswap_v3', 1, '{factory}'),
+        (2, 8453, 'uniswap_v4', 1, '{factory}'),
+        (3, 10, 'uniswap_v3', 1, '{factory}'),
+        (4, 10, 'uniswap_v4', 1, '{factory}');
     INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
         (10, '{pool}', 8453, 'uniswap_v3', 1, 2, 1),
         (20, '{pool}', 10, 'uniswap_v3', 3, 4, 3);
@@ -978,8 +977,8 @@ fn every_lookup_door_reads_one_cut_across_a_concurrent_writer_commit() {
                 .execute_batch(
                     "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals)
                        VALUES (9, 8453, '0x9999999999999999999999999999999999999999', 'N', 'N', 18);
-                     INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory)
-                       VALUES (9, 8453, 'sushi_v3', 1, 900, '0x5555555555555555555555555555555555555555');
+                     INSERT INTO exchanges (id, chain_id, name, active, factory)
+                       VALUES (9, 8453, 'sushi_v3', 1, '0x5555555555555555555555555555555555555555');
                      INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id)
                        VALUES (60, '0x6666666666666666666666666666666666666666', 8453,
                                'uniswap_v2', 1, 2, 1);

@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from degenbot.db import db_schema_version, db_upgrade_database
+from tests.helpers.database import create_v23_rust_owned_database
 
 
 def _console_executable() -> list[str]:
@@ -85,11 +86,7 @@ _STAMP_TABLE = "_degenbot_db_schema_version"
 
 def _stale_rust_owned(tmp_path: Path) -> Path:
     db_path = tmp_path / "stale.db"
-    db_upgrade_database(str(db_path))
-    connection = sqlite3.connect(db_path)
-    with connection:
-        connection.execute(f"UPDATE {_STAMP_TABLE} SET schema_version = 1")  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
-    connection.close()
+    create_v23_rust_owned_database(db_path)
     return db_path
 
 
@@ -154,7 +151,7 @@ def test_ordinary_open_of_an_unmigrated_db_exits_69(tmp_path: Path) -> None:
     output = proc.stdout + proc.stderr
     assert "requires" in output, output
     assert "degenbot database upgrade" in output, output
-    assert _stamp(db_path) == 1, "the refusing open wrote nothing"
+    assert _stamp(db_path) == db_schema_version() - 1, "the refusing open wrote nothing"
 
 
 def test_a_consumed_interrupt_is_the_consoles_verdict_not_a_host_traceback(tmp_path: Path) -> None:

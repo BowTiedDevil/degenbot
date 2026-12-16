@@ -78,18 +78,107 @@ fn legacy(dir: &Path) -> PathBuf {
     path
 }
 
-/// A Rust-owned DB stamped behind the running binary: the explicit upgrade's
-/// migration input, and the state an ordinary open refuses.
-fn stale_rust_owned(dir: &Path) -> PathBuf {
+fn test_hash(byte: u8) -> String {
+    let byte_hex = format!("{byte:02x}");
+    format!("0x{}", byte_hex.repeat(32))
+}
+
+/// A well-formed v23-shaped Rust-owned DB stamped 23: the explicit upgrade's
+/// migration input, and the state an ordinary open refuses. The v24-only
+/// discovery state/view are absent and the legacy exchange columns/frontier/
+/// discovered cursor state are present.
+fn v23_shape(dir: &Path, with_frontier: bool) -> PathBuf {
     let path = rust_owned(dir);
     let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    conn.execute_batch(
+        "DROP VIEW exchange_sync_status;\
+         DROP TABLE exchange_discovery_state;\
+         DROP TABLE exchanges;\
+         CREATE TABLE exchanges (\
+         id INTEGER NOT NULL,\
+         chain_id INTEGER NOT NULL,\
+         name TEXT NOT NULL,\
+         active BOOLEAN NOT NULL,\
+         last_update_block INTEGER,\
+         factory VARCHAR(42) NOT NULL,\
+         deployer VARCHAR(42),\
+         cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous')),\
+         last_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),\
+         discovered_from_genesis BOOLEAN CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1),\
+         PRIMARY KEY (id)\
+         );\
+         DROP TABLE pool_sync_cursors;\
+         CREATE TABLE pool_sync_cursors (\
+         subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),\
+         subject_id INTEGER NOT NULL,\
+         exchange_id INTEGER NOT NULL,\
+         state TEXT NOT NULL CHECK (state IN ('discovered', 'snapshotting', 'catching_up', 'ready', 'resnapshot_required')),\
+         snapshot_block INTEGER,\
+         snapshot_hash VARCHAR(66),\
+         synced_through_block INTEGER,\
+         synced_through_hash VARCHAR(66),\
+         PRIMARY KEY (subject_kind, subject_id),\
+         FOREIGN KEY(exchange_id) REFERENCES exchanges (id),\
+         CHECK ((snapshot_block IS NULL) = (snapshot_hash IS NULL)),\
+         CHECK ((synced_through_block IS NULL) = (synced_through_hash IS NULL)),\
+         CHECK (snapshot_block IS NULL OR snapshot_block >= 0),\
+         CHECK (synced_through_block IS NULL OR synced_through_block >= 0),\
+         CHECK (snapshot_hash IS NULL OR (substr(snapshot_hash, 1, 2) = '0x' AND length(snapshot_hash) = 66)),\
+         CHECK (synced_through_hash IS NULL OR (substr(synced_through_hash, 1, 2) = '0x' AND length(synced_through_hash) = 66))\
+         );\
+         CREATE INDEX ix_pool_sync_cursors_exchange_state ON pool_sync_cursors (exchange_id, state, subject_kind, subject_id);\
+         CREATE INDEX ix_pool_sync_cursors_exchange_coverage ON pool_sync_cursors (exchange_id, synced_through_block, subject_kind, subject_id);",
+    )
+    .unwrap();
+    conn.execute_batch(&format!(
+        "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+         last_update_block_hash, cursor_origin, factory, deployer, discovered_from_genesis) \
+         VALUES (1, 1, 'uniswap_v3', 1, 100, '{}', 'continuous', '0xf1', NULL, 1);",
+        test_hash(0x11)
+    ))
+    .unwrap();
     conn.execute(
-        "UPDATE _degenbot_db_schema_version SET schema_version = 1",
+        "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+         VALUES ('pool', 1, 1, 'discovered')",
+        [],
+    )
+    .unwrap();
+    if with_frontier {
+        conn.execute_batch(
+            "CREATE TABLE exchange_scan_frontiers (\
+             exchange_id INTEGER NOT NULL,\
+             last_scanned_block INTEGER NOT NULL,\
+             last_scanned_hash VARCHAR(66) NOT NULL,\
+             origin TEXT NOT NULL CHECK (origin IN ('genesis', 'windowed')),\
+             PRIMARY KEY (exchange_id),\
+             FOREIGN KEY(exchange_id) REFERENCES exchanges (id),\
+             CHECK (last_scanned_block >= 0),\
+             CHECK (substr(last_scanned_hash, 1, 2) = '0x' AND length(last_scanned_hash) = 66)\
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, \
+             last_scanned_hash, origin) VALUES (1, 100, ?1, 'genesis')",
+            rusqlite::params![test_hash(0x22)],
+        )
+        .unwrap();
+    }
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    conn.execute(
+        "UPDATE _degenbot_db_schema_version SET schema_version = 23",
         [],
     )
     .unwrap();
     drop(conn);
     path
+}
+
+/// A Rust-owned DB stamped behind the running binary: the explicit upgrade's
+/// migration input, and the state an ordinary open refuses.
+fn stale_rust_owned(dir: &Path) -> PathBuf {
+    v23_shape(dir, true)
 }
 
 /// A foreign `SQLite` file (tables, no legacy history).
@@ -541,6 +630,273 @@ fn heal_prompts_unless_force() {
     assert_eq!(inspect(&db), SchemaState::LegacyAlembic);
 }
 
+fn assert_cli_cutover_repair_result(db: &Path, with_frontier: bool) {
+    assert_eq!(
+        inspect(db),
+        SchemaState::RustOwned {
+            schema_version: RUST_SCHEMA_VERSION,
+        }
+    );
+    let conn = rusqlite::Connection::open(db).unwrap();
+    for (kind, name) in [
+        ("table", "alembic_version"),
+        ("table", "exchange_scan_frontiers"),
+        ("view", "exchange_sync_status"),
+    ] {
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type=?1 AND name=?2",
+                rusqlite::params![kind, name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            found,
+            i64::from(kind == "view"),
+            "{kind} {name} presence after cutover"
+        );
+    }
+    let exchange_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(exchanges)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for legacy in [
+        "last_update_block",
+        "last_update_block_hash",
+        "cursor_origin",
+        "discovered_from_genesis",
+    ] {
+        assert!(!exchange_columns.iter().any(|c| c == legacy));
+    }
+    let discovery: (i64, i64, Option<i64>) = conn
+        .query_row(
+            "SELECT discovery_state_present, discovery_from_genesis, discovery_scanned_block \
+             FROM exchange_sync_status WHERE exchange_id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        discovery,
+        if with_frontier {
+            (1, 1, Some(100))
+        } else {
+            (1, 1, None)
+        }
+    );
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM pool_sync_cursors WHERE subject_kind='pool' AND subject_id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "pending");
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    let violations: Vec<(String, i64, String, i64)> = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn cutover_well_formed_v23_behind_returns_migration_required_without_mutation() {
+    let dir = TempDir::new().unwrap();
+    let db = v23_shape(dir.path(), true);
+    let before = std::fs::read(&db).unwrap();
+    let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Cutover {
+            dry_run: false,
+            force: true,
+        },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Unavailable);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::MigrationRequired {
+            current: 23,
+            required
+        }) if *required == RUST_SCHEMA_VERSION
+    ));
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn cutover_bare_stamped_v23_over_v22_shape_repairs_and_stamps_target() {
+    let dir = TempDir::new().unwrap();
+    let db = v23_shape(dir.path(), false);
+    let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Cutover {
+            dry_run: false,
+            force: true,
+        },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    {
+        let CommandReport::Database(DatabaseReport::Cutover {
+            outcome: result, ..
+        }) = outcome.report().unwrap()
+        else {
+            panic!("expected Cutover, got {:?}", outcome.report());
+        };
+        assert_eq!(
+            *result,
+            degenbot_cli_core::CutoverOutcome::RepairedShape {
+                from: 23,
+                to: RUST_SCHEMA_VERSION,
+            }
+        );
+    }
+    assert!(
+        outcome.report().unwrap().render_lines()[0].contains("Repaired"),
+        "{:?}",
+        outcome.report().unwrap().render_lines()
+    );
+    assert_cli_cutover_repair_result(&db, false);
+}
+
+#[test]
+fn cutover_malformed_current_stamped_returns_shape_mismatch_without_mutation() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP VIEW exchange_sync_status;")
+            .unwrap();
+    }
+    let before = std::fs::read(&db).unwrap();
+    let prompter = RecordingPrompter::new(true);
+    let outcome = run_db(
+        DatabaseCommand::Cutover {
+            dry_run: false,
+            force: true,
+        },
+        &db,
+        &prompter,
+        &env(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::Database(DbError::SchemaShapeMismatch { .. }))
+    ));
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn cutover_dry_run_refuses_well_formed_behind_and_malformed_without_writing() {
+    let dir = TempDir::new().unwrap();
+    let behind = v23_shape(dir.path(), true);
+    let before = std::fs::read(&behind).unwrap();
+    let prompter = RecordingPrompter::new(true);
+    let outcome = run_db(
+        DatabaseCommand::Cutover {
+            dry_run: true,
+            force: false,
+        },
+        &behind,
+        &prompter,
+        &env(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Unavailable);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::MigrationRequired { .. })
+    ));
+    assert!(prompter.calls().is_empty());
+    assert_eq!(std::fs::read(&behind).unwrap(), before);
+
+    let malformed = dir.path().join("malformed.db");
+    ops::create_new_database(&malformed).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&malformed).unwrap();
+        conn.execute_batch("DROP TABLE exchange_discovery_state;")
+            .unwrap();
+    }
+    let before = std::fs::read(&malformed).unwrap();
+    let outcome = run_db(
+        DatabaseCommand::Cutover {
+            dry_run: true,
+            force: false,
+        },
+        &malformed,
+        &prompter,
+        &env(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::Database(DbError::SchemaShapeMismatch { .. }))
+    ));
+    assert_eq!(std::fs::read(&malformed).unwrap(), before);
+}
+
+#[test]
+fn upgrade_malformed_current_stamped_returns_shape_mismatch_without_mutation() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE exchange_discovery_state;")
+            .unwrap();
+    }
+    let before = std::fs::read(&db).unwrap();
+    let prompter = RecordingPrompter::new(true);
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::Database(DbError::SchemaShapeMismatch { .. }))
+    ));
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn upgrade_repairs_bare_stamped_v23_over_v22_shape_missing_frontier() {
+    let dir = TempDir::new().unwrap();
+    let db = v23_shape(dir.path(), false);
+    let prompter = RecordingPrompter::new(true);
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert_eq!(
+        upgrade_outcome(&outcome),
+        &UpgradeOutcome::Migrated {
+            from: 23,
+            to: RUST_SCHEMA_VERSION,
+        }
+    );
+    assert_cli_cutover_repair_result(&db, false);
+}
+
 fn upgrade_outcome(outcome: &CommandOutcome) -> &UpgradeOutcome {
     let CommandReport::Database(DatabaseReport::Upgraded { outcome, .. }) =
         outcome.report().unwrap()
@@ -568,7 +924,7 @@ fn upgrade_migrates_a_stale_rust_owned_db() {
     assert_eq!(
         upgrade_outcome(&outcome),
         &UpgradeOutcome::Migrated {
-            from: 1,
+            from: 23,
             to: RUST_SCHEMA_VERSION,
         }
     );
@@ -579,7 +935,7 @@ fn upgrade_migrates_a_stale_rust_owned_db() {
         }
     );
     let lines = outcome.report().unwrap().render_lines();
-    assert!(lines[0].contains("schema 1 to"), "{lines:?}");
+    assert!(lines[0].contains("schema 23 to"), "{lines:?}");
 }
 
 #[test]
@@ -676,7 +1032,7 @@ fn upgrade_prompts_unless_force() {
     let calls = prompter.calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].0.contains("upgrade"), "{calls:?}");
-    assert_eq!(inspect(&db), SchemaState::RustOwned { schema_version: 1 });
+    assert_eq!(inspect(&db), SchemaState::RustOwned { schema_version: 23 });
 }
 
 #[test]
@@ -698,7 +1054,7 @@ fn open_of_an_unmigrated_db_exits_unavailable_69() {
     assert!(
         matches!(
             outcome.error(),
-            Some(CliError::MigrationRequired { current: 1, required })
+            Some(CliError::MigrationRequired { current: 23, required })
                 if *required == RUST_SCHEMA_VERSION
         ),
         "got {:?}",
@@ -706,7 +1062,7 @@ fn open_of_an_unmigrated_db_exits_unavailable_69() {
     );
     let message = outcome.error().unwrap().message();
     assert!(message.contains("degenbot database upgrade"), "{message}");
-    assert_eq!(inspect(&db), SchemaState::RustOwned { schema_version: 1 });
+    assert_eq!(inspect(&db), SchemaState::RustOwned { schema_version: 23 });
 }
 
 #[test]
@@ -1371,8 +1727,8 @@ fn registered_exchange(db: &Path, chain_id: i64, exchange_id: i64, name: &str) {
     rusqlite::Connection::open(db)
         .unwrap()
         .execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, factory, cursor_origin) \
-             VALUES (?1, ?2, ?3, 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984', 'cold_boot')",
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (?1, ?2, ?3, 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984')",
             rusqlite::params![exchange_id, chain_id, name],
         )
         .unwrap();
@@ -1402,7 +1758,16 @@ fn exchange_run(db: &Path, chain_id: i64, exchange_id: i64, reason: StopReason) 
 
 fn status(db: &Path) -> CommandOutcome {
     run_db(
-        DatabaseCommand::Status,
+        DatabaseCommand::Status { json: false },
+        db,
+        &RecordingPrompter::new(false),
+        &env(),
+    )
+}
+
+fn status_json(db: &Path) -> CommandOutcome {
+    run_db(
+        DatabaseCommand::Status { json: true },
         db,
         &RecordingPrompter::new(false),
         &env(),
@@ -1973,4 +2338,366 @@ fn clear_updater_acknowledges_a_pre_cutover_record() {
         "the clear acknowledges the dead record; it never rewrites its mode"
     );
     assert_acquisition_admitted(&db);
+}
+
+fn status_seed_discovery(
+    db: &Path,
+    exchange_id: i64,
+    from_genesis: bool,
+    scanned: Option<(i64, &str)>,
+) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let hash = format!("0x{}", "aa".repeat(32));
+    match scanned {
+        Some((block, origin)) => conn
+            .execute(
+                "INSERT INTO exchange_discovery_state \
+                 (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![exchange_id, i64::from(from_genesis), block, hash, origin],
+            )
+            .unwrap(),
+        None => conn
+            .execute(
+                "INSERT INTO exchange_discovery_state \
+                 (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin) \
+                 VALUES (?1, ?2, NULL, NULL, NULL)",
+                rusqlite::params![exchange_id, i64::from(from_genesis)],
+            )
+            .unwrap(),
+    };
+}
+
+fn status_seed_pool(db: &Path, exchange_id: i64, chain_id: i64, pool_id: i64) -> i64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES \
+         (1, 8453, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18), \
+         (2, 8453, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);",
+    )
+    .unwrap();
+    let address = format!("0x{:040x}", 0xA000_u64 + u64::try_from(pool_id).unwrap());
+    conn.execute(
+        "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+         VALUES (?1, ?2, ?3, 'uniswap_v3', 1, 2, ?4)",
+        rusqlite::params![pool_id, address, chain_id, exchange_id],
+    )
+    .unwrap();
+    pool_id
+}
+
+fn status_seed_cursor(
+    db: &Path,
+    subject_id: i64,
+    exchange_id: i64,
+    state: &str,
+    block: Option<i64>,
+) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let hash = format!("0x{}", "bb".repeat(32));
+    let (snapshot_block, snapshot_hash, synced_block, synced_hash) = match block {
+        Some(block) => (Some(block), Some(hash.clone()), Some(block), Some(hash)),
+        None => (None, None, None, None),
+    };
+    conn.execute(
+        "INSERT INTO pool_sync_cursors \
+         (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+          synced_through_block, synced_through_hash) \
+         VALUES ('pool', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            subject_id,
+            exchange_id,
+            state,
+            snapshot_block,
+            snapshot_hash,
+            synced_block,
+            synced_hash
+        ],
+    )
+    .unwrap();
+}
+
+fn status_json_value(outcome: &CommandOutcome) -> serde_json::Value {
+    let lines = status_lines(outcome);
+    assert_eq!(lines.len(), 1, "JSON status renders one line: {lines:?}");
+    serde_json::from_str(&lines[0]).unwrap()
+}
+
+#[test]
+fn status_json_covers_configured_never_run_claim_only_orphan_and_exit_parity() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let chain = 8453;
+
+    // Configured, scanned, with one ready cursor and no run record.
+    registered_exchange(&db, chain, 100, "dex_configured");
+    status_seed_discovery(&db, 100, true, Some((100, "genesis")));
+    let pool = status_seed_pool(&db, 100, chain, 100);
+    status_seed_cursor(&db, pool, 100, "ready", Some(100));
+
+    // Configured, claim-only discovery, one cursor-less subject, no run record.
+    registered_exchange(&db, chain, 101, "dex_claim");
+    status_seed_discovery(&db, 101, true, None);
+    status_seed_pool(&db, 101, chain, 101);
+
+    // Orphan registry record: stopped ResetRequired, exchange row deleted.
+    registered_exchange(&db, chain, 102, "dex_orphan");
+    let orphan_record = exchange_run(&db, chain, 102, StopReason::ResetRequired);
+    assert_eq!(
+        orphan_record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM exchanges WHERE id = 102", [])
+        .unwrap();
+
+    // Aave projection stays in the same snapshot with cursor/continuous fields.
+    registered_market(&db, 1, "MockAave", true);
+    market_run(&db, 1, StopReason::TargetComplete);
+
+    let json_outcome = status_json(&db);
+    assert_eq!(
+        json_outcome.exit_code.code(),
+        69,
+        "orphan intervention disposition drives exit"
+    );
+    let value = status_json_value(&json_outcome);
+    assert_eq!(value["command"], "database status");
+    assert_eq!(value["path"], db.display().to_string());
+    assert_eq!(value["projections"], 4);
+    assert_eq!(value["records"], 2);
+    assert_eq!(value["disposition"], "intervention_required");
+    let entries = value["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+
+    let configured = entries
+        .iter()
+        .find(|e| e["projection_key"] == "pool-exchange:8453:100")
+        .unwrap();
+    assert_eq!(configured["orphan"], false);
+    assert_eq!(configured["family"], "pool_exchange");
+    assert_eq!(configured["chain_id"], chain);
+    assert_eq!(configured["exchange_id"], 100);
+    assert_eq!(configured["name"], "dex_configured");
+    assert_eq!(configured["active"], true);
+    assert_eq!(configured["discovery_state"], "scanned");
+    assert_eq!(configured["discovery_state_present"], true);
+    assert_eq!(configured["discovery_from_genesis"], true);
+    assert_eq!(configured["discovery_scanned"], true);
+    assert_eq!(configured["discovery_scanned_block"], 100);
+    assert_eq!(configured["discovery_origin"], "genesis");
+    assert!(configured["discovery_scanned_hash"].is_string());
+    assert_eq!(configured["total_pools"], 1);
+    assert_eq!(configured["ready_pools"], 1);
+    assert_eq!(configured["incomplete_pools"], 0);
+    assert_eq!(configured["liquidity_coverage_floor"], 100);
+    assert_eq!(configured["snapshot_floor"], 100);
+    assert_eq!(configured["run"], serde_json::Value::Null);
+    assert_eq!(configured["run_health"], "not_applicable");
+    assert_eq!(configured["run_id"], serde_json::Value::Null);
+    assert_eq!(configured["run_disposition"], serde_json::Value::Null);
+    assert_eq!(
+        configured["supervisor_disposition"],
+        serde_json::Value::Null
+    );
+
+    let claim = entries
+        .iter()
+        .find(|e| e["projection_key"] == "pool-exchange:8453:101")
+        .unwrap();
+    assert_eq!(claim["discovery_state"], "claim_only");
+    assert_eq!(claim["discovery_state_present"], true);
+    assert_eq!(claim["discovery_from_genesis"], true);
+    assert_eq!(claim["discovery_scanned"], false);
+    assert_eq!(claim["discovery_scanned_block"], serde_json::Value::Null);
+    assert_eq!(claim["discovery_scanned_hash"], serde_json::Value::Null);
+    assert_eq!(claim["discovery_origin"], serde_json::Value::Null);
+    assert_eq!(claim["total_pools"], 1);
+    assert_eq!(claim["pending_pools"], 1);
+    assert_eq!(claim["missing_cursor_pools"], 1);
+    assert_eq!(claim["incomplete_pools"], 1);
+    assert_eq!(claim["liquidity_coverage_floor"], serde_json::Value::Null);
+    assert_eq!(claim["snapshot_floor"], serde_json::Value::Null);
+    assert_eq!(claim["run"], serde_json::Value::Null);
+
+    let orphan = entries
+        .iter()
+        .find(|e| e["projection_key"] == "pool-exchange:8453:102")
+        .unwrap();
+    assert_eq!(orphan["orphan"], true);
+    assert_eq!(orphan["family"], "pool_exchange");
+    assert_eq!(orphan["chain_id"], chain);
+    assert_eq!(orphan["exchange_id"], 102);
+    assert_eq!(orphan["name"], serde_json::Value::Null);
+    assert_eq!(orphan["active"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_state"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_state_present"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_from_genesis"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_scanned"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_scanned_block"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_scanned_hash"], serde_json::Value::Null);
+    assert_eq!(orphan["discovery_origin"], serde_json::Value::Null);
+    assert_eq!(orphan["total_pools"], serde_json::Value::Null);
+    assert_eq!(orphan["pending_pools"], serde_json::Value::Null);
+    assert_eq!(orphan["missing_cursor_pools"], serde_json::Value::Null);
+    assert_eq!(orphan["incomplete_pools"], serde_json::Value::Null);
+    assert_eq!(orphan["liquidity_coverage_floor"], serde_json::Value::Null);
+    assert_eq!(orphan["snapshot_floor"], serde_json::Value::Null);
+    assert_eq!(orphan["run"]["lifecycle"], "stopped");
+    assert_eq!(orphan["run"]["stop_reason"], "reset_required");
+    assert_eq!(orphan["run"]["disposition"], "intervention_required");
+    assert_eq!(orphan["run_disposition"], "intervention_required");
+    assert_eq!(orphan["run_health"], "not_applicable");
+    assert_eq!(orphan["supervisor_disposition"], "intervention_required");
+    assert!(orphan["run_id"].is_number());
+    assert!(orphan["writer_epoch"].is_number());
+    assert!(orphan["process_id"].is_number());
+    assert_eq!(orphan["record_origin"], "run_owned");
+    assert!(orphan["fence_device"].is_number());
+    assert!(orphan["fence_inode"].is_number());
+    assert!(orphan["record_version"].is_number());
+
+    let market = entries
+        .iter()
+        .find(|e| e["projection_key"] == "aave-market:1")
+        .unwrap();
+    assert_eq!(market["orphan"], false);
+    assert_eq!(market["family"], "aave_market");
+    assert_eq!(market["chain_id"], 1);
+    assert_eq!(market["market_id"], 1);
+    assert_eq!(market["exchange_id"], serde_json::Value::Null);
+    assert_eq!(market["name"], "MockAave");
+    assert_eq!(market["discovery_state"], serde_json::Value::Null);
+    assert_eq!(market["continuous_eligibility"], "not_evaluated");
+    assert_eq!(market["run"]["stop_reason"], "target_complete");
+    assert_eq!(market["run_health"], "not_applicable");
+    assert_eq!(market["supervisor_disposition"], "clean");
+
+    // Text renderer keeps existing lines and adds discovery/liquidity + orphan
+    // markers with matching vocabulary and exit.
+    let text_outcome = status(&db);
+    assert_eq!(text_outcome.exit_code.code(), 69, "text/JSON exit parity");
+    let lines = status_lines(&text_outcome);
+    assert!(
+        lines[0].contains("4 projection(s), 2 with a run record"),
+        "{lines:?}"
+    );
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains("  discovery:  scanned through 100 (genesis, from genesis: yes)"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(
+            "  discovery:  from genesis: yes; scan frontier unavailable (claim retained)"
+        ),
+        "{joined}"
+    );
+    let claim_block = lines
+        .windows(4)
+        .find(|window| window[0].contains("pool-exchange:8453:101"))
+        .unwrap();
+    assert!(
+        !claim_block
+            .iter()
+            .any(|line| line.contains("never scanned")),
+        "{claim_block:?}"
+    );
+    assert!(
+        joined.contains("  liquidity:  1 ready, 0 catching up, 0 pending, 0 snapshotting, 0 resnapshot required, 0 missing cursor, incomplete 0, coverage floor 100"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(
+            "pool-exchange:8453:102 (no projection row; exchange configuration missing (orphan run))"
+        ),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("  discovery:  unavailable (exchange configuration missing (orphan run))"),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("  liquidity:  unavailable (exchange configuration missing (orphan run))"),
+        "{joined}"
+    );
+
+    // Deterministic: a second invocation differs only in the snapshot clock.
+    fn strip_clock(mut value: serde_json::Value) -> serde_json::Value {
+        value.as_object_mut().unwrap().remove("snapshot_at_ms");
+        if let Some(entries) = value
+            .get_mut("entries")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for entry in entries {
+                entry.as_object_mut().unwrap().remove("heartbeat_age_ms");
+            }
+        }
+        value
+    }
+    let second = status_json_value(&status_json(&db));
+    assert_eq!(strip_clock(value), strip_clock(second));
+}
+
+#[test]
+fn status_json_empty_database_is_success_and_has_null_disposition() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let outcome = status_json(&db);
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let value = status_json_value(&outcome);
+    assert_eq!(value["command"], "database status");
+    assert_eq!(value["projections"], 0);
+    assert_eq!(value["records"], 0);
+    assert_eq!(value["disposition"], serde_json::Value::Null);
+    assert!(value["entries"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn status_aave_live_health_ignores_cursor_lag() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    let projection = market_projection(&db, 1);
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let started = registry.start(&mut conn, &guard, run_start()).unwrap();
+    let now = i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX);
+    registry
+        .record_status(
+            &mut conn,
+            &started,
+            StatusUpdate {
+                cursor: Some(100),
+                observed_head: Some(10_000),
+                ..StatusUpdate::default()
+            },
+            now,
+        )
+        .unwrap();
+    registry.heartbeat(&mut conn, &started, now).unwrap();
+
+    let outcome = status(&db);
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let lines = status_lines(&outcome);
+    let health = line_starting_with(&lines, "  health: ");
+    assert!(
+        health.starts_with("  health: live ("),
+        "Aave database status must never judge cursor lag: {health}"
+    );
+    assert!(!health.contains("lagging"), "{health}");
+
+    let value = status_json_value(&status_json(&db));
+    let entry = value["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["projection_key"] == "aave-market:1")
+        .unwrap();
+    assert_eq!(entry["run"]["cursor"], 100);
+    assert_eq!(entry["run"]["observed_head"], 10_000);
+    assert_eq!(entry["run_health"], "live");
+    drop(guard);
 }

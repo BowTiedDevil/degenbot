@@ -409,10 +409,10 @@ fn pool_docs_state_per_pool_progress_truth_not_legacy_marker_commit() {
                 "{relative} still asserts obsolete universal marker commit: {obsolete:?}"
             );
         }
-        for current in ["pool_sync_cursors", "exchange_scan_frontiers"] {
+        for current in ["pool_sync_cursors", "exchange_discovery_state"] {
             assert!(
                 text.contains(current),
-                "{relative} must name the per-pool progress truth {current}"
+                "{relative} must name the current progress/discovery relation {current}"
             );
         }
     }

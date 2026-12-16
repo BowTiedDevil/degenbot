@@ -147,7 +147,7 @@ def test_source_trees_do_not_reference_retired_python_marker_surface() -> None:
     assert hits == []
 
 
-def test_topology_fixtures_leave_exchange_markers_cold_boot(tmp_path: Path) -> None:
+def test_topology_fixtures_leave_configuration_only_exchanges(tmp_path: Path) -> None:
     db_path = tmp_path / "fixtures.db"
     zero = "0x" + "00" * 20
     token0 = get_checksum_address("0x" + "11" * 20)
@@ -178,39 +178,69 @@ def test_topology_fixtures_leave_exchange_markers_cold_boot(tmp_path: Path) -> N
     )
 
     with sqlite_connection(db_path) as connection:
-        rows = connection.execute(
-            "SELECT name, last_update_block, last_update_block_hash, cursor_origin "
-            "FROM exchanges ORDER BY name"
-        ).fetchall()
+        rows = connection.execute("SELECT name, active FROM exchanges ORDER BY name").fetchall()
     assert rows == [
-        ("v2_fixture", None, None, "cold_boot"),
-        ("v3_fixture", None, None, "cold_boot"),
-        ("v4_fixture", None, None, "cold_boot"),
+        ("v2_fixture", 1),
+        ("v3_fixture", 1),
+        ("v4_fixture", 1),
     ]
 
 
-def test_config_writer_keeps_exchange_markers_at_activation_state(
+def test_config_writer_keeps_configuration_only_exchange_rows(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "config_only.db"
     db_upgrade_database(str(db_path))
     writer = ExchangeConfigWriter(str(db_path))
+    factory = get_checksum_address("0x" + "ab" * 20)
     try:
         for method in EXPECTED_WRITER_METHODS:
             assert callable(getattr(writer, method))
         row = writer.upsert_exchange(
             chain_id=1,
             name="config_only",
-            factory=get_checksum_address("0x" + "ab" * 20),
+            factory=factory,
             deployer=None,
         )
-        assert row.last_update_block is None
         with sqlite_connection(db_path) as connection:
-            marker = connection.execute(
-                "SELECT last_update_block, last_update_block_hash, cursor_origin "
-                "FROM exchanges WHERE id = ?",
+            stored = connection.execute(
+                "SELECT chain_id, name, active, factory, deployer FROM exchanges WHERE id = ?",
                 (row.id,),
             ).fetchone()
     finally:
         del writer
-    assert marker == (None, None, "cold_boot")
+    assert stored == (1, "config_only", 0, factory, None)
+
+
+def test_exchange_row_stub_and_runtime_are_configuration_only(
+    tmp_path: Path,
+) -> None:
+    tree = ast.parse(DB_STUB.read_text(encoding="utf-8"), filename=str(DB_STUB))
+    exchange_row = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ExchangeRow"
+    )
+    stub_fields = {node.name for node in exchange_row.body if isinstance(node, ast.FunctionDef)}
+    assert stub_fields == {"id", "chain_id", "name", "active", "factory", "deployer"}
+
+    db_path = tmp_path / "row_parity.db"
+    db_upgrade_database(str(db_path))
+    writer = ExchangeConfigWriter(str(db_path))
+    factory = get_checksum_address("0x" + "cd" * 20)
+    deployer = get_checksum_address("0x" + "ef" * 20)
+    try:
+        row = writer.upsert_exchange(
+            chain_id=1,
+            name="parity_v3",
+            factory=factory,
+            deployer=deployer,
+        )
+    finally:
+        del writer
+    assert (row.id, row.chain_id, row.name, row.active, row.factory, row.deployer) == (
+        row.id,
+        1,
+        "parity_v3",
+        False,
+        factory,
+        deployer,
+    )

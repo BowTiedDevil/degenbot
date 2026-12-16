@@ -558,11 +558,6 @@ impl CursorClaim {
     pub(crate) fn mirrored(&self) -> Self {
         Self::new(None, self.height, self.hash.clone(), self.origin)
     }
-
-    /// A scope family's claim about its own chain before any marker is read.
-    pub(crate) const fn of_chain(chain: u64) -> Self {
-        Self::new(Some(chain), None, None, None)
-    }
 }
 
 /// The two cursors a moved-cursor refusal names: the one the chunk expected, and

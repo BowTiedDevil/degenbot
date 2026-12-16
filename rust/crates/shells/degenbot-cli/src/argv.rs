@@ -34,6 +34,7 @@
 //!   vocabulary the console owns is the driver-domain set of ADR-051 D8.
 
 use std::io::Write as _;
+use std::path::PathBuf;
 
 use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use degenbot_cli_core::{
@@ -204,9 +205,13 @@ pub enum DatabaseSub {
     /// Inspect the database schema state (read-only; never writes).
     Inspect,
     /// Report every registered projection's updater run record, cursor,
-    /// continuous eligibility, and fence health (read-only, no RPC, no
-    /// maintenance hold; ADR-112 D11).
-    Status,
+    /// continuous eligibility, discovery/liquidity summary, and fence health
+    /// (read-only, no RPC, no maintenance hold; ADR-112 D11).
+    Status {
+        /// Render the snapshot as one deterministic JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     /// Acknowledge a blocked updater run record so the next acquisition is
     /// admitted (ADR-112 D10). Never an automatic takeover: stop the old
     /// process first.
@@ -218,6 +223,44 @@ pub enum DatabaseSub {
         /// Why the record is cleared (recorded in the acknowledgement).
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
+    },
+    /// Restore a verified pre-upgrade backup onto the destination database
+    /// (normal rollback path), or run recovery-only phase-table recovery with
+    /// `--recover <path>`. Normal mode requires --source, --destination,
+    /// --expect-sha256, --expect-schema-version, --row-probe, and
+    /// --previous-binary before any staging or destination mutation.
+    Restore {
+        /// Recovery-only mode: destination carrying a sibling restore manifest.
+        /// Performs ONLY manifest phase-table recovery/rollback/cleanup under
+        /// the destination maintenance fence.
+        #[arg(long, value_name = "PATH")]
+        recover: Option<PathBuf>,
+        /// Verified pre-upgrade backup path (normal mode, required).
+        #[arg(long, value_name = "PATH")]
+        source: Option<PathBuf>,
+        /// Destination database path (normal mode, required).
+        #[arg(long, value_name = "PATH")]
+        destination: Option<PathBuf>,
+        /// Expected SHA-256 of the backup (normal mode, required).
+        #[arg(long, value_name = "HEX")]
+        expect_sha256: Option<String>,
+        /// Expected schema version stamped in the backup (normal mode, required).
+        #[arg(long, value_name = "N")]
+        expect_schema_version: Option<u32>,
+        /// Stage-A read-only row expectation as inline JSON or a JSON file
+        /// (normal mode, at least one required; repeatable).
+        #[arg(long, value_name = "JSON_OR_FILE", action = ArgAction::Append)]
+        row_probe: Vec<String>,
+        /// Previous release binary used for Stage-B status validation and
+        /// automatic golden derivation (normal mode, REQUIRED).
+        #[arg(long, value_name = "PATH")]
+        previous_binary: Option<PathBuf>,
+        /// Skip the restore confirmation prompt.
+        #[arg(long)]
+        force: bool,
+        /// Render the restore/recovery outcome as one deterministic JSON object.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -293,6 +336,21 @@ pub enum PoolSub {
         /// Preview the purge's per-relation counts without deleting anything.
         #[arg(long = "dry-run", action = ArgAction::SetTrue)]
         dry_run: bool,
+    },
+    /// Show the derived discovery, liquidity, and run status for one chain's
+    /// pool exchanges, including orphan registry records (read-only, no RPC,
+    /// no maintenance hold).
+    Status {
+        /// The chain selector: a chain slug (`base`, `ethereum`) or a numeric
+        /// chain id.
+        #[arg(long = "chain", value_name = "CHAIN", required = true)]
+        chain: String,
+        /// Restrict to one DEX name slug stored in the database.
+        #[arg(long = "name", value_name = "NAME")]
+        name: Option<String>,
+        /// Render the status as one deterministic JSON object.
+        #[arg(long)]
+        json: bool,
     },
     /// Verify a pool's committed liquidity map against on-chain truth.
     Verify {
@@ -909,7 +967,7 @@ pub fn resolve_with_env(cli: &Cli, env: &dyn EnvVars) -> Result<Command, CliErro
         ));
     };
     match command {
-        Commands::Database { command } => Ok(Command::Database(database(command))),
+        Commands::Database { command } => Ok(Command::Database(database(command)?)),
         Commands::Exchange { command } => Ok(Command::Exchange(exchange(command))),
         Commands::Pool { command } => Ok(Command::Pool(pool(command)?)),
         Commands::Aave { command } => Ok(Command::Aave(aave(command, cli, &ctx)?)),
@@ -930,39 +988,82 @@ pub fn write_missing_subcommand_error() {
     );
 }
 
-fn database(command: &DatabaseSub) -> DatabaseCommand {
+fn database(command: &DatabaseSub) -> Result<DatabaseCommand, CliError> {
     match command {
-        DatabaseSub::Backup => DatabaseCommand::Backup,
-        DatabaseSub::Reset { force } => DatabaseCommand::Reset { force: *force },
-        DatabaseSub::Upgrade { force } => DatabaseCommand::Upgrade { force: *force },
-        DatabaseSub::Compact => DatabaseCommand::Compact,
-        DatabaseSub::Cutover { dry_run, force } => DatabaseCommand::Cutover {
+        DatabaseSub::Backup => Ok(DatabaseCommand::Backup),
+        DatabaseSub::Reset { force } => Ok(DatabaseCommand::Reset { force: *force }),
+        DatabaseSub::Upgrade { force } => Ok(DatabaseCommand::Upgrade { force: *force }),
+        DatabaseSub::Compact => Ok(DatabaseCommand::Compact),
+        DatabaseSub::Cutover { dry_run, force } => Ok(DatabaseCommand::Cutover {
             dry_run: *dry_run,
             force: *force,
-        },
-        DatabaseSub::Heal { dry_run, force } => DatabaseCommand::Heal {
+        }),
+        DatabaseSub::Heal { dry_run, force } => Ok(DatabaseCommand::Heal {
             dry_run: *dry_run,
             force: *force,
-        },
+        }),
         DatabaseSub::MigratePoolSync {
             exchange,
             target,
             resnapshot_unit,
             dry_run,
             force,
-        } => DatabaseCommand::MigratePoolSync {
+        } => Ok(DatabaseCommand::MigratePoolSync {
             exchange: *exchange,
             target: *target,
             resnapshot_unit: *resnapshot_unit,
             dry_run: *dry_run,
             force: *force,
-        },
-        DatabaseSub::Inspect => DatabaseCommand::Inspect,
-        DatabaseSub::Status => DatabaseCommand::Status,
-        DatabaseSub::ClearUpdater { projection, reason } => DatabaseCommand::ClearUpdater {
+        }),
+        DatabaseSub::Inspect => Ok(DatabaseCommand::Inspect),
+        DatabaseSub::Status { json } => Ok(DatabaseCommand::Status { json: *json }),
+        DatabaseSub::ClearUpdater { projection, reason } => Ok(DatabaseCommand::ClearUpdater {
             projection: projection.clone(),
             reason: reason.clone(),
-        },
+        }),
+        DatabaseSub::Restore {
+            recover,
+            source,
+            destination,
+            expect_sha256,
+            expect_schema_version,
+            row_probe,
+            previous_binary,
+            force,
+            json,
+        } => {
+            if let Some(recover_path) = recover {
+                if source.is_some()
+                    || destination.is_some()
+                    || expect_sha256.is_some()
+                    || expect_schema_version.is_some()
+                    || !row_probe.is_empty()
+                    || previous_binary.is_some()
+                {
+                    return Err(CliError::InvalidArgument(
+                        "database restore --recover is recovery-only and cannot be combined with \
+                         normal restore flags (--source/--destination/--expect-sha256/\
+                         --expect-schema-version/--row-probe/--previous-binary)"
+                            .to_string(),
+                    ));
+                }
+                Ok(DatabaseCommand::Recover {
+                    destination: recover_path.clone(),
+                    json: *json,
+                })
+            } else {
+                Ok(DatabaseCommand::Restore {
+                    source: source.clone(),
+                    destination: destination.clone(),
+                    expect_sha256: expect_sha256.clone(),
+                    expect_schema_version: *expect_schema_version,
+                    row_probes: row_probe.clone(),
+                    previous_binary: previous_binary.clone(),
+                    force: *force,
+                    json: *json,
+                })
+            }
+        }
     }
 }
 
@@ -996,6 +1097,11 @@ fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
             chain: chain.clone(),
             name: name.clone(),
             dry_run: *dry_run,
+        }),
+        PoolSub::Status { chain, name, json } => Ok(PoolCommand::Status {
+            chain: chain.clone(),
+            name: name.clone(),
+            json: *json,
         }),
         PoolSub::Verify {
             rpc_url,

@@ -54,7 +54,7 @@ impl<'conn> PoolSyncTransaction<'conn> {
         self.connection
     }
 
-    /// Register pools as `Discovered` (idempotent).
+    /// Register pools as `Pending` (idempotent).
     ///
     /// # Errors
     ///
@@ -151,7 +151,7 @@ impl<'conn> PoolSyncTransaction<'conn> {
     ///
     /// # Errors
     ///
-    /// [`PoolSyncError`] for a `Discovered` subject.
+    /// [`PoolSyncError`] for a `Pending` subject.
     pub fn mark_resnapshot_required(&self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError> {
         pool_sync::mark_resnapshot_on(self.connection, self.exchange_id, subjects)
     }

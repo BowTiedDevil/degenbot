@@ -1292,7 +1292,7 @@ fn apply_event_loop(
 /// Refuse a delta write that states no marker.
 ///
 /// The invariant lives HERE, on the lowest door every delta writer reaches:
-/// `PoolChunkTx::persist_v3_liquidity_delta` / `persist_v4_liquidity_delta` and
+/// `PoolChunkApply::persist_v3_liquidity_delta` / `persist_v4_liquidity_delta` and
 /// the coordinator seam both delegate to these bodies, so no caller can mutate
 /// a pool's tick rows without moving the marker the V4 event fold fences on. A
 /// caller that wants a marker-free write is asking for an unfenced one, which

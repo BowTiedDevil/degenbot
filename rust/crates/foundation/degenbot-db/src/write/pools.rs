@@ -21,11 +21,10 @@ fn existing_aave_v3_asset(
 }
 impl DegenbotDb {
     /// Set the `aave_v3_markets.last_update_block` stamp for `market_id`.
-    /// This is the Aave-updater chunk loop's end-of-chunk stamp, the mirror of
-    /// [`DegenbotDb::set_exchange_last_update_block_on_conn`] for the pool
-    /// loop. Callable on the chunk's `Transaction` (the write-module
-    /// connection seam) so on rollback the stamp does NOT advance and a
-    /// restart re-processes the chunk clean.
+    /// This is the Aave-updater chunk loop's end-of-chunk stamp. Callable on
+    /// the chunk's `Transaction` (the write-module connection seam) so on
+    /// rollback the stamp does NOT advance and a restart re-processes the chunk
+    /// clean.
     ///
     /// # Errors
     ///

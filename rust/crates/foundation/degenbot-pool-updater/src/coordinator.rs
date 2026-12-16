@@ -23,7 +23,7 @@
 //! with nothing committed and retries at a fresh head; a pool whose
 //! stored hashes are no longer canonical goes to `ResnapshotRequired`
 //! while canonical siblings are untouched. The store has no
-//! `Snapshotting -> Discovered` edge, so an aborted or crash-stale
+//! `Snapshotting -> Pending` edge, so an aborted or crash-stale
 //! snapshotting batch returns to pending through `ResnapshotRequired`
 //! (its coordinates stay unset or stale-as-evidence, never invented);
 //! [`PoolSyncCoordinator::recover_stale_snapshotting`] performs that
@@ -164,7 +164,7 @@ impl<E> PoolSyncEvent<E> {
     }
 
     /// This event also discovers `subject` (an `Initialize`-style
-    /// creation): the coordinator registers it as `Discovered` when the
+    /// creation): the coordinator registers it as `Pending` when the
     /// event is reached in canonical order.
     #[must_use]
     pub const fn with_discovery(mut self, subject: PoolSubject) -> Self {
@@ -493,7 +493,7 @@ pub enum CoordinatorTrace {
         /// The discarded block the guard used to require the pin to reach.
         block_number: u64,
     },
-    /// A discovery event registered a new `Discovered` pool (D6).
+    /// A discovery event registered a new `Pending` pool (D6).
     PoolDiscovered {
         /// The newly registered pool.
         subject: PoolSubject,
@@ -636,13 +636,15 @@ impl StoredCursor {
 }
 
 /// The derived sync report for the coordinator's exchange (ADR-119
-/// D8), read from the per-pool rows on every call: pending counts and
-/// minimum coverage, never an exchange-wide stamp.
+/// D8), read from the registered subject union on every call: pending,
+/// missing-cursor, incomplete counts and minimum coverage, never an
+/// exchange-wide stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncReportView {
     exchange_id: i64,
     total: u64,
-    discovered: u64,
+    pending: u64,
+    missing_cursor: u64,
     snapshotting: u64,
     catching_up: u64,
     ready: u64,
@@ -660,7 +662,8 @@ impl SyncReportView {
     pub const fn new(
         exchange_id: i64,
         total: u64,
-        discovered: u64,
+        pending: u64,
+        missing_cursor: u64,
         snapshotting: u64,
         catching_up: u64,
         ready: u64,
@@ -670,7 +673,8 @@ impl SyncReportView {
         Self {
             exchange_id,
             total,
-            discovered,
+            pending,
+            missing_cursor,
             snapshotting,
             catching_up,
             ready,
@@ -685,7 +689,8 @@ impl SyncReportView {
         Self::new(
             report.exchange_id(),
             report.total(),
-            report.discovered(),
+            report.pending(),
+            report.missing_cursor(),
             report.snapshotting(),
             report.catching_up(),
             report.ready(),
@@ -700,16 +705,22 @@ impl SyncReportView {
         self.exchange_id
     }
 
-    /// Every managed pool registered for the exchange.
+    /// Every registered pool subject for the exchange.
     #[must_use]
     pub const fn total(&self) -> u64 {
         self.total
     }
 
-    /// Pools with no snapshot committed (`Discovered`).
+    /// Pools in the initial `Pending` state, including cursor-less subjects.
     #[must_use]
-    pub const fn discovered(&self) -> u64 {
-        self.discovered
+    pub const fn pending(&self) -> u64 {
+        self.pending
+    }
+
+    /// Registered subjects with no cursor row (also counted in `pending`).
+    #[must_use]
+    pub const fn missing_cursor(&self) -> u64 {
+        self.missing_cursor
     }
 
     /// Pools inside an in-flight snapshot batch (`Snapshotting`).
@@ -736,15 +747,15 @@ impl SyncReportView {
         self.resnapshot_required
     }
 
-    /// Pools that still block completeness: every registered pool that
-    /// is not `Ready`.
+    /// Pools that still block completeness: every registered subject that
+    /// is not `Ready` (including cursor-less subjects).
     #[must_use]
-    pub const fn pending_count(&self) -> u64 {
+    pub const fn incomplete_count(&self) -> u64 {
         self.total - self.ready
     }
 
-    /// The smallest synced-through coordinate, or `None` when any pool
-    /// states no coverage yet (or none is registered).
+    /// The smallest synced-through coordinate, or `None` when any registered
+    /// subject is not live or states no coverage yet (or none is registered).
     #[must_use]
     pub const fn min_synced_through(&self) -> Option<BlockCoordinate> {
         self.min_synced_through
@@ -752,14 +763,14 @@ impl SyncReportView {
 
     /// Whether the exchange is complete for `target` (ADR-119 D8): a
     /// legitimately empty exchange is complete once discovery has passed the
-    /// caller's checks, while a non-empty exchange has no pending pool and its
+    /// caller's checks, while a non-empty exchange has no incomplete pool and its
     /// minimum coverage reaches the target.
     #[must_use]
     pub fn is_complete_for(&self, target: BlockCoordinate) -> bool {
         if self.total == 0 {
             return true;
         }
-        self.pending_count() == 0
+        self.incomplete_count() == 0
             && self
                 .min_synced_through
                 .is_some_and(|minimum| minimum.reaches(target))
@@ -771,7 +782,7 @@ impl SyncReportView {
 /// the coordinator is the only caller that sequences legal orders, and
 /// the store is the backstop, never a second sequencing authority.
 pub trait PoolSyncStore {
-    /// Register pools as `Discovered` (idempotent). Returns how many
+    /// Register pools as `Pending` (idempotent). Returns how many
     /// rows were newly inserted.
     ///
     /// # Errors
@@ -786,7 +797,7 @@ pub trait PoolSyncStore {
     /// [`PoolSyncError`] when a stored row does not decode.
     fn cursors_among(&self, subjects: &[PoolSubject]) -> Result<Vec<StoredCursor>, PoolSyncError>;
 
-    /// The next bounded snapshot batch: `Discovered` /
+    /// The next bounded snapshot batch: `Pending` /
     /// `ResnapshotRequired` subjects in stable order.
     ///
     /// # Errors
@@ -832,7 +843,7 @@ pub trait PoolSyncStore {
     ///
     /// # Errors
     ///
-    /// [`PoolSyncError`] for a `Discovered` subject (nothing committed
+    /// [`PoolSyncError`] for a `Pending` subject (nothing committed
     /// to invalidate).
     fn mark_resnapshot_required(&mut self, subjects: &[PoolSubject]) -> Result<u64, PoolSyncError>;
 
@@ -899,7 +910,7 @@ pub trait PoolSyncStore {
     }
 
     /// Whether the durable ADR-120 discovery-completeness fact
-    /// (`exchanges.discovered_from_genesis`) is already recorded. This is
+    /// (`exchange_discovery_state.covered_from_genesis`) is already recorded. This is
     /// separate from the scan-range frontier: a frontier never proves the
     /// earlier history was covered by itself.
     ///
@@ -1068,6 +1079,13 @@ impl<'db> DbPoolSyncStore<'db> {
     pub const fn exchange_id(&self) -> i64 {
         self.exchange_id
     }
+
+    /// The configured chain of this store's exchange row.
+    fn chain_id(&self) -> Result<i64, PoolSyncError> {
+        self.db
+            .exchange_chain_id(self.exchange_id)
+            .map_err(PoolSyncError::Db)
+    }
 }
 
 fn reconcile_store_fence(
@@ -1234,17 +1252,18 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
     }
 
     fn discovery_covered_from_genesis(&self) -> Result<bool, PoolSyncError> {
-        let chain_id = self
-            .db
-            .exchange_chain_id(self.exchange_id)
-            .map_err(PoolSyncError::Db)?;
+        let chain_id = self.chain_id()?;
         self.db
             .exchange_discovered_from_genesis(chain_id, self.exchange_id)
             .map_err(PoolSyncError::Db)
     }
 
     fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError> {
-        self.db.exchange_scan_frontier(self.exchange_id)
+        let chain_id = self.chain_id()?;
+        self.db
+            .pool_sync_transaction::<Option<ScanFrontier>, PoolSyncError>(self.exchange_id, |tx| {
+                tx.scan_frontier(chain_id)
+            })
     }
 
     fn receipt_verdict(
@@ -1338,6 +1357,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
         frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError> {
         self.invalidate_receipt_cache();
+        let chain_id = self.chain_id().map_err(CoordinatorError::Store)?;
         let fence = self.fence.as_ref();
         self.db.pool_sync_transaction(self.exchange_id, |tx| {
             if let Some(fence) = fence {
@@ -1362,7 +1382,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
             // The verified scan frontier lands in the same commit as every
             // effect, receipt and coverage coordinate it proves (RRR2AK).
             if let Some(advance) = frontier {
-                tx.advance_scan_frontier(advance)?;
+                tx.advance_scan_frontier(chain_id, advance)?;
             }
             run_fence_fault_hook();
             if let Some(fence) = fence {
@@ -1500,7 +1520,7 @@ pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
 
 impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// A coordinator for one exchange over `known_subjects` (registered
-    /// `Discovered` idempotently) with a bounded snapshot batch size.
+    /// `Pending` idempotently) with a bounded snapshot batch size.
     /// Crash recovery reads the same subjects' stored cursors — resume
     /// is per-pool from evidence, never from an exchange restart (D9).
     ///
@@ -1611,7 +1631,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         }
     }
 
-    /// Register newly discovered pools as `Discovered` and remember
+    /// Register newly discovered pools as `Pending` and remember
     /// them for catch-up enumeration. Idempotent.
     ///
     /// # Errors
@@ -2164,7 +2184,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // B4-C3: an `Initialize`-style discovery is the only event
             // allowed to reach a pool with no cursor row. Its apply writes
             // the family row the registration door demands, and the row,
-            // the `Discovered` cursor and the receipt are ONE commit (D2).
+            // the `Pending` cursor and the receipt are ONE commit (D2).
             let creates = self.creates_unregistered(event)?;
             let Some(cursor) = snapshotted.get(&subject) else {
                 if creates {
@@ -2697,8 +2717,8 @@ mod fence_order_tests {
             |conn| {
                 assert_eq!(
                     state(conn),
-                    (String::from("discovered"), None, None),
-                    "a compromised begin_snapshot leaves Discovered"
+                    (String::from("pending"), None, None),
+                    "a compromised begin_snapshot leaves Pending"
                 );
             },
         );

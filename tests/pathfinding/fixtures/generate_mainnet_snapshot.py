@@ -259,7 +259,9 @@ def _copy_snapshot(
 
     live.execute("ATTACH DATABASE ? AS snap", (str(SNAPSHOT_PATH),))
     live.execute(
-        "INSERT INTO snap.exchanges SELECT * FROM exchanges WHERE chain_id = ?",
+        "INSERT INTO snap.exchanges (id, chain_id, name, active, factory, deployer) "
+        "SELECT id, chain_id, name, active, factory, deployer FROM exchanges "
+        "WHERE chain_id = ?",
         (int(CHAIN_ID),),
     )
 

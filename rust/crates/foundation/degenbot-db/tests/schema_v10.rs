@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use alloy::primitives::{B256, U256};
 use degenbot_db::maintenance::MaintenanceGuard;
+use degenbot_db::migrations::V1_BASELINE_DDL;
 use degenbot_db::ops::{create_new_database, upgrade_database, UpgradeOutcome};
 use degenbot_db::sync::fence::ProjectionWriterGuard;
 use degenbot_db::sync::registry::{RunRegistry, RunStart};
@@ -58,6 +59,33 @@ fn fresh(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     create_new_database(&path).unwrap();
     path
+}
+
+/// Reset a created file to the frozen released baseline shape, keeping its
+/// stamp table, so a historical fixture rewinds the released tables rather than
+/// the v24 target head.
+fn reset_to_baseline(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    let objects: Vec<(String, String)> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT type, name FROM sqlite_master \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                 AND name <> '_degenbot_db_schema_version' ORDER BY type, name",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for (kind, name) in objects {
+        conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\";"))
+            .unwrap();
+    }
+    conn.execute_batch(V1_BASELINE_DDL).unwrap();
 }
 
 fn stamp(path: &Path) -> i64 {
@@ -109,6 +137,7 @@ fn tables(path: &Path) -> Vec<String> {
 /// projection-persistence relations the classifier reads are stated alongside, as
 /// the v9 file's steps 4-8 left them.
 fn as_v9(path: &Path) {
+    reset_to_baseline(path);
     let conn = Connection::open(path).unwrap();
     conn.execute_batch(LEGACY_PROJECTION_DDL).unwrap();
     conn.execute_batch(
@@ -250,12 +279,39 @@ fn the_fresh_head_carries_the_cursor_state_and_no_projection_persistence() {
             "the fresh head must declare {column}"
         );
     }
-    assert!(
-        columns(&path, "exchanges")
-            .iter()
-            .any(|(name, ..)| name == "cursor_origin"),
-        "a fresh exchange row states its cursor origin"
+    let exchange_columns: Vec<String> = columns(&path, "exchanges")
+        .into_iter()
+        .map(|(name, ..)| name)
+        .collect();
+    assert_eq!(
+        exchange_columns,
+        vec!["id", "chain_id", "name", "active", "factory", "deployer"],
+        "the fresh v24 exchange row is configuration only"
     );
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = 'exchange_discovery_state'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1,
+        "the fresh head carries exchange_discovery_state"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'view' AND name = 'exchange_sync_status'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1,
+        "the fresh head carries exchange_sync_status"
+    );
+    drop(conn);
 
     // A row the writer does not classify states the migration-safe origin, and the
     // head's CHECK constraints are live.
@@ -361,16 +417,30 @@ fn upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head() {
         .unwrap();
     assert_eq!(unknown, (Some(1_000), None, "unknown".to_string()));
 
-    let exchange_origin: String = conn
+    let exchange: (i64, i64, String, i64) = conn
         .query_row(
-            "SELECT cursor_origin FROM exchanges WHERE id = 1",
+            "SELECT id, chain_id, name, active FROM exchanges WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        exchange,
+        (1, CHAIN, "dex".to_string(), 1),
+        "the configuration row survives the v24 cutover"
+    );
+    let legacy_exchange_columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('exchanges') \
+             WHERE name IN ('last_update_block', 'last_update_block_hash', \
+                           'cursor_origin', 'discovered_from_genesis')",
             [],
             |row| row.get(0),
         )
         .unwrap();
     assert_eq!(
-        exchange_origin, "cold_boot",
-        "a NULL marker is a bootstrap start"
+        legacy_exchange_columns, 0,
+        "v24 removes the legacy exchange progress columns"
     );
 
     // Run history is not fabricated and not lost.
@@ -395,6 +465,7 @@ fn upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head() {
 fn upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple() {
     let dir = TempDir::new().unwrap();
     let path = fresh(dir.path(), "v10.db");
+    reset_to_baseline(&path);
     {
         let conn = Connection::open(&path).unwrap();
         let hash = rendered(hash_at(0xabc, 1_010));
@@ -473,6 +544,7 @@ fn upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple() {
 fn the_state_step_leaves_a_head_that_already_declares_the_columns_alone() {
     let dir = TempDir::new().unwrap();
     let path = fresh(dir.path(), "head.db");
+    reset_to_baseline(&path);
     {
         let conn = Connection::open(&path).unwrap();
         market(&conn, 1, None);
@@ -615,20 +687,30 @@ fn upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run() {
         (Some(1_000), None, "unknown".to_string()),
         "a numeric claim with no exact anchor stays Unknown and keeps its height for the reset"
     );
-    for (id, expected) in [(1_i64, "cold_boot"), (2, "forward")] {
-        let origin: Option<String> = conn
+    for (id, name) in [(1_i64, "cold"), (2, "warm")] {
+        let row: (i64, String, i64) = conn
             .query_row(
-                "SELECT cursor_origin FROM exchanges WHERE id = ?1",
+                "SELECT id, name, active FROM exchanges WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
         assert_eq!(
-            origin.as_deref(),
-            Some(expected),
-            "exchange {id} classifies by marker presence"
+            row,
+            (id, name.to_string(), 1),
+            "exchange {id} configuration survives the v24 cutover"
         );
     }
+    let legacy_exchange_columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('exchanges') \
+             WHERE name IN ('last_update_block', 'last_update_block_hash', \
+                           'cursor_origin', 'discovered_from_genesis')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_exchange_columns, 0);
     drop(conn);
 
     // The first post-migration startup check: the migrated market is admissible,

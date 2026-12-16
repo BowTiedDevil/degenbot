@@ -32,7 +32,7 @@
 //! with no cursor row at all, and a cursor-only stream made them invisible, so
 //! derived resume could report every subject complete while those pools had never
 //! been migrated (B8R4-C1). A missing cursor row yields `state: None` and no
-//! coordinates, which classifies as `Discovered` and keeps the pool in the work
+//! coordinates, which classifies as `Pending` and keeps the pool in the work
 //! set until it is actually written.
 //!
 //! # Completeness is derived, never asserted
@@ -351,7 +351,7 @@ impl<'db> PoolSyncMigrationStore<'db> {
                 // report everything complete while they had never been migrated
                 // (B8R4-C1). So the subject set comes from `pools` and
                 // `managed_pools`, LEFT JOINed to the cursor row; a missing row
-                // yields NULL state/coordinates and classifies as `Discovered`.
+                // yields NULL state/coordinates and classifies as `Pending`.
                 //
                 // The exchange is taken from the SUBJECT side (`pm.exchange_id` /
                 // `p.exchange_id`), which is a stored column — never invented, and

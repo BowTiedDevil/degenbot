@@ -35,7 +35,7 @@ fn pin(block: u64, seed: u8) -> BlockCoordinate {
 }
 
 /// A stopped-bootstrap-shaped registry: one exchange, N managed pools, every one
-/// carrying a cursor row in the `Discovered` state with no coordinates — the
+/// carrying a cursor row in the `Pending` state with no coordinates — the
 /// state a v17-and-later backfill leaves for rows the old fixed-pin run stopped
 /// before detailing.
 fn seeded() -> (TempDir, std::path::PathBuf, i64) {
@@ -76,7 +76,7 @@ fn seeded() -> (TempDir, std::path::PathBuf, i64) {
             conn.execute(
                 "INSERT INTO pool_sync_cursors \
                  (subject_kind, subject_id, exchange_id, state) \
-                 VALUES ('managed_pool', ?1, ?2, 'discovered')",
+                 VALUES ('managed_pool', ?1, ?2, 'pending')",
                 params![id, exchange.id],
             )
             .unwrap();
@@ -283,7 +283,7 @@ fn a_pool_without_a_cursor_row_is_still_in_remaining() {
     for wanted in [
         PoolSyncState::CatchingUp,
         PoolSyncState::Ready,
-        PoolSyncState::Discovered,
+        PoolSyncState::Pending,
     ] {
         let resumed = store.resume(wanted).unwrap();
         assert!(
@@ -391,7 +391,7 @@ fn the_reader_attributes_from_the_row_and_refuses_a_foreign_one() {
     .unwrap();
     conn.execute(
         "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
-         VALUES ('pool', 1, ?1, 'discovered')",
+         VALUES ('pool', 1, ?1, 'pending')",
         params![other.id],
     )
     .unwrap();

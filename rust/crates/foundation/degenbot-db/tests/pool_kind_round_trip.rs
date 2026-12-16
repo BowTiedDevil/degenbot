@@ -154,8 +154,8 @@ fn persisted_kind_strings_round_trip_through_the_vocabulary() {
             .unwrap();
         }
         conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
-             deployer) VALUES (1, 1, 'uniswap_v2', 1, NULL, \
+            "INSERT INTO exchanges (id, chain_id, name, active, factory, deployer) \
+             VALUES (1, 1, 'uniswap_v2', 1, \
              '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
             [],
         )

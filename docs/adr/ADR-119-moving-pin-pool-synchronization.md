@@ -1,6 +1,6 @@
 # ADR-119: Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator
 
-**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091; amended 2026-12-15: one-coordinator / two-policy / durable-scan-frontier contract implemented, with the legacy forward pool engine and exchange-marker liquidity authority retired).** Pool
+**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091; amended 2026-12-15: one-coordinator / two-policy / durable-scan-frontier contract implemented, with the legacy forward pool engine and exchange-marker liquidity authority retired; amended 2026-12-16: v24 exchange-sync consolidation implemented — configuration-only `exchanges`, durable `exchange_discovery_state`, derived `exchange_sync_status`, probe-backed `pool status`/`database status --json`, restore/recovery contract and launcher guard, and the `pending`/`incomplete`/`missing_cursor` vocabulary).** Pool
 bootstrap and catch-up against a pruned node use fresh explicit pins per
 snapshot batch and authoritative per-pool sync cursors, sequenced by one
 coordinator. A fixed exchange-wide pin is retired as the bootstrap mechanism:
@@ -46,7 +46,7 @@ for a pending pool, or mark a pool ready. The states are:
 
 | State | Meaning |
 |---|---|
-| `Discovered` | Identity known; no snapshot committed. Pending. |
+| `Pending` | Identity known; no snapshot committed (initial state; spelled `pending` in the database, Rust, CLI, and Python). |
 | `Snapshotting` | A bounded batch containing this pool is being read at one fresh pin; nothing from the batch is visible until the atomic commit. |
 | `CatchingUp` | Snapshot committed; event coverage is being advanced toward the current target. |
 | `Ready` | Snapshot committed and coverage reaches the coordinator's current target. |
@@ -186,7 +186,7 @@ The coordinator runs a single serialized sequence per exchange:
    through one shared event scan in canonical order, applying events per D4
    and advancing synced-through per pool — including pools the scan touched
    not at all.
-3. Select the next bounded batch of `Discovered` pools and snapshot it at a
+3. Select the next bounded batch of `Pending` pools and snapshot it at a
    fresh pin (D2); commit each pool's state and cursor atomically.
 4. Repeat.
 
@@ -233,7 +233,7 @@ not is outside this contract.
 
 ### D6 — Pending pools need no historical events
 
-A registered `Discovered` pool is excluded from liquidity-event application.
+A registered `Pending` pool is excluded from liquidity-event application.
 A non-creating event naming it during a catch-up scan is discarded and not
 retained for later application: its future snapshot is taken at a fresh pin
 at or after that event — bounded below by the pending-discard pin guard (D4) —
@@ -246,16 +246,16 @@ subject is different: if the event discovers a subject the coordinator has not
 registered — no cursor row yet, and its own application is what writes the
 family row — it **is** applied. The registration door validates that the family
 row already exists before it will write a cursor, so the creating event's
-family effect, the new `Discovered` cursor, and the event's receipt commit in
+family effect, the new `Pending` cursor, and the event's receipt commit in
 **one transaction** (D2), sequenced at most once per position within the scan.
 Only a discovery the coordinator actually applied registers this way; a
 discarded or skipped discovery event creates nothing and waits for a delivery
-that is applied. The created pool is `Discovered`, not ready: it is still
+that is applied. The created pool is `Pending`, not ready: it is still
 snapshotted by a later batch, and discovery immediately makes the exchange
 incomplete again (D8).
 
 **The carve-out's assumption: a creating event names its own row.** The
-coordinator keys the `Discovered` cursor and the event's receipt by the
+coordinator keys the `Pending` cursor and the event's receipt by the
 event's subject, so a creating event must be able to NAME the family row its
 own application writes — before that row exists. This is an assumption the
 carve-out rests on, not an implementation detail settled at apply time: the
@@ -267,7 +267,7 @@ of probing `MAX(id) + 1` and verifying the allocation afterwards. The door's
 placement fixes that naming at SCAN time, outside the chunk's transaction, so
 a rolled-back creation leaves a named base row with no detail and no cursor;
 the retry writes the detail onto that id, and a discovered-but-unsnapped pool —
-named, undetailed, uncursored — is exactly the `Discovered` pending state this
+named, undetailed, uncursored — is exactly the `Pending` initial state this
 section describes (D1).
 
 ### D7 — Canonical-hash verification and reorg handling
@@ -341,8 +341,8 @@ deliberately refuses to carry (the orphaned-branch coverage rule above).
 There is no exchange-wide snapshot stamp. An exchange is complete (ready)
 for a target exactly when both hold:
 
-- the pending count is zero — no pool is `Discovered`, `Snapshotting`,
-  `CatchingUp`, or `ResnapshotRequired`; and
+- the incomplete count is zero — no pool is `Pending`, `Snapshotting`,
+  `CatchingUp`, or `ResnapshotRequired`, and no registered subject lacks a cursor row; and
 - the minimum synced-through coordinate over all managed pools reaches the
   target (block number, with that block's canonical hash).
 
@@ -405,7 +405,7 @@ for replay. Nothing in this ADR's correctness rests on stored events.
 
 ### U1 — One progress authority
 
-`pool_sync_cursors` (per-pool snapshot and synced-through block + hash, state), `pool_sync_event_receipts`, and snapshot/resnapshot state are the only liquidity progress and completeness truth. `exchanges.last_update_block`, `last_update_block_hash`, and `cursor_origin` are configuration/metadata rows, not liquidity cursors; no exchange-wide liquidity stamp may decide completion, snapshot seeding, or resume. Run records and `ProjectionWriterGuard` fences remain only for single-writer exclusion and maintenance and never carry liquidity progress. `exchanges.discovered_from_genesis` stays a historical discovery-coverage fact, not a liquidity stamp. The legacy fixed-pin→cursor migration table `pool_sync_migration_checkpoints` is not coordinator progress.
+`pool_sync_cursors` (per-pool snapshot and synced-through block + hash, state), `pool_sync_event_receipts`, and snapshot/resnapshot state are the only liquidity progress and completeness truth. At v24 `exchanges` is configuration only (`id, chain_id, name, active, factory, deployer`): the legacy `last_update_block`, `last_update_block_hash`, `cursor_origin`, and `discovered_from_genesis` columns are dropped, and no exchange-wide liquidity stamp may decide completion, snapshot seeding, or resume. Discovery completeness has its own per-exchange home in `exchange_discovery_state` (U4 and the v24 amendment); run records and `ProjectionWriterGuard` fences remain only for single-writer exclusion and maintenance and never carry liquidity progress. The legacy fixed-pin→cursor migration table `pool_sync_migration_checkpoints` is not coordinator progress.
 
 ### U2 — One bounded coordinator step shared by both policies
 
@@ -420,7 +420,7 @@ Both policies run the same bounded step: refresh the canonical head; reconcile a
 
 ### U4 — Separate durable hash-bearing scan frontier
 
-One durable per-exchange scan frontier `(last_scanned_block, last_scanned_hash, origin)` records discovery/event scanning. It is distinct from per-pool coverage and can never serve as a completeness stamp. Prefer a dedicated table over overloading `exchanges.last_update_block` (still read as a legacy snapshot seed; `cursor_origin` is a label). Every committed frontier coordinate is canonical-hash-verified; a rewind/reorg advances it only after canonical verification and classifies affected pools per pool. Pools first discovered in `Forever` are registered and snapshotted/caught up by later bounded steps. The schema/migration shape and rollback rules are fixed by the schema/coordinator follow-up card; `discovered_from_genesis` remains historical coverage evidence.
+One durable per-exchange discovery-state row in `exchange_discovery_state` records two independent facts: the historical `covered_from_genesis` claim and the canonical-hash-bearing scan frontier `(scanned_block, scanned_hash, scanned_origin)`. It is distinct from per-pool coverage and can never serve as a liquidity completeness stamp. Every committed frontier coordinate is canonical-hash-verified; a rewind/reorg advances it only after canonical verification and classifies affected pools per pool. Pools first discovered in `Forever` are registered and snapshotted/caught up by later bounded steps. The v24 amendment below fixes the table, migration, and door contract; absent row = never scanned, claim-only is a valid positive state, and the legacy `exchanges.discovered_from_genesis` column is gone.
 
 ### U5 — Reorg and failure semantics
 
@@ -436,7 +436,7 @@ The coordinator path currently acquires no writer fence; the unified contract re
 
 ### U8 — Snapshot seed and bot-resume consumer migration
 
-Current consumer doors derive the bot resume anchor `S` from `exchanges.last_update_block` (`snapshot.rs`, `read.rs`, `held_read.rs`, `read_session/pool_chain.rs`, bot `lifecycle.rs`/`bot.rs`, and exchange-resume helpers). After the cutover, derive the anchor conservatively from loaded pools' per-pool snapshot/synced-through coordinates (e.g. the per-family minimum via one shared helper); migrate every consumer in the schema/coordinator card so no stale/null bot anchor survives while per-pool coverage is correct.
+Before the v24 cutover, consumer doors derived the bot resume anchor `S` from `exchanges.last_update_block` (`snapshot.rs`, `read.rs`, `held_read.rs`, `read_session/pool_chain.rs`, bot `lifecycle.rs`/`bot.rs`, and exchange-resume helpers). The implemented cutover derives the anchor conservatively from loaded pools' per-pool snapshot/synced-through coordinates (the per-family minimum via one shared helper), so no stale/null bot anchor survives while per-pool coverage is correct and `exchanges` carries no progress columns.
 
 ### U9 — Hard cutover surface
 
@@ -455,7 +455,95 @@ One-shot is `pool update`; continuous follow is `pool update --follow`. The lega
 3. **CLI/Python surface cutover:** implement `pool update --follow`; remove or explicitly alias `pool sync` and its knobs; regenerate stubs; update docs; no permanent parallel implementation.
 4. **Live validation and ADR closeout:** Base V4 follow, V2/V3 paths, post-target creation churn, reorg/resume/fences, final gates, and ADR status/evidence updates.
 
-This task changes documentation only; no code is implemented here.
+This task changes documentation only; the v24 amendment below records its implementation.
+
+## Amendment (2026-12-16) — v24 exchange-sync consolidation (implemented)
+
+This amendment records the schema, vocabulary, read-model, status, and recovery
+contract that landed as the v24 atomic cutover.
+
+### V1 — Configuration-only exchanges and one discovery-state home
+
+`exchanges` is configuration only: `id, chain_id, name, active, factory,
+deployer`. The legacy progress-looking columns (`last_update_block`,
+`last_update_block_hash`, `cursor_origin`, `discovered_from_genesis`) are
+dropped in v24, and every raw-SQL reader/writer and public API of those columns
+is retired or migrated to configuration-only rows and per-pool cursors.
+
+Discovery completeness has one obvious home per exchange:
+`exchange_discovery_state(exchange_id PRIMARY KEY, covered_from_genesis DEFAULT
+0, scanned_block, scanned_hash, scanned_origin)`. The genesis claim and the
+scanned triple are independent columns preserved by column-preserving upserts:
+the frontier writer inserts an absent row with `covered_from_genesis=0` and the
+scanned triple and updates only the scanned triple on conflict; the
+claim writer inserts/updates only `covered_from_genesis=1` and preserves the
+scanned triple. Every discovery-state read and write door is chain-qualified
+against `exchanges(chain_id, id)` in the same transaction and returns typed
+`DbError::MissingRow` for a wrong-chain or absent exchange without writing or
+classifying it as `never_scanned`/genesis. An absent row means never scanned;
+a present row with `covered_from_genesis=1` and a NULL triple is a valid
+claim-only completeness state, never `never scanned` (ADR-120).
+
+### V2 — One per-pool vocabulary and shared subject union
+
+The initial per-pool cursor state is `pending` (formerly `discovered`), and the
+aggregate non-ready count is `incomplete` (formerly an aggregate `pending`)
+across the DB CHECK constraint, Rust enums/reports, CLI text/JSON, and Python
+JSON. `missing_cursor` is an explicit count: registered subjects are the union
+of `pools` and `managed_pools` through `pool_managers`, LEFT JOIN
+`pool_sync_cursors`; a subject with no cursor row is synthesized as `pending`,
+counted in `missing_cursor` and `incomplete`, and forces both authoritative
+floors NULL. Chain aggregation uses sticky unknown floors: any non-empty
+exchange with a NULL floor makes the chain floor NULL, while a legitimately
+empty `total_pools=0` exchange does not poison it. `PoolSyncReport::report_on`,
+`SyncReportView`, `ChainSyncReport`, CLI/Python JSON, and
+`ExchangeResumeState`/`exchange_resume_cursors`/`PoolUpdateFailure::resume_lines`
+all derive from the same shared subject union and agree row-for-row with
+`exchange_sync_status`.
+
+### V3 — Derived read model and probe-backed status
+
+`exchange_sync_status` is a read-only SQL view over configured `exchanges` LEFT
+JOIN `exchange_discovery_state`, the subject/cursor aggregate, and
+`updater_run_registry` on `pool-exchange:<chain>:<exchange>`. Every configured
+exchange appears exactly once, including a never-run exchange; orphan registry
+rows whose exchange configuration was deleted are composed outside the view by
+the reader spine. The view exposes discovery state presence/scanned fields,
+liquidity counts (`pending`, `missing_cursor`, `snapshotting`, `catching_up`,
+`ready`, `resnapshot_required`, `incomplete`) and sticky floors; it is a SQL
+read model only and a registry row in it is not liveness evidence.
+`degenbot pool status --chain <CHAIN> [--name NAME] [--json]` drives the shared
+`read_updater_status` spine (one query-only snapshot under shared maintenance
+participation plus live fence probes), attaches view rows by projection key,
+renders retained orphan entries, and computes explicit `run_health` with
+`RunRecord::health(probe, None, now_ms)` for pool-exchange projections so the
+inherited registry cursor is ignored and never produces a false `lagging`.
+Aave `database status` also uses `None` and never judges cursor lag, while
+observation-backed read sessions keep cursor-based Aave health.
+`degenbot database status [--json]` uses the same vocabulary for configured,
+never-run, claim-only, and orphan entries with deterministic JSON and exit
+parity. Discovery status classification is `scanned`, `claim_only`,
+`frontier_unavailable`, or `never_scanned`; claim-only renders
+`from genesis: yes; scan frontier unavailable (claim retained)`.
+
+### V4 — Reset, backup, and irreversible restore
+
+`exchanges` configuration and `pool_managers` stay; `pool reset` clears the
+exchange's pools, tick/liquidity maps, `exchange_discovery_state`,
+`pool_sync_cursors`, `pool_sync_event_receipts`, and continuous evidence in one
+fenced transaction. The v24 contraction is irreversible to older binaries
+(`SchemaAhead` refusal): a production upgrade requires a verified pre-upgrade
+backup through `degenbot database backup`, recorded path/digest, and a named
+restore owner. Normal `degenbot database restore` requires `--previous-binary`,
+derives the normalized Stage-B golden from a manifest-free copy of the
+digest-verified source before any destination mutation, quarantines originals
+under a write-ahead phase manifest, validates Stage A (schema/integrity/row
+probes) and Stage B (disposable-copy previous-binary `database status`) while
+the destination remains fenced/quarantined/manifest-tracked, and only then
+commits/cleans up. Post-publish validation failure is a fail-closed `PUBLISHED`
+hold requiring `degenbot database restore --recover`; normal opens return
+`RecoveryRequired`, and the canonical `run_bot.sh` launcher refuses any driver
+launch while a sibling restore manifest exists.
 
 ## Acceptance examples
 
@@ -500,16 +588,16 @@ with fake adapters standing in for chain reads.
 7. **New pool discovery, creating carve-out.** An `Initialize` at `110`
    discovers a pool this coordinator has not registered — no cursor row, no
    family row. Outcome: the creating event IS applied; its family row, its
-   `Discovered` cursor and its receipt commit in one transaction (the
+   `Pending` cursor and its receipt commit in one transaction (the
    registration door would refuse a cursor with no family row behind it), and
    the position is sequenced at most once even if the scan delivers it twice.
-   The pool then enters `Discovered` with derived completeness immediately
+   The pool then enters `Pending` with derived completeness immediately
    false; it is snapshotted by a later batch (say a pin at `120`) and only
    then catches up and becomes ready. A non-creating event naming an already
    registered pending pool is still discarded (example 8), and a discovery
    event that was itself discarded or skipped creates nothing.
 8. **Pending-pool discard is safe only in sequence.** A non-creating event
-   for a `Discovered` pool at `105` is discarded during catch-up to `110`.
+   for a `Pending` pool at `105` is discarded during catch-up to `110`.
    Outcome: the pool's next snapshot pin is `>= 110` — chosen after the
    discard in the serialized order and bounded below by both the catch-up head
    and the guard the discard raised — so the snapshot includes the event's
@@ -599,9 +687,10 @@ with fake adapters standing in for chain reads.
   serialization is the price of the D5 race-freedom argument, and its
   throughput cost is measured, not assumed away (D11).
 - **Mixed heights become a reporting obligation.** Operators and surfaces
-  (CLI/Python, card `REVMTO`) must present pending counts, minimum coverage,
-  and the current pin derived from per-pool rows; showing one exchange stamp
-  would misstate the registry this contract creates.
+  (CLI/Python) must present `incomplete` (including pending and
+  missing-cursor subjects), `missing_cursor`, minimum coverage, and the current
+  pin derived from per-pool rows; showing one exchange stamp would misstate the
+  registry this contract creates.
 - **Legacy fixed-pin rows are a migration, not an assumption.** Rows written
   under the old exchange pin carry no per-pool cursors; classifying them
   (catch-up vs. resnapshot) is the migration card's explicit, dry-runnable

@@ -217,10 +217,8 @@ impl FixtureDb {
     ///
     /// # Errors
     ///
-    /// [`DbError::MissingRow`] when no row matches `exchange_id`,
-    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
-    /// inconsistent stored progress (nothing is written), or [`DbError::Sqlite`]
-    /// on a query failure.
+    /// [`DbError::MissingRow`] when no row matches `exchange_id`, or
+    /// [`DbError::Sqlite`] on a query failure.
     pub fn set_exchange_active(&self, exchange_id: i64, active: bool) -> Result<(), DbError> {
         let mut connection = self.db.lock();
         let transaction = connection.transaction()?;
@@ -809,8 +807,8 @@ mod tests {
         {
             let conn = db.lock();
             conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (1, 1, 'uniswap_v2', 1, NULL, ?1)",
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (1, 1, 'uniswap_v2', 1, ?1)",
                 rusqlite::params![format!("0x{:040x}", 0xfe)],
             )
             .unwrap();

@@ -16,7 +16,7 @@
 //!   not read-only) to the SAME file.
 //!
 //! Assertions (the race the bot cares about):
-//! 1. Inside one held deferred read tx on the reader, two `last_update_block`
+//! 1. Inside one held deferred read tx on the reader, two `block`
 //!    reads see the SAME (pre-write) block, even though the writer advanced it
 //!    to a higher block between them. (A naive per-call `lock()` would see
 //!    the advanced block on the second read — the false-verify-failure race.)
@@ -42,7 +42,7 @@ fn pr_ok() -> &'static str {
 const SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS exchanges (
     id INTEGER NOT NULL, chain_id INTEGER NOT NULL, name TEXT NOT NULL,
-    active BOOLEAN NOT NULL, last_update_block INTEGER,
+    active BOOLEAN NOT NULL, block INTEGER,
     factory VARCHAR(42) NOT NULL, deployer VARCHAR(42),
     PRIMARY KEY (id));
 CREATE TABLE IF NOT EXISTS pools (
@@ -75,7 +75,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // Seed chain 1, one V3 exchange at block 100, one pool, one tick row.
     writer
         .execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, deployer) \
+            "INSERT INTO exchanges (id, chain_id, name, active, block, factory, deployer) \
              VALUES (1, 1, 'uniswap_v3', 1, 100, '0x1F98431c8aD98523631AE4a59f267346ea31F984', NULL)",
             [],
         )
@@ -119,7 +119,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // Sanity: both connections see block 100 + the seeded tick before the race.
     let s_before: i64 = reader
         .query_row(
-            "SELECT COALESCE(MIN(last_update_block),0) FROM exchanges WHERE chain_id=1",
+            "SELECT COALESCE(MIN(block),0) FROM exchanges WHERE chain_id=1",
             [],
             |r| r.get(0),
         )
@@ -143,7 +143,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // First read establishes the WAL snapshot at block 100.
     let s_in_tx_1: i64 = tx
         .query_row(
-            "SELECT COALESCE(MIN(last_update_block),0) FROM exchanges WHERE chain_id=1",
+            "SELECT COALESCE(MIN(block),0) FROM exchanges WHERE chain_id=1",
             [],
             |r| r.get(0),
         )
@@ -153,10 +153,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // ---- concurrent writer commits: advance the exchange to block 110 -----
     writer.execute_batch("BEGIN;").expect("w begin");
     writer
-        .execute(
-            "UPDATE exchanges SET last_update_block = 110 WHERE id = 1",
-            [],
-        )
+        .execute("UPDATE exchanges SET block = 110 WHERE id = 1", [])
         .expect("w advance block");
     writer
         .execute("INSERT INTO liquidity_positions (id, pool_id, tick, liquidity_net, liquidity_gross) VALUES (2, 10, 50, '2000', '2000')", [])
@@ -166,11 +163,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // Confirm the writer's new state is visible to a FRESH connection (not the held tx).
     let live: i64 = Connection::open(&db_path)
         .expect("fresh conn")
-        .query_row(
-            "SELECT last_update_block FROM exchanges WHERE id=1",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT block FROM exchanges WHERE id=1", [], |r| r.get(0))
         .expect("fresh read");
     assert_eq!(
         live, 110,
@@ -180,7 +173,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // ---- assertions 1 + 3: the held tx's view is FROZEN ------------------
     let s_in_tx_2: i64 = tx
         .query_row(
-            "SELECT COALESCE(MIN(last_update_block),0) FROM exchanges WHERE chain_id=1",
+            "SELECT COALESCE(MIN(block),0) FROM exchanges WHERE chain_id=1",
             [],
             |r| r.get(0),
         )
@@ -207,7 +200,7 @@ fn held_read_transaction_freezes_view_across_concurrent_writer_commits() {
     // ---- assertion 2: after commit, a fresh read sees the live DB ---------
     let s_after: i64 = reader
         .query_row(
-            "SELECT COALESCE(MIN(last_update_block),0) FROM exchanges WHERE chain_id=1",
+            "SELECT COALESCE(MIN(block),0) FROM exchanges WHERE chain_id=1",
             [],
             |r| r.get(0),
         )
@@ -240,7 +233,7 @@ fn per_call_reads_see_concurrent_writer_advance() {
     writer.execute_batch(SCHEMA).expect("schema");
     writer
         .execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, deployer) \
+            "INSERT INTO exchanges (id, chain_id, name, active, block, factory, deployer) \
              VALUES (1, 1, 'uniswap_v3', 1, 100, '0xF', NULL)",
             [],
         )
@@ -256,7 +249,7 @@ fn per_call_reads_see_concurrent_writer_advance() {
     // Read 1 — auto-commit, sees block 100.
     let s1: i64 = reader
         .query_row(
-            "SELECT COALESCE(MIN(last_update_block),0) FROM exchanges WHERE chain_id=1",
+            "SELECT COALESCE(MIN(block),0) FROM exchanges WHERE chain_id=1",
             [],
             |r| r.get(0),
         )
@@ -266,17 +259,14 @@ fn per_call_reads_see_concurrent_writer_advance() {
     // Writer advances.
     writer.execute_batch("BEGIN;").expect("w begin");
     writer
-        .execute(
-            "UPDATE exchanges SET last_update_block = 110 WHERE id = 1",
-            [],
-        )
+        .execute("UPDATE exchanges SET block = 110 WHERE id = 1", [])
         .expect("advance");
     writer.execute_batch("COMMIT;").expect("w commit");
 
     // Read 2 — a NEW auto-commit snapshot: sees the writer's 110.
     let s2: i64 = reader
         .query_row(
-            "SELECT COALESCE(MIN(last_update_block),0) FROM exchanges WHERE chain_id=1",
+            "SELECT COALESCE(MIN(block),0) FROM exchanges WHERE chain_id=1",
             [],
             |r| r.get(0),
         )

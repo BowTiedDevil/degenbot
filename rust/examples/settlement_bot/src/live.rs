@@ -320,7 +320,6 @@ mod tests {
                 chain_id: 1,
                 name: "uniswap_v4".to_string(),
                 active: true,
-                last_update_block: None,
                 factory: Address::ZERO,
                 deployer: None,
             },

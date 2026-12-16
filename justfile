@@ -1273,6 +1273,12 @@ bench-continuous-evidence *args:
     node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
 
+# Q3DRQE v24 sync-status/migration/index-shape benchmark: checked-in fixture
+# generator/seed, immutable v24-mandatory arm digest, v23 write control, and
+# candidate arm selection recorded into benches/v24_sync_status_benchmark.json.
+bench-v24-sync-status *args:
+    cargo run --locked --manifest-path rust/Cargo.toml --profile release-tests -p degenbot-db --features degenbot-db/writer --example v24_sync_status_bench -- {{ args }}
+
 # The retired forward-engine pool/EVM-oracle corpus and its generator are gone
 # (ADR-087); no Cargo target, recipe, or committed artifact remains for it.
 

@@ -4718,14 +4718,14 @@ mod tests {
             let handle = py_bot
                 .db_handle()
                 .expect("a successful snapshot load must arm the cached DegenbotDb handle");
-            // The parity fixture's per-pool cursors are Discovered, so the
+            // The parity fixture's per-pool cursors are Pending, so the
             // truthful derived seed is None even though the legacy exchange
             // marker carries a block. The retained cut is still armed and
             // readable (tokens are a non-map read).
             assert_eq!(
                 py_bot.snapshot_seed_block(py),
                 None,
-                "Discovered cursors must yield a conservative None seed, ignoring legacy markers"
+                "Pending cursors must yield a conservative None seed, ignoring legacy markers"
             );
             let held = py_bot.db.lock();
             assert!(

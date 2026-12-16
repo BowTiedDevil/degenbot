@@ -240,9 +240,9 @@ CREATE TABLE pools (
         )
         .expect("the widened stop-reason CHECK admits the deferred outcome");
         for table in [
-            crate::sync::pool_continuous::store::FRAMES,
-            crate::sync::pool_continuous::store::DELTAS,
-            crate::sync::pool_continuous::store::CHECKPOINTS,
+            "pool_exchange_continuous_frames",
+            "pool_exchange_continuous_deltas",
+            "pool_exchange_continuous_checkpoints",
         ] {
             conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                 row.get::<_, i64>(0)

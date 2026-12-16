@@ -55,16 +55,16 @@ fn hash(byte: &str) -> String {
 fn seed_database(database: &Path, mixed_pending: bool) {
     let (fixture, _state) = FixtureDb::open_for_writes(database).unwrap();
     let conn = fixture.lock();
-    let v3_state = if mixed_pending { "discovered" } else { "ready" };
+    let v3_state = if mixed_pending { "pending" } else { "ready" };
     let v3_block = if mixed_pending { 100 } else { 300 };
     conn.execute_batch(&format!(
         "PRAGMA foreign_keys=OFF;
          INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
            (1, 8453, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
            (2, 8453, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);
-         INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-           (1, 8453, 'uniswap_v3', 1, 9999, '0x00000000000000000000000000000000000000f1'),
-           (2, 8453, 'uniswap_v4', 1, 8888, '0x00000000000000000000000000000000000000f2');
+         INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+           (1, 8453, 'uniswap_v3', 1, '0x00000000000000000000000000000000000000f1'),
+           (2, 8453, 'uniswap_v4', 1, '0x00000000000000000000000000000000000000f2');
          INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
            (10, '0x0000000000000000000000000000000000000010', 8453, 'uniswap_v3', 1, 2, 1),
            (11, '0x0000000000000000000000000000000000000011', 8453, 'uniswap_v3', 1, 2, 1);
@@ -216,7 +216,7 @@ fn discovered_only_parity_snapshot_bypasses_maps_and_keeps_cut_readable() {
         eprintln!("skipping: parity fixture not present");
         return;
     }
-    let database = scratch("discovered");
+    let database = scratch("pending");
     let _ = std::fs::remove_file(&database);
     std::fs::copy(&source, &database).unwrap();
 
@@ -448,12 +448,12 @@ fn seed_duplicate_identities(database: &Path, proven_chain: i64, reverse: bool) 
         let state = if chain == proven_chain {
             "ready"
         } else {
-            "discovered"
+            "pending"
         };
         format!(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-               ({v3_ex}, {chain}, 'uniswap_v3', 1, {block}, '0x00000000000000000000000000000000000000f1'),
-               ({v4_ex}, {chain}, 'uniswap_v4', 1, {block}, '0x00000000000000000000000000000000000000f2');
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+               ({v3_ex}, {chain}, 'uniswap_v3', 1, '0x00000000000000000000000000000000000000f1'),
+               ({v4_ex}, {chain}, 'uniswap_v4', 1, '0x00000000000000000000000000000000000000f2');
              INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
                ({pool_id}, '0x0000000000000000000000000000000000000010', {chain}, 'uniswap_v3', 1, 2, {v3_ex});
              INSERT INTO uniswap_v3_pools

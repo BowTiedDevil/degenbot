@@ -69,7 +69,7 @@ pub enum PoolCommand {
         /// Follow every active exchange until cooperative cancellation.
         follow: bool,
         /// The raw `--to-block` identifier (tag / tag:offset / integer);
-        /// `None` drives a one-shot coordinator run until no pool is pending.
+        /// `None` drives a one-shot coordinator run until no incomplete pool remains.
         /// Mutually exclusive with `follow`.
         to_block: Option<String>,
     },
@@ -81,6 +81,16 @@ pub enum PoolCommand {
         name: String,
         /// Preview the purge's per-relation counts without deleting anything.
         dry_run: bool,
+    },
+    /// Show the derived discovery, liquidity, and run status for one chain's
+    /// pool exchanges, including orphan registry records.
+    Status {
+        /// The chain selector (a chain slug or a numeric chain id).
+        chain: String,
+        /// Restrict to one DEX name slug stored in the database.
+        name: Option<String>,
+        /// Render the status as one deterministic JSON object.
+        json: bool,
     },
     /// Verify a committed pool's liquidity map against on-chain truth.
     Verify {
@@ -126,6 +136,7 @@ pub(crate) fn execute(
             name,
             dry_run,
         } => reset(ctx, chain, name, *dry_run),
+        PoolCommand::Status { chain, name, json } => status(ctx, chain, name.as_deref(), *json),
         PoolCommand::Verify {
             rpc_url,
             chain_id,
@@ -221,10 +232,10 @@ fn update(
             chain_id: chain,
             rpc_url: rpc_url.clone(),
             message: format!(
-                "the update did not reach its target — {}; {} pool(s) pending, minimum \
+                "the update did not reach its target — {}; {} pool(s) incomplete, minimum \
                  synced-through coverage {}",
                 coordinated_outcome_text(&sync),
-                sync.pending(),
+                sync.incomplete_count(),
                 sync.min_synced_through
                     .map_or_else(|| "unknown".to_string(), |block| block.to_string())
             ),
@@ -337,9 +348,9 @@ fn reset(
     tracing::info!(
         chain_id = chain,
         exchange_id = target.id,
-        cursor = facts.last_update_block.unwrap_or_default(),
+        pool_cursors_remaining = facts.pool_cursors_remaining,
         clear = ?clear,
-        "reset pool exchange and re-seeded its cold-boot substrate"
+        "reset pool exchange and re-seeded its configuration substrate"
     );
     Ok(PoolReport::Reset {
         chain_id: chain,
@@ -350,13 +361,44 @@ fn reset(
         reinit: Some(PoolReinit {
             exchange_activated: facts.exchange_activated,
             managers_retained: facts.managers_retained,
-            cursor_origin: facts.cursor_origin,
-            last_update_block: facts
-                .last_update_block
-                .map(|block| i64::try_from(block).unwrap_or(i64::MAX)),
+            discovery_state_present: facts.discovery_state_present,
+            discovery_covered_from_genesis: facts.discovery_covered_from_genesis,
+            pool_cursors_remaining: facts.pool_cursors_remaining,
+            receipts_remaining: facts.receipts_remaining,
             clear,
         }),
     })
+}
+
+/// `pool status`: the probe-backed discovery/liquidity/run status for one
+/// chain's pool exchanges (plus orphan registry records).
+fn status(
+    ctx: &CliContext<'_>,
+    chain_selector: &str,
+    name: Option<&str>,
+    json: bool,
+) -> Result<PoolReport, CliError> {
+    let database_path = ctx.database_path()?.value;
+    let resolved = crate::block::resolve_chain_selector(chain_selector)?;
+    let chain = i64::try_from(resolved)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {resolved} is out of range")))?;
+    let snapshot =
+        degenbot_db::read_exchange_status(&database_path, chain, name, crate::database::now_ms()?)
+            .map_err(pool_status_failure)?;
+    Ok(PoolReport::Status {
+        chain_id: chain,
+        name_filter: name.map(str::to_string),
+        snapshot,
+        json,
+    })
+}
+
+fn pool_status_failure(error: ReadError) -> CliError {
+    match error {
+        ReadError::Db(error) => CliError::from(error),
+        ReadError::Sync(error) => CliError::Sync(error),
+        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
+    }
 }
 
 /// The console mapping for a chain-scoped read session's refusal: the database's

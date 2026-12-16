@@ -54,8 +54,9 @@ sentinels from one token catalog. M1.7g briefly moved Python pool creation and c
 chunk. The boundary-20 hard cutover (MEAAEV) retired that Python marker-writing
 surface: the pool coordinator (``run_exchange_sync`` / ``run_exchange_forever``)
 is the sole pool writer, per-pool ``pool_sync_cursors`` plus
-``pool_sync_event_receipts`` and ``exchange_scan_frontiers`` are the progress
-truth, legacy ``exchanges`` markers are metadata only, and no Python pool-chunk,
+``pool_sync_event_receipts`` and ``exchange_discovery_state`` (formerly
+``exchange_scan_frontiers``) are the progress truth, ``exchanges`` is
+configuration only at v24, and no Python pool-chunk,
 exchange-marker, or row-input entry remains; the coordinator-backed
 ``run_pool_update`` entry routes the same shared one-shot/follow run. M1.7h made
 exchange and pool-manager configuration D9's shared-participation
@@ -327,7 +328,26 @@ cursors it left behind without opening a `rusqlite` connection of its own and
 `degenbot-cli-core` no longer names `rusqlite` outside its tests. Return shapes, the missing-pool refusals and their texts, the FFI error mapping, the Python
 stubs, the provider construction order and its one-build lifecycle, the chain binding, the
 caller-selected anchor, and every RPC request are unchanged: no `Observation` is acquired, no
-provider call moves, and no cassette, golden, or replay counter byte changes.
+provider call moves, and no cassette, golden, or replay counter byte changes. At v24 `exchanges`
+is configuration only (`id, chain_id, name, active, factory, deployer`), legacy marker columns are
+dropped, and discovery completeness lives in `exchange_discovery_state` with chain-qualified doors
+and independent `covered_from_genesis` claim / scanned triple (claim-only is a valid positive
+state). `exchange_sync_status` is the derived subject-union read model (configured exchanges LEFT
+JOIN discovery, cursor aggregate, and run registry; configured never-run exchanges appear once,
+orphan registry rows are composed outside the view by the reader spine), feeding probe-backed
+`pool status` and `database status --json` with the `pending`/`incomplete`/`missing_cursor`
+vocabulary, sticky-unknown floors, and `RunRecord::health(probe, None, now_ms)` health that never
+judges cursor lag. The resume snapshot's vocabulary is the shared per-pool one: cursor-less
+registered subjects in the `pools` ∪ managed-V4 union are manufactured as `pending` and counted in
+`missing_cursor` and `incomplete`, `ExchangeResumeState` carries `incomplete`/`missing_cursor`
+with the sticky-unknown coverage floor, and the read agrees row-for-row with
+`exchange_sync_status`. Because v24's contraction is irreversible to older binaries, production
+upgrade requires a verified pre-upgrade `database backup`; rollback is normal
+`degenbot database restore` with REQUIRED `--previous-binary` (automatic normalized Stage-B golden from a
+manifest-free copy of the digest-verified source, Stage A/Stage B validation while the live
+destination stays fenced/quarantined/manifest-tracked, fail-closed `PUBLISHED` hold requiring
+`degenbot database restore --recover`, `RecoveryRequired` normal-open refusal, and the `run_bot.sh`
+manifest launcher guard). The restore runbook/checklist is `docs/cli/database.md`.
 
 M1.8k typed the strategy's connector-roster read.
 `PoolChainReadSession::connector_roster` answers the V2 species rows (with their discovered

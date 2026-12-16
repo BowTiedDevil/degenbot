@@ -19,7 +19,7 @@
 //!   postdate the map's stamp is refused there (`MapRefusal::Position`), so a
 //!   rewind or a duplicate can never be folded twice.
 //! - **The creation carve-out (D6).** An `Initialize` whose pool this exchange
-//!   has not registered is applied: the family row, the `Discovered` cursor and
+//!   has not registered is applied: the family row, the `Pending` cursor and
 //!   the event's receipt commit in ONE transaction, and the pool is snapshotted
 //!   by a later fresh batch.
 //! - **Scope.** The scan is manager-wide; the registry is the exchange's scope.

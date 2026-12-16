@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use alloy::primitives::{B256, U256};
 use degenbot_db::maintenance::MaintenanceGuard;
+use degenbot_db::migrations::V1_BASELINE_DDL;
 use degenbot_db::ops::{create_new_database, upgrade_database, UpgradeOutcome};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -64,10 +65,30 @@ fn table_exists(path: &Path, name: &str) -> bool {
         > 0
 }
 
-/// A genuine v12 file: the current head minus the identity-evidence relations,
-/// stamped at 12 — the shape the v12 step left behind.
+/// A genuine v12 file: the frozen released baseline shape minus the
+/// identity-evidence relations, stamped at 12 — the shape the v12 step left
+/// behind.
 fn as_v12(path: &Path) {
     let conn = connect(path);
+    let objects: Vec<(String, String)> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT type, name FROM sqlite_master \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                 AND name <> '_degenbot_db_schema_version' ORDER BY type, name",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for (kind, name) in objects {
+        conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\";"))
+            .unwrap();
+    }
+    conn.execute_batch(V1_BASELINE_DDL).unwrap();
     for name in [
         "aave_v3_identity_creations",
         "aave_v3_identity_sequences",
@@ -268,7 +289,10 @@ fn a_fresh_file_carries_the_same_identity_relations_as_an_upgraded_one() {
             .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name")
             .unwrap();
         statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                let sql: String = row.get(1)?;
+                Ok((row.get(0)?, sql.replace('"', "")))
+            })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()

@@ -10,8 +10,8 @@
 //!
 //! The atomic doors mirror the core's exactly, each in ONE transaction:
 //! [`activate`](PyExchangeConfigWriter::activate) takes an
-//! [`ExchangeActivationSeed`] and lands the get-or-create, the cursor-state-machine
-//! activation, and the V4 `pool_managers` row together, while
+//! [`ExchangeActivationSeed`] and lands the get-or-create, the active flag, and
+//! the V4 `pool_managers` row together, while
 //! [`deactivate_named`](PyExchangeConfigWriter::deactivate_named) holds the read
 //! that decides and the flag it clears. Both answer in Pythonic typed outcomes —
 //! [`ExchangeActivation`] and [`ExchangeDeactivation`] — so a caller reads what
@@ -176,8 +176,8 @@ impl PyExchangeActivation {
 /// `"no_entry"` (this chain holds no such name; nothing was written),
 /// `"already_inactive"` (the flag did not move), or `"deactivated"` (the flag was
 /// cleared) — and `exchange_id` is the `exchanges.id` it resolved, `None` only
-/// for `"no_entry"`. Deactivation moves the flag alone: every stored cursor,
-/// including an ambiguous one left for an administrative reset, is preserved.
+/// for `"no_entry"`. Deactivation moves the flag alone: every progress row is
+/// preserved.
 #[pyclass(name = "ExchangeDeactivation", module = "degenbot._ffi.db")]
 pub struct PyExchangeDeactivation {
     kind: &'static str,
@@ -239,11 +239,9 @@ impl PyExchangeConfigWriter {
     /// `upsert_exchange(chain_id, name, factory, deployer) -> ExchangeRow`
     ///
     /// Get-or-create an `exchanges` row by `(chain_id, name)` — the independently
-    /// meaningful operation that pre-registers an INACTIVE exchange. A new row is
-    /// `active=False`, `last_update_block=None`, and `cursor_origin='cold_boot'`:
-    /// an exchange that processed nothing is resumable from block 1 by
-    /// construction. An existing row comes back unchanged. Raises `ValueError` on
-    /// a parse or database failure.
+    /// meaningful operation that pre-registers an INACTIVE configuration row.
+    /// An existing row comes back unchanged. Raises `ValueError` on a parse or
+    /// database failure.
     fn upsert_exchange(
         &self,
         py: Python<'_>,
@@ -268,13 +266,9 @@ impl PyExchangeConfigWriter {
     /// `activate(seed) -> ExchangeActivation`
     ///
     /// Get-or-create the exchange `seed` names, activate it, and register its V4
-    /// `pool_managers` row — ONE transaction over all three. Activation leaves the
-    /// stored cursor resumable — accepting a `cold_boot` start, exact `forward`
-    /// progress, or the `continuous` resume state a unified run writes, stamping
-    /// `cold_boot` on a row that never claimed anything — and raises `ValueError`
-    /// for ambiguous or inconsistent progress instead of resetting it. A refused
-    /// activation or an unregisterable manager row writes NOTHING: no exchange row,
-    /// no activation, no manager row.
+    /// `pool_managers` row — ONE transaction over all three. An unregisterable
+    /// manager row writes NOTHING: no exchange row, no activation, no manager
+    /// row.
     ///
     /// An already-active row writes nothing at all and reports
     /// `already_active=True`, the supplied manager row included: a re-stated
@@ -304,7 +298,7 @@ impl PyExchangeConfigWriter {
     /// ONE transaction over the read that decides and the write that flips. A
     /// name this chain does not hold reports `kind="no_entry"`, and a row that is
     /// already inactive reports `kind="already_inactive"`; both write nothing.
-    /// Deactivation moves the flag alone and preserves every stored cursor.
+    /// Deactivation moves the flag alone and preserves every progress row.
     /// Raises `ValueError` on a database failure.
     fn deactivate_named(
         &self,

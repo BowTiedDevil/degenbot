@@ -26,8 +26,8 @@
 //! one body: the `_on_conn` form, which takes a borrowed
 //! [`rusqlite::Connection`]. A chunk loop owns one connection inside one
 //! `Transaction` (a `Transaction` derefs to `Connection`) and calls the
-//! `_on_conn` forms on it, so a chunk's Aave writes and its pool writes (the
-//! end-of-chunk `last_update_block` stamp) commit or roll back atomically —
+//! `_on_conn` forms on it, so a chunk's Aave and pool writes commit or roll
+//! back atomically —
 //! on rollback no chunk write advances, and a restart re-processes the chunk
 //! clean. The chunk loop calls `_on_conn` on its owned connection rather than
 //! re-locking: the connection `Mutex` is non-reentrant, so a re-lock from the

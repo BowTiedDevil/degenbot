@@ -2,7 +2,7 @@
 //! projection guard plus one admitted run record through the existing
 //! fence/registry machinery (ADR-112 D9/D10, ADR-119 U7).
 //!
-//! It is the coordinator's sibling of `PoolChunkWriter`: that capability owns
+//! It is the coordinator's chunk-transaction capability: that capability owns
 //! the forward chunk's exchange marker/origin mirror, while the coordinator
 //! keeps per-pool cursors authoritative and only needs exclusion, run lifecycle
 //! evidence, and fence reconciliation across its own atomic commits.

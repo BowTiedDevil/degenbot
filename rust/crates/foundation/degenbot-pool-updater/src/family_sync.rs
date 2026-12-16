@@ -20,7 +20,7 @@
 //!   and its reserves are read-only evidence at the pin.
 //! - **Discovery.** Both families discover through their factory's creation event
 //!   (`PoolCreated` for V3, `PairCreated` for V2), applied under the D6 carve-out:
-//!   the row, the `Discovered` cursor and the receipt commit in one transaction.
+//!   the row, the `Pending` cursor and the receipt commit in one transaction.
 //!   The id the row will take is read from the database's own allocation and
 //!   VERIFIED by reading the row back inside the transaction, so a cursor can
 //!   never certify a row its own creation did not write.

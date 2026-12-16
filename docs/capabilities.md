@@ -42,7 +42,7 @@ implementor · **(v)** console operator (`degenbot`).
 | **RPC transport** | `degenbot_rpc` | Rust-only | crate root | production: every chain-facing consumer | no pyo3; no C-build dep outside `capture-fixtures` |
 | **ERC-20 metadata & account reads** | `degenbot_rpc::erc20` | Rust-only | `MetadataShape`, `FieldMask`, `TokenMetadata`, `read`, `read_batch`, `decode_string_return`, `balance_of`, `balance_of_batch`, `allowance`, `total_supply`, `AccountReadError` | (i) standalone token-metadata resolution (`build_erc20_metadata`), parity-pinned against the Python consumer in `rust/crates/facade/degenbot/tests/parity_erc20.rs` + `tests/standalone_parity/test_erc20_dual_driver.py`; account reads serve the Curve data provider, Aave's stkAAVE refresh, and the `Bot.fetch_token_*` session read-through | no pyo3; no consumer policy (UNKNOWN sentinels, DB write-back, nullable columns, zero-intolerance, provider absence) inside the read |
 | **Native token identity & chain facts** | `degenbot_core::chain_facts` + `degenbot_substrate::session_registry` | `degenbot._ffi.NativeToken` (`degenbot.NativeToken`) | `NativeTokenFacts`, `native_facts`, `UnknownChainFacts`, `TokenIdentity` | (i) a pure-Rust consumer names the native asset without a protocol address; session identity treats it as one chain-scoped token | no operator config and no species manifest (ADR-065/ADR-097 D2); no sentinel address in any generic input; no pyo3 in the cores |
-| **Persistence** | `degenbot_db` | `degenbot._ffi.db` | crate root | production: updaters; Aave update in pure Rust | no pyo3 |
+| **Persistence** | `degenbot_db` | `degenbot._ffi.db` | crate root (`read_updater_status`, `read_exchange_status`, `ops::restore_database`, `ops::recover_interrupted_restore`) | production: updaters; Aave update in pure Rust; (v) console `database status [--json]`, `pool status --chain`, and `database restore`/`--recover` | no pyo3; v24 schema is configuration-only `exchanges` with `exchange_discovery_state`, `exchange_sync_status`, and `pending`/`incomplete`/`missing_cursor` per-pool vocabulary |
 | **Run artifacts** | `degenbot_runs` | Rust-only | crate root | production: session logging | std-only |
 | **Aave updater** | `degenbot_aave` | `degenbot.aave` | `run_aave_sync` over a `degenbot_db::AaveUpdaterDb` handle + a `ContinuousSyncSpec`; `ContinuousSyncRunner` over the same spec (the reusable full-lifecycle continuous run: startup classification, catch-up handoff, branch proof and recovery, bounded observation rounds, reap watermark, one terminal epilogue), with `ObservationSource` and `PollPolicy` as its observation/fault seam and wall-clock policy | (i) a `cargo add degenbot` consumer opens `degenbot::db::AaveUpdaterDb` and runs `run_aave_sync` over a `ContinuousSyncSpec`, updating with no Python; the console's `aave sync` drives one foreground continuous run through `ContinuousSyncRunner`, and the on-demand concurrent soak plus the continuous-evidence lane's canonical reference pass drive the SAME runner over their own adapters | no pyo3; the handle owns the write connection, the writer locks it internally |
 | **Standalone pool updater** | `degenbot_pool_updater` | `degenbot.updater` (`run_pool_update`, `verify_liquidity_map`) | `run_chain_sync` with `ChainSyncPolicy` (one-shot and follow variants) over a `degenbot_db::PoolUpdaterDb` handle, plus `run_exchange_sync`/`run_exchange_forever` per-exchange entries | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs the shared coordinator; (iii) Python calls `degenbot.updater.run_pool_update` with the same one-shot/follow policy and truthful report dict (with a Unix SIGINT-to-cancel bridge for detached follow runs); (v) the console drives `pool update` / `pool update --follow` through the same entry | foundation-resident; cold start and follow both belong to the shared coordinator; the handle owns the write connection and the writer locks it internally. The retired forward pool follower, legacy sync flags, and exchange-marker liquidity authority are gone; shared Aave continuous machinery stays. |
@@ -83,12 +83,37 @@ implementor · **(v)** console operator (`degenbot`).
   acceptance clause maps to named executable evidence in
   [updater-durability-acceptance](updater-durability-acceptance.md), and the gate ladder behind that
   claim is recorded there.
-- **The read-only updater status (M1.8q):** `degenbot_db::read_updater_status`
-  is the whole-database status capability behind `degenbot database status`: every
-  registered projection's authoritative cursor row, its current run record, and the
-  health its fence probe derives, from ONE query-only transaction under shared
-  maintenance participation. It takes no chain observation, so it issues no RPC and
-  judges no cursor lag, and it never takes the exclusive maintenance hold.
+- **The read-only updater status (M1.8q) and schema v24:** schema v24 makes
+  `exchanges` configuration only (no legacy progress columns), moves discovery
+  completeness to `exchange_discovery_state` (independent `covered_from_genesis`
+  claim and durable canonical-hash scan frontier, chain-qualified doors,
+  claim-only valid), and exposes the derived `exchange_sync_status` view over the
+  subject union (`pools` plus managed V4 via `pool_managers`, LEFT JOIN cursors)
+  with `pending`/`incomplete`/`missing_cursor` and sticky-unknown floors.
+  `degenbot_db::read_updater_status` is the whole-database status capability
+  behind `degenbot database status [--json]`: every registered projection's
+  authoritative cursor row, current run record, pool-exchange
+  discovery/liquidity summary from `exchange_sync_status`, and fence-derived
+  health, from ONE query-only transaction under shared maintenance participation.
+  Configured never-run exchanges appear once with real discovery/liquidity data
+  and no run; orphan registry rows whose exchange configuration was deleted
+  remain composed with null discovery/liquidity and preserved run/disposition/
+  fence health. `degenbot_db::read_exchange_status` is the probe-backed pool
+  status reader behind `degenbot pool status --chain CHAIN [--name NAME]
+  [--json]`, rendering discovery/liquidity/run groups (including `claim_only` as
+  `from genesis: yes; scan frontier unavailable (claim retained)`, never `never
+  scanned`) and the same orphan and exit behavior. Both take no chain observation
+  (no RPC, never cursor-lagging; Aave database status uses
+  `RunRecord::health(probe, None, now_ms)`, while observation-backed read
+  sessions keep cursor-based Aave health), never take the exclusive maintenance
+  hold, and serialize deterministic JSON with exit parity. Production
+  restore/recovery is exposed as `ops::restore_database` /
+  `ops::recover_interrupted_restore` behind `degenbot database restore
+  [--recover]`; normal restore requires `--previous-binary`, validates Stage A/B
+  over a manifest-free disposable copy, holds `PUBLISHED` fail-closed (requiring
+  `--recover`) on validation failure, refuses normal opens with
+  `RecoveryRequired` while a manifest exists, and the `run_bot.sh` launcher
+  refuses any driver launch while a sibling restore manifest is present.
 - "Rust-only" rows have no Python binding; the binding surface is generated
   under `degenbot._ffi` (see `rust/crates/shells/degenbot-python`).
 - The C5 probes run under `just check-consumer-probes` (also part of

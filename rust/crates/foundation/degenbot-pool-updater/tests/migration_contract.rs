@@ -254,7 +254,7 @@ fn per_pool_backfill_is_verified_after_apply() {
         let expected_state = if subject == ManagedPool(1) {
             "ready"
         } else {
-            "discovered"
+            "pending"
         };
         if matches!(subject, ManagedPool(1)) {
             assert_eq!(cursor.state, expected_state);
@@ -439,10 +439,10 @@ fn the_recovery_mode_is_recorded_per_pool() {
     assert!(stale.snapshot.is_some());
     assert!(stale.synced_through.is_none());
 
-    // A bare identity stays Discovered under either choice: it has no stale state
+    // A bare identity stays Pending under either choice: it has no stale state
     // to discard, only a first snapshot to take.
     let identity = sink.cursor(ManagedPool(2)).unwrap().unwrap();
-    assert_eq!(identity.state, "discovered");
+    assert_eq!(identity.state, "pending");
 }
 
 #[test]
@@ -640,7 +640,7 @@ fn a_cursor_read_failure_is_never_treated_as_an_absent_row() {
         CursorWrite {
             subject: ManagedPool(1),
             exchange_id: 1,
-            state: String::from("discovered"),
+            state: String::from("pending"),
             snapshot: None,
             synced_through: None,
         },
@@ -666,7 +666,7 @@ fn a_cursor_read_failure_is_never_treated_as_an_absent_row() {
         sink.cursors
             .get(&key(ManagedPool(1)))
             .map(|cursor| cursor.state.as_str()),
-        Some("discovered"),
+        Some("pending"),
         "the row ahead of the failure is untouched"
     );
 }
@@ -732,10 +732,10 @@ fn a_subject_ahead_of_the_plan_is_refused_not_rewound() {
 }
 
 /// B12R1-01, the NULLing case specifically: a plan that promises NO evidence (a
-/// `Discovered` row) must refuse a subject that holds any — otherwise the write would
+/// `Pending` row) must refuse a subject that holds any — otherwise the write would
 /// null both pin pairs.
 #[test]
-fn a_row_created_after_planning_is_refused_by_a_discovered_plan() {
+fn a_row_created_after_planning_is_refused_by_a_pending_plan() {
     let rows = vec![LegacyRow {
         subject: ManagedPool(3),
         exchange_id: 1,
@@ -767,7 +767,7 @@ fn a_row_created_after_planning_is_refused_by_a_discovered_plan() {
                 ..
             }
         ),
-        "a Discovered plan refuses any stored evidence: {error:?}"
+        "a Pending plan refuses any stored evidence: {error:?}"
     );
     let kept = sink.cursor(ManagedPool(3)).unwrap().unwrap();
     assert_eq!(

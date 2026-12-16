@@ -30,10 +30,27 @@ fn rendered(value: B256) -> String {
     alloy::hex::encode_prefixed(value)
 }
 
+/// A file built from the frozen released baseline rather than the mutable v24
+/// head: the historical v10/v11 cursor steps run on the released shape whose
+/// `exchanges` still carries `last_update_block`. The head stamp lets the
+/// no-write probes assert the step never rewrites the stamp.
+fn frozen_baseline_connection(path: &Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(crate::migrations::V1_BASELINE_DDL)
+        .unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TABLE {table} (schema_version INTEGER NOT NULL); \
+         INSERT INTO {table} (schema_version) VALUES ({version});",
+        table = crate::schema::SCHEMA_VERSION_TABLE,
+        version = crate::schema::RUST_SCHEMA_VERSION,
+    ))
+    .unwrap();
+    conn
+}
+
 fn database(dir: &Path) -> Connection {
     let path: PathBuf = dir.join("degenbot.db");
-    crate::create_new_database(&path).unwrap();
-    let conn = Connection::open(path).unwrap();
+    let conn = frozen_baseline_connection(&path);
     crate::migrations::install_legacy_projection_schema(&conn).unwrap();
     // The evaluator classifies whatever the file holds, and the malformed,
     // missing, and contradicting arms exist precisely for rows the live writer's

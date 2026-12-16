@@ -110,8 +110,6 @@ fn spec(exchange_id: i64) -> ExchangeSpec {
         fee_denominator: 1_000,
         v2_fee_token: Some(3),
         rpc_fee_call: None,
-        last_update_block: None,
-        cursor_origin: None,
     }
 }
 

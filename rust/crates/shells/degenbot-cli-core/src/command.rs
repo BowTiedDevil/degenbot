@@ -3,6 +3,8 @@
 //! One `Command` enum, one execution entry. The argv facade maps clap matches
 //! into a `Command` value; it never re-encodes semantics.
 
+use std::path::PathBuf;
+
 use crate::aave::{self, AaveCommand};
 use crate::cancel::CancelHandle;
 use crate::config::{self, ConfigCommand};
@@ -152,10 +154,44 @@ pub enum DatabaseCommand {
     },
     /// Read-only schema-state inspection; never triggers a write.
     Inspect,
+    /// Restore a verified pre-upgrade backup onto the destination database,
+    /// failure-atomically under the destination maintenance fence. All fields
+    /// are required normal-mode inputs; --previous-binary is REQUIRED for
+    /// Stage-B validation and automatic golden derivation.
+    Restore {
+        /// Verified pre-upgrade backup path.
+        source: Option<PathBuf>,
+        /// Destination database path.
+        destination: Option<PathBuf>,
+        /// Expected SHA-256 of the backup.
+        expect_sha256: Option<String>,
+        /// Expected schema version stamped in the backup.
+        expect_schema_version: Option<u32>,
+        /// Stage-A row probes, each an inline JSON object/array or a JSON file.
+        row_probes: Vec<String>,
+        /// Required previous release binary for Stage-B status validation.
+        previous_binary: Option<PathBuf>,
+        /// Skip the confirmation prompt.
+        force: bool,
+        /// Render the restore outcome as one stable JSON object.
+        json: bool,
+    },
+    /// Recovery-only mode: complete the manifest phase-table recovery or
+    /// rollback for an interrupted restore under the destination fence. Never
+    /// opens or creates the database through a schema gate.
+    Recover {
+        /// Destination database path carrying the sibling restore manifest.
+        destination: PathBuf,
+        /// Render the recovery outcome as one stable JSON object.
+        json: bool,
+    },
     /// The read-only updater status snapshot (ADR-112 D11): every registered
     /// projection's cursor state and current run record, with the health the
     /// fence probe derives. Takes no chain observation and no maintenance hold.
-    Status,
+    Status {
+        /// Render the snapshot as one deterministic JSON object.
+        json: bool,
+    },
     /// Acknowledge an `InterventionRequired` updater run record under the
     /// exclusive maintenance fence, after the operator has stopped the old
     /// process (ADR-112 D10). Never an automatic takeover.
@@ -188,10 +224,13 @@ impl DatabaseCommand {
             | Self::MigratePoolSync { .. }
             | Self::Upgrade { .. }
             | Self::Cutover { .. }
-            | Self::Heal { .. } => PromptPlan::UnlessForce,
-            Self::Compact | Self::Inspect | Self::Status | Self::ClearUpdater { .. } => {
-                PromptPlan::None
-            }
+            | Self::Heal { .. }
+            | Self::Restore { .. } => PromptPlan::UnlessForce,
+            Self::Recover { .. }
+            | Self::Compact
+            | Self::Inspect
+            | Self::Status { .. }
+            | Self::ClearUpdater { .. } => PromptPlan::None,
         }
     }
 }

@@ -4,8 +4,7 @@
 //! / `update_v4_pools` `SQLAlchemy`
 //! upsert loops. The Python event fetch + ABI decode + RPC fee lookup stay as
 //! the shell (`stays-python`); the Rust core owns the get-or-create-token
-//! escalate + the polymorphic pool-row insert + the
-//! `ExchangeTable.last_update_block` stamp.
+//! escalate + the polymorphic pool-row insert.
 //!
 //! # The polymorphic two-step insert
 //!
@@ -872,7 +871,7 @@ impl DegenbotDb {
     /// # Why a find-or-create and not an explicit-id upsert
     ///
     /// A V4 event names its pool by `(PoolManager, PoolId)` — the identity — and
-    /// the coordinator keys that pool's `Discovered` cursor and its event
+    /// the coordinator keys that pool's `Pending` cursor and its event
     /// receipts by the row id, so the family must be able to NAME the row its own
     /// application writes before it writes. Reserving an id in the caller
     /// (`MAX(managed_pools.id) + 1`, then verify) rests on SQLite rowid
@@ -1114,47 +1113,6 @@ impl DegenbotDb {
         }
         Ok(managed_ids)
     }
-
-    /// Stamp an `ExchangeTable.last_update_block`. Port of the
-    /// `exchange.last_update_block = working_end_block` trajectory in
-    /// `cli/pool.py::pool_update` (the discovery-writer close-out stamp).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure.
-    #[cfg(any(test, feature = "writer"))]
-    pub fn set_exchange_last_update_block(
-        &self,
-        chain_id: i64,
-        exchange_id: i64,
-        block: i64,
-    ) -> Result<(), DbError> {
-        let conn = self.lock();
-        Self::set_exchange_last_update_block_on_conn(&conn, chain_id, exchange_id, block)
-    }
-
-    /// The single-transaction-bound variant of
-    /// [`Self::set_exchange_last_update_block`] — the chunk loop's
-    /// end-of-chunk stamp, callable on the chunk's `Transaction` so the stamp
-    /// commits atomically with the chunk's pool + liquidity writes (the
-    /// chunk-atomicity invariant's structural fix).
-    /// # Errors
-    ///
-    /// Same error conditions as the `&self` wrapper variant.
-    #[cfg(any(test, feature = "writer"))]
-    pub(crate) fn set_exchange_last_update_block_on_conn(
-        conn: &rusqlite::Connection,
-        chain_id: i64,
-        exchange_id: i64,
-        block: i64,
-    ) -> Result<(), DbError> {
-        conn.execute(
-            "UPDATE exchanges SET last_update_block = ?1 \
-             WHERE chain_id = ?2 AND id = ?3",
-            params![block, chain_id, exchange_id],
-        )?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1197,15 +1155,13 @@ mod tests {
     //
     // The chunk-atomicity invariant's structural proof: the `*_on_conn` write
     // variants run on ONE borrowed `Connection` (the chunk's `Transaction`),
-    // so the pool writes + the `last_update_block` stamp commit together OR
-    // roll back together. This test exercises both outcomes.
+    // so the pool writes commit together OR roll back together.
 
     #[test]
-    fn on_conn_writes_commit_atomically_with_the_stamp() {
+    fn on_conn_writes_commit_atomically() {
         let db = write_db();
         let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
         let exchange = db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
-        assert!(exchange.last_update_block.is_none());
 
         let pool = V3PoolRowInput {
             address: address!("0x1111111111111111111111111111111111111111"),
@@ -1227,20 +1183,12 @@ mod tests {
             std::slice::from_ref(&pool),
         )
         .unwrap();
-        DegenbotDb::set_exchange_last_update_block_on_conn(&tx, 1, exchange.id, 100).unwrap();
         tx.commit().unwrap();
         drop(guard);
 
-        // Committed → both the pool row + the stamp landed.
         let fetched_pool = db.fetch_pool_by_address(pool.address, 1).unwrap();
-        assert!(fetched_pool.is_some(), "pool row committed with the stamp");
+        assert!(fetched_pool.is_some(), "pool row committed");
         assert_eq!(fetched_pool.unwrap().exchange_id, exchange.id);
-        let after = db.fetch_exchange(exchange.id).unwrap().unwrap();
-        assert_eq!(
-            after.last_update_block,
-            Some(100),
-            "stamp committed atomically"
-        );
     }
 
     #[test]
@@ -1269,12 +1217,11 @@ mod tests {
                 std::slice::from_ref(&pool1),
             )
             .unwrap();
-            DegenbotDb::set_exchange_last_update_block_on_conn(&tx, 1, exchange.id, 100).unwrap();
             tx.commit().unwrap();
         }
 
-        // Second chunk: write a SECOND pool + advance the stamp to 200, then
-        // DROP the transaction (simulating an interrupt / error before commit).
+        // Second chunk: write a SECOND pool, then DROP the transaction
+        // (simulating an interrupt / error before commit).
         let pool2 = V3PoolRowInput {
             address: address!("0x4444444444444444444444444444444444444444"),
             token0_address: address!("0x5555555555555555555555555555555555555555"),
@@ -1294,23 +1241,16 @@ mod tests {
                 std::slice::from_ref(&pool2),
             )
             .unwrap();
-            DegenbotDb::set_exchange_last_update_block_on_conn(&tx, 1, exchange.id, 200).unwrap();
             // Drop `tx` WITHOUT committing → rollback (the chunk-atomicity invariant).
             drop(tx);
         }
 
-        // Rolled back → BOTH the second pool AND the stamp advance reverted.
+        // Rolled back → the second pool write reverted.
         assert!(
             db.fetch_pool_by_address(pool2.address, 1)
                 .unwrap()
                 .is_none(),
             "rolled-back chunk's pool write must not be durable",
-        );
-        let after = db.fetch_exchange(exchange.id).unwrap().unwrap();
-        assert_eq!(
-            after.last_update_block,
-            Some(100),
-            "rolled-back chunk's stamp advance must not be durable (restart-safe)",
         );
         // The first chunk's pool survived.
         assert!(db

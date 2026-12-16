@@ -303,6 +303,32 @@ post-commit inspection and a chunk's gate name one statement each, and the verif
 stays the caller's choice. The committed SQL statement-ledger goldens, DB-dump goldens, and replay
 counters are unchanged: the statements are the same, only the frame around them moved.
 
+**v24 exchange-sync consolidation and resume-snapshot vocabulary cutover.** `exchanges` is now
+configuration only (`id, chain_id, name, active, factory, deployer`): the legacy
+`last_update_block`, `last_update_block_hash`, `cursor_origin`, and `discovered_from_genesis`
+columns are dropped, superseding the pool half of D3's `exchanges.last_update_block` cursor and
+the cold-boot marker/activation state machine. Discovery completeness has one home per exchange in
+`exchange_discovery_state(covered_from_genesis DEFAULT 0, scanned_block, scanned_hash,
+scanned_origin)` with column-preserving upserts and chain-qualified doors; activation writes only
+exchange configuration/active/manager rows, and `pool reset` clears the exchange's pools, maps,
+discovery state, `pool_sync_cursors`, receipts, and continuous evidence while keeping
+configuration. The per-pool cursor store names its initial state `pending` (not `discovered`), and
+every non-ready registered subject is `incomplete` (never an aggregate `pending`).
+`exchange_resume_cursors`, `ExchangeResumeState`, and the console `PoolUpdateFailure::resume_lines`
+derive from the same shared subject union as `exchange_sync_status` (`pools` plus managed-V4 pools
+via `pool_managers`, LEFT JOIN `pool_sync_cursors`): a registered subject with no cursor row counts
+as `pending`, increments `missing_cursor`, and counts as `incomplete`; the coverage floor is
+sticky-unknown (NULL whenever any registered subject is not live or lacks required coordinates)
+and `ExchangeResumeState` carries `incomplete` and `missing_cursor` with exact agreement with the
+view. The derived `exchange_sync_status` read model and probe-backed `pool status` /
+`database status --json` surfaces use the same vocabulary and orphan composition, and `RunRecord::health(probe, None, now_ms)`
+ignores inherited cursor lag for pool-exchange and Aave database status. Because the v24 contraction
+is irreversible to older binaries, rollback is the verified pre-upgrade `database backup` restored
+by normal `degenbot database restore` (REQUIRED `--previous-binary`, automatic golden derivation,
+Stage-A/Stage-B validation, fail-closed `PUBLISHED` hold + `database restore --recover`,
+`RecoveryRequired`, and the `run_bot.sh` manifest launcher guard); the restore runbook lives in
+`docs/cli/database.md`.
+
 M1.8k typed the strategy's connector-roster read, the boot's one remaining chain-wide read. The
 whole roster — the V2 species rows, every V3 species' rows, the V4 managed pools, and the
 unsupported-family keys — is one `PoolChainReadSession::connector_roster` aggregate inside one

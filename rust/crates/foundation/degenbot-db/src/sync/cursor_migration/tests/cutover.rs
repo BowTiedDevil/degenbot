@@ -16,7 +16,10 @@ use alloy::primitives::B256;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use super::{asset, exchange, hash_at, linked_chain, market, rendered, schema_stamp, CHAIN};
+use super::{
+    asset, exchange, frozen_baseline_connection, hash_at, linked_chain, market, rendered,
+    schema_stamp, CHAIN,
+};
 use crate::sync::cursor_migration::{
     apply_cursor_cutover, decode_hash, evaluate_cursor_migration, AaveCursorEvidence,
     CursorCutoverError,
@@ -29,8 +32,7 @@ use crate::sync::{ContinuousEligibility, CursorOrigin};
 /// candidate.
 fn enforced_database(dir: &Path) -> Connection {
     let path: PathBuf = dir.join("v9.db");
-    crate::create_new_database(&path).unwrap();
-    let conn = Connection::open(path).unwrap();
+    let conn = frozen_baseline_connection(&path);
     crate::migrations::install_legacy_projection_schema(&conn).unwrap();
     rebuild_without_cursor_columns(&conn);
     // The cutover runs under the relations the live file enforces: the retired
@@ -907,8 +909,7 @@ fn the_post_cutover_file_holds_exactly_the_live_schema() {
 /// previous run made.
 fn v10_database(dir: &Path) -> Connection {
     let path: PathBuf = dir.join("v10.db");
-    crate::create_new_database(&path).unwrap();
-    let conn = Connection::open(path).unwrap();
+    let conn = frozen_baseline_connection(&path);
     crate::migrations::install_legacy_projection_schema(&conn).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     conn

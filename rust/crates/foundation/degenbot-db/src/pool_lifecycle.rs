@@ -4,13 +4,12 @@
 //!
 //! A pool projection's substrate is the exchange row itself: the
 //! `(chain_id, name, factory, deployer)` identity a run fetches `PoolCreated` events
-//! from, the V4 `pool_managers` row it reads pool ids through, and its
-//! per-pool `pool_sync_cursors` rows (the coordinator's liquidity progress
-//! truth); legacy `(last_update_block, cursor_origin)` columns are reset as
-//! cold-boot metadata only and never seed or resume the coordinator. A reset is those same facts over a purged exchange — structurally
-//! identical to a freshly activated one — which is why the purge and the
-//! activation seed are composed inside ONE transaction here instead of in a
-//! caller.
+//! from and the V4 `pool_managers` row it reads pool ids through. A reset purges
+//! the exchange's pools, tick maps, continuous evidence, discovery state,
+//! per-pool `pool_sync_cursors`, and event receipts, then leaves the configuration
+//! row active — structurally identical to a freshly activated exchange — which
+//! is why the purge and the activation seed are composed inside ONE transaction
+//! here instead of in a caller.
 //!
 //! # One exchange, never every exchange
 //!
@@ -82,20 +81,22 @@ use crate::exchange_config::ExchangeActivationSeed;
 use crate::maintenance::MaintenanceGuard;
 use crate::ops::canonical_database_path;
 use crate::rows::ExchangeRow;
-use crate::sync::lifecycle::CursorOrigin;
 use crate::sync::{
     Acknowledge, DeclaredClear, ProjectionId, RunRecord, RunRegistry, SyncError,
     TerminalDisposition,
 };
 use crate::write::PoolExchangePurgeCount;
 
-/// The stored cursor triple a reset verifies by reading it back.
-const EXCHANGE_RESET_FACTS: &str =
-    "SELECT active, last_update_block, cursor_origin FROM exchanges WHERE id = ?1";
-
-/// The V4 anchor rows a reset must leave behind: the managers a cold boot reads
-/// pool ids through.
-const EXCHANGE_MANAGER_ROWS: &str = "SELECT COUNT(*) FROM pool_managers WHERE exchange_id = ?1";
+/// The configuration, discovery, and progress facts a reset verifies by reading
+/// the transaction it just wrote.
+const EXCHANGE_RESET_FACTS: &str = "SELECT e.active, \
+    (SELECT COUNT(*) FROM pool_managers pm WHERE pm.exchange_id = e.id), \
+    (SELECT COUNT(*) FROM exchange_discovery_state d WHERE d.exchange_id = e.id), \
+    COALESCE((SELECT d.covered_from_genesis FROM exchange_discovery_state d \
+              WHERE d.exchange_id = e.id), 0), \
+    (SELECT COUNT(*) FROM pool_sync_cursors c WHERE c.exchange_id = e.id), \
+    (SELECT COUNT(*) FROM pool_sync_event_receipts r WHERE r.exchange_id = e.id) \
+    FROM exchanges e WHERE e.id = ?1";
 
 /// The facts a pool reset verifies by reading the transaction it just wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,11 +107,14 @@ pub struct PoolExchangeResetFacts {
     /// The `pool_managers` rows the exchange holds after the reset: the V4
     /// cold boot's fetch anchor reads pool ids through them.
     pub managers_retained: i64,
-    /// The cursor origin the reset left — the bootstrap claim, read back.
-    pub cursor_origin: CursorOrigin,
-    /// The numeric marker the reset left: absent, because a cold boot claims no
-    /// position.
-    pub last_update_block: Option<u64>,
+    /// Whether any `exchange_discovery_state` row remains for the exchange.
+    pub discovery_state_present: bool,
+    /// Whether the exchange still claims genesis coverage after the reset.
+    pub discovery_covered_from_genesis: bool,
+    /// The `pool_sync_cursors` rows that remain for the exchange.
+    pub pool_cursors_remaining: i64,
+    /// The `pool_sync_event_receipts` rows that remain for the exchange.
+    pub receipts_remaining: i64,
 }
 
 /// The record clear a pool reset states for the exchange it rewinds.
@@ -182,7 +186,7 @@ pub enum PoolResetError {
 pub struct PoolExchangeReset {
     /// The per-relation row counts the purge removed.
     pub removed: Vec<PoolExchangePurgeCount>,
-    /// The cold-boot substrate the same transaction left behind.
+    /// The configuration substrate the same transaction left behind.
     pub facts: PoolExchangeResetFacts,
     /// The acknowledgement the same transaction wrote, when one was owed.
     pub clear: PoolResetClearOutcome,
@@ -295,7 +299,7 @@ impl PoolLifecycleWriter {
         Ok(PoolExchangePurgePlan { exchange, counts })
     }
 
-    /// Purge `exchange_id`, re-seed its cold-boot substrate from the exchange
+    /// Purge `exchange_id`, re-seed its configuration substrate from the exchange
     /// row, and acknowledge the run record the reset's own clear names — ONE
     /// transaction, the same composition as [`Self::reset`], with the seed read
     /// from the row this capability already targets.
@@ -350,7 +354,7 @@ impl PoolLifecycleWriter {
         RunRegistry::new(&self.database)?.load_record_on(&connection, projection)
     }
 
-    /// Purge `exchange_id`, re-seed its cold-boot substrate from `seed`, and
+    /// Purge `exchange_id`, re-seed its configuration substrate from `seed`, and
     /// acknowledge the run record `clear` names — all in ONE transaction —
     /// returning the counts the purge removed, the facts that transaction left
     /// behind, and the clear it wrote.
@@ -361,9 +365,8 @@ impl PoolLifecycleWriter {
     /// guarantee for the record: a record that moved since `clear`'s caller read
     /// it refuses the clear, and the purge rolls back with the refusal.
     ///
-    /// The cursor is rewound before the exchange is activated, so the activation
-    /// state machine sees a cold-boot claim: a reset is the resolution of the
-    /// ambiguous stored progress that machine refuses, never an activation of it.
+    /// The purge clears the exchange's progress relations before the exchange is
+    /// activated, leaving only its configuration row and manager rows.
     ///
     /// A record that owes no clear — none exists, its disposition is not
     /// `InterventionRequired`, or it declares another administrative clear —
@@ -398,8 +401,8 @@ impl PoolLifecycleWriter {
     }
 }
 
-/// Purge `exchange_id`, rewind its cursor, re-seed its identity, activate it,
-/// and read the facts back — all on the caller's transaction.
+/// Purge `exchange_id`'s progress state, re-seed its identity, activate it, and
+/// read the facts back — all on the caller's transaction.
 fn purge_and_reseed(
     conn: &Connection,
     exchange_id: i64,
@@ -520,41 +523,49 @@ fn read_reset_facts(
     conn: &Connection,
     exchange_id: i64,
 ) -> Result<PoolExchangeResetFacts, DbError> {
-    let stored: Option<(bool, Option<i64>, Option<String>)> = conn
+    let stored: Option<(bool, i64, i64, i64, i64, i64)> = conn
         .query_row(EXCHANGE_RESET_FACTS, params![exchange_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
         })
         .optional()?;
-    let (exchange_activated, stamp, origin) = stored.ok_or_else(|| {
+    let (
+        exchange_activated,
+        managers_retained,
+        discovery_rows,
+        discovery_covered_from_genesis,
+        pool_cursors_remaining,
+        receipts_remaining,
+    ) = stored.ok_or_else(|| {
         DbError::MissingRow(format!("exchanges id={exchange_id} (reset verification)"))
     })?;
-
-    let origin = origin.ok_or_else(|| {
-        DbError::Decode(format!(
-            "exchanges id={exchange_id} carries no cursor_origin after its reset"
-        ))
-    })?;
-    let cursor_origin = CursorOrigin::parse(&origin).map_err(|_| {
-        DbError::Decode(format!("exchanges id={exchange_id} cursor_origin {origin}"))
-    })?;
-    let last_update_block = match stamp {
-        Some(value) => Some(u64::try_from(value).map_err(|_| {
-            DbError::Decode(format!(
-                "exchanges id={exchange_id} last_update_block {value} is negative"
-            ))
-        })?),
-        None => None,
-    };
-    let managers_retained: i64 =
-        conn.query_row(EXCHANGE_MANAGER_ROWS, params![exchange_id], |row| {
-            row.get(0)
-        })?;
+    for value in [
+        managers_retained,
+        discovery_rows,
+        discovery_covered_from_genesis,
+        pool_cursors_remaining,
+        receipts_remaining,
+    ] {
+        if value < 0 {
+            return Err(DbError::Decode(format!(
+                "exchanges id={exchange_id} reset fact {value} is negative"
+            )));
+        }
+    }
 
     Ok(PoolExchangeResetFacts {
         exchange_activated,
         managers_retained,
-        cursor_origin,
-        last_update_block,
+        discovery_state_present: discovery_rows > 0,
+        discovery_covered_from_genesis: discovery_covered_from_genesis != 0,
+        pool_cursors_remaining,
+        receipts_remaining,
     })
 }
 
@@ -771,7 +782,7 @@ mod tests {
             "pool_exchange_continuous_deltas",
             "pool_exchange_continuous_frames",
             "pool_exchange_continuous_checkpoints",
-            "exchange_scan_frontiers",
+            "exchange_discovery_state",
             "pool_sync_cursors",
             "pool_sync_event_receipts",
         ] {
@@ -919,13 +930,14 @@ mod tests {
         subject_id: i64,
         height: i64,
     ) {
+        let hash = format!("0x{}", "11".repeat(32));
         conn.execute(
-            "UPDATE exchanges SET last_update_block = ?2, cursor_origin = 'forward' \
-             WHERE id = ?1",
-            params![exchange_id, height],
+            "INSERT OR REPLACE INTO exchange_discovery_state \
+             (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin) \
+             VALUES (?1, 1, ?2, ?3, 'windowed')",
+            params![exchange_id, height, hash],
         )
         .unwrap();
-        let hash = format!("0x{}", "11".repeat(32));
         conn.execute(
             "INSERT INTO pool_sync_cursors \
              (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
@@ -943,17 +955,13 @@ mod tests {
         .unwrap();
     }
 
-    /// The exchange's stored cursor triple, as a fresh read sees it.
-    fn stored_cursor(
-        path: &Path,
-        exchange_id: i64,
-    ) -> (bool, Option<i64>, Option<String>, Option<String>) {
+    /// The exchange row's `active` flag, as a fresh read sees it.
+    fn exchange_active(path: &Path, exchange_id: i64) -> bool {
         connection(path)
             .query_row(
-                "SELECT active, last_update_block, cursor_origin, last_update_block_hash \
-                 FROM exchanges WHERE id = ?1",
+                "SELECT active FROM exchanges WHERE id = ?1",
                 params![exchange_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| row.get(0),
             )
             .unwrap()
     }
@@ -1103,8 +1111,10 @@ mod tests {
             PoolExchangeResetFacts {
                 exchange_activated: true,
                 managers_retained: 0,
-                cursor_origin: CursorOrigin::ColdBoot,
-                last_update_block: None,
+                discovery_state_present: false,
+                discovery_covered_from_genesis: false,
+                pool_cursors_remaining: 0,
+                receipts_remaining: 0,
             },
             "the facts are read back from the transaction the reset wrote"
         );
@@ -1113,10 +1123,18 @@ mod tests {
             PoolResetClearOutcome::NoRecord,
             "an exchange with no run record owes no acknowledgement"
         );
+        assert!(
+            exchange_active(&path, v3),
+            "the reset leaves the configuration row active"
+        );
         assert_eq!(
-            stored_cursor(&path, v3),
-            (true, None, Some("cold_boot".to_string()), None),
-            "the reset leaves the cold-boot claim a run resumes from"
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM exchange_discovery_state WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            0,
+            "the reset clears the exchange's discovery state"
         );
         assert_eq!(
             row_count(
@@ -1180,17 +1198,16 @@ mod tests {
         );
     }
 
-    /// Boundary-15 C1: a pool reset must retire the exchange's durable scan
-    /// frontier with the rest of its projection, and a dry-run must count it.
-    /// Another exchange's frontier row survives byte-identically.
+    /// A pool reset must retire the exchange's durable discovery state with the
+    /// rest of its projection, and a dry-run must count it. Another exchange's
+    /// discovery row survives byte-identically.
     #[test]
-    fn reset_purges_only_the_target_exchange_scan_frontier_and_plan_counts_it() {
+    fn reset_purges_only_the_target_exchange_discovery_state_and_plan_counts_it() {
         let dir = TempDir::new().unwrap();
         let (path, v3, v4) = two_exchange_database(dir.path());
-        let target_coordinate =
-            BlockCoordinate::new(u64::try_from(WARM).unwrap(), B256::repeat_byte(0xAA));
-        let sibling_coordinate =
-            BlockCoordinate::new(u64::try_from(WARM).unwrap(), B256::repeat_byte(0xBB));
+        let advanced_block = u64::try_from(WARM).unwrap() + 1;
+        let target_coordinate = BlockCoordinate::new(advanced_block, B256::repeat_byte(0xAA));
+        let sibling_coordinate = BlockCoordinate::new(advanced_block, B256::repeat_byte(0xBB));
         {
             let (updater, _state) = PoolUpdaterDb::open(&path).unwrap();
             updater
@@ -1208,7 +1225,7 @@ mod tests {
         }
         let sibling_row = rows(
             &path,
-            "SELECT * FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+            "SELECT * FROM exchange_discovery_state WHERE exchange_id = ?1",
             params![v4],
         );
         assert_eq!(sibling_row.len(), 1, "the sibling frontier row is seeded");
@@ -1227,8 +1244,8 @@ mod tests {
         assert!(
             counts
                 .iter()
-                .any(|count| count.table == "exchange_scan_frontiers" && count.rows == 1),
-            "the dry-run counts the target exchange's frontier row: {counts:?}"
+                .any(|count| count.table == "exchange_discovery_state" && count.rows == 1),
+            "the dry-run counts the target exchange's discovery row: {counts:?}"
         );
 
         let writer = PoolLifecycleWriter::open(&path).unwrap();
@@ -1241,23 +1258,23 @@ mod tests {
             reset
                 .removed
                 .iter()
-                .any(|count| count.table == "exchange_scan_frontiers" && count.rows == 1),
-            "the reset removed exactly the target frontier row: {:?}",
+                .any(|count| count.table == "exchange_discovery_state" && count.rows == 1),
+            "the reset removed exactly the target discovery row: {:?}",
             reset.removed
         );
         assert_eq!(
             row_count(
                 &path,
-                "SELECT COUNT(*) FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+                "SELECT COUNT(*) FROM exchange_discovery_state WHERE exchange_id = ?1",
                 params![v3]
             ),
             0,
-            "the target exchange's scan frontier is gone"
+            "the target exchange's discovery state is gone"
         );
         assert_eq!(
             rows(
                 &path,
-                "SELECT * FROM exchange_scan_frontiers WHERE exchange_id = ?1",
+                "SELECT * FROM exchange_discovery_state WHERE exchange_id = ?1",
                 params![v4]
             ),
             sibling_row,
@@ -1301,8 +1318,10 @@ mod tests {
             PoolExchangeResetFacts {
                 exchange_activated: true,
                 managers_retained: 1,
-                cursor_origin: CursorOrigin::ColdBoot,
-                last_update_block: None,
+                discovery_state_present: false,
+                discovery_covered_from_genesis: false,
+                pool_cursors_remaining: 0,
+                receipts_remaining: 0,
             },
             "the V4 manager that anchors the cold boot survives the purge"
         );
@@ -1352,14 +1371,20 @@ mod tests {
             "the refused re-seed rolls the purge, the rewind, and the activation back"
         );
         assert_eq!(
-            stored_cursor(&path, v3).1,
-            Some(WARM),
+            row_count(
+                &path,
+                "SELECT COUNT(*) FROM pool_sync_cursors WHERE exchange_id = ?1",
+                params![v3]
+            ),
+            1,
             "the refused reset leaves the committed cursor in place ({v4} untouched)"
         );
     }
 
+    /// A reset leaves the exchange configuration reactivatable and its discovery
+    /// doors reporting never scanned: the legacy cursor state machine is retired.
     #[test]
-    fn a_reset_resolves_the_ambiguous_cursor_activation_refuses() {
+    fn a_reset_leaves_a_reactivatable_never_scanned_exchange() {
         let dir = TempDir::new().unwrap();
         let path = database(dir.path());
         let exchange_id = activate(&path, V3_NAME, V3_FACTORY, None);
@@ -1367,27 +1392,6 @@ mod tests {
             &path,
             exchange_id,
             "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640",
-        );
-        {
-            let conn = connection(&path);
-            conn.execute(
-                "UPDATE exchanges SET cursor_origin = NULL WHERE id = ?1",
-                params![exchange_id],
-            )
-            .unwrap();
-        }
-        ExchangeConfigWriter::open(&path)
-            .unwrap()
-            .deactivate_named(CHAIN, V3_NAME)
-            .unwrap();
-        assert!(
-            matches!(
-                ExchangeConfigWriter::open(&path)
-                    .unwrap()
-                    .activate(&seed(V3_NAME)),
-                Err(DbError::CursorResetRequired { .. })
-            ),
-            "a marker with no completeness claim is the state only a reset resolves"
         );
 
         let writer = PoolLifecycleWriter::open(&path).unwrap();
@@ -1400,11 +1404,7 @@ mod tests {
             .unwrap();
         drop(writer);
 
-        assert_eq!(
-            stored_cursor(&path, exchange_id),
-            (true, None, Some("cold_boot".to_string()), None),
-            "the reset states the complete cold-boot triple"
-        );
+        assert!(exchange_active(&path, exchange_id));
         let deactivated = ExchangeConfigWriter::open(&path)
             .unwrap()
             .deactivate_named(CHAIN, V3_NAME)
@@ -1417,18 +1417,21 @@ mod tests {
             ),
             "got {deactivated:?}"
         );
-        assert!(
-            !ExchangeConfigWriter::open(&path)
-                .unwrap()
-                .activate(&seed(V3_NAME))
-                .unwrap()
-                .already_active,
-            "the activation state machine accepts the cursor the reset left"
-        );
+        let reactivated = ExchangeConfigWriter::open(&path)
+            .unwrap()
+            .activate(&seed(V3_NAME))
+            .unwrap();
+        assert_eq!(reactivated.exchange_id, exchange_id);
+        assert!(!reactivated.already_active);
+        let (updater, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+        assert_eq!(updater.exchange_scan_frontier(exchange_id).unwrap(), None);
+        assert!(!updater
+            .exchange_discovered_from_genesis(CHAIN, exchange_id)
+            .unwrap());
     }
 
     #[test]
-    fn the_next_run_reads_the_cold_boot_cursor_the_reset_left() {
+    fn the_next_run_sees_no_registry_subjects_after_reset() {
         let dir = TempDir::new().unwrap();
         let (path, v3, _v4) = two_exchange_database(dir.path());
         let writer = PoolLifecycleWriter::open(&path).unwrap();
@@ -1483,7 +1486,8 @@ mod tests {
         let sibling = by_name(V4_NAME);
         assert_eq!(sibling.total, 1);
         assert_eq!(sibling.ready, 1);
-        assert_eq!(sibling.pending, 0);
+        assert_eq!(sibling.incomplete, 0);
+        assert_eq!(sibling.missing_cursor, 0);
         assert_eq!(
             sibling.min_synced_through,
             Some(WARM),
@@ -1578,46 +1582,6 @@ mod tests {
             projection_of(&path, v4),
             sibling_projection_before,
             "the whole sibling projection, including cursor and receipt rows, is byte-identical"
-        );
-    }
-
-    #[test]
-    fn the_next_run_acquires_the_cold_boot_cursor_and_no_position() {
-        let dir = TempDir::new().unwrap();
-        let (path, v3, _v4) = two_exchange_database(dir.path());
-        let writer = PoolLifecycleWriter::open(&path).unwrap();
-        writer.reset_exchange(v3, "pool reset", 4_000).unwrap();
-        drop(writer);
-
-        let projection = ProjectionId::pool_exchange(&path, CHAIN, v3).unwrap();
-        let guard =
-            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
-        let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
-        let registry = RunRegistry::new(&path).unwrap();
-        let run = crate::sync::PoolChunkWriter::acquire(
-            &handle,
-            &registry,
-            guard,
-            &RunStart {
-                mode: Mode::Continuous,
-                target_spec: Some("21000000".to_string()),
-                family: Some("pool".to_string()),
-                pending_action_resolved: false,
-                now_ms: 6_000,
-            },
-        )
-        .unwrap();
-
-        let cursor = run.cursor(&projection).unwrap();
-        assert_eq!(
-            cursor.origin(),
-            CursorOrigin::ColdBoot,
-            "the acquired run reads the bootstrap claim the reset left"
-        );
-        assert_eq!(
-            cursor.height(),
-            None,
-            "a cold boot claims no position, so the run starts at the bootstrap block"
         );
     }
 
@@ -1837,10 +1801,9 @@ mod tests {
             PoolResetClearOutcome::HistoricalCleared { record_version: 4 },
             "a reset acknowledges a record no run can advance under"
         );
-        assert_eq!(
-            stored_cursor(&path, v3),
-            (true, None, Some("cold_boot".to_string()), None),
-            "the purge and the cold-boot re-seed commit with the clear"
+        assert!(
+            exchange_active(&path, v3),
+            "the purge and the configuration re-seed commit with the clear"
         );
 
         let guard =

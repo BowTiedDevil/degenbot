@@ -33,7 +33,7 @@ def run_pool_update(
 
     Drive the shared Rust pool coordinator for every active exchange on
     `chain_id`. One-shot mode drives toward the `to_block` target ceiling
-    (`None` drives until no pool is pending) and returns only a complete or
+    (`None` drives until no incomplete pool remains) and returns only a complete or
     cancelled report; an incomplete run raises `ValueError`. `follow=True`
     follows every active exchange until `cancel_handle.cancel()` or SIGINT and
     returns the durable partial report with `outcome == "cancelled"`; `follow`
@@ -48,9 +48,11 @@ def run_pool_update(
     stops, while a handler that returns normally (for example one calling
     `cancel_handle.cancel()`) lets the cancelled report dict be returned.
 
-    The report dict carries the derived per-pool state counts, target, coverage
-    floor, committed batches, per-exchange terminal state, scan frontier, and
-    last head — no exchange-wide liquidity stamp. A cooperative cancel returns a
+    The report dict carries the derived per-pool state counts (`incomplete`,
+    `pending`, `missing_cursor`, `snapshotting`, `catching_up`, `ready`,
+    `resnapshot_required`), target, coverage floor, committed batches,
+    per-exchange terminal state, scan frontier, and last head — no exchange-wide
+    liquidity stamp. A cooperative cancel returns a
     report rather than raising; only a real coordinator/transport failure or an
     incomplete one-shot raises `ValueError`.
 

@@ -12,7 +12,7 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use degenbot_db::maintenance::MaintenanceGuard;
-use degenbot_db::schema::{table, RUST_SCHEMA_VERSION};
+use degenbot_db::schema::{table, RUST_SCHEMA_VERSION, SCHEMA_VERSION_TABLE};
 use degenbot_db::sync::fence::{FenceIdentity, FenceProbe, PreviewGuard, ProjectionWriterGuard};
 use degenbot_db::sync::registry::{
     Acknowledge, DiagnosticWrite, EvidenceUsage, RunOutcome, RunRecord, RunRegistry, RunStart,
@@ -117,16 +117,24 @@ fn a_fresh_database_carries_the_run_registry_table() {
 #[test]
 fn the_v8_upgrade_generates_the_head_registry_ddl() {
     let dir = TempDir::new().unwrap();
-    let migrated_path = database(dir.path());
-    let conn = open(&migrated_path);
-    conn.execute_batch(&format!(
-        "DROP TABLE {};
-         DELETE FROM _degenbot_db_schema_version;
-         INSERT INTO _degenbot_db_schema_version (schema_version) VALUES (8);",
-        table::UPDATER_RUN_REGISTRY
-    ))
-    .unwrap();
-    drop(conn);
+    // Start from the frozen released baseline shape rather than the mutable v24
+    // head: this is a v8 file, before step 9 introduced the registry table and
+    // before v23 introduced the scan frontier, and its exchanges still carries
+    // the legacy columns step 10 reads.
+    let migrated_path = dir.path().join("v8.db");
+    {
+        let conn = open(&migrated_path);
+        conn.execute_batch(degenbot_db::migrations::V1_BASELINE_DDL)
+            .unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE {};
+             DROP TABLE IF EXISTS exchange_scan_frontiers;
+             CREATE TABLE {SCHEMA_VERSION_TABLE} (schema_version INTEGER NOT NULL);
+             INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (8);",
+            table::UPDATER_RUN_REGISTRY
+        ))
+        .unwrap();
+    }
 
     let maintenance = MaintenanceGuard::acquire(&migrated_path).unwrap();
     assert_eq!(
@@ -1205,9 +1213,8 @@ fn register_exchange(db: &Path, chain_id: i64, exchange_id: i64) {
     Connection::open(db)
         .unwrap()
         .execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, factory, cursor_origin) \
-             VALUES (?1, ?2, 'uniswap_v3', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984', \
-             'cold_boot')",
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (?1, ?2, 'uniswap_v3', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984')",
             params![exchange_id, chain_id],
         )
         .unwrap();

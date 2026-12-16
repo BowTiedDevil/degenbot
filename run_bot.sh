@@ -266,6 +266,57 @@ else
     BOT_CMD=("${PY_BOT_CMD[@]}" "${PASSTHROUGH[@]}")
 fi
 
+# Restore-manifest guard: an external launcher check that works for BOTH drivers
+# (including a previous release binary with no manifest-aware open guard). It
+# refuses every launch whose resolved database path has a sibling
+# .restore-manifest.json, because that manifest means an interrupted restore is
+# unresolved and only the NEW binary's recovery-only entrypoint may touch the
+# path first.
+guard_database_path() {
+    local db="" arg expect_database=0
+    for arg in "${PASSTHROUGH[@]}"; do
+        if [ "$expect_database" = 1 ]; then
+            db="$arg"
+            expect_database=0
+            continue
+        fi
+        case "$arg" in
+            --database) expect_database=1 ;;
+            --database=*) db="${arg#--database=}" ;;
+        esac
+    done
+    if [ -z "$db" ] && [ -n "${DEGENBOT_DB_PATH:-}" ]; then
+        db="$DEGENBOT_DB_PATH"
+    fi
+    if [ -z "$db" ]; then
+        local cfg="${DEGENBOT_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-/root}/.config}/degenbot/config.toml}"
+        if [ -f "$cfg" ]; then
+            db="$(sed -n '/^[[:space:]]*\[database\]/,/^[[:space:]]*\[/p' "$cfg" | sed -n -e 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' -e "s/^[[:space:]]*path[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" | head -1)"
+        fi
+    fi
+    if [ -z "$db" ]; then
+        local state="${XDG_STATE_HOME:-${HOME:-/root}/.local/state}"
+        db="$state/degenbot/db/degenbot.db"
+    fi
+    printf '%s' "$db"
+}
+
+restore_manifest_guard() {
+    local db manifest
+    db="$(guard_database_path)"
+    case "$db" in
+        ""|":memory:") return 0 ;;
+    esac
+    manifest="${db}.restore-manifest.json"
+    if [ -e "$manifest" ]; then
+        echo "REFUSED — RecoveryRequired: an interrupted database restore left $manifest." >&2
+        echo "Run the NEW binary first: degenbot database restore --recover \"$db\"" >&2
+        echo "Keep the new binary until recovery removes the manifest; never open $db with a previous binary." >&2
+        return 1
+    fi
+    return 0
+}
+
 # A thin bash supervisor becomes the detached session leader so the driver's
 # REAL pid is what lands in the pidfile (stop is a direct TERM to the driver)
 # and its exit status is recorded in the log — `setsid <driver>` alone would
@@ -340,6 +391,7 @@ start() {
         echo "[runner] bot already running (pid $(cat "$PIDFILE"))" >&2
         return 1
     fi
+    restore_manifest_guard || return 1
     : > "$LOG"
     : > "$PIDFILE"
     ensure_rust_binary || return 1
@@ -412,6 +464,7 @@ foreground() {
         echo "[runner] bot already running (pid $(cat "$PIDFILE")) — stop it first" >&2
         return 1
     fi
+    restore_manifest_guard || return 1
     # Fresh truncation, same as `start`, so the log always reflects this run
     # (the append-only `tee -a` behaviour is gone for determinism).
     : > "$LOG"

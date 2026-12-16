@@ -179,7 +179,7 @@ fn a_fresh_head_and_a_v16_upgrade_both_carry_the_sync_relation() {
         assert_eq!(stamp, i64::from(RUST_SCHEMA_VERSION));
         for index in [
             "ix_pool_sync_cursors_exchange_state",
-            "ix_pool_sync_cursors_exchange_coverage",
+            "ix_pool_sync_cursors_exchange_summary",
         ] {
             let found: i64 = conn
                 .query_row(
@@ -191,7 +191,7 @@ fn a_fresh_head_and_a_v16_upgrade_both_carry_the_sync_relation() {
             assert_eq!(found, 1, "{index} ships with the relation");
         }
         // Rewind to a v16 file without the relation: the upgrade must
-        // recreate it AND backfill the seeded pools as Discovered.
+        // recreate it AND backfill the seeded pools as Pending by the v24 cutover.
         conn.execute_batch(
             "DROP TABLE pool_sync_cursors; \
              UPDATE _degenbot_db_schema_version SET schema_version = 16;",
@@ -211,7 +211,8 @@ fn a_fresh_head_and_a_v16_upgrade_both_carry_the_sync_relation() {
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     let report = db.pool_sync_report(exchange_id).unwrap();
     assert_eq!(report.total(), 3, "every seeded pool backfilled");
-    assert_eq!(report.discovered(), 3);
+    assert_eq!(report.pending(), 3);
+    assert_eq!(report.missing_cursor(), 0);
     assert_eq!(report.min_synced_through(), None);
 }
 
@@ -380,7 +381,7 @@ fn bulk_coverage_advance_preserves_point_door_refusals() {
             "bulk path preserves missing-snapshot refusal: {error:?}"
         );
     }
-    reset(100, &at(100, 0xAA).block_hash().to_string(), "discovered");
+    reset(100, &at(100, 0xAA).block_hash().to_string(), "pending");
     {
         let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
         let error = db
@@ -628,13 +629,12 @@ fn duplicate_coverage_delivery_is_a_noop_and_regression_is_refused() {
 fn a_synthetic_target_reaches_by_height_while_a_real_hash_mismatch_is_a_conflict() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
-    db.register_pool_sync_subjects(exchange_id, &[POOL_ONE])
+    let all = [POOL_ONE, POOL_TWO, MANAGED_ONE];
+    db.register_pool_sync_subjects(exchange_id, &all).unwrap();
+    db.begin_pool_snapshot_batch(exchange_id, &all).unwrap();
+    db.commit_pool_snapshot_batch(exchange_id, at(100, 0xAA), &all)
         .unwrap();
-    db.begin_pool_snapshot_batch(exchange_id, &[POOL_ONE])
-        .unwrap();
-    db.commit_pool_snapshot_batch(exchange_id, at(100, 0xAA), &[POOL_ONE])
-        .unwrap();
-    db.advance_pool_coverage(exchange_id, &[POOL_ONE], at(120, 0xCC), at(120, 0xCC))
+    db.advance_pool_coverage(exchange_id, &all, at(120, 0xCC), at(120, 0xCC))
         .unwrap();
 
     let report = db.pool_sync_report(exchange_id).unwrap();
@@ -677,7 +677,7 @@ fn no_event_advancement_converges_mixed_snapshot_heights_to_derived_completeness
         .unwrap();
     let report = db.pool_sync_report(exchange_id).unwrap();
     assert_eq!(report.ready(), 1);
-    assert_eq!(report.pending_count(), 2);
+    assert_eq!(report.incomplete_count(), 2);
     assert_eq!(report.min_synced_through(), Some(at(115, 0xBB)));
     assert!(!report.is_complete_for(at(120, 0xCC)));
 
@@ -689,7 +689,7 @@ fn no_event_advancement_converges_mixed_snapshot_heights_to_derived_completeness
     )
     .unwrap();
     let report = db.pool_sync_report(exchange_id).unwrap();
-    assert_eq!(report.pending_count(), 0);
+    assert_eq!(report.incomplete_count(), 0);
     assert_eq!(report.min_synced_through(), Some(at(120, 0xCC)));
     assert!(report.is_complete_for(at(120, 0xCC)));
     assert!(
@@ -720,6 +720,127 @@ fn no_event_advancement_converges_mixed_snapshot_heights_to_derived_completeness
 }
 
 #[test]
+fn mixed_pending_and_catching_up_counts_match_the_view_independently() {
+    let (_dir, path, exchange_id) = seeded();
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    db.register_pool_sync_subjects(exchange_id, &[POOL_ONE, POOL_TWO, MANAGED_ONE])
+        .unwrap();
+    db.begin_pool_snapshot_batch(exchange_id, &[POOL_ONE, POOL_TWO])
+        .unwrap();
+    db.commit_pool_snapshot_batch(exchange_id, at(100, 0xAA), &[POOL_ONE, POOL_TWO])
+        .unwrap();
+    let report = db.pool_sync_report(exchange_id).unwrap();
+    assert_eq!(report.total(), 3);
+    assert_eq!(report.pending(), 1, "the registered pending pool");
+    assert_eq!(report.missing_cursor(), 0);
+    assert_eq!(report.catching_up(), 2);
+    assert_eq!(report.ready(), 0);
+    assert_eq!(report.incomplete_count(), 3);
+    assert_eq!(report.min_synced_through(), None);
+    let conn = Connection::open(&path).unwrap();
+    let view: (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+    ) = conn
+        .query_row(
+            "SELECT total_pools, pending_pools, missing_cursor_pools, snapshotting_pools, \
+                    catching_up_pools, ready_pools, resnapshot_required_pools, incomplete_pools, \
+                    liquidity_coverage_floor, snapshot_floor \
+             FROM exchange_sync_status WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        view,
+        (3, 1, 0, 0, 2, 0, 0, 3, None, None),
+        "pending is the initial state; incomplete is every non-ready subject"
+    );
+}
+
+#[test]
+fn cancellation_after_naming_commit_leaves_cursor_less_subjects_pending_and_incomplete() {
+    let (_dir, path, exchange_id) = seeded();
+    // A pool base row committed without its cursor is the cancellation/failure
+    // window after naming: it must stay visible to every report layer.
+    let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+    db.register_pool_sync_subjects(exchange_id, &[POOL_ONE])
+        .unwrap();
+    db.begin_pool_snapshot_batch(exchange_id, &[POOL_ONE])
+        .unwrap();
+    db.commit_pool_snapshot_batch(exchange_id, at(100, 0xAA), &[POOL_ONE])
+        .unwrap();
+    db.advance_pool_coverage(exchange_id, &[POOL_ONE], at(120, 0xCC), at(120, 0xCC))
+        .unwrap();
+    let report = db.pool_sync_report(exchange_id).unwrap();
+    assert_eq!(
+        (
+            report.total(),
+            report.pending(),
+            report.missing_cursor(),
+            report.ready(),
+            report.incomplete_count()
+        ),
+        (3, 2, 2, 1, 2),
+        "both cursor-less registered subjects count pending and incomplete"
+    );
+    assert_eq!(
+        report.min_synced_through(),
+        None,
+        "a ready cursor cannot form a floor beside cursor-less subjects"
+    );
+    let conn = Connection::open(&path).unwrap();
+    let view: (i64, i64, i64, i64, i64, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT total_pools, pending_pools, missing_cursor_pools, ready_pools, \
+                    incomplete_pools, liquidity_coverage_floor, snapshot_floor \
+             FROM exchange_sync_status WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(view, (3, 2, 2, 1, 2, None, None));
+    for subject in [POOL_TWO, MANAGED_ONE] {
+        assert_eq!(
+            db.pool_sync_cursor(subject).unwrap(),
+            None,
+            "the cursor-less subject truly has no cursor row"
+        );
+    }
+}
+
+#[test]
 fn pending_selection_is_bounded_and_resnapshot_reenters_the_batch() {
     let (_dir, path, exchange_id) = seeded();
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
@@ -737,7 +858,7 @@ fn pending_selection_is_bounded_and_resnapshot_reenters_the_batch() {
         vec![MANAGED_ONE, POOL_ONE, POOL_TWO]
     );
 
-    // A Discovered pool has nothing committed to invalidate.
+    // A Pending pool has nothing committed to invalidate.
     let refused = db
         .mark_pool_sync_resnapshot_required(exchange_id, &[POOL_ONE])
         .unwrap_err();
@@ -842,7 +963,7 @@ fn a_committed_batch_resumes_after_restart_without_an_exchange_pin() {
     );
     let report = db.pool_sync_report(exchange_id).unwrap();
     assert_eq!(report.catching_up(), 2);
-    assert_eq!(report.discovered(), 1);
+    assert_eq!(report.pending(), 1);
     db.advance_pool_coverage(
         exchange_id,
         &[POOL_ONE, MANAGED_ONE],
@@ -1049,7 +1170,7 @@ fn a_snapshot_commit_drops_the_receipts_it_covers() {
     );
 }
 
-/// B1-C3: a pool registered (discovered) in an earlier lifetime is enumerated
+/// B1-C3: a pool registered (pending) in an earlier lifetime is enumerated
 /// from the store, so a restart never depends on a caller remembering it.
 #[test]
 fn durable_enumeration_lists_every_registered_subject_after_restart() {
@@ -1172,7 +1293,7 @@ fn a_snapshot_commit_prunes_only_its_own_subjects_receipts() {
     let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
     db.register_pool_sync_subjects(exchange_id, &[POOL_ONE, POOL_TWO])
         .unwrap();
-    // POOL_ONE commits now; POOL_TWO stays Discovered with its own early
+    // POOL_ONE commits now; POOL_TWO stays Pending with its own early
     // receipts recorded by a previous catch-up of a different batch.
     db.begin_pool_snapshot_batch(exchange_id, &[POOL_ONE])
         .unwrap();

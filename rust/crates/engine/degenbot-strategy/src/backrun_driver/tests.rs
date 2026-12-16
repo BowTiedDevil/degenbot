@@ -95,8 +95,8 @@ async fn one_boot_product_shares_db_registry_graph_and_policy_facts() {
         let (db, _) = FixtureDb::open_for_writes(&db_path).expect("seed db");
         db.lock()
             .execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
-                 factory, deployer) VALUES (1, 1, 'uniswap_v2', 1, NULL, \
+                "INSERT INTO exchanges (id, chain_id, name, active, \
+                 factory, deployer) VALUES (1, 1, 'uniswap_v2', 1, \
                  '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
                 (),
             )
@@ -1723,7 +1723,7 @@ fn seed_v2_connector(
 
     db.lock()
 
-        .execute("INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, deployer) VALUES (1, ?1, 'uniswap_v2', 1, NULL, '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)", (chain_id,))
+        .execute("INSERT INTO exchanges (id, chain_id, name, active, factory, deployer) VALUES (1, ?1, 'uniswap_v2', 1, '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)", (chain_id,))
         .expect("seed exchange");
 
     db.upsert_v2_pools(
@@ -2832,8 +2832,8 @@ mod aave_admission {
             let (db, _) = FixtureDb::open_for_writes(&db_path).expect("seed db");
             db.lock()
                 .execute(
-                    "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
-                     factory, deployer) VALUES (1, 1, 'uniswap_v2', 1, NULL, \
+                    "INSERT INTO exchanges (id, chain_id, name, active, \
+                     factory, deployer) VALUES (1, 1, 'uniswap_v2', 1, \
                      '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
                     (),
                 )

@@ -1237,8 +1237,8 @@ mod tests {
         {
             let conn = db.lock();
             conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (1, 1, 'test', 0, NULL, '0x0000000000000000000000000000000000000001')",
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
                 [],
             )
             .unwrap();
@@ -1291,8 +1291,8 @@ mod tests {
         {
             let conn = db.lock();
             conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (1, 8453, 'aerodrome_v2', 1, NULL, \
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (1, 8453, 'aerodrome_v2', 1, \
                  '0x420DD381b31aEf6683db6B902084cB0FFECe40Da')",
                 [],
             )
@@ -1343,8 +1343,8 @@ mod tests {
 
         let conn = db.lock();
         conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-             VALUES (1, 1, 'test', 0, NULL, '0x0000000000000000000000000000000000000001')",
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
             [],
         )
         .unwrap();
@@ -1427,8 +1427,8 @@ mod tests {
             .unwrap();
         let conn = db.lock();
         conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-             VALUES (1, 1, 'test', 0, NULL, '0x0000000000000000000000000000000000000001')",
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
             [],
         )
         .unwrap();
@@ -1505,8 +1505,8 @@ mod tests {
         {
             let conn = db.lock();
             conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (1, 1, 'test', 0, NULL, '0x0000000000000000000000000000000000000001')",
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
                 [],
             )
             .unwrap();
@@ -1764,8 +1764,8 @@ mod tests {
         {
             let conn = db.lock();
             conn.execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (1, 1, 'test', 0, NULL, '0x0000000000000000000000000000000000000001')",
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (1, 1, 'test', 0, '0x0000000000000000000000000000000000000001')",
                 [],
             )
             .unwrap();

@@ -7,11 +7,10 @@
 //! ledger (`LedgerDb::db`), so a replayed cassette records exactly the
 //! statements the run itself issues.
 //!
-//! The write capability is the borrowed one: [`crate::sync::PoolChunkWriter`]
-//! holds this handle for its whole lifetime and takes the connection's lock only
-//! inside its own synchronous windows — acquisition, each chunk commit, and the
-//! terminal stop. A caller therefore never spells a lock, a connection, or a
-//! transaction to drive a pool chunk.
+//! The write capability is borrowed by the coordinator's chunk transaction, which
+//! takes the connection's lock only inside its own synchronous windows. A caller
+//! therefore never spells a lock, a connection, or a transaction to drive a pool
+//! chunk.
 //!
 //! # What the handle deliberately has no door to
 //!
@@ -297,25 +296,6 @@ impl<'db> PoolUpdaterDb<'db> {
     /// See [`DegenbotDb::fetch_active_exchanges_by_chain`].
     pub fn active_exchanges(&self, chain_id: i64) -> Result<Vec<ExchangeRow>, DbError> {
         self.db().fetch_active_exchanges_by_chain(chain_id)
-    }
-
-    /// Read the origin of every active exchange on the chain, keyed by exchange id.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database query or column decode failure.
-    pub fn active_exchange_cursor_origins(
-        &self,
-        chain_id: i64,
-    ) -> Result<HashMap<i64, Option<String>>, DbError> {
-        let conn = self.db().lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, cursor_origin FROM exchanges WHERE chain_id = ?1 AND active = 1",
-        )?;
-        let rows = stmt.query_map([chain_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        Ok(rows.collect::<Result<HashMap<_, _>, rusqlite::Error>>()?)
     }
 
     /// Record that `exchange_id`'s discovery scan began at genesis, so a later
@@ -947,8 +927,9 @@ impl<'db> PoolUpdaterDb<'db> {
     /// handle in ONE read transaction.
     ///
     /// This is the operator-facing snapshot a failed run leaves: per active
-    /// exchange on `chain_id` (ordered by name), the derived per-pool counts
-    /// and minimum/maximum synced-through coverage from `pool_sync_cursors`;
+    /// exchange on `chain_id` (ordered by name), the derived subject-union
+    /// counts (including cursor-less registered subjects), the sticky coverage
+    /// floor matching `exchange_sync_status`, and the ready-subject maximum;
     /// legacy exchange-marker metadata is not consulted.
     ///
     /// # Errors
@@ -1011,7 +992,7 @@ impl<'db> PoolUpdaterDb<'db> {
         self.verification(|tx| tx.trust_mark(chain_id))
     }
 
-    /// Register pools as `Discovered` for one exchange in the managed-pool
+    /// Register pools as `Pending` for one exchange in the managed-pool
     /// sync store (ADR-119): idempotent, one transaction, every subject
     /// validated against its family's table before any row is written.
     /// Returns how many rows were newly inserted.
@@ -1282,7 +1263,7 @@ impl<'db> PoolUpdaterDb<'db> {
     }
 
     /// The next snapshot batch to read for one exchange: at most `limit`
-    /// `Discovered` / `ResnapshotRequired` subjects in stable order.
+    /// `Pending` / `ResnapshotRequired` subjects in stable order.
     ///
     /// # Errors
     ///
@@ -1479,8 +1460,9 @@ impl<'db> PoolUpdaterDb<'db> {
     }
 
     /// The handle's write connection, for this crate's own capabilities only:
-    /// [`crate::sync::PoolChunkWriter`] takes it inside each of its
-    /// synchronous windows, and nothing outside this crate can name it.
+    /// [`crate::sync::PoolChunkApply`] and the coordinator transaction take it
+    /// inside their synchronous windows, and nothing outside this crate can name
+    /// it.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()
     }
@@ -1763,8 +1745,8 @@ mod tests {
         handle
             .lock()
             .execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (?1, 1, 'uniswap_v2', 1, NULL, ?2)",
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (?1, 1, 'uniswap_v2', 1, ?2)",
                 rusqlite::params![1, format!("0x{:040x}", 1)],
             )
             .unwrap();
@@ -1815,8 +1797,8 @@ mod tests {
         handle
             .lock()
             .execute(
-                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
-                 VALUES (?1, 1, 'uniswap_v2', 1, NULL, ?2)",
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (?1, 1, 'uniswap_v2', 1, ?2)",
                 rusqlite::params![7, format!("0x{:040x}", 7)],
             )
             .unwrap();
@@ -2126,12 +2108,6 @@ mod tests {
             db.set_exchange_active(exchange.id, true).unwrap();
         }
         assert!(!inactive.active);
-        db.set_exchange_last_update_block(CHAIN, uniswap_v3.id, 5_000)
-            .unwrap();
-        db.set_exchange_last_update_block(CHAIN, sushiswap_v2.id, 9_999)
-            .unwrap();
-        db.set_exchange_last_update_block(CHAIN + 1, foreign.id, 7)
-            .unwrap();
         {
             let conn = db.lock();
             conn.execute_batch(
@@ -2156,7 +2132,7 @@ mod tests {
                  (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
                   synced_through_block, synced_through_hash) \
                  VALUES ('pool', 1, ?1, 'ready', 1000, ?2, 1000, ?2), \
-                        ('pool', 2, ?3, 'discovered', NULL, NULL, NULL, NULL)",
+                        ('pool', 2, ?3, 'pending', NULL, NULL, NULL, NULL)",
                 rusqlite::params![
                     uniswap_v3.id,
                     B256::repeat_byte(0x11).to_string(),
@@ -2180,18 +2156,154 @@ mod tests {
         );
         assert_eq!(cursors[0].total, 1);
         assert_eq!(cursors[0].ready, 0);
-        assert_eq!(cursors[0].pending, 1);
+        assert_eq!(cursors[0].incomplete, 1);
+        assert_eq!(cursors[0].missing_cursor, 0);
         assert_eq!(cursors[0].min_synced_through, None);
         assert_eq!(cursors[1].total, 1);
         assert_eq!(cursors[1].ready, 1);
-        assert_eq!(cursors[1].pending, 0);
+        assert_eq!(cursors[1].incomplete, 0);
+        assert_eq!(cursors[1].missing_cursor, 0);
         assert_eq!(
             cursors[1].min_synced_through,
             Some(1_000),
-            "per-pool coverage is reported instead of legacy marker 5000"
+            "per-pool coverage is reported from the exchange's ready cursor"
         );
         assert_eq!(cursors[1].max_synced_through, Some(1_000));
         assert_eq!(handle.exchange_resume_cursors(CHAIN + 2).unwrap(), []);
+    }
+
+    /// Cursor-less registered subjects are counted pending/incomplete/missing_cursor
+    /// by the resume read, and their unknown coverage makes the floor sticky NULL,
+    /// agreeing with the shared subject-union view.
+    #[test]
+    fn exchange_resume_states_include_cursor_less_subjects_and_sticky_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resume-cursorless.db");
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
+        let factory = Address::repeat_byte(0xf1);
+        let v3 = db
+            .upsert_exchange(CHAIN, "uniswap_v3", factory, None)
+            .unwrap();
+        let v4 = db
+            .upsert_exchange(CHAIN, "uniswap_v4", factory, None)
+            .unwrap();
+        db.set_exchange_active(v3.id, true).unwrap();
+        db.set_exchange_active(v4.id, true).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute_batch(
+                "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
+                    (1, 1, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
+                    (2, 1, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (1, ?1, 1, 'uniswap_v3', 1, 2, ?2), (2, ?3, 1, 'uniswap_v3', 1, 2, ?2)",
+                rusqlite::params![
+                    Address::repeat_byte(0xa1).to_checksum(None),
+                    v3.id,
+                    Address::repeat_byte(0xa2).to_checksum(None)
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+                 VALUES (1, ?1, 1, 'uniswap_v4', ?2)",
+                rusqlite::params![Address::repeat_byte(0xb1).to_checksum(None), v4.id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pool_sync_cursors \
+                 (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+                  synced_through_block, synced_through_hash) \
+                 VALUES ('pool', 1, ?1, 'ready', 1000, ?2, 1000, ?2)",
+                rusqlite::params![v3.id, B256::repeat_byte(0x11).to_string()],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let (handle, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+        let cursors = handle.exchange_resume_cursors(CHAIN).unwrap();
+        assert_eq!(
+            cursors
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["uniswap_v3", "uniswap_v4"]
+        );
+        assert_eq!(
+            (
+                cursors[0].total,
+                cursors[0].ready,
+                cursors[0].incomplete,
+                cursors[0].missing_cursor
+            ),
+            (2, 1, 1, 1),
+            "ready pool plus cursor-less pool"
+        );
+        assert_eq!(cursors[0].min_synced_through, None);
+        assert_eq!(cursors[0].max_synced_through, Some(1_000));
+        assert_eq!(
+            (
+                cursors[1].total,
+                cursors[1].ready,
+                cursors[1].incomplete,
+                cursors[1].missing_cursor
+            ),
+            (1, 0, 1, 1),
+            "the managed-V4 subject with no cursor row"
+        );
+        assert_eq!(cursors[1].min_synced_through, None);
+        assert_eq!(cursors[1].max_synced_through, None);
+
+        for (exchange_id, expected, view_expected) in [
+            (v3.id, (2, 1, 1, 1, 1), (2, 1, 1, 1, 1, None, None)),
+            (v4.id, (1, 1, 1, 0, 1), (1, 1, 1, 0, 1, None, None)),
+        ] {
+            let report = handle.pool_sync_report(exchange_id).unwrap();
+            assert_eq!(
+                (
+                    report.total(),
+                    report.pending(),
+                    report.missing_cursor(),
+                    report.ready(),
+                    report.incomplete_count(),
+                ),
+                expected
+            );
+            assert_eq!(report.min_synced_through(), None);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let view: (i64, i64, i64, i64, i64, Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT total_pools, pending_pools, missing_cursor_pools, ready_pools, \
+                            incomplete_pools, liquidity_coverage_floor, snapshot_floor \
+                     FROM exchange_sync_status WHERE exchange_id = ?1",
+                    rusqlite::params![exchange_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                view, view_expected,
+                "resume and report agree with exchange_sync_status"
+            );
+        }
     }
 
     /// The canonical stored spelling of a V4 pool id: what `B256::to_string`

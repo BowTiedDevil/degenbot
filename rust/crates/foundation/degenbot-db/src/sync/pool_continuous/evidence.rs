@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 
 use alloy::primitives::Address;
-use degenbot_core::canonical_head::ChainAnchor;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -40,49 +39,6 @@ pub enum TouchedPool {
         /// The pool hash the chunk names.
         pool_hash: String,
     },
-}
-
-/// The evidence one follow-phase chunk commits beside its relational apply.
-///
-/// The anchor is the chunk's terminal block: the frame's identity. The touched set
-/// names every pool whose state the chunk's events moved, so the frame's deltas are
-/// exactly those pools' post-states.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolFollowEvidence {
-    exchange_id: i64,
-    anchor: ChainAnchor,
-    touched: Vec<TouchedPool>,
-}
-
-impl PoolFollowEvidence {
-    /// The evidence one exchange's chunk states: its terminal anchor and the pools
-    /// it moved.
-    #[must_use]
-    pub const fn new(exchange_id: i64, anchor: ChainAnchor, touched: Vec<TouchedPool>) -> Self {
-        Self {
-            exchange_id,
-            anchor,
-            touched,
-        }
-    }
-
-    /// The `exchanges.id` the frame belongs to.
-    #[must_use]
-    pub const fn exchange_id(&self) -> i64 {
-        self.exchange_id
-    }
-
-    /// The chunk's terminal block, hash, and parent.
-    #[must_use]
-    pub const fn anchor(&self) -> ChainAnchor {
-        self.anchor
-    }
-
-    /// The pools the chunk moved.
-    #[must_use]
-    pub fn touched(&self) -> &[TouchedPool] {
-        &self.touched
-    }
 }
 
 /// One pool's durable identity inside the evidence relations.

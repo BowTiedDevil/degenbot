@@ -164,23 +164,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
 	chain_id INTEGER NOT NULL,
 	name TEXT NOT NULL,
 	active BOOLEAN NOT NULL,
-	last_update_block INTEGER,
 	factory VARCHAR(42) NOT NULL,
 	deployer VARCHAR(42),
-	cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous')),
-	last_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),
-	discovered_from_genesis BOOLEAN CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1),
 	PRIMARY KEY (id)
-);
-CREATE TABLE IF NOT EXISTS exchange_scan_frontiers (
-	exchange_id INTEGER NOT NULL,
-	last_scanned_block INTEGER NOT NULL,
-	last_scanned_hash VARCHAR(66) NOT NULL,
-	origin TEXT NOT NULL CHECK (origin IN ('genesis', 'windowed')),
-	PRIMARY KEY (exchange_id),
-	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
-	CHECK (last_scanned_block >= 0),
-	CHECK (substr(last_scanned_hash, 1, 2) = '0x' AND length(last_scanned_hash) = 66)
 );
 CREATE TABLE IF NOT EXISTS lfj_pools (
 	pool_id INTEGER NOT NULL,
@@ -367,6 +353,8 @@ CREATE INDEX IF NOT EXISTS ix_managed_pool_liquidity_positions_managed_pool_id O
 CREATE UNIQUE INDEX IF NOT EXISTS ix_managed_pool_liquidity_positions_pool_id_tick ON managed_pool_liquidity_positions (managed_pool_id, tick);
 CREATE INDEX IF NOT EXISTS ix_managed_pools_manager_id ON managed_pools (manager_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_pool_manager_address_chain ON pool_managers (address, chain);
+CREATE INDEX IF NOT EXISTS ix_pool_managers_exchange_id ON pool_managers (exchange_id);
+CREATE INDEX IF NOT EXISTS ix_pools_exchange_id ON pools (exchange_id);
 CREATE INDEX IF NOT EXISTS ix_pools_token0_id ON pools (token0_id);
 CREATE INDEX IF NOT EXISTS ix_pools_token1_id ON pools (token1_id);
 CREATE INDEX IF NOT EXISTS ix_uniswap_v4_pools_currency0_id ON uniswap_v4_pools (currency0_id);
@@ -450,7 +438,7 @@ CREATE TABLE IF NOT EXISTS pool_sync_cursors (
 	subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),
 	subject_id INTEGER NOT NULL,
 	exchange_id INTEGER NOT NULL,
-	state TEXT NOT NULL CHECK (state IN ('discovered', 'snapshotting', 'catching_up', 'ready', 'resnapshot_required')),
+	state TEXT NOT NULL CHECK (state IN ('pending', 'snapshotting', 'catching_up', 'ready', 'resnapshot_required')),
 	snapshot_block INTEGER,
 	snapshot_hash VARCHAR(66),
 	synced_through_block INTEGER,
@@ -465,7 +453,7 @@ CREATE TABLE IF NOT EXISTS pool_sync_cursors (
 	CHECK (synced_through_hash IS NULL OR (substr(synced_through_hash, 1, 2) = '0x' AND length(synced_through_hash) = 66))
 );
 CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_state ON pool_sync_cursors (exchange_id, state, subject_kind, subject_id);
-CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_coverage ON pool_sync_cursors (exchange_id, synced_through_block, subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_summary ON pool_sync_cursors (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready');
 CREATE TABLE IF NOT EXISTS pool_sync_migration_checkpoints (
 	exchange_id INTEGER NOT NULL,
 	completed INTEGER NOT NULL,

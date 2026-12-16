@@ -60,10 +60,10 @@ fn populate_head_dataset(conn: &Connection) {
         )
         .unwrap();
     }
-    // exchanges (factory + deployer; both head-schema columns).
+    // exchanges (configuration-only target columns).
     conn.execute(
-        "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, deployer) \
-         VALUES (1, 1, 'uniswap_v2', 1, NULL, '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
+        "INSERT INTO exchanges (id, chain_id, name, active, factory, deployer) \
+         VALUES (1, 1, 'uniswap_v2', 1, '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
         [],
     )
     .unwrap();
@@ -424,6 +424,597 @@ fn report_bak_exists(db_path: &std::path::Path) -> bool {
     let mut s = db_path.file_name().unwrap().to_owned();
     s.push(".bak");
     db_path.with_file_name(s).exists()
+}
+
+fn hash(byte: u8) -> String {
+    let byte_hex = format!("{byte:02x}");
+    format!("0x{}", byte_hex.repeat(32))
+}
+
+fn address(n: u8) -> String {
+    format!("0x{:040x}", n)
+}
+
+/// Build a v23-shaped legacy (Alembic-marked) database from the frozen
+/// baseline DDL, optionally dropping the v23 scan-frontier relation to model a
+/// v22 shape missing it.
+fn build_legacy_v23_fixture(path: &std::path::Path, with_frontier: bool) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    conn.execute_batch(crate::migrations::V1_BASELINE_DDL)
+        .unwrap();
+    if !with_frontier {
+        conn.execute_batch("DROP TABLE exchange_scan_frontiers;")
+            .unwrap();
+    }
+    seed_legacy_population(&conn, with_frontier);
+    conn.execute_batch(
+        "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\
+         INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');",
+    )
+    .unwrap();
+}
+
+/// Populate a v23-shaped fixture with claims/frontiers in every discovery shape
+/// and pending/ready/mixed per-pool cursors, receipts, managers and pools.
+fn seed_legacy_population(conn: &Connection, with_frontier: bool) {
+    for id in [1_i64, 2_i64] {
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (?1, 1, ?2, 'T', 'T', 18)",
+            rusqlite::params![id, address(u8::try_from(id).unwrap())],
+        )
+        .unwrap();
+    }
+    let exchanges = [
+        // id, name, factory, discovered_from_genesis
+        (1_i64, "uniswap_v4", "0xf1", Some(1_i64)),
+        (2_i64, "uniswap_v3", "0xf2", Some(1_i64)),
+        (3_i64, "uniswap_v2", "0xf3", None),
+        (4_i64, "aerodrome_v2", "0xf4", None),
+    ];
+    for (id, name, factory, claim) in exchanges {
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+             last_update_block_hash, cursor_origin, factory, deployer, discovered_from_genesis) \
+             VALUES (?1, 1, ?2, 1, 100, ?3, 'continuous', ?4, NULL, ?5)",
+            rusqlite::params![id, name, hash(0x11), factory, claim],
+        )
+        .unwrap();
+    }
+    if with_frontier {
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, \
+             last_scanned_hash, origin) VALUES (1, 100, ?1, 'genesis')",
+            rusqlite::params![hash(0x11)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, \
+             last_scanned_hash, origin) VALUES (3, 200, ?1, 'windowed')",
+            rusqlite::params![hash(0x22)],
+        )
+        .unwrap();
+    }
+    for (id, exchange_id) in [(1_i64, 1_i64), (2_i64, 2_i64), (3_i64, 3_i64)] {
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (?1, ?2, 1, 'uniswap_v2', 1, 2, ?3)",
+            rusqlite::params![id, address(u8::try_from(10 + id).unwrap()), exchange_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+             VALUES (?1, 3000, 3000, 10000)",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO pool_managers (id, address, chain, kind, state_view, exchange_id) \
+         VALUES (1, ?1, 1, 'uniswap_v4', NULL, 1)",
+        rusqlite::params![address(30)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state, \
+         snapshot_block, snapshot_hash, synced_through_block, synced_through_hash) \
+         VALUES ('pool', 1, 1, 'discovered', NULL, NULL, NULL, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state, \
+         snapshot_block, snapshot_hash, synced_through_block, synced_through_hash) \
+         VALUES ('managed_pool', 1, 1, 'catching_up', 90, ?1, 110, ?2)",
+        rusqlite::params![hash(0x33), hash(0x44)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state, \
+         snapshot_block, snapshot_hash, synced_through_block, synced_through_hash) \
+         VALUES ('pool', 2, 2, 'ready', 100, ?1, 120, ?2)",
+        rusqlite::params![hash(0x55), hash(0x66)],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state, \
+         snapshot_block, snapshot_hash, synced_through_block, synced_through_hash) \
+         VALUES ('pool', 3, 3, 'snapshotting', NULL, NULL, NULL, NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_event_receipts (exchange_id, subject_kind, subject_id, \
+         block_number, log_index) VALUES (1, 'pool', 1, 100, 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_event_receipts (exchange_id, subject_kind, subject_id, \
+         block_number, log_index) VALUES (1, 'managed_pool', 1, 101, 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pool_sync_migration_checkpoints (exchange_id, completed, target, \
+         updated_at_ms) VALUES (1, 100, 120, 1000)",
+        [],
+    )
+    .unwrap();
+}
+
+fn assert_decoded_discovery(conn: &Connection, with_frontier: bool) {
+    let rows: Vec<(i64, i64, Option<i64>, Option<String>, Option<String>)> = conn
+        .prepare(
+            "SELECT exchange_id, covered_from_genesis, scanned_block, scanned_hash, \
+             scanned_origin FROM exchange_discovery_state ORDER BY exchange_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    if with_frontier {
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    1,
+                    1,
+                    Some(100),
+                    Some(hash(0x11)),
+                    Some(String::from("genesis"))
+                ),
+                (2, 1, None, None, None),
+                (
+                    3,
+                    0,
+                    Some(200),
+                    Some(hash(0x22)),
+                    Some(String::from("windowed"))
+                ),
+            ],
+            "both, claim-only, frontier-only discovery shapes; neither is absent"
+        );
+    } else {
+        assert_eq!(
+            rows,
+            vec![(1, 1, None, None, None), (2, 1, None, None, None),],
+            "absent frontier treats both claims as claim-only; unclaimed exchange is absent"
+        );
+    }
+    let present4: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM exchange_discovery_state WHERE exchange_id = 4",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(present4, 0, "never-scanned exchange has no discovery row");
+}
+
+fn assert_populated_heal_result(conn: &Connection, with_frontier: bool) {
+    assert!(!has_table(conn, "alembic_version"));
+    assert!(!has_table(conn, "exchange_scan_frontiers"));
+    assert!(has_table(conn, "_degenbot_db_schema_version"));
+    let exchange_columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(exchanges)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for legacy in [
+        "last_update_block",
+        "last_update_block_hash",
+        "cursor_origin",
+        "discovered_from_genesis",
+    ] {
+        assert!(
+            !exchange_columns.iter().any(|column| column == legacy),
+            "legacy column {legacy} must be contracted"
+        );
+    }
+    assert_row_counts(
+        conn,
+        &[
+            ("erc20_tokens", 2),
+            ("exchanges", 4),
+            ("pools", 3),
+            ("pool_managers", 1),
+            ("managed_pools", 1),
+            ("pool_sync_cursors", 4),
+            ("pool_sync_event_receipts", 2),
+            ("pool_sync_migration_checkpoints", 1),
+        ],
+    );
+    assert_decoded_discovery(conn, with_frontier);
+    let pending: String = conn
+        .query_row(
+            "SELECT state FROM pool_sync_cursors WHERE subject_kind='pool' AND subject_id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, "pending", "discovered cursor rewritten to pending");
+    let ready: (String, i64, String, i64, String) = conn
+        .query_row(
+            "SELECT state, snapshot_block, snapshot_hash, synced_through_block, \
+             synced_through_hash FROM pool_sync_cursors \
+             WHERE subject_kind='pool' AND subject_id=2",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ready,
+        (String::from("ready"), 100, hash(0x55), 120, hash(0x66)),
+        "ready cursor coordinates survive"
+    );
+    let catching_up: String = conn
+        .query_row(
+            "SELECT state FROM pool_sync_cursors \
+             WHERE subject_kind='managed_pool' AND subject_id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(catching_up, "catching_up");
+    // View reports the two progress dimensions.
+    let rows: Vec<(i64, i64, i64, i64, i64)> = conn
+        .prepare(
+            "SELECT exchange_id, discovery_state_present, discovery_from_genesis, \
+             discovery_scanned, total_pools FROM exchange_sync_status ORDER BY exchange_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    if with_frontier {
+        assert_eq!(
+            rows,
+            vec![
+                (1, 1, 1, 1, 2),
+                (2, 1, 1, 0, 1),
+                (3, 1, 0, 1, 1),
+                (4, 0, 0, 0, 0),
+            ]
+        );
+    } else {
+        assert_eq!(
+            rows,
+            vec![
+                (1, 1, 1, 0, 2),
+                (2, 1, 1, 0, 1),
+                (3, 0, 0, 0, 1),
+                (4, 0, 0, 0, 0),
+            ]
+        );
+    }
+    assert_fk_intact(conn);
+    // Normal writer with foreign_keys=ON: the target pending CHECK rejects the
+    // retired discovered spelling, and a valid transactional probe writes and
+    // reads pool/manager/cursor/receipt/discovery rows.
+    conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+             VALUES ('pool', 99, 1, 'discovered')",
+            [],
+        )
+        .is_err(),
+        "retired discovered state is rejected by the v24 CHECK"
+    );
+    let tx = conn.unchecked_transaction().unwrap();
+    tx.execute(
+        "INSERT INTO pool_sync_event_receipts (exchange_id, subject_kind, subject_id, \
+         block_number, log_index) VALUES (1, 'pool', 1, 102, 1)",
+        [],
+    )
+    .unwrap();
+    tx.execute(
+        "UPDATE pool_sync_cursors SET state = 'catching_up' \
+         WHERE subject_kind='pool' AND subject_id=1",
+        [],
+    )
+    .unwrap();
+    let receipt_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pool_sync_event_receipts WHERE exchange_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt_count, 3);
+    let manager_exchange: i64 = tx
+        .query_row(
+            "SELECT exchange_id FROM pool_managers WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(manager_exchange, 1);
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn legacy_heal_transforms_every_discovery_shape_and_cursor_flow() {
+    for with_frontier in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(if with_frontier {
+            "legacy-both.db"
+        } else {
+            "legacy-absent-frontier.db"
+        });
+        build_legacy_v23_fixture(&db_path, with_frontier);
+        let expected_counts = [("exchanges", 4), ("pools", 3), ("pool_sync_cursors", 4)];
+        let report = heal_database(&maintenance(&db_path)).unwrap();
+        assert_eq!(
+            report.new_state,
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert!(matches!(report.old_state, SchemaState::LegacyAlembic));
+        assert_eq!(
+            report.rows_copied.get("exchange_discovery_state").copied(),
+            Some(if with_frontier { 3 } else { 2 })
+        );
+        let probe = Connection::open(&db_path).unwrap();
+        assert_populated_heal_result(&probe, with_frontier);
+        assert_row_counts(&probe, &expected_counts);
+        let bak = Connection::open(&report.bak_path).unwrap();
+        assert!(has_table(&bak, "alembic_version"));
+        if with_frontier {
+            assert!(has_table(&bak, "exchange_scan_frontiers"));
+        }
+    }
+}
+
+#[test]
+fn legacy_heal_absent_frontier_table_treats_claims_as_claim_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v22-shaped-legacy.db");
+    build_legacy_v23_fixture(&db_path, false);
+    assert!(!has_table(
+        &Connection::open(&db_path).unwrap(),
+        "exchange_scan_frontiers"
+    ));
+    let report = heal_database(&maintenance(&db_path)).unwrap();
+    assert!(matches!(report.old_state, SchemaState::LegacyAlembic));
+    let probe = Connection::open(&db_path).unwrap();
+    assert_populated_heal_result(&probe, false);
+}
+
+#[test]
+fn legacy_heal_transform_failure_leaves_original_marker_schema_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bad-frontier.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(crate::migrations::V1_BASELINE_DDL)
+            .unwrap();
+        conn.execute_batch("DROP TABLE exchange_scan_frontiers;")
+            .unwrap();
+        conn.execute_batch(
+            "DROP TABLE pool_sync_cursors;\
+             CREATE TABLE pool_sync_cursors (\
+             subject_kind TEXT NOT NULL,\
+             subject_id INTEGER NOT NULL,\
+             exchange_id INTEGER NOT NULL,\
+             state TEXT NOT NULL,\
+             snapshot_block INTEGER,\
+             snapshot_hash VARCHAR(66),\
+             synced_through_block INTEGER,\
+             synced_through_hash VARCHAR(66),\
+             PRIMARY KEY (subject_kind, subject_id),\
+             FOREIGN KEY(exchange_id) REFERENCES exchanges (id)\
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 1, ?1)",
+            rusqlite::params![address(1)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+             factory, deployer, discovered_from_genesis) \
+             VALUES (1, 1, 'uniswap_v2', 1, 10, '0xf1', NULL, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (1, ?1, 1, 'uniswap_v2', 1, 1, 1)",
+            rusqlite::params![address(2)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+             VALUES ('pool', 1, 1, 'bogus_state')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\
+             INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&db_path).unwrap();
+    let err = heal_database(&maintenance(&db_path)).unwrap_err();
+    assert!(matches!(err, DbError::Sqlite(_)), "got {err:?}");
+    let probe = Connection::open(&db_path).unwrap();
+    assert!(has_table(&probe, "alembic_version"));
+    assert!(!has_table(&probe, "_degenbot_db_schema_version"));
+    assert_eq!(count(&probe, "exchanges"), 1);
+    assert_eq!(count(&probe, "pool_sync_cursors"), 1);
+    let stored_state: String = probe
+        .query_row("SELECT state FROM pool_sync_cursors", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored_state, "bogus_state");
+    assert!(!has_table(&probe, "exchange_discovery_state"));
+    drop(probe);
+    assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    assert!(!report_bak_exists(&db_path));
+    assert!(!dir.path().join("bad-frontier.db.heal-tmp").exists());
+}
+
+#[test]
+fn rust_owned_bare_stamped_v23_shape_is_repaired_by_heal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bare-stamped-v23.db");
+    build_legacy_v23_fixture(&db_path, false);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE alembic_version;\
+             CREATE TABLE _degenbot_db_schema_version (schema_version INTEGER NOT NULL);\
+             INSERT INTO _degenbot_db_schema_version (schema_version) VALUES (23);",
+        )
+        .unwrap();
+    }
+    let report = heal_database(&maintenance(&db_path)).unwrap();
+    assert_eq!(
+        report.old_state,
+        SchemaState::RustOwned { schema_version: 23 }
+    );
+    assert_eq!(
+        report.new_state,
+        SchemaState::RustOwned {
+            schema_version: RUST_SCHEMA_VERSION,
+        }
+    );
+    assert!(report.bak_path.exists());
+    let probe = Connection::open(&db_path).unwrap();
+    assert_populated_heal_result(&probe, false);
+    let stamp: i64 = probe
+        .query_row(
+            "SELECT schema_version FROM _degenbot_db_schema_version",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamp, i64::from(RUST_SCHEMA_VERSION));
+    let bak = Connection::open(&report.bak_path).unwrap();
+    let bak_stamp: i64 = bak
+        .query_row(
+            "SELECT schema_version FROM _degenbot_db_schema_version",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(bak_stamp, 23);
+}
+
+#[test]
+fn well_formed_rust_owned_v23_behind_heal_refuses_migration_required_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("wellformed-v23.db");
+    build_legacy_v23_fixture(&db_path, true);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE alembic_version;\
+             CREATE TABLE _degenbot_db_schema_version (schema_version INTEGER NOT NULL);\
+             INSERT INTO _degenbot_db_schema_version (schema_version) VALUES (23);",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&db_path).unwrap();
+    let err = heal_database(&maintenance(&db_path)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DbError::MigrationRequired {
+                current: 23,
+                required: RUST_SCHEMA_VERSION
+            }
+        ),
+        "got {err:?}"
+    );
+    assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    assert!(!report_bak_exists(&db_path));
+}
+
+#[test]
+fn malformed_current_stamped_heal_returns_shape_mismatch_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("malformed-current.db");
+    create_new_database(&db_path).unwrap();
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP VIEW exchange_sync_status;")
+            .unwrap();
+    }
+    let before = std::fs::read(&db_path).unwrap();
+    let err = heal_database(&maintenance(&db_path)).unwrap_err();
+    assert!(
+        matches!(err, DbError::SchemaShapeMismatch { .. }),
+        "got {err:?}"
+    );
+    assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    let probe = Connection::open(&db_path).unwrap();
+    let stamp: i64 = probe
+        .query_row(
+            "SELECT schema_version FROM _degenbot_db_schema_version",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamp, i64::from(RUST_SCHEMA_VERSION));
 }
 
 /// Two healers, one file: the one global maintenance hold admits exactly one.

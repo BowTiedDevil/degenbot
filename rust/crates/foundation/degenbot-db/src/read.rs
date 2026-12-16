@@ -23,7 +23,7 @@ use crate::schema::table::{
     MANAGED_POOLS, POOLS, POOL_MANAGERS,
 };
 
-/// Whether to filter exchange `last_update_block` rows by V3 or V4 family name
+/// Whether to filter per-pool cursor aggregates by V3 or V4 family name
 /// (mirrors Python's `name.like('%!_v3'/'%!_v4')` — names ending in `_v3` or
 /// `_v4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,8 +84,7 @@ impl FamilyAnchor {
 /// Both exchange families' per-pool cursor anchors, read in one transaction:
 /// the coherent pair a snapshot-seed decision and the per-family clock door
 /// spend. Each family is represented as [`FamilyAnchor`] so an absent family
-/// is never conflated with a present-but-unproven family. Legacy
-/// `exchanges.last_update_block` metadata is never consulted.
+/// is never conflated with a present-but-unproven family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExchangeClocks {
     /// The V3-family anchor.
@@ -144,22 +143,25 @@ impl ExchangeClocks {
     }
 }
 
-/// One active exchange's derived resume state from its per-pool cursors.
-///
-/// Legacy `exchanges.last_update_block` metadata is not consulted: a run
-/// resumes from the per-pool rows, so diagnostics report their truthful counts
-/// and coverage range.
+/// One active exchange's derived resume state from the shared subject union
+/// (registered `pools` plus managed V4 pools via their managers), so
+/// diagnostics report truthful counts and the sticky coverage floor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExchangeResumeState {
     /// The `exchanges.name` slug.
     pub name: String,
-    /// Relevant managed subjects registered for this exchange.
+    /// Registered pool subjects for this exchange.
     pub total: u64,
     /// Subjects whose cursor is `ready`.
     pub ready: u64,
-    /// Subjects not yet `ready` (`total - ready`).
-    pub pending: u64,
-    /// Minimum `synced_through_block` over ready subjects, when any exists.
+    /// Subjects not yet `ready` (`total - ready`), including cursor-less
+    /// subjects.
+    pub incomplete: u64,
+    /// Registered subjects with no `pool_sync_cursors` row.
+    pub missing_cursor: u64,
+    /// Minimum `synced_through_block` matching
+    /// `exchange_sync_status.liquidity_coverage_floor`: `None` when any
+    /// registered subject is not live or lacks coverage (sticky unknown floor).
     pub min_synced_through: Option<i64>,
     /// Maximum `synced_through_block` over ready subjects, when any exists.
     pub max_synced_through: Option<i64>,
@@ -238,7 +240,7 @@ impl DegenbotDb {
         }
     }
 
-    /// `SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE id = ?`.
+    /// `SELECT id, chain_id, name, active, factory, deployer FROM exchanges WHERE id = ?`.
     ///
     /// The pool builders hydrate the `pool.exchange` ORM relationship by
     /// its FK id column (`exchange_id`); this read replaces the `SQLAlchemy`
@@ -267,7 +269,7 @@ impl DegenbotDb {
         exchange_id: i64,
     ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
         let mut stmt = conn.prepare(
-            "SELECT id, chain_id, name, active, last_update_block, factory, deployer \
+            "SELECT id, chain_id, name, active, factory, deployer \
              FROM exchanges WHERE id = ?1",
         )?;
         let mut rows = stmt.query(rusqlite::params![exchange_id])?;
@@ -277,7 +279,7 @@ impl DegenbotDb {
         }
     }
 
-    /// `SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND name = ?`.
+    /// `SELECT id, chain_id, name, active, factory, deployer FROM exchanges WHERE chain_id = ? AND name = ?`.
     ///
     /// The by-name companion to [`Self::fetch_exchange`] (the `(chain_id,
     /// name)` lookup the `cli/exchange.py` `activate`/`deactivate` commands
@@ -309,7 +311,7 @@ impl DegenbotDb {
         name: &str,
     ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
         let mut stmt = conn.prepare(
-            "SELECT id, chain_id, name, active, last_update_block, factory, deployer \
+            "SELECT id, chain_id, name, active, factory, deployer \
              FROM exchanges WHERE chain_id = ?1 AND name = ?2",
         )?;
         let mut rows = stmt.query(rusqlite::params![chain_id, name])?;
@@ -595,7 +597,7 @@ impl DegenbotDb {
     /// from per-pool cursors over that family's relevant managed subjects.
     /// Returns `None` when the family has no managed subjects or any subject
     /// is not `ready` with complete snapshot/coverage evidence; otherwise the
-    /// minimum `synced_through_block`. Legacy exchange markers are not read.
+    /// minimum `synced_through_block`.
     ///
     /// # Errors
     ///
@@ -668,7 +670,7 @@ impl DegenbotDb {
         Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
     }
 
-    /// `SELECT id, chain_id, name, active, last_update_block, factory, deployer
+    /// `SELECT id, chain_id, name, active, factory, deployer
     /// FROM exchanges WHERE chain_id = ? AND active = 1 ORDER BY id`.
     ///
     /// The pool-updater chunk loop's run-start discovery read: every active
@@ -691,7 +693,7 @@ impl DegenbotDb {
     ) -> Result<Vec<crate::rows::ExchangeRow>, DbError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, chain_id, name, active, last_update_block, factory, deployer \
+            "SELECT id, chain_id, name, active, factory, deployer \
              FROM exchanges WHERE chain_id = ?1 AND active = 1 ORDER BY id",
         )?;
         let rows = stmt.query_map(rusqlite::params![chain_id], |row| {
@@ -700,14 +702,16 @@ impl DegenbotDb {
         Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
     }
 
-    /// The chain's active exchanges' committed resume cursors, read inside the
-    /// caller's own transaction.
+    /// The chain's active exchanges' derived resume states, read inside the
+    /// caller's own transaction from the same subject union and sticky-floor
+    /// view every report uses.
     ///
-    /// `SELECT name, last_update_block FROM exchanges WHERE chain_id = ?1 AND
-    /// active = 1 ORDER BY name`: the operator-facing resume snapshot a failed
-    /// pool run leaves, ordered by name so a report reads deterministically. A
-    /// never-updated exchange answers a `None` cursor rather than being
-    /// skipped — the row exists, its cursor does not.
+    /// The operator-facing resume snapshot a failed pool run leaves: each active
+    /// exchange's registered subject counts (including cursor-less subjects),
+    /// the sticky coverage floor matching
+    /// `exchange_sync_status.liquidity_coverage_floor`, and the ready-subject
+    /// maximum, ordered by name so a report reads deterministically. An exchange
+    /// with no registered subjects answers zero totals rather than being skipped.
     ///
     /// # Errors
     ///
@@ -717,45 +721,37 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         chain_id: i64,
     ) -> Result<Vec<ExchangeResumeState>, DbError> {
-        let mut stmt = conn.prepare(
-            "SELECT e.name, COUNT(sub.subject_id), \
-                    COALESCE(SUM(CASE WHEN sub.state = 'ready' \
-                                      AND sub.synced_through_block IS NOT NULL \
-                                 THEN 1 ELSE 0 END), 0), \
-                    MIN(CASE WHEN sub.state = 'ready' \
-                              AND sub.synced_through_block IS NOT NULL \
-                         THEN sub.synced_through_block ELSE NULL END), \
-                    MAX(CASE WHEN sub.state = 'ready' \
-                              AND sub.synced_through_block IS NOT NULL \
-                         THEN sub.synced_through_block ELSE NULL END) \
+        let sql = format!(
+            "WITH subjects AS ({}) \
+             SELECT e.name, v.total_pools, v.ready_pools, v.incomplete_pools, \
+                    v.missing_cursor_pools, v.liquidity_coverage_floor, \
+                    (SELECT MAX(c.synced_through_block) \
+                       FROM subjects s \
+                       JOIN pool_sync_cursors c \
+                         ON c.subject_kind = s.subject_kind \
+                        AND c.subject_id = s.subject_id \
+                        AND c.exchange_id = s.exchange_id \
+                      WHERE s.exchange_id = e.id AND c.state = 'ready' \
+                        AND c.synced_through_block IS NOT NULL) \
              FROM exchanges e \
-             LEFT JOIN ( \
-                 SELECT p.exchange_id AS exchange_id, p.id AS subject_id, \
-                        c.state AS state, \
-                        c.synced_through_block AS synced_through_block \
-                 FROM pools p \
-                 LEFT JOIN pool_sync_cursors c \
-                   ON c.subject_kind = 'pool' AND c.subject_id = p.id \
-                  AND c.exchange_id = p.exchange_id \
-                 UNION ALL \
-                 SELECT pm.exchange_id, mp.id, c.state, c.synced_through_block \
-                 FROM managed_pools mp \
-                 JOIN pool_managers pm ON pm.id = mp.manager_id \
-                 LEFT JOIN pool_sync_cursors c \
-                   ON c.subject_kind = 'managed_pool' AND c.subject_id = mp.id \
-                  AND c.exchange_id = pm.exchange_id \
-             ) sub ON sub.exchange_id = e.id \
+             JOIN exchange_sync_status v ON v.exchange_id = e.id \
              WHERE e.chain_id = ?1 AND e.active = 1 \
-             GROUP BY e.id, e.name ORDER BY e.name",
-        )?;
+             ORDER BY e.name",
+            crate::sync::pool_sync::SUBJECT_UNION_SQL
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params![chain_id], |row| {
             let total: i64 = row.get(1)?;
             let ready: i64 = row.get(2)?;
-            let min_synced_through: Option<i64> = row.get(3)?;
-            let max_synced_through: Option<i64> = row.get(4)?;
+            let incomplete: i64 = row.get(3)?;
+            let missing_cursor: i64 = row.get(4)?;
+            let min_synced_through: Option<i64> = row.get(5)?;
+            let max_synced_through: Option<i64> = row.get(6)?;
             for value in [
                 Some(total),
                 Some(ready),
+                Some(incomplete),
+                Some(missing_cursor),
                 min_synced_through,
                 max_synced_through,
             ]
@@ -772,25 +768,21 @@ impl DegenbotDb {
                     ));
                 }
             }
-            let total = u64::try_from(total).map_err(|_| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    1,
-                    rusqlite::types::Type::Integer,
-                    Box::new(DbError::Decode(format!("total {total} is not a count"))),
-                )
-            })?;
-            let ready = u64::try_from(ready).map_err(|_| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Integer,
-                    Box::new(DbError::Decode(format!("ready {ready} is not a count"))),
-                )
-            })?;
+            let count = |value: i64, name: &str| -> Result<u64, rusqlite::Error> {
+                u64::try_from(value).map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Integer,
+                        Box::new(DbError::Decode(format!("{name} {value} is not a count"))),
+                    )
+                })
+            };
             Ok(ExchangeResumeState {
                 name: row.get(0)?,
-                total,
-                ready,
-                pending: total.saturating_sub(ready),
+                total: count(total, "total")?,
+                ready: count(ready, "ready")?,
+                incomplete: count(incomplete, "incomplete")?,
+                missing_cursor: count(missing_cursor, "missing cursor")?,
                 min_synced_through,
                 max_synced_through,
             })
@@ -1264,7 +1256,7 @@ mod derived_anchor_tests {
     use tempfile::TempDir;
 
     #[test]
-    fn family_anchor_is_ready_per_pool_minimum_and_ignores_legacy_markers() {
+    fn family_anchor_is_ready_per_pool_minimum() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("derived-seed.db");
         crate::ops::create_new_database(&path).unwrap();
@@ -1275,9 +1267,9 @@ mod derived_anchor_tests {
                  INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
                    (1, 1, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
                    (2, 1, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);
-                 INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-                   (1, 1, 'uniswap_v3', 1, 9999, '0x00000000000000000000000000000000000000f1'),
-                   (2, 1, 'uniswap_v4', 1, 8888, '0x00000000000000000000000000000000000000f2');
+                 INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+                   (1, 1, 'uniswap_v3', 1, '0x00000000000000000000000000000000000000f1'),
+                   (2, 1, 'uniswap_v4', 1, '0x00000000000000000000000000000000000000f2');
                  INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
                    (10, '0x00000000000000000000000000000000000000a1', 1, 'uniswap_v3', 1, 2, 1),
                    (11, '0x00000000000000000000000000000000000000a2', 1, 'uniswap_v3', 1, 2, 1),
@@ -1297,12 +1289,12 @@ mod derived_anchor_tests {
         assert_eq!(
             db.fetch_newest_update_block(1, ExchangeFamily::V3).unwrap(),
             Some(300),
-            "V3 anchor is min synced coverage over ready V3 pools, ignoring V2 and marker 9999"
+            "V3 anchor is min synced coverage over ready V3 pools, ignoring V2"
         );
         assert_eq!(
             db.fetch_newest_update_block(1, ExchangeFamily::V4).unwrap(),
             Some(250),
-            "V4 anchor is min synced coverage over ready managed pools, ignoring marker 8888"
+            "V4 anchor is min synced coverage over ready managed pools"
         );
         let conn = db.lock();
         assert_eq!(
@@ -1317,15 +1309,24 @@ mod derived_anchor_tests {
         assert_eq!(resume.len(), 2);
         assert_eq!(resume[0].name, "uniswap_v3");
         assert_eq!(
-            (resume[0].total, resume[0].ready, resume[0].pending),
-            (3, 2, 1)
+            (
+                resume[0].total,
+                resume[0].ready,
+                resume[0].incomplete,
+                resume[0].missing_cursor
+            ),
+            (3, 2, 1, 1),
+            "the cursor-less registered pool is counted pending and missing cursor"
         );
-        assert_eq!(resume[0].min_synced_through, Some(300));
+        assert_eq!(
+            resume[0].min_synced_through, None,
+            "the sticky floor is unknown while a registered subject has no cursor"
+        );
         assert_eq!(resume[0].max_synced_through, Some(400));
 
         db.lock()
             .execute_batch(
-                "UPDATE pool_sync_cursors SET state = 'discovered' WHERE subject_kind = 'pool' AND subject_id = 11;",
+                "UPDATE pool_sync_cursors SET state = 'pending' WHERE subject_kind = 'pool' AND subject_id = 11;",
             )
             .unwrap();
         assert_eq!(
@@ -1348,7 +1349,7 @@ mod derived_anchor_tests {
 
         db.lock()
             .execute_batch(
-                "UPDATE pool_sync_cursors SET state = 'discovered' WHERE subject_kind = 'managed_pool';",
+                "UPDATE pool_sync_cursors SET state = 'pending' WHERE subject_kind = 'managed_pool';",
             )
             .unwrap();
         {

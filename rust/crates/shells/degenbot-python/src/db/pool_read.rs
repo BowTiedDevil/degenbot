@@ -79,7 +79,6 @@ pub struct PyExchangeRow {
     chain_id: i64,
     name: String,
     active: bool,
-    last_update_block: Option<i64>,
     factory: String,
     deployer: Option<String>,
 }
@@ -91,7 +90,6 @@ impl PyExchangeRow {
             chain_id: row.chain_id,
             name: row.name,
             active: row.active,
-            last_update_block: row.last_update_block,
             factory: row.factory.to_checksum(None),
             deployer: row.deployer.map(|a| a.to_checksum(None)),
         }
@@ -115,10 +113,6 @@ impl PyExchangeRow {
     #[getter]
     fn active(&self) -> bool {
         self.active
-    }
-    #[getter]
-    fn last_update_block(&self) -> Option<i64> {
-        self.last_update_block
     }
     #[getter]
     fn factory(&self) -> String {

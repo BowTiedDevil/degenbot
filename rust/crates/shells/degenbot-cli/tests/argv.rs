@@ -5,6 +5,7 @@
 //! contract, not the rendering.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use clap::Parser as _;
 use degenbot_cli::argv::{console_surfaces, resolve_with_env, Cli};
@@ -81,8 +82,83 @@ fn database_arms_round_trip() {
     );
     assert_eq!(
         resolve(&["degenbot", "database", "status"]),
-        Command::Database(DatabaseCommand::Status)
+        Command::Database(DatabaseCommand::Status { json: false })
     );
+    assert_eq!(
+        resolve(&["degenbot", "database", "status", "--json"]),
+        Command::Database(DatabaseCommand::Status { json: true })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "database",
+            "restore",
+            "--source",
+            "/tmp/backup.db",
+            "--destination",
+            "/tmp/degenbot.db",
+            "--expect-sha256",
+            "abc",
+            "--expect-schema-version",
+            "23",
+            "--row-probe",
+            "{\"sql\":\"SELECT 1\",\"expected\":1}",
+            "--previous-binary",
+            "/tmp/previous-degenbot",
+            "--force",
+            "--json",
+        ]),
+        Command::Database(DatabaseCommand::Restore {
+            source: Some(PathBuf::from("/tmp/backup.db")),
+            destination: Some(PathBuf::from("/tmp/degenbot.db")),
+            expect_sha256: Some("abc".to_string()),
+            expect_schema_version: Some(23),
+            row_probes: vec!["{\"sql\":\"SELECT 1\",\"expected\":1}".to_string()],
+            previous_binary: Some(PathBuf::from("/tmp/previous-degenbot")),
+            force: true,
+            json: true,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "database",
+            "restore",
+            "--recover",
+            "/tmp/degenbot.db"
+        ]),
+        Command::Database(DatabaseCommand::Recover {
+            destination: PathBuf::from("/tmp/degenbot.db"),
+            json: false,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "database",
+            "restore",
+            "--recover",
+            "/tmp/degenbot.db",
+            "--json"
+        ]),
+        Command::Database(DatabaseCommand::Recover {
+            destination: PathBuf::from("/tmp/degenbot.db"),
+            json: true,
+        })
+    );
+    let cli = parse(&[
+        "degenbot",
+        "database",
+        "restore",
+        "--recover",
+        "/tmp/degenbot.db",
+        "--source",
+        "/tmp/backup.db",
+    ]);
+    assert!(matches!(
+        resolve_with_env(&cli, &empty_env()),
+        Err(CliError::InvalidArgument(message)) if message.contains("recovery-only")
+    ));
     assert_eq!(
         resolve(&[
             "degenbot",
@@ -216,6 +292,35 @@ fn pool_reset_names_exactly_one_exchange() {
             name: "uniswap_v3".to_string(),
             dry_run: false,
         })
+    );
+    assert_eq!(
+        resolve(&["degenbot", "pool", "status", "--chain", "base"]),
+        Command::Pool(PoolCommand::Status {
+            chain: "base".to_string(),
+            name: None,
+            json: false,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "status",
+            "--chain",
+            "8453",
+            "--name",
+            "uniswap_v3",
+            "--json"
+        ]),
+        Command::Pool(PoolCommand::Status {
+            chain: "8453".to_string(),
+            name: Some("uniswap_v3".to_string()),
+            json: true,
+        })
+    );
+    assert!(
+        Cli::try_parse_from(["degenbot", "pool", "status"]).is_err(),
+        "pool status requires --chain"
     );
     assert_eq!(
         resolve(&[

@@ -5,16 +5,20 @@ use std::path::PathBuf;
 
 use alloy::primitives::U256;
 use degenbot_db::aave_lifecycle::AaveResetClearOutcome;
-use degenbot_db::ops::{HealReport, UpgradeOutcome};
+use degenbot_db::ops::{
+    restore_manifest_path, HealReport, RecoverOutcome, RestoreReport, UpgradeOutcome,
+};
 use degenbot_db::sync::{
-    ClearAck, DeclaredClear, FenceIdentity, Health, PendingAction, RecordOrigin, RecordedMode,
-    RunId, StopReason, TerminalDisposition, HEARTBEAT_STALE_MS,
+    ClearAck, DeclaredClear, FenceIdentity, Health, PendingAction, ProjectionFamily, RecordOrigin,
+    RecordedMode, RunId, StopReason, TerminalDisposition, HEARTBEAT_STALE_MS,
 };
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
-    ContinuousEvidence, CursorOrigin, FenceProbe, PoolResetClearOutcome, SchemaState,
-    UpdaterStatus, UpdaterStatusSnapshot,
+    ContinuousEvidence, CursorOrigin, ExchangeStatusEntry, ExchangeStatusSnapshot,
+    ExchangeSyncStatus, FenceProbe, PoolResetClearOutcome, RunRecord, SchemaState, UpdaterStatus,
+    UpdaterStatusSnapshot,
 };
+use serde_json::{json, Map, Value};
 
 use crate::error::{CliError, ExitCode};
 use crate::pool::PoolFamily;
@@ -45,6 +49,7 @@ impl CommandReport {
                 .map(|entry| entry.outcome.disposition())
                 .max(),
             Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
+            Self::Pool(PoolReport::Status { snapshot, .. }) => snapshot.disposition(),
             _ => None,
         }
     }
@@ -244,10 +249,19 @@ pub enum DryRunKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CutoverOutcome {
-    /// The DB was Alembic-stamped and is now Rust-owned.
+    /// The DB was Alembic-stamped and was converted to the target Rust schema.
     Converted,
-    /// The DB was already Rust-owned; the cutover was a no-op.
+    /// The DB was already Rust-owned at the verified current target; cutover
+    /// was a true no-op (no re-stamp).
     AlreadyRustOwned,
+    /// A recognized legacy-shaped Rust-owned mismatch was transformed to the
+    /// target schema and stamped at v24.
+    RepairedShape {
+        /// The unusable pre-v24 stamp the shape was claimed under.
+        from: u32,
+        /// The stamp written last after target verification.
+        to: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,10 +307,23 @@ pub enum DatabaseReport {
         path: PathBuf,
         outcome: ClearUpdaterOutcome,
     },
+    /// A normal `database restore` completed against the destination.
+    Restored {
+        destination: PathBuf,
+        report: RestoreReport,
+        json: bool,
+    },
+    /// A recovery-only `database restore --recover <path>` run.
+    Recovered {
+        destination: PathBuf,
+        outcome: RecoverOutcome,
+        json: bool,
+    },
     /// The read-only updater status snapshot (ADR-112 D11).
     Status {
         path: PathBuf,
         snapshot: UpdaterStatusSnapshot,
+        json: bool,
     },
     /// A `database migrate-pool-sync` plan, and its apply report when it ran.
     MigratePoolSync {
@@ -398,14 +425,20 @@ impl DatabaseReport {
             },
             Self::Cutover { path, outcome, .. } => match outcome {
                 CutoverOutcome::Converted => vec![format!(
-                    "Cut over database at {} from Alembic to Rust ownership (the \
-                     `alembic_version` table was dropped and `_degenbot_db_schema_version` \
-                     was stamped).",
+                    "Cut over database at {} from Alembic to Rust ownership (the legacy \
+                     marker was dropped, the target shape was transformed and verified, and \
+                     `_degenbot_db_schema_version` was stamped).",
                     path.display()
                 )],
                 CutoverOutcome::AlreadyRustOwned => {
-                    vec!["The database is already Rust-owned; cutover was a no-op.".to_string()]
+                    vec!["The database is already Rust-owned at the verified current schema; cutover was a no-op.".to_string()]
                 }
+                CutoverOutcome::RepairedShape { from, to } => vec![format!(
+                    "Repaired the Rust-owned database at {} from the untrusted schema-{from} \
+                     shape to the verified target schema {to} (`_degenbot_db_schema_version` \
+                     stamped last in one transaction).",
+                    path.display()
+                )],
             },
             Self::Healed { path, report } => healed_lines(path, report),
             Self::ClearedUpdater { path, outcome } => cleared_updater_lines(path, outcome),
@@ -443,7 +476,29 @@ impl DatabaseReport {
                 }
                 lines
             }
-            Self::Status { path, snapshot } => updater_status_lines(path, snapshot),
+            Self::Restored {
+                destination,
+                report,
+                json,
+            } => restored_lines(destination, report, *json),
+            Self::Recovered {
+                destination,
+                outcome,
+                json,
+            } => recovered_lines(destination, *outcome, *json),
+            Self::Status {
+                path,
+                snapshot,
+                json,
+            } => {
+                if *json {
+                    vec![crate::operator::render_json_sorted(Some(
+                        &database_status_json(path, snapshot),
+                    ))]
+                } else {
+                    updater_status_lines(path, snapshot)
+                }
+            }
             Self::DryRun { state, kind, .. } => vec![match kind {
                 DryRunKind::Cutover => cutover_dry_run_line(state),
                 DryRunKind::Heal => heal_dry_run_line(state),
@@ -582,10 +637,9 @@ impl ExchangeReport {
 }
 
 /// The facts `pool reset` renders: what the exchange-lifecycle capability read
-/// back from the reset transaction — the cold-boot substrate it left and the
-/// acknowledgement it wrote for the exchange's run record. They are read, never
-/// assumed, and the command runs no update: the next run cold-boots from the
-/// cursor this states.
+/// back from the reset transaction — the configuration, discovery, and per-pool
+/// cursor facts it left, and the acknowledgement it wrote for the exchange's run
+/// record. They are read, never assumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolReinit {
     /// The exchange row's `active` flag after the reset.
@@ -593,11 +647,14 @@ pub struct PoolReinit {
     /// The `pool_managers` rows the exchange holds after the reset: the V4 cold
     /// boot's fetch anchor reads pool ids through them.
     pub managers_retained: i64,
-    /// The cursor origin the reset left — the bootstrap claim, read back.
-    pub cursor_origin: CursorOrigin,
-    /// The numeric marker the reset left: absent, because a cold boot claims no
-    /// position.
-    pub last_update_block: Option<i64>,
+    /// Whether any discovery-state row remains for the exchange after the reset.
+    pub discovery_state_present: bool,
+    /// Whether the exchange still claims genesis coverage after the reset.
+    pub discovery_covered_from_genesis: bool,
+    /// The per-pool cursor rows that remain for the exchange.
+    pub pool_cursors_remaining: i64,
+    /// The event receipt rows that remain for the exchange.
+    pub receipts_remaining: i64,
     /// What the same transaction did about the exchange's run record.
     pub clear: PoolResetClearOutcome,
 }
@@ -621,7 +678,7 @@ pub enum PoolReport {
         /// inherited data recorded one (ADR-111 D13/Q16).
         verified: Option<degenbot_db::VerificationPass>,
     },
-    /// `pool reset`: ONE exchange's purge and cold-boot re-seed.
+    /// `pool reset`: ONE exchange's purge and configuration re-seed.
     Reset {
         chain_id: i64,
         exchange_id: i64,
@@ -633,6 +690,14 @@ pub enum PoolReport {
         dry_run: bool,
         /// The facts the reset transaction verified; `None` on a preview.
         reinit: Option<PoolReinit>,
+    },
+    /// `pool status`: the probe-backed discovery/liquidity/run snapshot for
+    /// one chain's pool exchanges (plus orphan registry records).
+    Status {
+        chain_id: i64,
+        name_filter: Option<String>,
+        snapshot: ExchangeStatusSnapshot,
+        json: bool,
     },
     Verified {
         pool: String,
@@ -669,6 +734,20 @@ impl PoolReport {
                 *dry_run,
                 reinit.as_ref(),
             ),
+            Self::Status {
+                chain_id,
+                name_filter,
+                snapshot,
+                json,
+            } => {
+                if *json {
+                    vec![crate::operator::render_json_sorted(Some(
+                        &pool_status_json(*chain_id, name_filter.as_deref(), snapshot),
+                    ))]
+                } else {
+                    pool_status_lines(*chain_id, snapshot)
+                }
+            }
             Self::Verified {
                 pool,
                 family,
@@ -684,7 +763,7 @@ impl PoolReport {
 /// line stating truthfully whether the target was reached.
 fn coordinated_lines(chain_id: i64, sync: &CoordinatedSync) -> Vec<String> {
     let mut lines = Vec::with_capacity(6 + sync.batches.len() + sync.exchanges.len());
-    let pending = sync.pending();
+    let incomplete = sync.incomplete_count();
     let coverage = render_block(sync.min_synced_through);
     let coverage = coverage.as_str();
     // The derived predicate, not the run's own claim, decides what this report
@@ -694,11 +773,11 @@ fn coordinated_lines(chain_id: i64, sync: &CoordinatedSync) -> Vec<String> {
     if sync.outcome == CoordinatedOutcome::Complete && !sync.is_complete() {
         lines.push(format!(
             "Chain {chain_id}: INCOMPLETE — the run claimed completion but the derived predicate \
-             disagrees: target {}, minimum synced-through coverage {coverage}, {pending} pool(s) \
-             pending.",
+             disagrees: target {}, minimum synced-through coverage {coverage}, {incomplete} pool(s) \
+             incomplete.",
             render_block(sync.target)
         ));
-        push_coordinated_body(&mut lines, sync, &coverage, pending);
+        push_coordinated_body(&mut lines, sync, &coverage, incomplete);
         return lines;
     }
     match &sync.outcome {
@@ -709,20 +788,20 @@ fn coordinated_lines(chain_id: i64, sync: &CoordinatedSync) -> Vec<String> {
             return lines;
         }
         CoordinatedOutcome::Complete => lines.push(format!(
-            "Chain {chain_id}: complete — target {} reached with no pending pool; \
+            "Chain {chain_id}: complete — target {} reached with no incomplete pool; \
              minimum synced-through coverage {coverage}.",
             render_block(sync.target)
         )),
         CoordinatedOutcome::Cancelled if sync.policy.is_follow() => lines.push(format!(
-            "Chain {chain_id}: follow cancelled — operator stop; {pending} pool(s) pending and              minimum synced-through coverage {coverage}; committed batches stay durable."
+            "Chain {chain_id}: follow cancelled — operator stop; {incomplete} pool(s) incomplete and              minimum synced-through coverage {coverage}; committed batches stay durable."
         )),
         CoordinatedOutcome::Cancelled => lines.push(format!(
-            "Chain {chain_id}: cancelled — target {} NOT reached; {pending} pool(s) pending and              minimum synced-through coverage {coverage}; committed batches stay durable.",
+            "Chain {chain_id}: cancelled — target {} NOT reached; {incomplete} pool(s) incomplete and              minimum synced-through coverage {coverage}; committed batches stay durable.",
             render_block(sync.target)
         )),
         CoordinatedOutcome::StepBudget { steps } => lines.push(format!(
             "Chain {chain_id}: INCOMPLETE — the step budget ({steps} steps) was spent before \
-             target {}; {pending} pool(s) pending, minimum synced-through coverage {coverage}.",
+             target {}; {incomplete} pool(s) incomplete, minimum synced-through coverage {coverage}.",
             render_block(sync.target)
         )),
         CoordinatedOutcome::DiscoveryIncomplete {
@@ -732,12 +811,12 @@ fn coordinated_lines(chain_id: i64, sync: &CoordinatedSync) -> Vec<String> {
         } => lines.push(format!(
             "Chain {chain_id}: INCOMPLETE — the discovery census is unreconciled: {candidates} \
              factory-reported pool(s) have no committed row, creation history covered: \
-             {covered_history}, creation range unavailable: {range_unavailable}; {pending} \
-             pool(s) pending, minimum synced-through coverage {coverage} (target {}).",
+             {covered_history}, creation range unavailable: {range_unavailable}; {incomplete} \
+             pool(s) incomplete, minimum synced-through coverage {coverage} (target {}).",
             render_block(sync.target)
         )),
     }
-    push_coordinated_body(&mut lines, sync, coverage, pending);
+    push_coordinated_body(&mut lines, sync, coverage, incomplete);
     lines
 }
 
@@ -769,13 +848,14 @@ fn push_coordinated_body(
     lines: &mut Vec<String>,
     sync: &CoordinatedSync,
     coverage: &str,
-    pending: u64,
+    incomplete: u64,
 ) {
     lines.push(format!(
-        "  pools: {} registered — pending {pending} ({} discovered, {} snapshotting, \
-         {} catching up, {} resnapshot required), ready {}",
+        "  pools: {} registered — incomplete {incomplete} ({} pending, {} missing cursor, \
+         {} snapshotting, {} catching up, {} resnapshot required), ready {}",
         sync.total,
-        sync.discovered,
+        sync.pending,
+        sync.missing_cursor,
         sync.snapshotting,
         sync.catching_up,
         sync.resnapshot_required,
@@ -807,10 +887,12 @@ fn push_coordinated_body(
     }
     for exchange in &sync.exchanges {
         let mut line = format!(
-            "  {}: {} ({} pool(s) pending, coverage {})",
+            "  {}: {} ({} pool(s) incomplete, {} pending, {} missing cursor, coverage {})",
             exchange.name,
             coordinated_stop_text(&exchange.stop),
+            exchange.incomplete,
             exchange.pending,
+            exchange.missing_cursor,
             render_block(exchange.coverage)
         );
         if let Some(frontier) = exchange.scan_frontier {
@@ -878,11 +960,13 @@ fn pool_reset_lines(
     match reinit {
         Some(reinit) => {
             lines.push(format!(
-                "  re-seeded via the cold-boot substrate: exchange row active = {},                  pool_managers rows retained = {}, cursor_origin = {}, last_update_block = {}",
+                "  re-seeded via the configuration substrate: exchange row active = {},                  pool_managers rows retained = {}, discovery state present = {},                  discovery from genesis = {}, pool cursors remaining = {}, receipts remaining = {}",
                 reinit.exchange_activated,
                 reinit.managers_retained,
-                reinit.cursor_origin.as_str(),
-                render_opt_block(reinit.last_update_block.map(|b| u64::try_from(b).unwrap_or(0)))
+                reinit.discovery_state_present,
+                reinit.discovery_covered_from_genesis,
+                reinit.pool_cursors_remaining,
+                reinit.receipts_remaining
             ));
             lines.push(format!("  {}", pool_reset_clear_line(&reinit.clear)));
         }
@@ -1655,6 +1739,85 @@ fn cleared_updater_lines(path: &std::path::Path, outcome: &ClearUpdaterOutcome) 
 /// observation renders as unavailable, never as eligible, and health that
 /// cannot be judged renders as such — a live verdict never implies a chain
 /// observation this read did not take.
+fn restored_lines(destination: &PathBuf, report: &RestoreReport, json: bool) -> Vec<String> {
+    if json {
+        let value = serde_json::json!({
+            "command": "database restore",
+            "outcome": "restored",
+            "source": report.source.display().to_string(),
+            "destination": destination.display().to_string(),
+            "backup_sha256": report.backup_sha256,
+            "schema_version": report.schema_version,
+            "stage_a": "passed",
+            "stage_a_probes": report.stage_a_probes,
+            "stage_b": "passed",
+            "golden_exit_code": report.golden_exit_code,
+            "stage_b_exit_code": report.stage_b_exit_code,
+            "normalized_golden": report.normalized_golden,
+            "commit_phase": "VERIFIED->COMMITTED",
+            "staging": "removed",
+            "validation_copy": "removed",
+            "quarantine": "removed",
+            "manifest": "removed",
+            "fence": "released",
+        });
+        return vec![crate::operator::render_json_sorted(Some(&value))];
+    }
+    vec![
+        format!(
+            "Restored database at {} from backup {} (sha-256 {}, schema version {}).",
+            destination.display(),
+            report.source.display(),
+            report.backup_sha256,
+            report.schema_version,
+        ),
+        format!(
+            "Stage A passed: schema version {}, PRAGMA integrity_check ok, {} row probe(s) verified.",
+            report.schema_version, report.stage_a_probes,
+        ),
+        format!(
+            "Stage B passed: previous release binary status matched the derived golden (golden exit {}, validation exit {}).",
+            report.golden_exit_code, report.stage_b_exit_code,
+        ),
+        "Cleanup completed after VERIFIED/COMMITTED: staging and validation copy removed, quarantine removed, manifest removed last; destination fence released.".to_string(),
+    ]
+}
+
+fn recovered_lines(destination: &PathBuf, outcome: RecoverOutcome, json: bool) -> Vec<String> {
+    let manifest_path = restore_manifest_path(destination);
+    if json {
+        let manifest_state = match outcome {
+            RecoverOutcome::NoManifest => "absent",
+            RecoverOutcome::RolledBack | RecoverOutcome::CompletedCommitted => "removed",
+        };
+        let value = serde_json::json!({
+            "command": "database restore --recover",
+            "outcome": outcome.as_str(),
+            "destination": destination.display().to_string(),
+            "manifest_path": manifest_path.display().to_string(),
+            "manifest": manifest_state,
+            "fence": "released",
+        });
+        return vec![crate::operator::render_json_sorted(Some(&value))];
+    }
+    match outcome {
+        RecoverOutcome::NoManifest => vec![format!(
+            "No restore manifest found at {}; nothing to recover.",
+            destination.display()
+        )],
+        RecoverOutcome::RolledBack => vec![format!(
+            "Recovered interrupted restore at {}: pre-commit rollback restored the original database and sidecars, removed staging/validation/quarantine artifacts, removed manifest {}, and released the destination fence.",
+            destination.display(),
+            manifest_path.display(),
+        )],
+        RecoverOutcome::CompletedCommitted => vec![format!(
+            "Recovered interrupted restore at {}: committed cleanup completed with the published database intact, removed staging/validation/quarantine artifacts, removed manifest {}, and released the destination fence.",
+            destination.display(),
+            manifest_path.display(),
+        )],
+    }
+}
+
 fn updater_status_lines(path: &std::path::Path, snapshot: &UpdaterStatusSnapshot) -> Vec<String> {
     let mut lines = vec![format!(
         "Updater status for {}: {} projection(s), {} with a run record; snapshot at {} ms.",
@@ -1663,12 +1826,28 @@ fn updater_status_lines(path: &std::path::Path, snapshot: &UpdaterStatusSnapshot
         snapshot.recorded(),
         snapshot.taken_at_ms()
     )];
-    for entry in snapshot.entries() {
-        lines.push(updater_status_entry_line(entry));
-        lines.push(updater_cursor_line(entry));
-        lines.push(updater_continuous_line(entry));
-        lines.extend(updater_record_lines(entry));
-        lines.push(updater_health_line(entry));
+    for row in snapshot.entries() {
+        lines.push(updater_status_entry_line(row));
+        if matches!(row.family(), ProjectionFamily::PoolExchange { .. }) {
+            match row.exchange_sync() {
+                Some(sync) => {
+                    lines.push(format!("{DISCOVERY_PREFIX}{}", sync.discovery.text()));
+                    lines.push(format!("{LIQUIDITY_PREFIX}{}", sync.liquidity.text()));
+                }
+                None => {
+                    lines.push(format!(
+                        "{DISCOVERY_PREFIX}unavailable (exchange configuration missing (orphan run))"
+                    ));
+                    lines.push(format!(
+                        "{LIQUIDITY_PREFIX}unavailable (exchange configuration missing (orphan run))"
+                    ));
+                }
+            }
+        }
+        lines.push(updater_cursor_line(row));
+        lines.push(updater_continuous_line(row));
+        lines.extend(updater_record_lines(row));
+        lines.push(updater_health_line(row));
     }
     lines.push(snapshot.disposition().map_or_else(
         || "No updater run records.".to_string(),
@@ -1691,7 +1870,7 @@ fn updater_status_lines(path: &std::path::Path, snapshot: &UpdaterStatusSnapshot
 fn updater_status_entry_line(entry: &UpdaterStatus) -> String {
     let key = entry.key();
     entry.registration().map_or_else(
-        || format!("{key} (no projection row)"),
+        || format!("{key} (no projection row; exchange configuration missing (orphan run))"),
         |registered| {
             format!(
                 "{key} ({}, chain {}, {})",
@@ -1889,6 +2068,592 @@ fn updater_health_line(entry: &UpdaterStatus) -> String {
     format!("{PREFIX}{verdict}")
 }
 
+const DISCOVERY_PREFIX: &str = "  discovery:  ";
+const LIQUIDITY_PREFIX: &str = "  liquidity:  ";
+const POOL_RUN_PREFIX: &str = "  run:        ";
+const POOL_HEALTH_PREFIX: &str = "  health:     ";
+
+fn health_label(health: Health) -> &'static str {
+    match health {
+        Health::NotApplicable => "not_applicable",
+        Health::Compromised => "compromised",
+        Health::Stale => "stale",
+        Health::Lagging => "lagging",
+        Health::Live => "live",
+    }
+}
+
+fn fence_probe_label(fence: FenceProbe) -> &'static str {
+    match fence {
+        FenceProbe::Missing => "missing",
+        FenceProbe::Free(_) => "free",
+        FenceProbe::Held(_) => "held",
+    }
+}
+
+fn fence_probe_identity(fence: FenceProbe) -> Option<FenceIdentity> {
+    match fence {
+        FenceProbe::Missing => None,
+        FenceProbe::Free(identity) | FenceProbe::Held(identity) => Some(identity),
+    }
+}
+
+fn fence_detail_text(record: Option<&RunRecord>, fence: FenceProbe) -> String {
+    match fence {
+        FenceProbe::Missing => "fence missing".to_string(),
+        FenceProbe::Free(identity) => match record.and_then(|record| record.fence) {
+            Some(recorded) if recorded != identity => "fence replaced".to_string(),
+            _ => "fence free".to_string(),
+        },
+        FenceProbe::Held(identity) => match record.and_then(|record| record.fence) {
+            Some(recorded) if recorded != identity => "fence replaced".to_string(),
+            _ => "fence held".to_string(),
+        },
+    }
+}
+
+fn owner_bracket(record: &RunRecord) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(run_id) = record.run_id {
+        parts.push(format!("run {}", run_id.get()));
+    }
+    if let Some(writer_epoch) = record.writer_epoch {
+        parts.push(format!("epoch {}", writer_epoch.get()));
+    }
+    if let Some(process_id) = record.process_id {
+        parts.push(format!("pid {process_id}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("[{}]", parts.join(" ")))
+    }
+}
+
+fn pool_run_lines(
+    record: Option<&RunRecord>,
+    fence: FenceProbe,
+    health: Health,
+    heartbeat_age_ms: Option<i64>,
+) -> Vec<String> {
+    let health_line = if matches!(health, Health::Compromised | Health::Stale) {
+        format!(
+            "{POOL_HEALTH_PREFIX}{} ({})",
+            health_label(health),
+            fence_detail_text(record, fence)
+        )
+    } else {
+        format!("{POOL_HEALTH_PREFIX}{}", health_label(health))
+    };
+    match record {
+        None => vec![format!("{POOL_RUN_PREFIX}none"), health_line],
+        Some(record) if record.origin == RecordOrigin::Diagnostic => vec![
+            format!("{POOL_RUN_PREFIX}none (diagnostic record)"),
+            health_line,
+        ],
+        Some(record) if !record.is_active() => {
+            let owner = owner_bracket(record)
+                .map(|bracket| format!(" {bracket}"))
+                .unwrap_or_default();
+            vec![
+                format!(
+                    "{POOL_RUN_PREFIX}{} ({}, {}){owner}",
+                    record.lifecycle.as_str(),
+                    record.stop_reason.map_or("none", StopReason::as_str),
+                    record.disposition.as_str()
+                ),
+                health_line,
+            ]
+        }
+        Some(record) => {
+            let mut line = format!(
+                "{POOL_RUN_PREFIX}{} health {}",
+                record.lifecycle.as_str(),
+                health_label(health)
+            );
+            if let Some(bracket) = owner_bracket(record) {
+                line.push(' ');
+                line.push_str(&bracket);
+            }
+            line.push_str(&format!(
+                " observed head {}",
+                record
+                    .observed_head
+                    .map_or_else(|| "unknown".to_string(), |block| block.to_string())
+            ));
+            line.push_str(&format!(
+                " heartbeat age {}",
+                heartbeat_age_ms.map_or_else(|| "unknown".to_string(), |age| format!("{age} ms"))
+            ));
+            if matches!(health, Health::Compromised | Health::Stale) {
+                line.push(' ');
+                line.push_str(&fence_detail_text(Some(record), fence));
+            }
+            vec![line, health_line]
+        }
+    }
+}
+
+fn pool_status_entry_lines(entry: &ExchangeStatusEntry) -> Vec<String> {
+    let mut lines = Vec::new();
+    match (entry.orphan, entry.exchange_sync.as_ref()) {
+        (true, _) => {
+            lines.push(format!(
+                "{} pool-exchange:{} [orphan] exchange configuration missing (orphan run)",
+                entry.chain_id, entry.exchange_id
+            ));
+            lines.push(format!(
+                "{DISCOVERY_PREFIX}unavailable (exchange configuration missing (orphan run))"
+            ));
+            lines.push(format!(
+                "{LIQUIDITY_PREFIX}unavailable (exchange configuration missing (orphan run))"
+            ));
+        }
+        (false, Some(sync)) => {
+            lines.push(format!(
+                "{} {} {}",
+                entry.chain_id,
+                entry.name.as_deref().unwrap_or("unknown"),
+                if entry.active == Some(true) {
+                    "active"
+                } else {
+                    "inactive"
+                }
+            ));
+            lines.push(format!("{DISCOVERY_PREFIX}{}", sync.discovery.text()));
+            lines.push(format!("{LIQUIDITY_PREFIX}{}", sync.liquidity.text()));
+        }
+        (false, None) => {
+            lines.push(format!(
+                "{} {} {}",
+                entry.chain_id,
+                entry.name.as_deref().unwrap_or("unknown"),
+                if entry.active == Some(true) {
+                    "active"
+                } else {
+                    "inactive"
+                }
+            ));
+            lines.push(format!(
+                "{DISCOVERY_PREFIX}unavailable (no exchange_sync_status row)"
+            ));
+            lines.push(format!(
+                "{LIQUIDITY_PREFIX}unavailable (no exchange_sync_status row)"
+            ));
+        }
+    }
+    lines.extend(pool_run_lines(
+        entry.record.as_ref(),
+        entry.fence,
+        entry.health,
+        entry.heartbeat_age_ms,
+    ));
+    lines
+}
+
+fn pool_status_lines(chain_id: i64, snapshot: &ExchangeStatusSnapshot) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Pool status for chain {chain_id}: {} exchange(s), {} with a run record; snapshot at {} ms.",
+        snapshot.len(),
+        snapshot.recorded(),
+        snapshot.taken_at_ms()
+    )];
+    for entry in snapshot.entries() {
+        lines.extend(pool_status_entry_lines(entry));
+    }
+    lines.push(snapshot.disposition().map_or_else(
+        || "No pool exchange run records.".to_string(),
+        |disposition| {
+            format!(
+                "Most severe outstanding disposition: {} ({} record(s)).",
+                disposition.as_str(),
+                snapshot.recorded()
+            )
+        },
+    ));
+    lines.push(
+        "Read-only: exchange configuration, discovery state, sync view, registry records, and fence probes only; no chain observation, no maintenance hold."
+            .to_string(),
+    );
+    lines
+}
+
+fn record_supervisor_disposition(record: Option<&RunRecord>) -> Option<TerminalDisposition> {
+    let record = record?;
+    match record.disposition {
+        TerminalDisposition::InterventionRequired if record.clear_satisfied() => None,
+        disposition => Some(disposition),
+    }
+}
+
+fn run_record_json(record: &RunRecord) -> Value {
+    let fence = record.fence.as_ref();
+    json!({
+        "projection": record.projection,
+        "run_id": record.run_id.map(RunId::get),
+        "writer_epoch": record.writer_epoch.map(|epoch| epoch.get()),
+        "process_id": record.process_id,
+        "mode": record.mode.as_ref().map(RecordedMode::as_str),
+        "lifecycle": record.lifecycle.as_str(),
+        "stop_reason": record.stop_reason.map(StopReason::as_str),
+        "cursor": record.cursor,
+        "cursor_hash": record.cursor_hash,
+        "cursor_origin": record.cursor_origin.map(CursorOrigin::as_str),
+        "observed_head": record.observed_head,
+        "observed_finalized": record.observed_finalized,
+        "heartbeat_at_ms": record.heartbeat_at_ms,
+        "started_at_ms": record.started_at_ms,
+        "stopped_at_ms": record.stopped_at_ms,
+        "fence_device": fence.map(|identity| identity.device),
+        "fence_inode": fence.map(|identity| identity.inode),
+        "disposition": record.disposition.as_str(),
+        "record_origin": record.origin.as_str(),
+        "record_version": record.record_version,
+        "last_error": record.last_error,
+        "predecessor_run_id": record.predecessor_run_id.map(RunId::get),
+        "superseded_origin": record.superseded_origin.map(RecordOrigin::as_str),
+        "clear_satisfied": record.clear_satisfied(),
+    })
+}
+
+fn insert_discovery_liquidity(map: &mut Map<String, Value>, sync: Option<&ExchangeSyncStatus>) {
+    if let Some(sync) = sync {
+        map.insert(
+            "discovery_state".to_string(),
+            json!(sync.discovery.state.as_str()),
+        );
+        map.insert(
+            "discovery_state_present".to_string(),
+            json!(sync.discovery.state_present),
+        );
+        map.insert(
+            "discovery_from_genesis".to_string(),
+            json!(sync.discovery.from_genesis),
+        );
+        map.insert(
+            "discovery_scanned".to_string(),
+            json!(sync.discovery.scanned),
+        );
+        map.insert(
+            "discovery_scanned_block".to_string(),
+            json!(sync.discovery.scanned_block),
+        );
+        map.insert(
+            "discovery_scanned_hash".to_string(),
+            json!(sync.discovery.scanned_hash),
+        );
+        map.insert("discovery_origin".to_string(), json!(sync.discovery.origin));
+        map.insert("total_pools".to_string(), json!(sync.liquidity.total_pools));
+        map.insert(
+            "pending_pools".to_string(),
+            json!(sync.liquidity.pending_pools),
+        );
+        map.insert(
+            "missing_cursor_pools".to_string(),
+            json!(sync.liquidity.missing_cursor_pools),
+        );
+        map.insert(
+            "snapshotting_pools".to_string(),
+            json!(sync.liquidity.snapshotting_pools),
+        );
+        map.insert(
+            "catching_up_pools".to_string(),
+            json!(sync.liquidity.catching_up_pools),
+        );
+        map.insert("ready_pools".to_string(), json!(sync.liquidity.ready_pools));
+        map.insert(
+            "resnapshot_required_pools".to_string(),
+            json!(sync.liquidity.resnapshot_required_pools),
+        );
+        map.insert(
+            "incomplete_pools".to_string(),
+            json!(sync.liquidity.incomplete_pools),
+        );
+        map.insert(
+            "liquidity_coverage_floor".to_string(),
+            json!(sync.liquidity.liquidity_coverage_floor),
+        );
+        map.insert(
+            "snapshot_floor".to_string(),
+            json!(sync.liquidity.snapshot_floor),
+        );
+    } else {
+        for key in [
+            "discovery_state",
+            "discovery_state_present",
+            "discovery_from_genesis",
+            "discovery_scanned",
+            "discovery_scanned_block",
+            "discovery_scanned_hash",
+            "discovery_origin",
+            "total_pools",
+            "pending_pools",
+            "missing_cursor_pools",
+            "snapshotting_pools",
+            "catching_up_pools",
+            "ready_pools",
+            "resnapshot_required_pools",
+            "incomplete_pools",
+            "liquidity_coverage_floor",
+            "snapshot_floor",
+        ] {
+            map.insert(key.to_string(), Value::Null);
+        }
+    }
+}
+
+fn insert_run_fields(
+    map: &mut Map<String, Value>,
+    record: Option<&RunRecord>,
+    fence: FenceProbe,
+    health: Health,
+    heartbeat_age_ms: Option<i64>,
+) {
+    map.insert(
+        "run".to_string(),
+        record.map_or(Value::Null, run_record_json),
+    );
+    map.insert("run_health".to_string(), json!(health_label(health)));
+    map.insert(
+        "run_id".to_string(),
+        json!(record.and_then(|record| record.run_id.map(RunId::get))),
+    );
+    map.insert(
+        "writer_epoch".to_string(),
+        json!(record.and_then(|record| record.writer_epoch.map(|epoch| epoch.get()))),
+    );
+    map.insert(
+        "process_id".to_string(),
+        json!(record.and_then(|record| record.process_id)),
+    );
+    map.insert(
+        "record_origin".to_string(),
+        json!(record.map(|record| record.origin.as_str())),
+    );
+    map.insert(
+        "fence_device".to_string(),
+        json!(record.and_then(|record| record.fence.as_ref().map(|identity| identity.device))),
+    );
+    map.insert(
+        "fence_inode".to_string(),
+        json!(record.and_then(|record| record.fence.as_ref().map(|identity| identity.inode))),
+    );
+    map.insert(
+        "record_version".to_string(),
+        json!(record.map(|record| record.record_version)),
+    );
+    map.insert(
+        "run_lifecycle".to_string(),
+        json!(record.map(|record| record.lifecycle.as_str())),
+    );
+    map.insert(
+        "run_mode".to_string(),
+        json!(record.and_then(|record| record.mode.as_ref().map(RecordedMode::as_str))),
+    );
+    map.insert(
+        "run_observed_head".to_string(),
+        json!(record.and_then(|record| record.observed_head)),
+    );
+    map.insert(
+        "run_stop_reason".to_string(),
+        json!(record.and_then(|record| record.stop_reason.map(StopReason::as_str))),
+    );
+    map.insert(
+        "run_disposition".to_string(),
+        json!(record.map(|record| record.disposition.as_str())),
+    );
+    map.insert(
+        "run_heartbeat_at_ms".to_string(),
+        json!(record.and_then(|record| record.heartbeat_at_ms)),
+    );
+    map.insert(
+        "run_started_at_ms".to_string(),
+        json!(record.and_then(|record| record.started_at_ms)),
+    );
+    map.insert(
+        "run_last_error".to_string(),
+        json!(record.and_then(|record| record.last_error.as_deref())),
+    );
+    map.insert(
+        "supervisor_disposition".to_string(),
+        json!(record_supervisor_disposition(record).map(TerminalDisposition::as_str)),
+    );
+    map.insert("heartbeat_age_ms".to_string(), json!(heartbeat_age_ms));
+    map.insert("fence_state".to_string(), json!(fence_probe_label(fence)));
+    map.insert(
+        "fence_probe_device".to_string(),
+        json!(fence_probe_identity(fence).map(|identity| identity.device)),
+    );
+    map.insert(
+        "fence_probe_inode".to_string(),
+        json!(fence_probe_identity(fence).map(|identity| identity.inode)),
+    );
+}
+
+fn continuous_evidence_json(evidence: Option<ContinuousEvidence>) -> Value {
+    match evidence {
+        None => Value::Null,
+        Some(ContinuousEvidence::NotEvaluated) => json!({
+            "kind": "not_evaluated",
+        }),
+        Some(ContinuousEvidence::Eligible {
+            observed_finalized,
+            observed_at_ms,
+        }) => json!({
+            "kind": "eligible",
+            "observed_finalized": observed_finalized,
+            "observed_at_ms": observed_at_ms,
+        }),
+        Some(ContinuousEvidence::ResetRequired {
+            observed_finalized,
+            observed_at_ms,
+        }) => json!({
+            "kind": "continuous_reset_required",
+            "observed_finalized": observed_finalized,
+            "observed_at_ms": observed_at_ms,
+        }),
+        Some(ContinuousEvidence::Unavailable { eligibility }) => json!({
+            "kind": "unavailable",
+            "stored_eligibility": eligibility.as_str(),
+        }),
+    }
+}
+
+fn database_status_entry_json(entry: &UpdaterStatus) -> Value {
+    let family = entry.family();
+    let registration = entry.registration();
+    let (chain_id, exchange_id, market_id) = match family {
+        ProjectionFamily::PoolExchange {
+            chain_id,
+            exchange_id,
+        } => (Some(chain_id), Some(exchange_id), None),
+        ProjectionFamily::AaveMarket(market_id) => (
+            registration.map(|row| row.chain_id()),
+            None,
+            Some(market_id),
+        ),
+    };
+    let mut map = Map::new();
+    map.insert("projection_key".to_string(), json!(entry.key()));
+    map.insert(
+        "family".to_string(),
+        json!(match family {
+            ProjectionFamily::AaveMarket(_) => "aave_market",
+            ProjectionFamily::PoolExchange { .. } => "pool_exchange",
+        }),
+    );
+    map.insert("orphan".to_string(), json!(registration.is_none()));
+    map.insert("chain_id".to_string(), json!(chain_id));
+    map.insert("exchange_id".to_string(), json!(exchange_id));
+    map.insert("market_id".to_string(), json!(market_id));
+    map.insert(
+        "name".to_string(),
+        json!(registration.map(|row| row.name())),
+    );
+    map.insert(
+        "active".to_string(),
+        json!(registration.map(|row| row.active())),
+    );
+    insert_discovery_liquidity(&mut map, entry.exchange_sync());
+    let cursor = entry.cursor();
+    map.insert(
+        "cursor_origin".to_string(),
+        json!(cursor
+            .and_then(|cursor| cursor.origin())
+            .map(CursorOrigin::as_str)),
+    );
+    map.insert(
+        "cursor_block".to_string(),
+        json!(cursor.and_then(|cursor| cursor.block())),
+    );
+    map.insert(
+        "cursor_hash".to_string(),
+        json!(cursor.and_then(|cursor| cursor.hash())),
+    );
+    map.insert(
+        "continuous_eligibility".to_string(),
+        json!(cursor.map(|cursor| cursor.continuous().eligibility.as_str())),
+    );
+    map.insert(
+        "continuous_observed_finalized".to_string(),
+        json!(cursor.and_then(|cursor| cursor.continuous().observed_finalized)),
+    );
+    map.insert(
+        "continuous_observed_at_ms".to_string(),
+        json!(cursor.and_then(|cursor| cursor.continuous().observed_at_ms)),
+    );
+    map.insert(
+        "continuous_evidence".to_string(),
+        continuous_evidence_json(entry.evidence()),
+    );
+    insert_run_fields(
+        &mut map,
+        entry.record(),
+        entry.fence(),
+        entry.health(),
+        entry.heartbeat_age_ms(),
+    );
+    Value::Object(map)
+}
+
+fn database_status_json(path: &std::path::Path, snapshot: &UpdaterStatusSnapshot) -> Value {
+    let entries: Vec<Value> = snapshot
+        .entries()
+        .iter()
+        .map(database_status_entry_json)
+        .collect();
+    json!({
+        "command": "database status",
+        "path": path.display().to_string(),
+        "snapshot_at_ms": snapshot.taken_at_ms(),
+        "projections": snapshot.len(),
+        "records": snapshot.recorded(),
+        "disposition": snapshot.disposition().map(TerminalDisposition::as_str),
+        "entries": entries,
+    })
+}
+
+fn pool_status_entry_json(entry: &ExchangeStatusEntry) -> Value {
+    let mut map = Map::new();
+    map.insert("projection_key".to_string(), json!(entry.projection_key));
+    map.insert("orphan".to_string(), json!(entry.orphan));
+    map.insert("chain_id".to_string(), json!(entry.chain_id));
+    map.insert("exchange_id".to_string(), json!(entry.exchange_id));
+    map.insert("name".to_string(), json!(entry.name));
+    map.insert("active".to_string(), json!(entry.active));
+    insert_discovery_liquidity(&mut map, entry.exchange_sync.as_ref());
+    insert_run_fields(
+        &mut map,
+        entry.record.as_ref(),
+        entry.fence,
+        entry.health,
+        entry.heartbeat_age_ms,
+    );
+    Value::Object(map)
+}
+
+fn pool_status_json(
+    chain_id: i64,
+    name_filter: Option<&str>,
+    snapshot: &ExchangeStatusSnapshot,
+) -> Value {
+    let entries: Vec<Value> = snapshot
+        .entries()
+        .iter()
+        .map(pool_status_entry_json)
+        .collect();
+    json!({
+        "command": "pool status",
+        "chain_id": chain_id,
+        "name": name_filter,
+        "snapshot_at_ms": snapshot.taken_at_ms(),
+        "exchanges": snapshot.len(),
+        "records": snapshot.recorded(),
+        "disposition": snapshot.disposition().map(TerminalDisposition::as_str),
+        "entries": entries,
+    })
+}
+
 /// A recorded heartbeat's age, as the health line spells it: a record that
 /// carries no heartbeat says so rather than reading as `0 ms old`.
 fn heartbeat_age_text(heartbeat_age_ms: Option<i64>) -> String {
@@ -1900,9 +2665,9 @@ fn heartbeat_age_text(heartbeat_age_ms: Option<i64>) -> String {
 
 /// The `heal` success / no-op text.
 fn healed_lines(path: &std::path::Path, report: &HealReport) -> Vec<String> {
-    if matches!(report.old_state, SchemaState::RustOwned { .. }) {
+    if matches!(report.old_state, SchemaState::RustOwned { .. }) && report.rows_copied.is_empty() {
         return vec![format!(
-            "Database at {} is already Rust-owned; heal is a no-op (no copy, no .bak).",
+            "Database at {} is already Rust-owned at the verified current schema; heal is a no-op (no copy, no .bak).",
             path.display()
         )];
     }
@@ -1930,8 +2695,17 @@ pub fn cutover_dry_run_line(state: &SchemaState) -> String {
             "Schema state: {label}. Would cutover from Alembic to Rust ownership (drop \
              `alembic_version`, stamp `_degenbot_db_schema_version`)."
         ),
+        SchemaState::RustOwned { schema_version }
+            if *schema_version < degenbot_db::schema::RUST_SCHEMA_VERSION =>
+        {
+            format!(
+                "Schema state: {label}. Rust-owned at schema {schema_version}; cutover \
+                 transforms a recognized legacy-shaped mismatch to the verified target \
+                 schema, but a well-formed database behind the binary must be upgraded."
+            )
+        }
         SchemaState::RustOwned { .. } => {
-            format!("Schema state: {label}. Already Rust-owned — cutover is a no-op.")
+            format!("Schema state: {label}. Already Rust-owned at the verified target — cutover is a no-op.")
         }
         SchemaState::FreshStandalone { .. } => {
             format!("Schema state: {label}. No legacy history — nothing to cutover.")
@@ -1952,8 +2726,17 @@ pub fn heal_dry_run_line(state: &SchemaState) -> String {
              rows, drop alembic_version, stamp _degenbot_db_schema_version, atomic-swap with \
              a *.bak backup."
         ),
+        SchemaState::RustOwned { schema_version }
+            if *schema_version < degenbot_db::schema::RUST_SCHEMA_VERSION =>
+        {
+            format!(
+                "Schema state: {label}. Rust-owned at schema {schema_version}; heal \
+                 transforms a recognized legacy-shaped mismatch, refuses a well-formed \
+                 behind database (run database upgrade), and refuses a malformed shape."
+            )
+        }
         SchemaState::RustOwned { .. } => {
-            format!("Schema state: {label}. Already Rust-owned — heal is a no-op.")
+            format!("Schema state: {label}. Already Rust-owned at the verified target — heal is a no-op.")
         }
         SchemaState::FreshStandalone { .. } => format!(
             "Schema state: {label}. Empty file — heal produces a fresh RustOwned DB (0 rows \

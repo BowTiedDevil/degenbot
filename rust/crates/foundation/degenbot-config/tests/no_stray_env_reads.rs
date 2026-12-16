@@ -179,6 +179,10 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
             "crates/shells/degenbot-python/src/diagnostics/thread_registry.rs",
             &["DEGENBOT_STATE_LOCK_DIAG"][..], // test stance (feature-gated)
         );
+        m.insert(
+            "crates/foundation/degenbot-db/src/restore.rs",
+            &["DEGENBOT_RESTORE_FAULT"][..], // test-only restore drill fault-injection hook; never configures production boot
+        );
         // Refusal and plumbing. The ADR-043 §5 retired-name boot detection
         // reads the env by iterating a closed list (`RETIRED_ENV_NAMES`), so
         // the name is computed at the call site; detection only -- no alias is

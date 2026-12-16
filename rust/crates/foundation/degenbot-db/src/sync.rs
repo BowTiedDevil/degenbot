@@ -15,14 +15,9 @@
 //!   heartbeat compare-and-swap on the run identity and epoch, terminal
 //!   outcomes, guarded clear acknowledgements pinned to a record version, and
 //!   run-less diagnostics that carry a predecessor instead of an epoch.
-//! - [`pool_chunk`] is the typed atomic chunk capability across one chain's
-//!   exchanges: one sorted multi-scope guard, one run admitting every scope, and
-//!   one transaction per chunk combining the driver's relational apply with every
-//!   exchange row's marker/origin compare-and-swap, every per-scope registry
-//!   mirror, and every held fence reconciliation. A pool cursor states one claim
-//!   per phase: `ColdBoot` claims no position, the journal-free catch-up advances
-//!   a `forward` marker, and the baseline converts it to `continuous` with its
-//!   hash-bearing anchor (ADR-111 D2/D3/D4, ADR-112 D5/D6).
+//! - [`pool_chunk`] is the typed relational apply surface the coordinator's
+//!   chunk transaction mints around the driver's pool-row and liquidity writes
+//!   (ADR-111 D3, ADR-112 D5/D6); liquidity progress lives in per-pool cursors.
 //! - [`continuous`] is the continuous run and its atomic chunk: the lifecycle
 //!   driver over one observation round at a time, the typed recovery-evidence
 //!   identities, and one transaction per block combining the protocol's
@@ -104,17 +99,11 @@ pub use lifecycle::{
     Machine, Mode, PendingAction, RecordOrigin, RecordedMode, RunStop, StopReason,
     TerminalDisposition,
 };
-pub use pool_chunk::{
-    run_pool_chunk, PoolChunkApply, PoolChunkCompletion, PoolChunkError, PoolChunkEvidence,
-    PoolChunkTx, PoolChunkWriter, PoolCommittedChunk, PoolCursor, PoolScope,
-};
+pub use pool_chunk::PoolChunkApply;
 pub use pool_continuous::{
-    apply_pool_recovery, decode_checkpoint, decode_snapshot, encode_checkpoint, encode_snapshot,
-    plan_pool_recovery, reap_pool_evidence, record_follow_evidence, write_pool_baseline,
-    PoolCheckpointEncoding, PoolDeltaEncoding, PoolEvidenceError, PoolFollowEvidence,
-    PoolReapReport, PoolRecoveryPlan, PoolRecoveryRefusal, PoolRecoveryReport, PoolStamp,
-    PoolStateSet, PoolStateSnapshot, PoolSubject, PoolTickRow, SurvivingAnchor, TouchedPool,
-    POOL_CHECKPOINT_ENCODING_VERSION, POOL_DELTA_ENCODING_VERSION,
+    decode_checkpoint, decode_snapshot, encode_checkpoint, encode_snapshot, PoolCheckpointEncoding,
+    PoolDeltaEncoding, PoolEvidenceError, PoolStamp, PoolStateSet, PoolStateSnapshot, PoolSubject,
+    PoolTickRow, TouchedPool, POOL_CHECKPOINT_ENCODING_VERSION, POOL_DELTA_ENCODING_VERSION,
 };
 pub use pool_coordinator_run::PoolCoordinatorRun;
 pub use pool_sync::{

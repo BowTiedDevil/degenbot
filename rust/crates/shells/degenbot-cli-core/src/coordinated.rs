@@ -64,11 +64,12 @@ pub(crate) fn coordinator_state_lines(database: &PoolUpdaterDb<'_>, chain_id: i6
     for spec in &specs {
         if let Ok(report) = database.pool_sync_report(spec.id) {
             lines.push(format!(
-                "  {}: {} of {} pool(s) pending ({} discovered, {} catching up,                  {} resnapshot required), minimum synced-through coverage {}",
+                "  {}: {} of {} pool(s) incomplete ({} pending, {} missing cursor, {} catching up,                  {} resnapshot required), minimum synced-through coverage {}",
                 spec.name,
-                report.pending_count(),
+                report.incomplete_count(),
                 report.total(),
-                report.discovered(),
+                report.pending(),
+                report.missing_cursor(),
                 report.catching_up(),
                 report.resnapshot_required(),
                 report.min_synced_through().map_or_else(

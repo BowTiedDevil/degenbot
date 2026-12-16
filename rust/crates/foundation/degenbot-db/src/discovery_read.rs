@@ -9,7 +9,7 @@
 //!
 //! - the base `pools` row (`id` / `address` / `chain` / `kind` / `token0_id` / `token1_id` / `exchange_id`),
 //! - the `token0` / `token1` `erc20_tokens` rows (address + decimals + name / symbol),
-//! - the owning `exchanges` row (name / `active` / `last_update_block` / factory / deployer),
+//! - the owning configuration-only `exchanges` row (name / `active` / factory / deployer),
 //! - per-family detail: V2 fees + Aerodrome `stable`; V3 fees + `tick_spacing` + the liquidity-update marker; V4 `pool_hash` / `hooks` / currencies + fees + `tick_spacing` + the resolving `pool_managers` row (address + `state_view`).
 //!
 //! # Read-only + held-snapshot discipline
@@ -198,7 +198,7 @@ const V2V3_SELECT_PREFIX: &str = "p.id, p.address, p.chain, p.kind, p.token0_id,
      p.token1_id, p.exchange_id, \
      t0.id, t0.chain, t0.address, t0.name, t0.symbol, t0.decimals, \
      t1.id, t1.chain, t1.address, t1.name, t1.symbol, t1.decimals, \
-     e.id, e.chain_id, e.name, e.active, e.last_update_block, e.factory, e.deployer";
+     e.id, e.chain_id, e.name, e.active, e.factory, e.deployer";
 
 /// Join clause shared by every V2/V3 union branch.
 const V2V3_JOINS: &str = "FROM pools p \
@@ -261,7 +261,7 @@ fn v4_select() -> String {
          pm.id, pm.address, pm.chain, pm.kind, pm.state_view, pm.exchange_id, \
          t0.id, t0.chain, t0.address, t0.name, t0.symbol, t0.decimals, \
          t1.id, t1.chain, t1.address, t1.name, t1.symbol, t1.decimals, \
-         e.id, e.chain_id, e.name, e.active, e.last_update_block, e.factory, e.deployer \
+         e.id, e.chain_id, e.name, e.active, e.factory, e.deployer \
          FROM {UNISWAP_V4_POOLS} u \
          JOIN {MANAGED_POOLS} mp ON mp.id = u.managed_pool_id \
          JOIN {POOL_MANAGERS} pm ON pm.id = mp.manager_id \
@@ -305,9 +305,8 @@ fn decode_exchange(row: &Row<'_>, base: usize) -> Result<ExchangeRow, DbError> {
         chain_id: row.get(base + 1)?,
         name: row.get(base + 2)?,
         active: row.get(base + 3)?,
-        last_update_block: row.get(base + 4)?,
-        factory: decode_address(&row.get::<_, String>(base + 5)?)?,
-        deployer: decode_opt_address(row.get::<_, Option<String>>(base + 6)?.as_deref())?,
+        factory: decode_address(&row.get::<_, String>(base + 4)?)?,
+        deployer: decode_opt_address(row.get::<_, Option<String>>(base + 5)?.as_deref())?,
     })
 }
 
@@ -344,9 +343,9 @@ fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
     let token0 = decode_token(row, 7)?;
     let token1 = decode_token(row, 13)?;
     let exchange = decode_exchange(row, 19)?;
-    let fee_token0: i64 = row.get(26)?;
-    let fee_token1: i64 = row.get(27)?;
-    let fee_denominator: i64 = row.get(28)?;
+    let fee_token0: i64 = row.get(25)?;
+    let fee_token1: i64 = row.get(26)?;
+    let fee_denominator: i64 = row.get(27)?;
     if crate::schema::table::is_v2_kind(&kind) {
         return Ok(DiscoveryPoolRow::V2(DiscoveryV2Row {
             pool,
@@ -356,7 +355,7 @@ fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
             fee_token0,
             fee_token1,
             fee_denominator,
-            stable: row.get(29)?,
+            stable: row.get(28)?,
         }));
     }
     if crate::schema::table::is_v3_kind(&kind) {
@@ -368,9 +367,9 @@ fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
             fee_token0,
             fee_token1,
             fee_denominator,
-            tick_spacing: row.get(30)?,
-            liquidity_update_block: row.get(31)?,
-            liquidity_update_log_index: row.get(32)?,
+            tick_spacing: row.get(29)?,
+            liquidity_update_block: row.get(30)?,
+            liquidity_update_log_index: row.get(31)?,
         }));
     }
     Err(DbError::Decode(format!(
@@ -549,8 +548,8 @@ mod tests {
                  INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
                    (1, 1, '0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b', 'A', 'A', 18),
                    (2, 1, '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA', 'B', 'B', 18);
-                 INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-                   (1, 1, 'aerodrome_v2', 1, 100, '0x1AE92F98d07afFD821725Cd463C223c1E8C5A6d2');
+                 INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+                   (1, 1, 'aerodrome_v2', 1, '0x1AE92F98d07afFD821725Cd463C223c1E8C5A6d2');
                  INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
                    (1, '0x7b8c1d2E3f4a5b6c7d8E9f0A1b2C3D4E5f6a7b8c', 1, 'aerodrome_v2', 1, 2, 1),
                    (2, '0x498581fF718922c3f8e6A244956aF099B2652b2b', 1, 'uniswap_v2', 1, 2, 1);
@@ -576,7 +575,6 @@ mod tests {
         assert_eq!(stable.pool.kind, "aerodrome_v2");
         assert_eq!(stable.stable, Some(true), "aerodrome stable flag decoded");
         assert_eq!(stable.fee_denominator, 10_000);
-        assert_eq!(stable.exchange.last_update_block, Some(100));
         assert_eq!(stable.token0.decimals, Some(18));
 
         let DiscoveryPoolRow::V2(plain) = &rows[1] else {

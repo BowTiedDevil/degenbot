@@ -58,14 +58,15 @@ fn stamp(conn: &Connection) -> i64 {
 /// rows, a `liquidity_positions` row (the live data that must survive), and
 /// the schema stamp rolled back to 2.
 fn build_old_db(path: &Path, word_tables: bool) {
-    // 1. Create a current-schema file (the word-value tables are not in the head
-    //    DDL, so the old DB is reconstructed explicitly below).
-    let (db, state) = FixtureDb::open(path).expect("fresh open");
-    assert!(matches!(state, SchemaState::FreshStandalone { .. }));
-    drop(db);
-
-    // 2. Roll it back to the PREVIOUS schema shape + stamp.
+    // Build the old-version fixture from the frozen released baseline shape
+    // rather than the mutable v24 head: a schema-2 file replays the historical
+    // steps, including v10's unconditional query against exchanges.last_update_block.
     let conn = Connection::open(path).unwrap();
+    conn.execute_batch(degenbot_db::migrations::V1_BASELINE_DDL)
+        .unwrap();
+    // A schema-2 file predates the v23 scan-frontier relation.
+    conn.execute_batch("DROP TABLE IF EXISTS exchange_scan_frontiers;")
+        .unwrap();
     // Parent rows the FK-bearing inserts below reference: a self-consistent
     // synthetic old DB (erc20 -> exchanges -> pools / pool_managers ->
     // managed_pools) mirroring what the previous binary would have written.
@@ -111,7 +112,7 @@ fn build_old_db(path: &Path, word_tables: bool) {
     )
     .unwrap();
     conn.execute_batch(&format!(
-        "DELETE FROM {SCHEMA_VERSION_TABLE};\
+        "CREATE TABLE {SCHEMA_VERSION_TABLE} (schema_version INTEGER NOT NULL);\
          INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (2);"
     ))
     .unwrap();

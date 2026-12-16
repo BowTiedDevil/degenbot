@@ -433,13 +433,9 @@ class ExchangeConfigWriter:
         `activate(seed) -> ExchangeActivation`
 
         Get-or-create the exchange `seed` names, activate it, and register its V4
-        `pool_managers` row — ONE transaction over all three. Activation leaves the
-        stored cursor resumable — accepting a `cold_boot` start, exact `forward`
-        progress, or the `continuous` resume state a unified run writes, stamping
-        `cold_boot` on a row that never claimed anything — and raises `ValueError`
-        for ambiguous or inconsistent progress instead of resetting it. A refused
-        activation or an unregisterable manager row writes NOTHING: no exchange row,
-        no activation, no manager row.
+        `pool_managers` row — ONE transaction over all three. An unregisterable
+        manager row writes NOTHING: no exchange row, no activation, no manager
+        row.
 
         An already-active row writes nothing at all and reports
         `already_active=True`, the supplied manager row included: a re-stated
@@ -454,7 +450,7 @@ class ExchangeConfigWriter:
         ONE transaction over the read that decides and the write that flips. A
         name this chain does not hold reports `kind="no_entry"`, and a row that is
         already inactive reports `kind="already_inactive"`; both write nothing.
-        Deactivation moves the flag alone and preserves every stored cursor.
+        Deactivation moves the flag alone and preserves every progress row.
         Raises `ValueError` on a database failure.
         """
     def upsert_exchange(
@@ -464,11 +460,9 @@ class ExchangeConfigWriter:
         `upsert_exchange(chain_id, name, factory, deployer) -> ExchangeRow`
 
         Get-or-create an `exchanges` row by `(chain_id, name)` — the independently
-        meaningful operation that pre-registers an INACTIVE exchange. A new row is
-        `active=False`, `last_update_block=None`, and `cursor_origin='cold_boot'`:
-        an exchange that processed nothing is resumable from block 1 by
-        construction. An existing row comes back unchanged. Raises `ValueError` on
-        a parse or database failure.
+        meaningful operation that pre-registers an INACTIVE configuration row.
+        An existing row comes back unchanged. Raises `ValueError` on a parse or
+        database failure.
         """
     def upsert_pool_manager(
         self,
@@ -500,8 +494,8 @@ class ExchangeDeactivation:
     `"no_entry"` (this chain holds no such name; nothing was written),
     `"already_inactive"` (the flag did not move), or `"deactivated"` (the flag was
     cleared) — and `exchange_id` is the `exchanges.id` it resolved, `None` only
-    for `"no_entry"`. Deactivation moves the flag alone: every stored cursor,
-    including an ambiguous one left for an administrative reset, is preserved.
+    for `"no_entry"`. Deactivation moves the flag alone: every progress row is
+    preserved.
     """
     @property
     def exchange_id(self, /) -> int | None:
@@ -529,8 +523,6 @@ class ExchangeRow:
     def factory(self, /) -> str: ...
     @property
     def id(self, /) -> int: ...
-    @property
-    def last_update_block(self, /) -> int | None: ...
     @property
     def name(self, /) -> str: ...
 

@@ -84,7 +84,7 @@ fn from_coordinate(coordinate: &BlockCoordinate) -> Pin {
 
 fn to_state(word: &str) -> Result<PoolSyncState, String> {
     match word {
-        "discovered" => Ok(PoolSyncState::Discovered),
+        "pending" => Ok(PoolSyncState::Pending),
         "snapshotting" => Ok(PoolSyncState::Snapshotting),
         "catching_up" => Ok(PoolSyncState::CatchingUp),
         "ready" => Ok(PoolSyncState::Ready),

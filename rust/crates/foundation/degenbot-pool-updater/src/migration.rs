@@ -26,7 +26,7 @@ use alloy::primitives::B256;
 /// rather than stored: a word the store cannot read is a fact the operator needs
 /// to see, not a detail to drop.
 const KNOWN_STATES: [&str; 5] = [
-    "discovered",
+    "pending",
     "snapshotting",
     "catching_up",
     "ready",
@@ -92,8 +92,8 @@ pub enum Disposition {
     Current { through: Pin },
     /// A snapshot exists and coverage may or may not: the pool catches up.
     CatchUp { snapshot: Pin, through: Option<Pin> },
-    /// No evidence at all: the pool is Discovered and needs its first snapshot.
-    Discovered,
+    /// No evidence at all: the pool is Pending and needs its first snapshot.
+    Pending,
 }
 
 /// One classified row, with the exchange its evidence came from.
@@ -231,7 +231,7 @@ pub enum MigrationError {
         /// The stored coordinate that sits ahead: both halves, because the height
         /// alone cannot say which block the store recorded there.
         stored: Pin,
-        /// The coordinate the plan would have written; `None` for a `Discovered`
+        /// The coordinate the plan would have written; `None` for a `Pending`
         /// row, which plans no evidence at all.
         planned: Option<Pin>,
     },
@@ -286,7 +286,7 @@ pub fn plan(
                         catch_up_blocks =
                             catch_up_blocks.saturating_add(target.saturating_sub(from));
                     }
-                    Disposition::Discovered => {
+                    Disposition::Pending => {
                         needing_work += 1;
                         catch_up_blocks = catch_up_blocks.saturating_add(target);
                     }
@@ -331,11 +331,11 @@ fn classify(row: &LegacyRow) -> Result<Disposition, String> {
 
     match (&row.snapshot, &row.synced_through) {
         (None, None) => {
-            // `discovered` is exactly this shape: an identity with no evidence yet,
+            // `pending` is exactly this shape: an identity with no evidence yet,
             // which is what the migration itself writes. Any other word here is a
             // state claim the database cannot justify.
             match row.state.as_deref() {
-                None | Some("discovered") => Ok(Disposition::Discovered),
+                None | Some("pending") => Ok(Disposition::Pending),
                 Some(other) => Err(format!(
                     "cursor state {other:?} with no snapshot and no coverage cannot be interpreted"
                 )),
@@ -477,10 +477,10 @@ pub fn apply(
                 snapshot: Some(through.clone()),
                 synced_through: Some(through.clone()),
             },
-            Disposition::Discovered => CursorWrite {
+            Disposition::Pending => CursorWrite {
                 subject: row.subject,
                 exchange_id: row.exchange_id,
-                state: String::from("discovered"),
+                state: String::from("pending"),
                 snapshot: None,
                 synced_through: None,
             },
@@ -501,7 +501,7 @@ pub fn apply(
         // A writer holding the projection fence between classification and apply can
         // advance this subject; overwriting would rewind committed evidence. Compare the
         // whole coordinate, never the count: a height alone cannot say which block the
-        // store recorded there. "Discovered" plans no evidence, so ANY stored evidence
+        // store recorded there. "Pending" plans no evidence, so ANY stored evidence
         // is ahead of it.
         if let Some(existing) = &stored {
             let stored_reach = existing
@@ -513,7 +513,7 @@ pub fn apply(
                 Disposition::CatchUp { snapshot, through } => {
                     Some(through.as_ref().unwrap_or(snapshot))
                 }
-                Disposition::Discovered => None,
+                Disposition::Pending => None,
             };
             if let Some(stored_reach) = stored_reach {
                 let advanced = match planned_reach {

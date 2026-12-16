@@ -174,8 +174,7 @@ fn fixture_db_path() -> PathBuf {
 ///      `pool_sync_cursors` coverage (a family contributes its minimum
 ///      `synced_through_block` only when every relevant pool cursor is `ready`
 ///      with complete snapshot/synced evidence). The frozen parity fixture's
-///      cursors are all `discovered`, so the truthful seed is `None` — the
-///      legacy `exchanges.last_update_block` metadata is not a seed anchor.
+///      cursors are not all `ready`, so the truthful seed is `None`.
 ///      No tick dict ever crosses the FFI (the DB read is owned by
 ///      `degenbot-db`/`degenbot-bot`).
 ///

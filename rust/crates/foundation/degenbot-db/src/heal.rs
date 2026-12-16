@@ -22,14 +22,18 @@
 //!
 //! # The 7-step operation (ADR-011 §"The heal operation")
 //!
-//! 1. Inspect old (read-only). `RustOwned` → no-op; `Unrecognized` →
-//!    refuse; `LegacyAlembic` / `FreshStandalone` → proceed.
-//!    The old read-only handle is then dropped — step 3 re-attaches the old DB
-//!    inside the new connection.
-//! 2. Build a fresh DB at a sibling temp path via
-//!    [`create_new_database`][crate::ops::create_new_database] (the coherent
-//!    head DDL + Alembic-head stamp). Switch the new DB to `journal_mode=DELETE`
-//!    so no `-wal`/`-shm` side-files complicate the atomic rename.
+//! 1. Inspect old (read-only) and shape-preflight before trusting any stamp:
+//!    verified current `RustOwned` target → no-op; well-formed
+//!    `RustOwned`-behind → `MigrationRequired` (run upgrade); recognized
+//!    legacy/pre-v24 shape mismatch → repair out-of-place; malformed →
+//!    `SchemaShapeMismatch`; `Unrecognized` → refuse;
+//!    `LegacyAlembic` / `FreshStandalone` → proceed. The old read-only handle
+//!    is then dropped — step 3 re-attaches the old DB inside the new
+//!    connection.
+//! 2. Build a fresh target DB at a sibling temp path (the coherent v24 target
+//!    DDL, **without** a schema stamp). Switch the new DB to
+//!    `journal_mode=DELETE` so no `-wal`/`-shm` side-files complicate the
+//!    atomic rename.
 //! 3. ATTACH the old DB read-only into the new connection (`file:…?mode=ro`)
 //!    and copy rows table-by-table via a native `INSERT INTO main.t (…) SELECT
 //!    … FROM old.t` — `SQLite` runs the row transport page-level inside its
@@ -41,13 +45,16 @@
 //!    [`RENAME_OVERRIDES`]). Three classes: present-in-both (copy),
 //!    added-after (omit; `SQLite` applies the column default), dropped
 //!    (skip the read).
-//! 5. Stamp the new DB `RustOwned` directly — reuse
-//!    [`migrate::convert_alembic_to_rust_owned`] (drops `alembic_version`,
-//!    stamps `_degenbot_db_schema_version`). **No** Alembic code runs on the
-//!    heal path.
-//! 6. Verify per-table row counts (old read-only `COUNT(*)` == new
-//!    `COUNT(*)`); on mismatch → [`DbError::HealVerificationFailed`], clean
-//!    up the temp file, leave the live DB untouched.
+//! 5. Apply the v24 legacy-heal transformation before stamping/verification:
+//!    rewrite `pool_sync_cursors.state` `discovered` → `pending` during the
+//!    copy, and derive `exchange_discovery_state` from the old exchange claims
+//!    and scan frontier (frontier-only, claim-only, both, neither, absent
+//!    frontier table treated as no frontier), preserving existing discovery
+//!    rows. **No** Alembic code runs on the heal path.
+//! 6. Verify transformed per-table row counts, foreign keys
+//!    (`PRAGMA foreign_key_check`), and the `exchange_sync_status` view; on
+//!    mismatch clean up the temp file and leave the live DB untouched. Only
+//!    then write the v24 stamp last into the temp database.
 //! 7. Atomic swap + `*.bak`: close both connections, `rename(old → .bak)`
 //!    then `rename(tmp → old)` (siblings; atomic on the same filesystem),
 //!    relocating any `-wal`/`-shm` side-files of the old DB alongside the
@@ -75,13 +82,14 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::DbError;
 use crate::maintenance::MaintenanceGuard;
 use crate::migrate::{
-    classify_schema, convert_alembic_to_rust_owned as run_cutover_on_conn, SchemaState,
+    classify_schema, foreign_key_violations, preflight_rust_owned_shape, stamp_rust_schema_version,
+    validate_legacy_shape, RustOwnedShape, SchemaState,
 };
 use crate::ops::{
-    create_new_database, file_ro_uri, remove_sidecar_if_present, rename_sidecar_if_present,
-    sibling_with_suffix,
+    file_ro_uri, remove_sidecar_if_present, rename_sidecar_if_present, sibling_with_suffix,
 };
-use crate::schema::RUST_SCHEMA_VERSION;
+use crate::pragma::apply_open_pragmas;
+use crate::schema::{RUST_SCHEMA_VERSION, SCHEMA_HEAD};
 
 /// The outcome of [`heal_database`] — what was healed, how many rows copied
 /// per table, and where the `.bak` backup landed.
@@ -140,10 +148,13 @@ const RENAME_OVERRIDES: &[(&str, &str, &str)] = &[
 /// # Errors
 ///
 /// [`DbError::UnrecognizedSchema`] if the held database is a foreign `SQLite`
-/// file; [`DbError::HealVerificationFailed`] if a per-table row count
-/// mismatches after the copy (live DB untouched, temp file cleaned up);
-/// [`DbError::Sqlite`] on any I/O / SQL failure (mid-heal failure leaves the
-/// live DB untouched and cleans up the partial temp file).
+/// file; [`DbError::MigrationRequired`] for a well-formed Rust-owned database
+/// stamped behind the binary; [`DbError::SchemaShapeMismatch`] for a malformed
+/// shape; [`DbError::HealVerificationFailed`] / [`DbError::IntegrityCheckFailed`]
+/// if transformed counts, FKs, or the status view fail verification (live DB
+/// untouched, temp file cleaned up); [`DbError::Sqlite`] on any I/O / SQL
+/// failure (mid-heal failure leaves the live DB untouched and cleans up the
+/// partial temp file).
 pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbError> {
     let old_path = maintenance.database();
 
@@ -153,25 +164,49 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
     let old_conn = open_readonly(old_path)?;
     let old_state = classify_schema(&old_conn)?;
 
-    match old_state {
+    match &old_state {
         SchemaState::RustOwned { schema_version } => {
-            // Already Rust-owned — no-op. No backup, no copy, live DB untouched.
-            drop(old_conn);
-            return Ok(HealReport {
-                old_state: SchemaState::RustOwned { schema_version },
-                rows_copied: HashMap::new(),
-                bak_path: old_path.to_path_buf(),
-                new_state: SchemaState::RustOwned { schema_version },
-                warnings: Vec::new(),
-            });
+            match preflight_rust_owned_shape(&old_conn, *schema_version)? {
+                RustOwnedShape::CurrentTarget => {
+                    // Verified current target — true no-op, no copy, no .bak.
+                    let schema_version = *schema_version;
+                    drop(old_conn);
+                    return Ok(HealReport {
+                        old_state: SchemaState::RustOwned { schema_version },
+                        rows_copied: HashMap::new(),
+                        bak_path: old_path.to_path_buf(),
+                        new_state: SchemaState::RustOwned { schema_version },
+                        warnings: Vec::new(),
+                    });
+                }
+                RustOwnedShape::WellFormedBehind => {
+                    let current = *schema_version;
+                    drop(old_conn);
+                    return Err(DbError::MigrationRequired {
+                        current,
+                        required: RUST_SCHEMA_VERSION,
+                    });
+                }
+                RustOwnedShape::LegacyRepair => {}
+                RustOwnedShape::Malformed(detail) => {
+                    drop(old_conn);
+                    return Err(DbError::SchemaShapeMismatch { detail });
+                }
+            }
         }
+        SchemaState::LegacyAlembic => {
+            if let Err(detail) = validate_legacy_shape(&old_conn) {
+                drop(old_conn);
+                return Err(DbError::SchemaShapeMismatch { detail });
+            }
+        }
+        // Empty fresh-standalone files heal into a fresh target with 0 rows.
+        SchemaState::FreshStandalone { .. } => {}
         SchemaState::Unrecognized => {
             // A genuinely foreign SQLite file — refuse to adopt it.
             drop(old_conn);
             return Err(DbError::UnrecognizedSchema);
         }
-        // Both non-Rust-owned states heal out-of-place below.
-        SchemaState::LegacyAlembic | SchemaState::FreshStandalone { .. } => {}
     }
 
     let old_state_for_report = old_state.clone();
@@ -189,7 +224,8 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
     remove_sidecar_if_present(&tmp_path, "-shm");
 
     // If building the fresh DB fails, clean up the partial temp file and bubble.
-    if let Err(e) = create_new_database(&tmp_path) {
+    // The v24 stamp is written last, only after copy/transform/verification.
+    if let Err(e) = build_target_database(&tmp_path) {
         cleanup_temp(&tmp_path);
         return Err(e);
     }
@@ -262,18 +298,56 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
         // (rowid aliasing), never `AUTOINCREMENT`, so no sequence table exists
         // for `SQLite` to manage.
 
-        // ── Step 5: stamp RustOwned directly (drops alembic_version, skips Alembic). ──
-        if let Err(e) = run_cutover_on_conn(&new_conn) {
+        // ── Step 5: legacy heal transformation (before stamping/verification). ──
+        // Derive the v24 discovery state from the old claim/frontier shapes,
+        // with an absent frontier relation treated as no frontier, and
+        // refresh the copied count for the derived table.
+        if let Err(e) = derive_discovery_state(&new_conn) {
             cleanup_temp(&tmp_path);
             return Err(e);
         }
+        let discovery_count: i64 = match new_conn.query_row(
+            "SELECT COUNT(*) FROM main.\"exchange_discovery_state\"",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(count) => count,
+            Err(e) => {
+                cleanup_temp(&tmp_path);
+                return Err(DbError::Sqlite(e));
+            }
+        };
+        let discovery_count = match u64::try_from(discovery_count) {
+            Ok(count) => count,
+            Err(_) => {
+                cleanup_temp(&tmp_path);
+                return Err(DbError::Decode(format!(
+                    "exchange_discovery_state row count out of range: {discovery_count}"
+                )));
+            }
+        };
+        rows_copied.insert("exchange_discovery_state".to_string(), discovery_count);
 
         rows_copied
     };
 
-    // ── Step 6: verify per-table row counts (old read-only == new). ──────
+    // ── Step 6: verify transformed counts, FKs, and status view. ────────
     // Re-open both read-only for the count comparison (cheap; isolated).
     if let Err(e) = verify_row_counts(old_path, &tmp_path) {
+        cleanup_temp(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = verify_foreign_keys(old_path, &tmp_path) {
+        cleanup_temp(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = verify_status_view(&tmp_path) {
+        cleanup_temp(&tmp_path);
+        return Err(e);
+    }
+
+    // ── Step 6b: write the v24 stamp LAST, after verification. ───────────
+    if let Err(e) = stamp_target_database(&tmp_path) {
         cleanup_temp(&tmp_path);
         return Err(e);
     }
@@ -336,6 +410,101 @@ fn perform_swap(old_path: &Path, bak_path: &Path, tmp_path: &Path) -> Result<(),
 /// No caller heals an in-memory DB (it would vanish on close anyway).
 fn open_readonly(path: &Path) -> Result<Connection, DbError> {
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(Into::into)
+}
+
+/// Build the fresh target-schema temp database without writing its schema
+/// stamp; the stamp is written last after copy, transform, and verification.
+fn build_target_database(path: &Path) -> Result<(), DbError> {
+    let conn = Connection::open(path)?;
+    apply_open_pragmas(&conn)?;
+    conn.execute_batch("PRAGMA auto_vacuum=FULL;")?;
+    conn.execute_batch(SCHEMA_HEAD)?;
+    conn.execute_batch("VACUUM;")?;
+    Ok(())
+}
+
+/// Write the Rust-owned v24 stamp into the fully verified temp database.
+fn stamp_target_database(path: &Path) -> Result<(), DbError> {
+    let conn = Connection::open(path)?;
+    stamp_rust_schema_version(&conn)?;
+    Ok(())
+}
+
+/// Derive `main.exchange_discovery_state` rows from the attached legacy source:
+/// claim-only, frontier-only, both, neither, and an absent frontier relation
+/// treated as no frontier. Existing copied discovery rows are preserved
+/// (`INSERT OR IGNORE`).
+fn derive_discovery_state(conn: &Connection) -> Result<(), DbError> {
+    let old_exchange_cols = pragma_table_info_in(conn, "old", "exchanges")?;
+    if old_exchange_cols.is_empty() {
+        return Ok(());
+    }
+    let has_claim = old_exchange_cols
+        .iter()
+        .any(|column| column.name == "discovered_from_genesis");
+    let old_frontier_cols = pragma_table_info_in(conn, "old", "exchange_scan_frontiers")?;
+    let has_frontier = old_frontier_cols
+        .iter()
+        .any(|column| column.name == "last_scanned_block");
+    if !has_claim && !has_frontier {
+        return Ok(());
+    }
+    let sql = if has_claim && has_frontier {
+        "INSERT OR IGNORE INTO main.exchange_discovery_state          (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin)          SELECT e.id, CASE WHEN e.discovered_from_genesis = 1 THEN 1 ELSE 0 END,                 f.last_scanned_block, f.last_scanned_hash, f.origin          FROM old.exchanges e          LEFT JOIN old.exchange_scan_frontiers f ON f.exchange_id = e.id          WHERE e.discovered_from_genesis = 1 OR f.exchange_id IS NOT NULL;"
+    } else if has_claim {
+        "INSERT OR IGNORE INTO main.exchange_discovery_state          (exchange_id, covered_from_genesis)          SELECT id, 1 FROM old.exchanges WHERE discovered_from_genesis = 1;"
+    } else {
+        "INSERT OR IGNORE INTO main.exchange_discovery_state          (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin)          SELECT e.id, 0, f.last_scanned_block, f.last_scanned_hash, f.origin          FROM old.exchanges e          JOIN old.exchange_scan_frontiers f ON f.exchange_id = e.id;"
+    };
+    conn.execute_batch(sql)?;
+    Ok(())
+}
+
+/// Verify the freshly transformed temp database introduces no foreign-key
+/// violation the source did not already carry. A source with an intact FK
+/// graph must come out intact; a legacy fixture carrying pre-existing dangling
+/// rows preserves exactly those violations (the transform never invents or
+/// silently deletes data).
+fn verify_foreign_keys(old_path: &Path, tmp_path: &Path) -> Result<(), DbError> {
+    let old = open_readonly(old_path)?;
+    let new = open_readonly(tmp_path)?;
+    let before = foreign_key_violations(&old)?;
+    let after = foreign_key_violations(&new)?;
+    let mut remaining = before;
+    let mut introduced = Vec::new();
+    for violation in after {
+        if let Some(index) = remaining.iter().position(|old| old == &violation) {
+            remaining.swap_remove(index);
+        } else {
+            introduced.push(violation);
+        }
+    }
+    if !introduced.is_empty() {
+        return Err(DbError::IntegrityCheckFailed(format!(
+            "heal foreign key check found new violations: {introduced:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify the `exchange_sync_status` view compiles and returns one row per
+/// configured exchange.
+fn verify_status_view(tmp_path: &Path) -> Result<(), DbError> {
+    let conn = open_readonly(tmp_path)?;
+    let view_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM exchange_sync_status", [], |row| {
+            row.get(0)
+        })?;
+    let exchange_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM exchanges", [], |row| row.get(0))?;
+    if view_count != exchange_count {
+        return Err(DbError::HealVerificationFailed {
+            table: String::from("exchange_sync_status"),
+            old_count: exchange_count,
+            new_count: view_count,
+        });
+    }
+    Ok(())
 }
 
 /// Remove the temp DB and any sidecar files (failure-cleanup path).
@@ -404,7 +573,13 @@ fn copy_table(
     for new_col in &new_cols {
         if old_cols.iter().any(|o| o.name == new_col.name) {
             insert_cols.push(new_col.name.clone());
-            select_cols.push(new_col.name.clone());
+            if table == "pool_sync_cursors" && new_col.name == "state" {
+                select_cols.push(String::from(
+                    "CASE WHEN \"state\" = 'discovered' THEN 'pending' ELSE \"state\" END",
+                ));
+            } else {
+                select_cols.push(new_col.name.clone());
+            }
             sourced_old.insert(new_col.name.as_str());
             continue;
         }
@@ -417,6 +592,7 @@ fn copy_table(
                 select_cols.push(old_name.to_string());
                 sourced_old.insert(old_name);
             }
+            continue;
         }
         // Added-after: no source on old → omit (SQLite applies the default).
     }
@@ -442,7 +618,13 @@ fn copy_table(
     let quoted_table = quote_ident(table);
     let select_list = select_cols
         .iter()
-        .map(|c| quote_ident(c))
+        .map(|c| {
+            if table == "pool_sync_cursors" && c.contains("CASE WHEN") {
+                c.clone()
+            } else {
+                quote_ident(c)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let insert_list = insert_cols
@@ -487,7 +669,12 @@ fn verify_row_counts(old_path: &Path, tmp_path: &Path) -> Result<(), DbError> {
         // A table added to the head schema since the old DB was written has no
         // source rows: treat the missing old table as zero rather than failing
         // the count comparison (the same case `copy_table` already skips).
-        let old_n: i64 = if old_tables.contains(table) {
+        // The v24 discovery state is derived from legacy claims/frontiers, so
+        // its expected count is the transformed set rather than the old table's
+        // count.
+        let old_n: i64 = if table == "exchange_discovery_state" {
+            expected_discovery_count(&old)?
+        } else if old_tables.contains(table) {
             old.query_row(
                 &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
                 [],
@@ -510,6 +697,54 @@ fn verify_row_counts(old_path: &Path, tmp_path: &Path) -> Result<(), DbError> {
         }
     }
     Ok(())
+}
+
+/// The expected number of `exchange_discovery_state` rows after heal: any rows
+/// already present in an old discovery-state table, plus the legacy claim and
+/// frontier mapping (frontier-only, claim-only, both, neither; an absent
+/// frontier table is treated as no frontier). Rows already keyed by an existing
+/// discovery-state row are not double-counted (`INSERT OR IGNORE`).
+fn expected_discovery_count(old: &Connection) -> Result<i64, DbError> {
+    let mut existing_ids: HashSet<i64> = HashSet::new();
+    let mut base = 0_i64;
+    let has_discovery = old
+        .prepare("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='exchange_discovery_state'")?
+        .query_row([], |r| r.get::<_, i64>(0))?
+        > 0;
+    if has_discovery {
+        let mut statement = old.prepare("SELECT exchange_id FROM exchange_discovery_state")?;
+        for id in statement.query_map([], |r| r.get::<_, i64>(0))? {
+            existing_ids.insert(id?);
+            base += 1;
+        }
+    }
+    let exchange_columns = pragma_table_info_in(old, "main", "exchanges")?;
+    if exchange_columns.is_empty() {
+        return Ok(base);
+    }
+    let has_claim = exchange_columns
+        .iter()
+        .any(|column| column.name == "discovered_from_genesis");
+    let has_frontier = !pragma_table_info_in(old, "main", "exchange_scan_frontiers")?.is_empty();
+    if !has_claim && !has_frontier {
+        return Ok(base);
+    }
+    let query = if has_claim && has_frontier {
+        "SELECT e.id FROM exchanges e          LEFT JOIN exchange_scan_frontiers f ON f.exchange_id = e.id          WHERE e.discovered_from_genesis = 1 OR f.exchange_id IS NOT NULL"
+    } else if has_claim {
+        "SELECT id FROM exchanges WHERE discovered_from_genesis = 1"
+    } else {
+        "SELECT e.id FROM exchanges e          JOIN exchange_scan_frontiers f ON f.exchange_id = e.id"
+    };
+    let mut statement = old.prepare(query)?;
+    let mut derived_new = 0_i64;
+    for id in statement.query_map([], |r| r.get::<_, i64>(0))? {
+        let id = id?;
+        if !existing_ids.contains(&id) {
+            derived_new += 1;
+        }
+    }
+    Ok(base + derived_new)
 }
 
 struct ColumnInfo {

@@ -453,8 +453,8 @@ const SEEDED_POOLS: &str = "
         (2, 8453, '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA', 'TokB', 'TKB', 18),
         (3, 8453, '0x0000000000000000000000000000000000000000', 'Native', 'NAT', 18),
         (4, 8453, '{all_es}', 'CurveNative', 'CNAT', 18);
-    INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-        (1, 8453, 'uniswap_v3', 1, 100, '0x1F98431c8aD98523631AE4a59f267346ea31F984');
+    INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+        (1, 8453, 'uniswap_v3', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984');
     INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
         (10, '0x1000000000000000000000000000000000000001', 8453, 'uniswap_v3', 1, 2, 1),
         (11, '0x1000000000000000000000000000000000000002', 8453, 'uniswap_v3', 1, 2, 1),
@@ -660,9 +660,9 @@ fn token_catalog_keeps_native_sentinel_identities() {
 fn two_exchanges(database: &Path) {
     seed(
         database,
-        "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-            (2, 8453, 'uniswap_v3', 1, 100, '0x1F98431c8aD98523631AE4a59f267346ea31F984'),
-            (5, 8453, 'aerodrome_v3', 1, 100, '0x1AE92F98d07afFD821725Cd463C223c1E8C5A6d2');",
+        "INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+            (2, 8453, 'uniswap_v3', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984'),
+            (5, 8453, 'aerodrome_v3', 1, '0x1AE92F98d07afFD821725Cd463C223c1E8C5A6d2');",
     );
 }
 

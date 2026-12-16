@@ -20,6 +20,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::connection::DegenbotDb;
+use crate::exchange_status::{exchange_status_on, ExchangeSyncStatus};
 use crate::maintenance::ParticipantGuard;
 use crate::read_session::ReadError;
 use crate::schema::table;
@@ -161,6 +162,7 @@ pub struct UpdaterStatus {
     projection: ProjectionId,
     registration: Option<Registration>,
     cursor: Option<ProjectionCursor>,
+    exchange_sync: Option<ExchangeSyncStatus>,
     record: Option<RunRecord>,
     fence: FenceProbe,
     health: Health,
@@ -202,6 +204,12 @@ impl UpdaterStatus {
     #[must_use]
     pub fn evidence(&self) -> Option<ContinuousEvidence> {
         self.cursor.as_ref().map(ProjectionCursor::evidence)
+    }
+
+    /// The derived discovery/liquidity status for a configured pool exchange.
+    #[must_use]
+    pub fn exchange_sync(&self) -> Option<&ExchangeSyncStatus> {
+        self.exchange_sync.as_ref()
     }
 
     /// The scope's current run record, when it has one.
@@ -355,7 +363,8 @@ pub fn read_updater_status(
     let registry = RunRegistry::new(database)?;
     let registered = registered_on(&transaction)?;
     let records = RunRegistry::records_on(&transaction)?;
-    compose(&registry, registered, records, now_ms)
+    let exchange_status = exchange_status_on(&transaction)?;
+    compose(&registry, registered, records, exchange_status, now_ms)
 }
 
 /// One registered projection row's cursor state and identity.
@@ -369,6 +378,7 @@ fn compose(
     registry: &RunRegistry,
     registered: BTreeMap<ProjectionFamily, RegisteredRow>,
     records: Vec<RunRecord>,
+    exchange_status: BTreeMap<i64, ExchangeSyncStatus>,
     now_ms: i64,
 ) -> Result<UpdaterStatusSnapshot, ReadError> {
     let mut scopes: BTreeMap<ProjectionFamily, (Option<RegisteredRow>, Option<RunRecord>)> =
@@ -392,6 +402,19 @@ fn compose(
             .as_ref()
             .and_then(|record| record.heartbeat_at_ms)
             .map(|beat| now_ms.saturating_sub(beat));
+        let exchange_sync = match (family, registered.as_ref()) {
+            (
+                ProjectionFamily::PoolExchange {
+                    chain_id,
+                    exchange_id,
+                },
+                Some(_),
+            ) => exchange_status
+                .get(&exchange_id)
+                .filter(|status| status.chain_id == chain_id)
+                .cloned(),
+            _ => None,
+        };
         let (registration, cursor) = registered.map_or((None, None), |row| {
             (Some(row.registration), Some(row.cursor))
         });
@@ -399,6 +422,7 @@ fn compose(
             projection,
             registration,
             cursor,
+            exchange_sync,
             record,
             fence: probe,
             health,
@@ -469,7 +493,7 @@ fn registered_exchanges_on(
     connection: &Connection,
 ) -> Result<BTreeMap<ProjectionFamily, RegisteredRow>, ReadError> {
     let sql = format!(
-        "SELECT id, chain_id, name, active, last_update_block, cursor_origin FROM {}",
+        "SELECT id, chain_id, name, active FROM {}",
         table::EXCHANGES
     );
     let mut statement = connection.prepare(&sql)?;
@@ -478,10 +502,6 @@ fn registered_exchanges_on(
     while let Some(row) = rows.next()? {
         let exchange_id: i64 = row.get(0)?;
         let chain_id: i64 = row.get(1)?;
-        let origin = row
-            .get::<_, Option<String>>(5)?
-            .map(|stored| CursorOrigin::parse(&stored))
-            .transpose()?;
         registered.insert(
             ProjectionFamily::PoolExchange {
                 chain_id,
@@ -494,8 +514,8 @@ fn registered_exchanges_on(
                     active: row.get(3)?,
                 },
                 cursor: ProjectionCursor {
-                    origin,
-                    block: row.get(4)?,
+                    origin: None,
+                    block: None,
                     hash: None,
                     continuous: ContinuousObservation::default(),
                 },

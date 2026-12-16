@@ -202,10 +202,11 @@ impl PoolUpdateFailure {
         for row in rows {
             if row.total == 0 || row.ready == 0 {
                 never_updated.push(format!(
-                    "{} ({} pool(s) pending, no ready coverage)",
-                    row.name, row.pending
+                    "{} ({} pool(s) incomplete, {} missing cursor, no ready coverage)",
+                    row.name, row.incomplete, row.missing_cursor
                 ));
-            } else if row.pending == 0 && row.min_synced_through.is_some_and(|block| block >= to) {
+            } else if row.incomplete == 0 && row.min_synced_through.is_some_and(|block| block >= to)
+            {
                 let coverage = row.min_synced_through.unwrap_or_default();
                 current.push(format!(
                     "{} (coverage {coverage}, {} pool(s) ready)",
@@ -216,8 +217,8 @@ impl PoolUpdateFailure {
                     .min_synced_through
                     .map_or_else(|| String::from("unknown"), |block| block.to_string());
                 behind.push(format!(
-                    "{} (minimum coverage {coverage}, {} of {} pool(s) pending)",
-                    row.name, row.pending, row.total
+                    "{} (minimum coverage {coverage}, {} of {} pool(s) incomplete, {} missing cursor)",
+                    row.name, row.incomplete, row.total, row.missing_cursor
                 ));
             }
         }
@@ -262,6 +263,12 @@ pub enum CliError {
         current: u32,
         /// The schema version this binary requires.
         required: u32,
+    },
+    /// An unresolved restore manifest blocks a normal open or command: run
+    /// `database restore --recover <path>` with the new binary first.
+    RecoveryRequired {
+        /// Sibling restore manifest path.
+        manifest_path: String,
     },
     /// The file is a foreign `SQLite` database — the arm refuses to adopt it.
     DatabaseForeign,
@@ -425,6 +432,11 @@ impl CliError {
                 "The database schema is at version {current} and this binary requires \
                  {required}; run `degenbot database upgrade`."
             ),
+            Self::RecoveryRequired { manifest_path } => format!(
+                "RecoveryRequired: an interrupted database restore left {manifest_path}; run \
+                 `degenbot database restore --recover <database-path>` with the new binary before \
+                 opening the database or invoking any previous binary."
+            ),
             Self::DatabaseForeign => {
                 "The database is unrecognized (a foreign SQLite file); refused.".to_string()
             }
@@ -526,6 +538,7 @@ impl From<DbError> for CliError {
             DbError::MigrationRequired { current, required } => {
                 Self::MigrationRequired { current, required }
             }
+            DbError::RecoveryRequired { manifest_path } => Self::RecoveryRequired { manifest_path },
             other => Self::Database(other),
         }
     }
@@ -622,9 +635,9 @@ impl CliError {
     #[must_use]
     pub fn disposition(&self) -> Option<TerminalDisposition> {
         match self {
-            Self::MigrationRequired { .. } | Self::FinalizedUnsupported(_) => {
-                Some(TerminalDisposition::InterventionRequired)
-            }
+            Self::MigrationRequired { .. }
+            | Self::RecoveryRequired { .. }
+            | Self::FinalizedUnsupported(_) => Some(TerminalDisposition::InterventionRequired),
             Self::FinalizedObservationFailed(_) | Self::AaveMarketMidUpdate { .. } => {
                 Some(TerminalDisposition::Retryable)
             }

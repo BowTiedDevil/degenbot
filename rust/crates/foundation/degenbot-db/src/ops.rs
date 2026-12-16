@@ -42,11 +42,17 @@ pub use crate::error::DbError;
 use crate::maintenance::MaintenanceGuard;
 use crate::migrate::{
     apply_fresh_standalone, classify_schema, convert_alembic_to_rust_owned as run_cutover_on_conn,
-    stamp_rust_schema_version, SchemaState,
+    preflight_rust_owned_shape, stamp_rust_schema_version, validate_legacy_shape, RustOwnedShape,
+    SchemaState,
 };
 use crate::migrations::{apply_rust_migrations, MigrationOutcome};
 use crate::pragma::apply_open_pragmas;
-use crate::schema::SCHEMA_HEAD;
+pub use crate::restore::{
+    has_unresolved_restore_manifest, read_restore_manifest, recover_interrupted_restore,
+    restore_database, restore_manifest_path, RecoverOutcome, RestoreManifest, RestorePhase,
+    RestoreReport, RestoreRequest, RowProbe,
+};
+use crate::schema::{RUST_SCHEMA_VERSION, SCHEMA_HEAD};
 
 /// The outcome [`upgrade_database`] reports so the caller (CLI) can log
 /// whether the DB was already current, freshly created, or healed.
@@ -111,6 +117,59 @@ pub fn compact_database(maintenance: &MaintenanceGuard) -> Result<(), DbError> {
     Ok(())
 }
 
+/// The cutover disposition a shape preflight gives a database before any
+/// ownership marker is trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutoverDisposition {
+    /// Verified current v24 target RustOwned — a true no-op.
+    AlreadyRustOwned,
+    /// Legacy Alembic input (or a recognized legacy-shaped RustOwned mismatch)
+    /// routes through the shared full target transformation.
+    ConvertLegacy,
+    /// A recognized pre-v24 RustOwned shape whose stamp cannot be trusted;
+    /// transform it to the v24 target in place.
+    RepairShapeMismatch {
+        /// The unusable pre-v24 stamp the shape was claimed under.
+        from: u32,
+    },
+    /// Fresh standalone/empty file — cutover has nothing to convert.
+    NothingToDo,
+}
+
+/// Read-only shape preflight for `database cutover` / [`convert_alembic_to_rust_owned`].
+///
+/// # Errors
+///
+/// [`DbError::MigrationRequired`] for a well-formed Rust-owned DB stamped
+/// behind the binary (run `database upgrade`), [`DbError::SchemaShapeMismatch`]
+/// for a malformed/unrecognized shape, or [`DbError::UnrecognizedSchema`] for
+/// a foreign file. Nothing is written.
+pub fn cutover_disposition(path: &Path) -> Result<CutoverDisposition, DbError> {
+    let conn = open_inspect(path)?;
+    match classify_schema(&conn)? {
+        SchemaState::LegacyAlembic => {
+            validate_legacy_shape(&conn)
+                .map_err(|detail| DbError::SchemaShapeMismatch { detail })?;
+            Ok(CutoverDisposition::ConvertLegacy)
+        }
+        SchemaState::FreshStandalone { .. } => Ok(CutoverDisposition::NothingToDo),
+        SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
+        SchemaState::RustOwned { schema_version } => {
+            match preflight_rust_owned_shape(&conn, schema_version)? {
+                RustOwnedShape::CurrentTarget => Ok(CutoverDisposition::AlreadyRustOwned),
+                RustOwnedShape::WellFormedBehind => Err(DbError::MigrationRequired {
+                    current: schema_version,
+                    required: RUST_SCHEMA_VERSION,
+                }),
+                RustOwnedShape::LegacyRepair => Ok(CutoverDisposition::RepairShapeMismatch {
+                    from: schema_version,
+                }),
+                RustOwnedShape::Malformed(detail) => Err(DbError::SchemaShapeMismatch { detail }),
+            }
+        }
+    }
+}
+
 /// Ensure `maintenance`'s database is at the current Rust schema — the ONE
 /// operation that applies schema steps (ADR-112 D11/D13: an ordinary open
 /// refuses an unmigrated file instead of mutating it).
@@ -119,18 +178,23 @@ pub fn compact_database(maintenance: &MaintenanceGuard) -> Result<(), DbError> {
 /// holds IS the operation's right to run: a concurrent maintenance holder can
 /// never be constructed, so two operations never interleave on one file.
 ///
-/// - A Rust-owned DB at the current stamp → no-op
-///   ([`UpgradeOutcome::AlreadyCurrent`]).
-/// - A Rust-owned DB stamped *behind* the binary → the pending steps are
-///   applied in order under the ADR-052 D2 forward version-lock
+/// Shape preflight runs before trusting any stamp:
+/// - A verified current-target Rust-owned DB is a true no-op
+///   ([`UpgradeOutcome::AlreadyCurrent`], no writes/re-stamp).
+/// - A well-formed Rust-owned DB stamped *behind* the binary applies the
+///   pending steps in order under the ADR-052 D2 forward version-lock
 ///   ([`UpgradeOutcome::Migrated`]).
+/// - A recognized legacy/pre-v24 shape mismatch (for example a baseline
+///   bare-stamped v23 over a v22 shape missing `exchange_scan_frontiers`)
+///   routes through the shared full target transformation and reports
+///   [`UpgradeOutcome::Migrated`] from the unusable stamp.
 /// - An empty file (no tables, no legacy history) → applies the full head DDL
 ///   + the Rust stamp ([`UpgradeOutcome::CreatedFresh`]).
 /// - A legacy `alembic_version`-marked DB → healed out-of-place to Rust
 ///   ownership via [`crate::heal::heal_database`] under the SAME hold
 ///   ([`UpgradeOutcome::HealedLegacy`]) — no recursive fence acquisition.
-/// - A foreign file (tables present, neither Rust-owned nor legacy) →
-///   [`DbError::UnrecognizedSchema`].
+/// - A foreign file → [`DbError::UnrecognizedSchema`]; a malformed shape →
+///   [`DbError::SchemaShapeMismatch`], writing nothing.
 ///
 /// # Errors
 ///
@@ -138,36 +202,80 @@ pub fn compact_database(maintenance: &MaintenanceGuard) -> Result<(), DbError> {
 pub fn upgrade_database(maintenance: &MaintenanceGuard) -> Result<UpgradeOutcome, DbError> {
     let path = maintenance.database();
     crate::migrate::ensure_parent_dir(path)?;
-    let conn = open_raw(path)?;
-    apply_open_pragmas(&conn)?;
 
-    let state = classify_schema(&conn)?;
+    let (state, shape) = {
+        let inspect = open_inspect(path)?;
+        let state = classify_schema(&inspect)?;
+        let shape = match &state {
+            SchemaState::RustOwned { schema_version } => {
+                Some(preflight_rust_owned_shape(&inspect, *schema_version)?)
+            }
+            SchemaState::LegacyAlembic => {
+                validate_legacy_shape(&inspect)
+                    .map_err(|detail| DbError::SchemaShapeMismatch { detail })?;
+                None
+            }
+            SchemaState::FreshStandalone { .. } | SchemaState::Unrecognized => None,
+        };
+        (state, shape)
+    };
+
     match state {
         SchemaState::FreshStandalone { .. } => {
             // The atomic DDL + stamp (one transaction) — a peer racing this
             // same fresh path either sees the empty file or the complete
             // schema, never the half-built middle that reads as Unrecognized.
+            let conn = open_raw(path)?;
+            apply_open_pragmas(&conn)?;
             apply_fresh_standalone(&conn)?;
             Ok(UpgradeOutcome::CreatedFresh)
         }
-        SchemaState::RustOwned { .. } => {
-            // Bring a stale Rust-owned DB forward under the D2 lock — the same
-            // registry the open path applies — so `upgrade_database` never
-            // reports "already current" for a file stamped behind the binary.
-            match apply_rust_migrations(&conn)? {
-                MigrationOutcome::AlreadyCurrent { .. } => Ok(UpgradeOutcome::AlreadyCurrent),
-                MigrationOutcome::Applied { from, to } => Ok(UpgradeOutcome::Migrated { from, to }),
-            }
-        }
+        SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
         SchemaState::LegacyAlembic => {
-            // The heal renames the file (atomic swap): drop this handle first.
-            // The same hold fences the heal — reacquiring the sibling fence here
-            // would refuse the upgrade's own lock.
-            drop(conn);
             heal_database(maintenance)?;
             Ok(UpgradeOutcome::HealedLegacy)
         }
-        SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
+        SchemaState::RustOwned { schema_version } => match shape.unwrap_or(
+            RustOwnedShape::Malformed(String::from("missing shape preflight outcome")),
+        ) {
+            RustOwnedShape::CurrentTarget => Ok(UpgradeOutcome::AlreadyCurrent),
+            RustOwnedShape::WellFormedBehind => {
+                let conn = open_raw(path)?;
+                apply_open_pragmas(&conn)?;
+                match apply_rust_migrations(&conn)? {
+                    MigrationOutcome::AlreadyCurrent { .. } => Ok(UpgradeOutcome::AlreadyCurrent),
+                    MigrationOutcome::Applied { from, to } => {
+                        Ok(UpgradeOutcome::Migrated { from, to })
+                    }
+                }
+            }
+            RustOwnedShape::LegacyRepair => {
+                let conn = open_raw(path)?;
+                apply_open_pragmas(&conn)?;
+                run_cutover_on_conn(&conn)?;
+                Ok(UpgradeOutcome::Migrated {
+                    from: schema_version,
+                    to: RUST_SCHEMA_VERSION,
+                })
+            }
+            RustOwnedShape::Malformed(detail) => Err(DbError::SchemaShapeMismatch { detail }),
+        },
+    }
+}
+
+/// Open a read-only inspection connection for shape preflight; a missing file
+/// keeps the historical create-on-open classification (FreshStandalone).
+fn open_inspect(path: &Path) -> Result<Connection, DbError> {
+    if path == Path::new(":memory:") {
+        Connection::open_in_memory().map_err(Into::into)
+    } else if path.exists() {
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(Into::into)
+    } else {
+        // A missing path classifies as an empty fresh-standalone file without
+        // creating it; a mutating arm (upgrade) opens the writable connection
+        // only after deciding to create.
+        Connection::open_in_memory().map_err(Into::into)
     }
 }
 
@@ -194,26 +302,38 @@ pub fn inspect_schema_state(path: &Path) -> Result<SchemaState, DbError> {
 // admin file operation in one place. The implementation lives in [`crate::heal`].
 pub use crate::heal::{heal_database, HealReport};
 
-/// The opt-in one-way cutover (ADR-010 §1+§2): flip `maintenance`'s
-/// `alembic_version`-marked DB into Rust ownership. Runs
-/// [`migrate::convert_alembic_to_rust_owned`] on a raw admin connection (drops
-/// the marker table, stamps `_degenbot_db_schema_version`), then reads the
-/// resulting state back via [`classify_schema`] (→ `RustOwned`).
+/// The opt-in one-way cutover (ADR-010 §1+§2): shape-preflighted, version-safe
+/// ownership conversion under the maintenance hold.
 ///
-/// Refuses [`SchemaState::Unrecognized`] (foreign file →
-/// `Err(DbError::UnrecognizedSchema)`). Already-`RustOwned` (and
-/// `FreshStandalone`) DBs are an idempotent re-stamp no-op.
+/// - Already-current RustOwned with verified target shape is a true no-op
+///   (no writes, no re-stamp).
+/// - Well-formed RustOwned-behind refuses [`DbError::MigrationRequired`] and
+///   leaves schema/stamp untouched (the operator runs `database upgrade`).
+/// - LegacyAlembic and recognized legacy-shaped RustOwned mismatches route
+///   through [`migrate::convert_alembic_to_rust_owned`]'s shared full target
+///   transformation in one atomic transaction (target verified, v24 stamp
+///   written last; failure rolls back to the original marker/schema).
+/// - FreshStandalone is refused as [`DbError::NothingToCutOver`] and never
+///   bare-restamped; malformed shapes refuse [`DbError::SchemaShapeMismatch`].
 ///
 /// # Errors
 ///
-/// See [`DbError::UnrecognizedSchema`] / [`DbError::Sqlite`].
+/// See above, plus [`DbError::UnrecognizedSchema`] for a foreign file.
 pub fn convert_alembic_to_rust_owned(
     maintenance: &MaintenanceGuard,
 ) -> Result<SchemaState, DbError> {
-    let conn = open_raw(maintenance.database())?;
-    apply_open_pragmas(&conn)?;
-    run_cutover_on_conn(&conn)?;
-    classify_schema(&conn)
+    match cutover_disposition(maintenance.database())? {
+        CutoverDisposition::AlreadyRustOwned => Ok(SchemaState::RustOwned {
+            schema_version: RUST_SCHEMA_VERSION,
+        }),
+        CutoverDisposition::NothingToDo => Err(DbError::NothingToCutOver),
+        CutoverDisposition::ConvertLegacy | CutoverDisposition::RepairShapeMismatch { .. } => {
+            let conn = open_raw(maintenance.database())?;
+            apply_open_pragmas(&conn)?;
+            run_cutover_on_conn(&conn)?;
+            classify_schema(&conn)
+        }
+    }
 }
 
 /// Open a writable raw [`Connection`] to `path` (`:memory:` supported), with no
@@ -385,7 +505,7 @@ pub(crate) fn file_ro_uri(path: &Path) -> String {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::connection::DegenbotDb;
@@ -708,29 +828,20 @@ mod tests {
         assert_eq!(stamp, 1, "the refused upgrade migrated nothing");
     }
 
-    /// A Rust-owned DB stamped BEHIND the binary is brought forward under the
-    /// ADR-052 D2 forward version-lock: `upgrade_database` must not report
-    /// `AlreadyCurrent` for a stale Rust-owned file and leave it behind the
-    /// binary's schema.
+    /// A well-formed Rust-owned DB stamped BEHIND the binary is brought forward
+    /// under the ADR-052 D2 forward version-lock: `upgrade_database` must not
+    /// report `AlreadyCurrent` for a stale Rust-owned file and leave it behind
+    /// the binary's schema.
     #[test]
     fn upgrade_database_migrates_a_stale_rust_owned_db() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("stale.db");
-        create_new_database(&db_path).unwrap();
-
-        // Roll the stamp back to 1 — behind RUST_SCHEMA_VERSION.
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute(
-            &format!("UPDATE {RUST_STAMP_TABLE} SET schema_version = 1"),
-            [],
-        )
-        .unwrap();
-        drop(conn);
+        build_v23_fixture(&db_path, true, Ownership::BareStamped23);
 
         assert_eq!(
             upgrade_database(&maintenance(&db_path)).unwrap(),
             UpgradeOutcome::Migrated {
-                from: 1,
+                from: 23,
                 to: RUST_SCHEMA_VERSION,
             }
         );
@@ -750,5 +861,655 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stamp, i64::from(RUST_SCHEMA_VERSION));
+    }
+
+    fn test_hash(byte: u8) -> String {
+        let byte_hex = format!("{byte:02x}");
+        format!("0x{}", byte_hex.repeat(32))
+    }
+
+    fn test_address(n: u8) -> String {
+        format!("0x{:040x}", n)
+    }
+
+    #[derive(Clone, Copy)]
+    enum Ownership {
+        LegacyMarker,
+        BareStamped23,
+    }
+
+    /// Build a populated v23-shaped fixture (from the frozen baseline DDL),
+    /// optionally missing the v23 frontier relation (the v22 shape a baseline
+    /// bare-stamp left behind).
+    fn build_v23_fixture(path: &Path, with_frontier: bool, ownership: Ownership) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        conn.execute_batch(crate::migrations::V1_BASELINE_DDL)
+            .unwrap();
+        if !with_frontier {
+            conn.execute_batch("DROP TABLE exchange_scan_frontiers;")
+                .unwrap();
+        }
+        for id in [1_i64, 2_i64] {
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address) VALUES (?1, 1, ?2)",
+                rusqlite::params![id, test_address(u8::try_from(id).unwrap())],
+            )
+            .unwrap();
+        }
+        for (id, name, factory, claim) in [
+            (1_i64, "uniswap_v4", "0xf1", Some(1_i64)),
+            (2_i64, "uniswap_v3", "0xf2", Some(1_i64)),
+            (3_i64, "uniswap_v2", "0xf3", None),
+        ] {
+            conn.execute(
+                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+                 last_update_block_hash, cursor_origin, factory, deployer, discovered_from_genesis) \
+                 VALUES (?1, 1, ?2, 1, 100, ?3, 'continuous', ?4, NULL, ?5)",
+                rusqlite::params![id, name, test_hash(0x11), factory, claim],
+            )
+            .unwrap();
+        }
+        if with_frontier {
+            conn.execute(
+                "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, \
+                 last_scanned_hash, origin) VALUES (1, 100, ?1, 'genesis')",
+                rusqlite::params![test_hash(0x11)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, \
+                 last_scanned_hash, origin) VALUES (3, 200, ?1, 'windowed')",
+                rusqlite::params![test_hash(0x22)],
+            )
+            .unwrap();
+        }
+        for (id, exchange_id) in [(1_i64, 1_i64), (2_i64, 2_i64)] {
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (?1, ?2, 1, 'uniswap_v2', 1, 2, ?3)",
+                rusqlite::params![
+                    id,
+                    test_address(u8::try_from(10 + id).unwrap()),
+                    exchange_id
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator) \
+                 VALUES (?1, 3000, 3000, 10000)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO pool_managers (id, address, chain, kind, state_view, exchange_id) \
+             VALUES (1, ?1, 1, 'uniswap_v4', NULL, 1)",
+            rusqlite::params![test_address(30)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+             VALUES ('pool', 1, 1, 'discovered')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state, \
+             snapshot_block, snapshot_hash, synced_through_block, synced_through_hash) \
+             VALUES ('pool', 2, 2, 'ready', 100, ?1, 120, ?2)",
+            rusqlite::params![test_hash(0x55), test_hash(0x66)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state, \
+             snapshot_block, snapshot_hash, synced_through_block, synced_through_hash) \
+             VALUES ('managed_pool', 1, 1, 'catching_up', 90, ?1, 110, ?2)",
+            rusqlite::params![test_hash(0x33), test_hash(0x44)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_event_receipts (exchange_id, subject_kind, subject_id, \
+             block_number, log_index) VALUES (1, 'pool', 1, 10, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_event_receipts (exchange_id, subject_kind, subject_id, \
+             block_number, log_index) VALUES (1, 'managed_pool', 1, 11, 1)",
+            [],
+        )
+        .unwrap();
+        match ownership {
+            Ownership::LegacyMarker => {
+                conn.execute_batch(
+                    "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\
+                     INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');",
+                )
+                .unwrap();
+            }
+            Ownership::BareStamped23 => {
+                conn.execute_batch(&format!(
+                    "CREATE TABLE {RUST_STAMP_TABLE} (schema_version INTEGER NOT NULL);\
+                     INSERT INTO {RUST_STAMP_TABLE} (schema_version) VALUES (23);"
+                ))
+                .unwrap();
+            }
+        }
+    }
+
+    fn assert_target_conversion(path: &Path, with_frontier: bool) {
+        let conn = Connection::open(path).unwrap();
+        crate::migrate::validate_target_shape(&conn).unwrap_or_else(|error| {
+            panic!("converted schema is not the v24 target: {error}");
+        });
+        assert!(!table_exists(&conn, "alembic_version").unwrap());
+        assert!(!table_exists(&conn, "exchange_scan_frontiers").unwrap());
+        let stamp: i64 = conn
+            .query_row(
+                &format!("SELECT schema_version FROM {RUST_STAMP_TABLE}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, i64::from(RUST_SCHEMA_VERSION));
+        let rows: Vec<(i64, i64, Option<i64>, Option<String>, Option<String>)> = conn
+            .prepare(
+                "SELECT exchange_id, covered_from_genesis, scanned_block, scanned_hash, \
+                 scanned_origin FROM exchange_discovery_state ORDER BY exchange_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        if with_frontier {
+            assert_eq!(
+                rows,
+                vec![
+                    (
+                        1,
+                        1,
+                        Some(100),
+                        Some(test_hash(0x11)),
+                        Some(String::from("genesis"))
+                    ),
+                    (2, 1, None, None, None),
+                    (
+                        3,
+                        0,
+                        Some(200),
+                        Some(test_hash(0x22)),
+                        Some(String::from("windowed"))
+                    ),
+                ]
+            );
+        } else {
+            assert_eq!(
+                rows,
+                vec![(1, 1, None, None, None), (2, 1, None, None, None)],
+                "absent frontier is treated as no frontier"
+            );
+        }
+        let pending: String = conn
+            .query_row(
+                "SELECT state FROM pool_sync_cursors WHERE subject_kind='pool' AND subject_id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, "pending");
+        let ready: (String, i64) = conn
+            .query_row(
+                "SELECT state, synced_through_block FROM pool_sync_cursors \
+                 WHERE subject_kind='pool' AND subject_id=2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ready, (String::from("ready"), 120));
+        for (table, expected) in [
+            ("erc20_tokens", 2_i64),
+            ("exchanges", 3),
+            ("pools", 2),
+            ("pool_managers", 1),
+            ("managed_pools", 1),
+            ("pool_sync_cursors", 3),
+            ("pool_sync_event_receipts", 2),
+        ] {
+            let actual: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(actual, expected, "row count for {table}");
+        }
+        let violations: Vec<(String, i64, String, i64)> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(violations.is_empty(), "FK violations: {violations:?}");
+        let view_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM exchange_sync_status", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(view_rows, 3);
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+                 VALUES ('pool', 99, 1, 'discovered')",
+                [],
+            )
+            .is_err());
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute(
+            "INSERT INTO pool_sync_event_receipts (exchange_id, subject_kind, subject_id, \
+             block_number, log_index) VALUES (1, 'pool', 1, 12, 0)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE pool_sync_cursors SET state='catching_up' \
+             WHERE subject_kind='pool' AND subject_id=1",
+            [],
+        )
+        .unwrap();
+        tx.rollback().unwrap();
+    }
+
+    #[test]
+    fn upgrade_already_current_verified_target_is_true_noop_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("current.db");
+        create_new_database(&db_path).unwrap();
+        let before = std::fs::read(&db_path).unwrap();
+        assert_eq!(
+            upgrade_database(&maintenance(&db_path)).unwrap(),
+            UpgradeOutcome::AlreadyCurrent
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            before,
+            "verified current target upgrade writes nothing"
+        );
+    }
+
+    #[test]
+    fn upgrade_well_formed_v23_behind_migrates_to_v24() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v23.db");
+        build_v23_fixture(&db_path, true, Ownership::BareStamped23);
+        assert_eq!(
+            upgrade_database(&maintenance(&db_path)).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 23,
+                to: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert_target_conversion(&db_path, true);
+    }
+
+    #[test]
+    fn upgrade_repairs_bare_stamped_v23_over_v22_shape_missing_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bare-stamped-v23.db");
+        build_v23_fixture(&db_path, false, Ownership::BareStamped23);
+        assert_eq!(
+            upgrade_database(&maintenance(&db_path)).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 23,
+                to: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert_target_conversion(&db_path, false);
+    }
+
+    #[test]
+    fn upgrade_malformed_current_stamped_returns_shape_mismatch_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("malformed.db");
+        create_new_database(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP VIEW exchange_sync_status;")
+                .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+        let err = upgrade_database(&maintenance(&db_path)).unwrap_err();
+        assert!(
+            matches!(err, DbError::SchemaShapeMismatch { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn convert_current_target_is_true_noop_without_writes_or_restamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("current.db");
+        create_new_database(&db_path).unwrap();
+        let before = std::fs::read(&db_path).unwrap();
+        assert_eq!(
+            convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap(),
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            before,
+            "verified current target cutover must not re-stamp or write"
+        );
+    }
+
+    #[test]
+    fn convert_well_formed_v23_behind_returns_migration_required_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wellformed-v23.db");
+        build_v23_fixture(&db_path, true, Ownership::BareStamped23);
+        let before = std::fs::read(&db_path).unwrap();
+        let err = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::MigrationRequired {
+                    current: 23,
+                    required: RUST_SCHEMA_VERSION
+                }
+            ),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(table_exists(&conn, "exchange_scan_frontiers").unwrap());
+        let stamp: i64 = conn
+            .query_row(
+                &format!("SELECT schema_version FROM {RUST_STAMP_TABLE}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, 23);
+    }
+
+    #[test]
+    fn convert_legacy_v23_shape_transforms_target_and_stamps_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-v23.db");
+        build_v23_fixture(&db_path, true, Ownership::LegacyMarker);
+        assert_eq!(
+            convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap(),
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert_target_conversion(&db_path, true);
+    }
+
+    #[test]
+    fn convert_bare_stamped_v23_v22_shape_repairs_to_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bare-stamped-v23.db");
+        build_v23_fixture(&db_path, false, Ownership::BareStamped23);
+        assert_eq!(
+            convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap(),
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert_target_conversion(&db_path, false);
+    }
+
+    #[test]
+    fn convert_fresh_standalone_refuses_nothing_to_cut_over_without_restamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("empty.db");
+        std::fs::write(&db_path, b"").unwrap();
+        let err = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap_err();
+        assert!(matches!(err, DbError::NothingToCutOver), "got {err:?}");
+        assert_eq!(std::fs::metadata(&db_path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn convert_malformed_current_stamped_returns_shape_mismatch_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("malformed-current.db");
+        create_new_database(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TABLE exchange_discovery_state;")
+                .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+        let err = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap_err();
+        assert!(
+            matches!(err, DbError::SchemaShapeMismatch { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn convert_legacy_malformed_shape_returns_shape_mismatch_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("malformed-legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\
+                 INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');\
+                 CREATE TABLE unrelated (x INTEGER);",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+        let err = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap_err();
+        assert!(
+            matches!(err, DbError::SchemaShapeMismatch { .. }),
+            "got {err:?}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn convert_failure_mid_transform_leaves_original_marker_and_schema_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-failing-transform.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(crate::migrations::V1_BASELINE_DDL)
+                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE exchange_scan_frontiers;\
+                 DROP TABLE pool_sync_cursors;\
+                 CREATE TABLE pool_sync_cursors (\
+                 subject_kind TEXT NOT NULL,\
+                 subject_id INTEGER NOT NULL,\
+                 exchange_id INTEGER NOT NULL,\
+                 state TEXT NOT NULL,\
+                 snapshot_block INTEGER,\
+                 snapshot_hash VARCHAR(66),\
+                 synced_through_block INTEGER,\
+                 synced_through_hash VARCHAR(66),\
+                 PRIMARY KEY (subject_kind, subject_id),\
+                 FOREIGN KEY(exchange_id) REFERENCES exchanges (id)\
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 1, ?1)",
+                rusqlite::params![test_address(1)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+                 factory, deployer, discovered_from_genesis) \
+                 VALUES (1, 1, 'uniswap_v2', 1, 10, '0xf1', NULL, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                 VALUES (1, ?1, 1, 'uniswap_v2', 1, 1, 1)",
+                rusqlite::params![test_address(2)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
+                 VALUES ('pool', 1, 1, 'bogus_state')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\
+                 INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');",
+            )
+            .unwrap();
+        }
+        let err = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap_err();
+        assert!(
+            matches!(err, DbError::SchemaShapeMismatch { .. }),
+            "the raw transform must reject an invalid target shape: {err:?}"
+        );
+        let conn = Connection::open(&db_path).unwrap();
+        assert!(table_exists(&conn, "alembic_version").unwrap());
+        assert!(!table_exists(&conn, RUST_STAMP_TABLE).unwrap());
+        assert!(!table_exists(&conn, "exchange_scan_frontiers").unwrap());
+        let legacy_columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(exchanges)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(legacy_columns.iter().any(|c| c == "last_update_block"));
+        let exchange_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM exchanges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exchange_rows, 1);
+        let state: String = conn
+            .query_row("SELECT state FROM pool_sync_cursors", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "bogus_state");
+        let discovery: i64 = conn
+            .query_row("SELECT COUNT(*) FROM exchange_discovery_state", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            discovery, 0,
+            "no partial discovery backfill survives rollback"
+        );
+    }
+
+    #[test]
+    fn convert_rust_owned_shape_repair_failure_keeps_stamp_and_schema_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bare-stamped-failing.db");
+        build_v23_fixture(&db_path, false, Ownership::BareStamped23);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;\
+                 DROP TABLE pool_sync_cursors;\
+                 CREATE TABLE pool_sync_cursors (\
+                 subject_kind TEXT NOT NULL,\
+                 subject_id INTEGER NOT NULL,\
+                 exchange_id INTEGER NOT NULL,\
+                 state TEXT NOT NULL,\
+                 snapshot_block INTEGER,\
+                 snapshot_hash VARCHAR(66),\
+                 synced_through_block INTEGER,\
+                 synced_through_hash VARCHAR(66),\
+                 PRIMARY KEY (subject_kind, subject_id),\
+                 FOREIGN KEY(exchange_id) REFERENCES exchanges (id)\
+                 );",
+            )
+            .unwrap();
+        }
+        let err = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap_err();
+        assert!(
+            matches!(err, DbError::SchemaShapeMismatch { .. }),
+            "got {err:?}"
+        );
+        let conn = Connection::open(&db_path).unwrap();
+        let stamp: i64 = conn
+            .query_row(
+                &format!("SELECT schema_version FROM {RUST_STAMP_TABLE}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, 23, "failed repair leaves the original stamp");
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(exchanges)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(columns.iter().any(|c| c == "last_update_block"));
+        let exchanges: i64 = conn
+            .query_row("SELECT COUNT(*) FROM exchanges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(exchanges, 3);
+        let discovery_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type='table' AND name='exchange_discovery_state'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(discovery_exists, 0);
+    }
+
+    #[test]
+    fn convert_legacy_alembic_fixture_reaches_verified_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/alembic_revs/e0aaad8ad486.db");
+        let db_path = dir.path().join("legacy-fixture.db");
+        std::fs::copy(&src, &db_path).unwrap();
+        let before = {
+            let conn = Connection::open(&db_path).unwrap();
+            assert_eq!(classify_schema(&conn).unwrap(), SchemaState::LegacyAlembic);
+            let mut violations = crate::migrate::foreign_key_violations(&conn).unwrap();
+            violations.sort();
+            violations
+        };
+        assert_eq!(
+            convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap(),
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION,
+            }
+        );
+        let conn = Connection::open(&db_path).unwrap();
+        crate::migrate::validate_target_shape(&conn).unwrap();
+        assert!(!table_exists(&conn, "alembic_version").unwrap());
+        let mut after = crate::migrate::foreign_key_violations(&conn).unwrap();
+        after.sort();
+        assert_eq!(
+            after, before,
+            "pre-existing legacy FK state is preserved without new violations"
+        );
     }
 }

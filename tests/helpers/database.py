@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from degenbot.checksum_cache import get_checksum_address
@@ -16,9 +17,12 @@ from degenbot.db import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+RUST_STAMP_TABLE = "_degenbot_db_schema_version"
+RUST_V23_BASELINE_DDL = (
+    Path(__file__).resolve().parents[2] / "rust/crates/foundation/degenbot-db/src/v1_baseline.sql"
+)
 
 
 @contextmanager
@@ -32,6 +36,23 @@ def sqlite_connection(database_path: Path):
         connection.close()
 
 
+def create_v23_rust_owned_database(database_path: Path) -> None:
+    """Create a genuine v23 Rust-owned fixture from the frozen baseline DDL.
+
+    Rolling the v24 target head stamp backwards produces a malformed shape, not
+    a v23 file; upgrades must start from the released shape they claim to
+    migrate.
+    """
+    database_path.parent.mkdir(parents=True, exist_ok=True)
+    ddl = RUST_V23_BASELINE_DDL.read_text(encoding="utf-8")
+    with sqlite_connection(database_path) as connection:
+        connection.executescript(ddl)
+        connection.execute(f"CREATE TABLE {RUST_STAMP_TABLE} (schema_version INTEGER NOT NULL)")
+        connection.execute(
+            f"INSERT INTO {RUST_STAMP_TABLE} (schema_version) VALUES (23)"  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
+        )
+
+
 def seed_active_exchange(
     database_path: Path,
     *,
@@ -39,16 +60,14 @@ def seed_active_exchange(
     name: str,
     factory: str = ZERO_ADDRESS,
 ) -> ExchangeRow:
-    """Get-or-create an exchange row and activate it at its cold-boot cursor.
+    """Get-or-create a configuration-only exchange row and activate it.
 
-    Creation states the bootstrap origin and no position, and activation accepts
-    that pair: the exchange is resumable from block 1 by construction, so the
-    first coordinator run needs no direct cursor write. The row comes from
-    ``upsert_exchange`` — the independent pre-registration door, and the one that
-    answers with the ``ExchangeRow`` callers here hydrate objects with — while
-    the flag moves through the atomic ``activate``. The capability's hold is
-    released before returning, because a later maintenance operation in the same
-    process is refused while it lives. Returns the activated row.
+    The row comes from ``upsert_exchange`` — the independent pre-registration
+    door, and the one that answers with the ``ExchangeRow`` callers here
+    hydrate objects with — while the flag moves through the atomic
+    ``activate``. The capability's hold is released before returning, because a
+    later maintenance operation in the same process is refused while it lives.
+    Returns the activated row.
     """
     writer = ExchangeConfigWriter(str(database_path))
     exchange = writer.upsert_exchange(
@@ -121,11 +140,10 @@ def seed_v2_topology(
     stable: bool = False,
     factory: str = ZERO_ADDRESS,
 ) -> None:
-    """Seed V2 token/pool rows for tests without an exchange-marker write.
+    """Seed V2 token/pool rows for tests on a configuration-only exchange.
 
     The fixture writes the same read-model tables the coordinator's apply
-    produces, but leaves the legacy exchange marker metadata at its activation
-    cold-boot state; no Python path advances pool liquidity markers.
+    produces; no Python path advances pool liquidity cursors.
     """
     db_upgrade_database(str(database_path))
     exchange_id = seed_active_exchange(
@@ -177,11 +195,11 @@ def seed_v3_topology(
     kind: str = "uniswap_v3",
     factory: str = ZERO_ADDRESS,
 ) -> None:
-    """Seed V3 token/pool rows for tests without an exchange-marker write.
+    """Seed V3 token/pool rows for tests on a configuration-only exchange.
 
     ``pools`` rows are ``(address, token0, token1, fee, tick_spacing)``.
     Callers may compose mixed V2 + V3 + V4 fixtures; each helper writes rows
-    only and leaves exchange-marker metadata at activation cold-boot state.
+    only.
     """
     db_upgrade_database(str(database_path))
     exchange_id = seed_active_exchange(
@@ -222,12 +240,12 @@ def seed_v4_topology(
     exchange_name: str = "uniswap_v4",
     fee_denominator: int = 1_000_000,
 ) -> None:
-    """Seed V4 manager/managed-pool rows for tests without a marker write.
+    """Seed V4 manager/managed-pool rows for tests on a configuration-only exchange.
 
     ``pools`` rows are ``(pool_hash, currency0, currency1, hooks, fee)``. The
     ``PoolManager`` registration still goes through ``ExchangeConfigWriter``;
     the managed pool and detail rows are written directly as read-model
-    fixtures and never advance exchange liquidity markers.
+    fixtures.
     """
     db_upgrade_database(str(database_path))
     exchange_id = seed_active_exchange(

@@ -71,6 +71,9 @@ const TEST_HARNESS_KEYS: &[&str] = &[
     // (`degenbot-db/benches/sweep_snapshot.rs`): selects which static DB the
     // bench opens, the same class as the offline parity-fixture dirs.
     "DEGENBOT_SNAPSHOT_DB",
+    // Restore drill fault-injection hook: parent tests set this for deliberate
+    // fault/crash points; it never configures a production boot.
+    "DEGENBOT_RESTORE_FAULT",
     "DEGENBOT_CLASSIFIER_GUARD",
     "DEGENBOT_FRAME_ORACLE_CAPTURE",
     "DEGENBOT_ORACLE_",

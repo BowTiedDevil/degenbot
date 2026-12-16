@@ -936,7 +936,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
             || self.head_unverified
             || !missing.is_empty();
         let complete = !discovery_incomplete && view.is_complete_for(head);
-        let lifecycle = if discovery_incomplete || view.pending_count() > 0 || !complete {
+        let lifecycle = if discovery_incomplete || view.incomplete_count() > 0 || !complete {
             Lifecycle::CatchingUp
         } else {
             Lifecycle::Following
@@ -1556,12 +1556,12 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
             !covered_from_scan || discovery_refused || head_unverified || !missing.is_empty();
         let reached = !discovery_incomplete
             && target.map_or_else(
-                || view.total() == 0 || view.pending_count() == 0,
+                || view.total() == 0 || view.incomplete_count() == 0,
                 |target| view.is_complete_for(target),
             );
         if let Some(fence) = fence {
             let lifecycle = if discovery_incomplete
-                || view.pending_count() > 0
+                || view.incomplete_count() > 0
                 || target.is_some_and(|target| !view.is_complete_for(target))
             {
                 Lifecycle::CatchingUp
@@ -2221,13 +2221,14 @@ mod tests {
             let claim: Option<i64> = fixture
                 .lock()
                 .query_row(
-                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                    "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state WHERE exchange_id = ?1)",
                     [exchange_id],
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(
-                claim, None,
+            assert_ne!(
+                claim,
+                Some(1),
                 "actual bound {receipt_from:?} writes no genesis claim"
             );
         }
@@ -2355,13 +2356,14 @@ mod tests {
         let claim: Option<i64> = fixture
             .lock()
             .query_row(
-                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state WHERE exchange_id = ?1)",
                 [exchange_id],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            claim, None,
+        assert_ne!(
+            claim,
+            Some(1),
             "a compromised discovery claim must roll back with its transaction"
         );
     }
@@ -2431,14 +2433,48 @@ mod tests {
         let claim: Option<i64> = fixture
             .lock()
             .query_row(
-                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state WHERE exchange_id = ?1)",
                 [exchange_id],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            claim, None,
+        assert_ne!(
+            claim,
+            Some(1),
             "a compromised Forever discovery claim must roll back with its transaction"
+        );
+    }
+
+    #[test]
+    fn durable_coverage_reader_persists_genesis_claim_in_discovery_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("discovery-claim.db");
+        degenbot_db::create_new_database(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+                 VALUES (7, 1, 'uniswap_v2', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984')",
+                [],
+            )
+            .unwrap();
+        let (updater, _state) = PoolUpdaterDb::open(&path).unwrap();
+        let reader = durable_coverage_reader(&updater, 1, 7, None);
+        assert!(!reader(false).unwrap(), "no claim exists before genesis");
+        assert!(reader(true).unwrap(), "the genesis scan records the claim");
+        let row: (i64, Option<i64>) = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT covered_from_genesis, scanned_block \
+                 FROM exchange_discovery_state WHERE exchange_id = 7",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (1, None),
+            "the coordinator claim lands as a claim-only discovery row"
         );
     }
 }

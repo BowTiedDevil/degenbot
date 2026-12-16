@@ -177,6 +177,26 @@ pub enum DbError {
         reason: String,
     },
 
+    /// The database's actual schema objects do not match the shape its schema
+    /// stamp (or the v24 target) requires. Nothing was written: the stamp is
+    /// never trusted over an incompatible shape. Restore a verified pre-upgrade
+    /// backup or heal the database from a known legacy shape.
+    #[error(
+        "schema shape mismatch: {detail} (restore a verified pre-upgrade backup, then run \
+         database upgrade or heal)"
+    )]
+    SchemaShapeMismatch {
+        /// Which required table, column, view, or index shape disagreed.
+        detail: String,
+    },
+
+    /// The cutover operation was asked to adopt a database that is not
+    /// Alembic-stamped or shape-repairable (for example an empty fresh file).
+    /// Nothing was written; in particular a fresh standalone file is never
+    /// bare-restamped.
+    #[error("the database has no legacy ownership to cut over")]
+    NothingToCutOver,
+
     /// The post-copy row-count verification (ADR-011 step 6) found a mismatch —
     /// the heal refused the swap and left the live DB untouched. `old_count`
     /// is the source row count; `new_count` is the freshly-copied count.
@@ -266,6 +286,86 @@ pub enum DbError {
         #[source]
         cause: rusqlite::Error,
     },
+
+    /// An unresolved restore manifest blocks a normal open or command. The
+    /// operator must run recovery with the new binary before opening the
+    /// destination (or invoking an old binary on it).
+    #[error(
+        "an interrupted database restore left {manifest_path}; run database restore --recover \
+         with the new binary before opening the database"
+    )]
+    RecoveryRequired {
+        /// Sibling restore manifest path.
+        manifest_path: String,
+    },
+
+    /// The restore source or staged copy did not match the expected SHA-256.
+    #[error("restore digest mismatch: expected {expected}, got {actual}")]
+    RestoreDigestMismatch {
+        /// Expected lowercase hex digest.
+        expected: String,
+        /// Actual lowercase hex digest.
+        actual: String,
+    },
+
+    /// The restore image is stamped at a different schema version than the
+    /// expected one.
+    #[error("restore schema version mismatch: expected {expected}, got {actual}")]
+    RestoreSchemaVersionMismatch {
+        /// Expected schema version.
+        expected: u32,
+        /// Actual schema version stamped in the image.
+        actual: i64,
+    },
+
+    /// The restore request itself is incomplete or invalid; nothing was
+    /// mutated.
+    #[error("invalid restore request: {detail}")]
+    RestoreInvalidRequest {
+        /// Why the request was refused.
+        detail: String,
+    },
+
+    /// A restore validation stage failed. A Stage-A/Stage-B failure leaves the
+    /// published image, manifest, and quarantine in the fail-closed PUBLISHED
+    /// hold for `recover_interrupted_restore`.
+    #[error("restore validation failed at {stage}: {detail}")]
+    RestoreValidationFailed {
+        /// Stage name (`staging`, `stage_a`, `stage_b`, ...).
+        stage: String,
+        /// Validation detail.
+        detail: String,
+    },
+
+    /// An active run-record shape could not be normalized deterministically;
+    /// the restore rejected before any staging or destination mutation.
+    #[error("unsupported restore validation shape: {detail}")]
+    RestoreUnsupportedValidation {
+        /// Unsupported shape detail.
+        detail: String,
+    },
+
+    /// The durable restore manifest exists but cannot be decoded.
+    #[error("restore manifest {path} is corrupt: {detail}")]
+    RestoreManifestCorrupt {
+        /// Manifest path.
+        path: String,
+        /// Decode/validation detail.
+        detail: String,
+    },
+
+    /// Interrupted-restore recovery or cleanup failed. The manifest and any
+    /// recovery copy are retained so recovery can be retried.
+    #[error(
+        "restore recovery failed for manifest {manifest_path}: {detail}; manifest and recovery \
+         files were retained"
+    )]
+    RestoreRecoveryFailed {
+        /// Retained manifest path.
+        manifest_path: String,
+        /// Failure detail.
+        detail: String,
+    },
 }
 
 impl DbError {
@@ -303,10 +403,20 @@ impl DbError {
             | Self::BackupAborted
             | Self::SourceUnopenable { .. }
             | Self::HealVerificationFailed { .. }
+            | Self::SchemaShapeMismatch { .. }
+            | Self::NothingToCutOver
             | Self::SchemaAhead { .. }
             | Self::MigrationRequired { .. }
             | Self::MissingMigrationStep { .. }
-            | Self::MigrationStepFailed { .. } => StopReason::InternalFailure,
+            | Self::MigrationStepFailed { .. }
+            | Self::RecoveryRequired { .. }
+            | Self::RestoreDigestMismatch { .. }
+            | Self::RestoreSchemaVersionMismatch { .. }
+            | Self::RestoreInvalidRequest { .. }
+            | Self::RestoreValidationFailed { .. }
+            | Self::RestoreUnsupportedValidation { .. }
+            | Self::RestoreManifestCorrupt { .. }
+            | Self::RestoreRecoveryFailed { .. } => StopReason::InternalFailure,
         }
     }
 }
@@ -474,6 +584,18 @@ mod tests {
                     old_count: 1,
                     new_count: 2,
                 },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::SchemaShapeMismatch {
+                    detail: String::from("exchanges still carries last_update_block"),
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::NothingToCutOver,
                 StopReason::InternalFailure,
                 InterventionRequired,
             ),

@@ -38,8 +38,8 @@ const SEEDED: &str = "
         (1, 8453, '0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b', 'TokA', 'TKA', 18),
         (2, 8453, '0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA', 'TokB', 'TKB', 18),
         (3, 8453, '0x0000000000000000000000000000000000000000', 'Native', 'NAT', 18);
-    INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-        (1, 8453, 'uniswap_v3', 1, 100, '0x1F98431c8aD98523631AE4a59f267346ea31F984');
+    INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+        (1, 8453, 'uniswap_v3', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984');
     INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
         (10, '0x1000000000000000000000000000000000000001', 8453, 'uniswap_v3', 1, 2, 1),
         (12, '0x1000000000000000000000000000000000000003', 8453, 'uniswap_v2', 1, 2, 1);
@@ -413,7 +413,7 @@ fn the_held_read_holds_participation_and_a_query_only_connection() {
         assert_eq!(query_only, 1, "the held connection is read-only");
         assert!(
             connection
-                .execute_batch("UPDATE exchanges SET last_update_block = 1 WHERE id = 1")
+                .execute_batch("UPDATE exchanges SET active = 0 WHERE id = 1")
                 .is_err(),
             "a write through the held connection is refused"
         );
@@ -608,7 +608,7 @@ fn an_in_flight_read_finishes_before_the_commit() {
 
 /// Seed the same V3 address, V4 manager, and V4 pool hash on chains 1 and 8453
 /// with distinct ticks. Each chain is either Proven (ready cursors) or
-/// Unproven (Discovered), and the insertion order can be reversed so an
+/// Unproven (Pending), and the insertion order can be reversed so an
 /// unordered LIMIT 1 lookup would be caught in both orders.
 fn seed_duplicate_identities(database: &Path, proven_chain: i64, reverse: bool) {
     const V3_SAME: &str = "0x0000000000000000000000000000000000000010";
@@ -629,12 +629,12 @@ fn seed_duplicate_identities(database: &Path, proven_chain: i64, reverse: bool) 
         let state = if chain == proven_chain {
             "ready"
         } else {
-            "discovered"
+            "pending"
         };
         format!(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-               ({v3_ex}, {chain}, 'uniswap_v3', 1, {block}, '0x00000000000000000000000000000000000000f1'),
-               ({v4_ex}, {chain}, 'uniswap_v4', 1, {block}, '0x00000000000000000000000000000000000000f2');
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+               ({v3_ex}, {chain}, 'uniswap_v3', 1, '0x00000000000000000000000000000000000000f1'),
+               ({v4_ex}, {chain}, 'uniswap_v4', 1, '0x00000000000000000000000000000000000000f2');
              INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
                ({pool_id}, '{V3_SAME}', {chain}, 'uniswap_v3', 1, 2, {v3_ex});
              INSERT INTO uniswap_v3_pools
@@ -846,8 +846,8 @@ fn held_pool_snapshots_reuse_cached_family_anchors_for_many_pools() {
          INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
            (1, 8453, '0x0000000000000000000000000000000000000001', 'T0', 'T0', 18),
            (2, 8453, '0x0000000000000000000000000000000000000002', 'T1', 'T1', 18);
-         INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-           (1, 8453, 'uniswap_v3', 1, 100, '0x00000000000000000000000000000000000000f1');",
+         INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+           (1, 8453, 'uniswap_v3', 1, '0x00000000000000000000000000000000000000f1');",
     );
     for index in 1..=POOLS {
         let pool_id = 100 + index;

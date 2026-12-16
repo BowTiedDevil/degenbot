@@ -2,9 +2,9 @@
 //! Parity gate (`docs/architecture/parity-gate.md`) for the pool discovery
 //! writers. Seed an in-memory
 //! write-capable DB with an exchange + a `PoolManager` + the V2/V3/V4
-//! `PoolCreated`-event row fixtures, run each `upsert_v*_pools` batch + the
-//! `set_exchange_last_update_block` stamp, + assert the resulting
-//! multi-table state matches the Python ORM trajectory field-for-field.
+//! `PoolCreated`-event row fixtures, run each `upsert_v*_pools` batch against a
+//! v24 configuration-only exchange row, and assert the resulting multi-table
+//! state matches the Python ORM trajectory field-for-field.
 //!
 //! The cross-DB byte-comparison vs a Python-written fixture lives in
 //! `tests/database/test_discovery_seam.py`; this Rust test pins the Rust
@@ -30,8 +30,8 @@ fn fresh_seeded_db() -> FixtureDb {
     {
         let conn = db.lock();
         conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
-             deployer) VALUES (1, 1, 'uniswap_v2', 1, NULL, '0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF', NULL)",
+            "INSERT INTO exchanges (id, chain_id, name, active, factory, deployer) \
+             VALUES (1, 1, 'uniswap_v2', 1, '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
             [],
         )
         .unwrap();
@@ -302,18 +302,14 @@ fn upsert_v4_pools_resolves_manager_by_address() {
 }
 
 #[test]
-fn set_exchange_last_update_block_stamps_the_row() {
+fn seeded_exchange_row_is_configuration_only() {
     let db = fresh_seeded_db();
-    db.set_exchange_last_update_block(1, 1, 12345).unwrap();
-    let conn = db.lock();
-    let (block,): (i64,) = conn
-        .query_row(
-            "SELECT last_update_block FROM exchanges WHERE chain_id = 1 AND id = 1",
-            [],
-            |r| Ok((r.get(0)?,)),
-        )
-        .unwrap();
-    assert_eq!(block, 12345);
+    let row = db.fetch_exchange(1).unwrap().unwrap();
+    assert_eq!(row.id, 1);
+    assert_eq!(row.chain_id, 1);
+    assert_eq!(row.name, "uniswap_v2");
+    assert!(row.active);
+    assert_eq!(row.deployer, None);
 }
 
 #[test]

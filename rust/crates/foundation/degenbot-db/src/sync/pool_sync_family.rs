@@ -88,7 +88,7 @@ pub fn upsert_v4_pools(
 /// row's detail state in the same transaction (ADR-119 D6's creation carve-out).
 ///
 /// A V4 event names its pool by `(PoolManager, PoolId)`, so the coordinator's
-/// `Discovered` cursor and the event receipts are keyed by the row id. Taking the
+/// `Pending` cursor and the event receipts are keyed by the row id. Taking the
 /// id from this door — rather than probing `MAX(managed_pools.id) + 1` and
 /// verifying afterwards — is what lets the family cite the row its own
 /// application writes. A duplicate `Initialize` returns the existing id with

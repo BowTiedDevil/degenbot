@@ -82,10 +82,10 @@ def test_generate_pathfinding_builds_marker_free_temp_fixture(
 
     assert _json(module.EXPECTED_PATH) == _json(FIXTURE_DIR / "pathfinding_expected.json")
     with closing(sqlite3.connect(module.DB_PATH)) as connection:
-        markers = connection.execute(
-            "SELECT last_update_block, last_update_block_hash, cursor_origin FROM exchanges"
+        exchanges = connection.execute(
+            "SELECT chain_id, active FROM exchanges ORDER BY id"
         ).fetchall()
-        assert markers == [(None, None, "cold_boot")] * 3
+        assert exchanges == [(8453, 1)] * 3
         assert connection.execute("SELECT COUNT(*) FROM pools").fetchone()[0] == 7
         assert connection.execute("SELECT COUNT(*) FROM managed_pools").fetchone()[0] == 2
 
@@ -110,10 +110,10 @@ def test_generate_parity_builds_marker_free_temp_fixture_with_ready_cursors(
         _json(FIXTURE_DIR / "parity_expected.json")
     )
     with sqlite_connection(module.DB_PATH) as connection:
-        markers = connection.execute(
-            "SELECT last_update_block, last_update_block_hash, cursor_origin FROM exchanges"
+        exchanges = connection.execute(
+            "SELECT chain_id, active FROM exchanges ORDER BY id"
         ).fetchall()
-        assert markers == [(None, None, "cold_boot")] * 2
+        assert exchanges == [(8453, 1)] * 2
         cursors = connection.execute(
             "SELECT subject_kind, state, synced_through_block "
             "FROM pool_sync_cursors ORDER BY subject_kind"
@@ -139,9 +139,7 @@ def test_generate_liquidity_updater_parity_builds_marker_free_temp_fixtures(
 
     v3_path = tmp_path / "liquidity_updater_v3_initial.db"
     with sqlite_connection(v3_path) as connection:
-        assert connection.execute(
-            "SELECT last_update_block, cursor_origin FROM exchanges"
-        ).fetchall() == [(None, "cold_boot")]
+        assert connection.execute("SELECT chain_id, active FROM exchanges").fetchall() == [(1, 1)]
         v3_marker = connection.execute(
             "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v3_pools"
         ).fetchone()
@@ -157,9 +155,7 @@ def test_generate_liquidity_updater_parity_builds_marker_free_temp_fixtures(
 
     v4_path = tmp_path / "liquidity_updater_v4_initial.db"
     with sqlite_connection(v4_path) as connection:
-        assert connection.execute(
-            "SELECT last_update_block, cursor_origin FROM exchanges"
-        ).fetchall() == [(None, "cold_boot")]
+        assert connection.execute("SELECT chain_id, active FROM exchanges").fetchall() == [(1, 1)]
         v4_marker = connection.execute(
             "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v4_pools"
         ).fetchone()

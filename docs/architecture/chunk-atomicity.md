@@ -4,7 +4,7 @@ The invariant both updaters (pool and Aave) are built around, why it is structur
 
 ## The invariant
 
-**One `rusqlite::Connection`, one `Transaction` per chunk.** Every write a chunk performs — the relational apply, per-pool cursors and coverage in `pool_sync_cursors`, event receipts in `pool_sync_event_receipts`, the durable scan frontier in `exchange_scan_frontiers`, registry mirrors, held fences, and any legacy exchange-marker metadata a fixture door writes — travels through that one transaction, and its commit/drop is the single point of durability.
+**One `rusqlite::Connection`, one `Transaction` per chunk.** Every write a chunk performs — the relational apply, per-pool cursors and coverage in `pool_sync_cursors`, event receipts in `pool_sync_event_receipts`, the durable discovery state in `exchange_discovery_state` (independent genesis claim plus canonical-hash scan frontier), registry mirrors, and held fences — travels through that one transaction, and its commit/drop is the single point of durability.
 
 Three properties follow, and they are the acceptance criteria the updaters are tested against:
 

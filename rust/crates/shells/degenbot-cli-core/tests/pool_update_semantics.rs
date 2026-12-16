@@ -2,6 +2,10 @@
 //! (ADR-119 D8, ADR-120): the derived counts a surface must present, and the
 //! two-sided completeness predicate that decides whether a run may say
 //! "complete".
+//!
+//! The vocabulary is hard-cut: `pending` is the initial cursor state,
+//! `incomplete` is every non-ready registered subject, and `missing_cursor`
+//! exposes cursor-less subjects.
 #![expect(clippy::panic)]
 
 use degenbot_cli_core::{
@@ -19,7 +23,7 @@ fn report(
     pins: &[u64],
     outcome: CoordinatedOutcome,
 ) -> PoolReport {
-    let (discovered, snapshotting, catching_up, resnapshot_required) = pending_parts;
+    let (pending, snapshotting, catching_up, resnapshot_required) = pending_parts;
     let batches: Vec<CoordinatedBatch> = pins
         .iter()
         .map(|pin| CoordinatedBatch {
@@ -36,12 +40,14 @@ fn report(
         sync: CoordinatedSync {
             policy: CoordinatedPolicy::OneShot { ceiling: target },
             target,
-            total: discovered + snapshotting + catching_up + resnapshot_required + ready,
-            discovered,
+            total: pending + snapshotting + catching_up + resnapshot_required + ready,
+            pending,
+            missing_cursor: 0,
             snapshotting,
             catching_up,
             ready,
             resnapshot_required,
+            incomplete: pending + snapshotting + catching_up + resnapshot_required,
             min_synced_through: coverage,
             fresh_pin,
             batches,
@@ -50,7 +56,9 @@ fn report(
             exchanges: vec![CoordinatedExchange {
                 name: String::from("uniswap_v3"),
                 stop: RunStop::Complete,
-                pending: discovered + snapshotting + catching_up + resnapshot_required,
+                pending,
+                missing_cursor: 0,
+                incomplete: pending + snapshotting + catching_up + resnapshot_required,
                 coverage,
                 scan_frontier: None,
                 last_head: None,
@@ -152,10 +160,10 @@ fn complete_requires_zero_pending_and_coverage_at_the_target() {
     let PoolReport::UpdatedCoordinated { sync, .. } = &pending else {
         panic!("expected the coordinated report, got {pending:?}");
     };
-    assert_eq!(sync.pending(), 2);
+    assert_eq!(sync.incomplete_count(), 2);
     assert!(!sync.is_complete());
     assert!(
-        rendered(&pending).contains("pending 2"),
+        rendered(&pending).contains("incomplete 2"),
         "{}",
         rendered(&pending)
     );
@@ -172,7 +180,7 @@ fn complete_requires_zero_pending_and_coverage_at_the_target() {
     let PoolReport::UpdatedCoordinated { sync, .. } = &short else {
         panic!("expected the coordinated report, got {short:?}");
     };
-    assert_eq!(sync.pending(), 0);
+    assert_eq!(sync.incomplete_count(), 0);
     assert!(!sync.is_complete());
 
     // Both satisfied is the only shape that completes.
@@ -187,7 +195,7 @@ fn complete_requires_zero_pending_and_coverage_at_the_target() {
     let PoolReport::UpdatedCoordinated { sync, .. } = &complete else {
         panic!("expected the coordinated report, got {complete:?}");
     };
-    assert_eq!(sync.pending(), 0);
+    assert_eq!(sync.incomplete_count(), 0);
     assert!(sync.is_complete());
 }
 
@@ -271,7 +279,64 @@ fn follow_cancelled_report_renders_policy_frontier_and_last_head_truthfully() {
         text.contains("minimum synced-through coverage 94"),
         "{text}"
     );
-    assert!(text.contains("pending 1"), "{text}");
+    assert!(text.contains("incomplete 1"), "{text}");
+    assert!(text.contains("0 pending"), "{text}");
+    assert!(text.contains("0 missing cursor"), "{text}");
     assert!(!text.contains("complete —"), "{text}");
     assert!(!complete);
+}
+
+#[test]
+fn cursorless_subjects_render_missing_cursor_and_unknown_floor() {
+    let sync = CoordinatedSync {
+        policy: CoordinatedPolicy::OneShot { ceiling: Some(100) },
+        target: Some(100),
+        total: 3,
+        pending: 1,
+        missing_cursor: 1,
+        snapshotting: 0,
+        catching_up: 2,
+        ready: 0,
+        resnapshot_required: 0,
+        incomplete: 3,
+        min_synced_through: None,
+        fresh_pin: None,
+        batches: Vec::new(),
+        aborted_batches: 0,
+        resnapshot_marks: 0,
+        exchanges: vec![CoordinatedExchange {
+            name: String::from("uniswap_v3"),
+            stop: RunStop::Cancelled,
+            pending: 1,
+            missing_cursor: 1,
+            incomplete: 3,
+            coverage: None,
+            scan_frontier: None,
+            last_head: None,
+        }],
+        outcome: CoordinatedOutcome::Cancelled,
+    };
+    assert_eq!(sync.incomplete_count(), 3);
+    let report = PoolReport::UpdatedCoordinated {
+        chain_id: 8453,
+        sync,
+        verified: None,
+    };
+    let text = rendered(&report);
+    assert!(
+        text.contains("incomplete 3 (1 pending, 1 missing cursor, 0 snapshotting, 2 catching up, 0 resnapshot required), ready 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("3 pool(s) incomplete and"),
+        "the terminal line names incomplete, not aggregate pending: {text}"
+    );
+    assert!(
+        text.contains("  uniswap_v3: cancelled (3 pool(s) incomplete, 1 pending, 1 missing cursor, coverage no block)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("minimum synced-through coverage no block"),
+        "{text}"
+    );
 }

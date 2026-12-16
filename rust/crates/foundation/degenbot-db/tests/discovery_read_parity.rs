@@ -7,8 +7,9 @@
 //! discovery rows carry every column the Python `build_paths.py` ->
 //! `PoolBuilder` construction path reads: the base `pools` fields, the
 //! token0/token1 `erc20_tokens` join (address + decimals), the owning
-//! `exchanges` row (factory + `last_update_block`), and the per-family
-//! fee / tick-spacing / Aerodrome `stable` / V4 `PoolManager` detail.
+//! `exchanges` row (name / active / factory / deployer — the v24
+//! configuration-only shape), and the per-family fee / tick-spacing /
+//! Aerodrome `stable` / V4 `PoolManager` detail.
 //!
 //! The frozen-cut variant is exercised through `HeldRead` — the discipline
 //! `build_paths.py` relies on for a frozen startup DB cut.
@@ -127,7 +128,7 @@ fn discovery_row_v3_carries_every_build_paths_column() {
     assert_eq!(v3.exchange.name, "aerodrome_v3");
     assert_eq!(v3.exchange.chain_id, CHAIN_ID);
     assert!(v3.exchange.active);
-    assert_eq!(v3.exchange.last_update_block, Some(12_345_000));
+    assert_eq!(v3.exchange.id, v3.pool.exchange_id);
     assert_eq!(
         v3.exchange.factory.to_checksum(None),
         "0x1AE92F98d07afFD821725Cd463C223c1E8C5A6d2"
@@ -190,6 +191,8 @@ fn discovery_row_v4_carries_every_build_paths_column() {
         "0x000000000004444c5DC75Cb358380D8E63429569"
     );
     assert_eq!(v4.manager.exchange_id, v4.exchange.id);
+    assert_eq!(v4.exchange.name, "uniswap_v4");
+    assert_eq!(v4.exchange.chain_id, CHAIN_ID);
 }
 
 #[test]
@@ -199,6 +202,9 @@ fn discovery_rows_for_unknown_chain_are_empty() {
     assert!(rows.is_empty(), "unknown chain must discover nothing");
 }
 
+/// The v24 behavioral probe: the configuration-only fixture rows decode through
+/// both the per-call discovery read and the held frozen cut with identical
+/// exchange identity and no progress fields on the exchange row.
 #[test]
 fn held_read_discovery_matches_the_per_call_read() {
     let database = fixture_copy();

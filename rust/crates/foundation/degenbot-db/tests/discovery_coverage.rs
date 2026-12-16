@@ -1,542 +1,532 @@
-//! The durable discovery-coverage record: schema v21's column, its v22 repair,
-//! the two doors a resumed run answers ADR-120's coverage question through, and
-//! the reset that retires the claim.
-//!
-//! The defect these prove fixed is a RESUMED run's, not a unit's: the adapter
-//! that holds a scan start in memory is reborn empty with every construction, so
-//! the answer has to survive a handle being closed and reopened. The durability
-//! test closes the handle, opens a second one over the same file, and reads the
-//! fact back — the shape a restarted run takes.
-//!
-//! The v20 `exchanges` shape is stated verbatim (as the v14 step's tests state
-//! the v13 shape), so the migration meets the table that actually shipped rather
-//! than a head table it happens to recognize.
+//! Runtime contracts for the v24 `exchange_discovery_state` store: chain-qualified
+//! doors, column-preserving independent writers, crash/rollback boundaries, and
+//! claim-only rendering.
 #![expect(clippy::unwrap_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
 
-use degenbot_db::exchange_config::{ExchangeActivationSeed, ExchangeConfigWriter};
-use degenbot_db::pool_lifecycle::PoolLifecycleWriter;
-use degenbot_db::pool_updater::PoolUpdaterDb;
-use degenbot_db::schema::RUST_SCHEMA_VERSION;
-use degenbot_db::{
-    create_new_database, upgrade_database, DbError, MaintenanceGuard, UpgradeOutcome,
+use alloy::primitives::B256;
+use degenbot_db::discovery_coverage::{
+    discovery_state_on_conn, mark_covered_on_conn, read_frontier_on_conn, write_frontier_on_conn,
+    DiscoveryState,
 };
-use rusqlite::Connection;
+use degenbot_db::pool_updater::PoolUpdaterDb;
+use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
+use degenbot_db::sync::{BlockCoordinate, PoolSyncError};
+use degenbot_db::{create_new_database, DbError};
+use rusqlite::{params, Connection, OptionalExtension};
 use tempfile::TempDir;
 
 const CHAIN: i64 = 1;
+const WRONG_CHAIN: i64 = 2;
 const EXCHANGE: i64 = 7;
-const STAMP_TABLE: &str = "_degenbot_db_schema_version";
+const OTHER_EXCHANGE: i64 = 8;
+const ABSENT_EXCHANGE: i64 = 999;
+const FACTORY: &str = "0x1F98431c8aD98523631AE4a59f267346ea31F984";
 
-/// The `exchanges` shape the v20 head stated: no coverage column.
-const EXCHANGES_V20: &str = "\
-CREATE TABLE exchanges (
-\tid INTEGER NOT NULL,
-\tchain_id INTEGER NOT NULL,
-\tname TEXT NOT NULL,
-\tactive BOOLEAN NOT NULL,
-\tlast_update_block INTEGER,
-\tfactory VARCHAR(42) NOT NULL,
-\tdeployer VARCHAR(42),
-\tcursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous')),
-\tlast_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),
-\tPRIMARY KEY (id)
-);";
+type RawRow = (i64, Option<i64>, Option<String>, Option<String>);
 
-/// A database carrying one exchange whose cursor states real progress: the stub
-/// the upgrade is handed, with the caller's chosen `exchanges` shape and
-/// schema stamp.
-fn stamped_database_with(dir: &Path, exchanges_ddl: &str, version: i64) -> PathBuf {
-    let path = dir.join(format!("degenbot_v{version}.db"));
-    create_new_database(&path).unwrap();
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(&format!(
-        "PRAGMA foreign_keys = OFF;\nDROP TABLE exchanges;\n{exchanges_ddl}"
-    ))
-    .unwrap();
-    conn.execute(
-        "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
-         cursor_origin) VALUES (?1, ?2, 'uniswap_v3', 1, 6100, '0xf1', 'forward')",
-        rusqlite::params![EXCHANGE, CHAIN],
-    )
-    .unwrap();
-    conn.execute_batch(&format!(
-        "DELETE FROM {STAMP_TABLE};\nINSERT INTO {STAMP_TABLE} (schema_version) VALUES ({version});"
-    ))
-    .unwrap();
-    path
-}
-
-fn v20_database_with(dir: &Path, exchanges_ddl: &str) -> PathBuf {
-    stamped_database_with(dir, exchanges_ddl, 20)
-}
-
-fn v21_database_with(dir: &Path, exchanges_ddl: &str) -> PathBuf {
-    stamped_database_with(dir, exchanges_ddl, 21)
-}
-
-fn v20_database(dir: &Path) -> PathBuf {
-    v20_database_with(dir, EXCHANGES_V20)
-}
-
-/// The shape a plain v21 name-only add left behind: the coverage column exists
-/// by name as a bare `BOOLEAN` with no CHECK.
-fn plain_boolean_exchanges_ddl() -> String {
-    EXCHANGES_V20.replace(
-        "\tPRIMARY KEY (id)",
-        "\tdiscovered_from_genesis BOOLEAN,\n\tPRIMARY KEY (id)",
-    )
-}
-
-fn exchanges_ddl(path: &Path) -> String {
-    let conn = Connection::open(path).unwrap();
-    conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'exchanges'",
-        [],
-        |row| row.get(0),
-    )
-    .unwrap()
-}
-
-fn stamp(path: &Path) -> i64 {
-    let conn = Connection::open(path).unwrap();
-    conn.query_row(
-        &format!("SELECT schema_version FROM {STAMP_TABLE}"),
-        [],
-        |row| row.get(0),
-    )
-    .unwrap()
-}
-
-fn column_names(path: &Path) -> Vec<String> {
-    let conn = Connection::open(path).unwrap();
-    let mut statement = conn.prepare("PRAGMA table_info(exchanges)").unwrap();
-    statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-/// One exchange row, created through the configuration capability so its
-/// identity is the one a real registration writes.
-fn activate(path: &Path) -> i64 {
-    ExchangeConfigWriter::open(path)
-        .unwrap()
-        .activate(&ExchangeActivationSeed {
-            chain_id: CHAIN,
-            name: "uniswap_v3",
-            factory: "0x1F98431c8aD98523631AE4a59f267346ea31F984"
-                .parse()
-                .unwrap(),
-            deployer: None,
-            pool_manager: None,
-        })
-        .unwrap()
-        .exchange_id
-}
-
-/// A pre-v21 file is brought forward by the registry, gains the column, and keeps
-/// every row it held — including the cursor facts a resume claim is made of.
-#[test]
-fn a_v20_file_gains_the_coverage_column_and_keeps_its_rows() {
-    let dir = TempDir::new().unwrap();
-    let path = v20_database(dir.path());
-    assert!(
-        !column_names(&path)
-            .iter()
-            .any(|name| name == "discovered_from_genesis"),
-        "the stub predates the column"
-    );
-
-    let outcome = upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap();
-    assert_eq!(
-        outcome,
-        UpgradeOutcome::Migrated {
-            from: 20,
-            to: RUST_SCHEMA_VERSION
-        }
-    );
-    assert_eq!(stamp(&path), i64::from(RUST_SCHEMA_VERSION));
-    assert!(
-        column_names(&path)
-            .iter()
-            .any(|name| name == "discovered_from_genesis"),
-        "the upgraded file states the coverage column"
-    );
-
-    let conn = Connection::open(&path).unwrap();
-    let preserved: (i64, String, Option<String>) = conn
-        .query_row(
-            "SELECT last_update_block, cursor_origin, discovered_from_genesis \
-             FROM exchanges WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!(
-        preserved,
-        (6_100, String::from("forward"), None),
-        "the row survives the upgrade, and the new column claims nothing"
-    );
-    assert!(
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-        )
-        .is_err(),
-        "the upgraded column enforces the head's CHECK"
-    );
-}
-
-/// A pre-v21 file already carrying `discovered_from_genesis` as a plain BOOLEAN
-/// (no CHECK) is not skipped: the step rebuilds the table to the head shape,
-/// keeps the row, and enforces the CHECK on the upgrade path.
-#[test]
-fn a_v20_file_with_a_plain_boolean_column_is_rebuilt_and_checked() {
-    let dir = TempDir::new().unwrap();
-    let plain_ddl = plain_boolean_exchanges_ddl();
-    let path = v20_database_with(dir.path(), &plain_ddl);
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 1 WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-        )
-        .unwrap();
-    }
-
-    let outcome = upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap();
-    assert_eq!(
-        outcome,
-        UpgradeOutcome::Migrated {
-            from: 20,
-            to: RUST_SCHEMA_VERSION
-        }
-    );
-    assert_eq!(stamp(&path), i64::from(RUST_SCHEMA_VERSION));
-
-    let conn = Connection::open(&path).unwrap();
-    let ddl: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'exchanges'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        ddl.contains("CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1)"),
-        "the rebuilt table carries the head's checked definition"
-    );
-    let preserved: (i64, Option<bool>) = conn
-        .query_row(
-            "SELECT last_update_block, discovered_from_genesis \
-             FROM exchanges WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(preserved, (6_100, Some(true)));
-    assert!(
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-        )
-        .is_err(),
-        "the rebuilt column refuses the non-claim"
-    );
-}
-
-/// The old v21 name-only guard stamped a file carrying a plain unconstrained
-/// `BOOLEAN` column. The v22 repair cannot rely on replaying v21 (the stamp is
-/// already behind the old target), so the repair step itself rebuilds the table
-/// to the head's checked shape, keeps the row, and enforces the CHECK.
-#[test]
-fn a_v21_file_with_a_plain_boolean_column_is_rebuilt_by_the_v22_repair() {
-    let dir = TempDir::new().unwrap();
-    let path = v21_database_with(dir.path(), &plain_boolean_exchanges_ddl());
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 1 WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-        )
-        .unwrap();
-    }
-    assert_eq!(
-        stamp(&path),
-        21,
-        "fixture is stamped at the old v21 version"
-    );
-
-    let outcome = upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap();
-    assert_eq!(
-        outcome,
-        UpgradeOutcome::Migrated {
-            from: 21,
-            to: RUST_SCHEMA_VERSION
-        }
-    );
-    assert_eq!(stamp(&path), i64::from(RUST_SCHEMA_VERSION));
-
-    let ddl = exchanges_ddl(&path);
-    assert!(
-        ddl.contains("CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1)"),
-        "the rebuilt table carries the head's checked definition: {ddl}"
-    );
-    let conn = Connection::open(&path).unwrap();
-    let preserved: (i64, Option<bool>) = conn
-        .query_row(
-            "SELECT last_update_block, discovered_from_genesis \
-             FROM exchanges WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(preserved, (6_100, Some(true)));
-    assert!(
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-        )
-        .is_err(),
-        "the rebuilt column refuses the non-claim"
-    );
-}
-
-/// A v21-stamped plain column already storing `0` cannot enter the checked
-/// shape: the v22 rebuild refuses instead of rewriting history, and its failed
-/// transaction leaves the v21 stamp, row, and table shape untouched.
-#[test]
-fn a_v21_plain_boolean_storing_zero_fails_the_v22_repair_and_rolls_back() {
-    let dir = TempDir::new().unwrap();
-    let path = v21_database_with(dir.path(), &plain_boolean_exchanges_ddl());
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-        )
-        .unwrap();
-    }
-    let before = exchanges_ddl(&path);
-
-    let maintenance = MaintenanceGuard::acquire(&path).unwrap();
-    let err = upgrade_database(&maintenance).unwrap_err();
-    drop(maintenance);
-    match err {
-        DbError::MigrationStepFailed {
-            version, name, at, ..
-        } => {
-            assert_eq!(version, 22);
-            assert_eq!(name, "exchange_discovery_coverage_repair");
-            assert_eq!(at, 21, "the error names the last-good v21 stamp");
-        }
-        other => panic!("expected MigrationStepFailed, got {other:?}"),
-    }
-    assert_eq!(stamp(&path), 21, "the failed repair rolls back to v21");
-    assert_eq!(
-        exchanges_ddl(&path),
-        before,
-        "the failed rebuild rolled back the table shape"
-    );
-    let conn = Connection::open(&path).unwrap();
-    let stored: Option<i64> = conn
-        .query_row(
-            "SELECT discovered_from_genesis FROM exchanges WHERE id = ?1",
-            rusqlite::params![EXCHANGE],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(stored, Some(0), "the refused value is not rewritten");
-    let leftover: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master \
-             WHERE type = 'table' AND name = 'exchanges_rebuild'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        leftover, 0,
-        "the failed rebuild's scratch table rolled back"
-    );
-}
-
-/// A valid v21 file — head-shaped or carrying the checked column an earlier v21
-/// upgrade added — is stamped forward to v22 without rebuilding or changing its
-/// `exchanges` DDL, and a second upgrade is already current.
-#[test]
-fn a_valid_v21_file_is_stamped_forward_without_rebuilding() {
-    let dir = TempDir::new().unwrap();
-
-    let head_path = dir.path().join("head_v21.db");
-    create_new_database(&head_path).unwrap();
-    let head_exchange = activate(&head_path);
-    {
-        let conn = Connection::open(&head_path).unwrap();
-        conn.execute(
-            "UPDATE exchanges SET discovered_from_genesis = 1 WHERE id = ?1",
-            rusqlite::params![head_exchange],
-        )
-        .unwrap();
-        conn.execute_batch(&format!(
-            "DELETE FROM {STAMP_TABLE};\n\
-             INSERT INTO {STAMP_TABLE} (schema_version) VALUES (21);"
-        ))
-        .unwrap();
-    }
-
-    let altered_path = dir.path().join("altered_v21.db");
-    create_new_database(&altered_path).unwrap();
-    {
-        let conn = Connection::open(&altered_path).unwrap();
-        conn.execute_batch(&format!(
-            "PRAGMA foreign_keys = OFF;\nDROP TABLE exchanges;\n{EXCHANGES_V20}\n\
-             ALTER TABLE exchanges ADD COLUMN discovered_from_genesis BOOLEAN \
-             CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1);"
-        ))
-        .unwrap();
-        conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
-             cursor_origin, discovered_from_genesis) \
-             VALUES (?1, ?2, 'uniswap_v3', 1, 6100, '0xf1', 'forward', 1)",
-            rusqlite::params![EXCHANGE, CHAIN],
-        )
-        .unwrap();
-        conn.execute_batch(&format!(
-            "DELETE FROM {STAMP_TABLE};\n\
-             INSERT INTO {STAMP_TABLE} (schema_version) VALUES (21);"
-        ))
-        .unwrap();
-    }
-
-    for (path, exchange) in [(&head_path, head_exchange), (&altered_path, EXCHANGE)] {
-        let before = exchanges_ddl(path);
-        let outcome = upgrade_database(&MaintenanceGuard::acquire(path).unwrap()).unwrap();
-        assert_eq!(
-            outcome,
-            UpgradeOutcome::Migrated {
-                from: 21,
-                to: RUST_SCHEMA_VERSION
-            }
-        );
-        assert_eq!(stamp(path), i64::from(RUST_SCHEMA_VERSION));
-        assert_eq!(
-            exchanges_ddl(path),
-            before,
-            "the v22 repair leaves a valid checked v21 table untouched"
-        );
-
-        let conn = Connection::open(path).unwrap();
-        let preserved: Option<bool> = conn
-            .query_row(
-                "SELECT discovered_from_genesis FROM exchanges WHERE id = ?1",
-                rusqlite::params![exchange],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(preserved, Some(true));
-        assert!(
-            conn.execute(
-                "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = ?1",
-                rusqlite::params![exchange],
-            )
-            .is_err(),
-            "the valid v21 checked column refuses the non-claim"
-        );
-        drop(conn);
-
-        assert_eq!(
-            upgrade_database(&MaintenanceGuard::acquire(path).unwrap()).unwrap(),
-            UpgradeOutcome::AlreadyCurrent,
-            "a v22 file is already current on a second upgrade"
-        );
-    }
-}
-
-/// The claim is recorded through the write door and answered by the read door
-/// from a LATER handle: the fact is the file's, not the process's.
-#[test]
-fn the_claim_survives_the_handle_that_recorded_it() {
+fn fresh_db() -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("degenbot.db");
     create_new_database(&path).unwrap();
-    let exchange = activate(&path);
+    (dir, path)
+}
 
+fn seed_exchange(path: &Path, id: i64, chain_id: i64, name: &str) {
+    Connection::open(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            params![id, chain_id, name, FACTORY],
+        )
+        .unwrap();
+}
+
+fn raw_row(path: &Path, exchange_id: i64) -> Option<RawRow> {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT covered_from_genesis, scanned_block, scanned_hash, scanned_origin \
+             FROM exchange_discovery_state WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn state_row_count(path: &Path) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM exchange_discovery_state", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+fn view_discovery(path: &Path, exchange_id: i64) -> (i64, i64, i64) {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT discovery_state_present, discovery_from_genesis, discovery_scanned \
+             FROM exchange_sync_status WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+}
+
+fn coordinate(block: u64, seed: u8) -> BlockCoordinate {
+    BlockCoordinate::new(block, B256::repeat_byte(seed))
+}
+
+fn windowed(block: u64, seed: u8) -> ScanFrontier {
+    ScanFrontier::new(coordinate(block, seed), ScanFrontierOrigin::Windowed)
+}
+
+fn classify(path: &Path, chain_id: i64, exchange_id: i64) -> Result<DiscoveryState, DbError> {
+    discovery_state_on_conn(&Connection::open(path).unwrap(), chain_id, exchange_id)
+}
+
+#[test]
+fn absent_row_frontier_first_defaults_claim_to_zero_and_stores_the_triple() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let at_100 = windowed(100, 0xAA);
+
+    let written = handle
+        .pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_100.coordinate(), ScanFrontierOrigin::Windowed),
+            )
+        })
+        .unwrap();
+    assert_eq!(written, at_100);
+    assert_eq!(
+        raw_row(&path, EXCHANGE),
+        Some((
+            0,
+            Some(100),
+            Some(at_100.coordinate().block_hash().to_string()),
+            Some(String::from("windowed")),
+        )),
+        "the absent row is inserted by DEFAULT 0 with the scanned triple"
+    );
+    assert!(!handle
+        .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap());
+    assert_eq!(
+        classify(&path, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::Scanned {
+            covered_from_genesis: false,
+            coordinate: at_100.coordinate(),
+            origin: ScanFrontierOrigin::Windowed,
+        }
+    );
+    assert_eq!(view_discovery(&path, EXCHANGE), (1, 0, 1));
+}
+
+#[test]
+fn frontier_then_claim_preserves_the_scanned_triple() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let at_100 = windowed(100, 0xAA);
+    handle
+        .pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_100.coordinate(), ScanFrontierOrigin::Windowed),
+            )
+        })
+        .unwrap();
+    let after_frontier = raw_row(&path, EXCHANGE);
+
+    handle
+        .mark_exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap();
+    assert!(handle
+        .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap());
+    let after_claim = raw_row(&path, EXCHANGE);
+    let expected = after_frontier.map(|(_, block, hash, origin)| (1, block, hash, origin));
+    assert_eq!(
+        after_claim, expected,
+        "the claim writer preserves the scanned triple"
+    );
+    assert_eq!(view_discovery(&path, EXCHANGE), (1, 1, 1));
+}
+
+#[test]
+fn claim_then_frontier_preserves_the_claim_and_claim_only_renders_claim_only() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+
+    handle
+        .mark_exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap();
+    assert_eq!(
+        raw_row(&path, EXCHANGE),
+        Some((1, None, None, None)),
+        "the claim writer creates a claim-only row with a NULL triple"
+    );
+    assert!(handle
+        .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap());
+    let frontier = handle
+        .pool_sync_transaction(EXCHANGE, |tx| tx.scan_frontier(CHAIN))
+        .unwrap();
+    assert_eq!(frontier, None, "claim-only stores no scan frontier");
+    let state = classify(&path, CHAIN, EXCHANGE).unwrap();
+    assert_eq!(state, DiscoveryState::ClaimOnly);
+    assert_eq!(state.label(), "claim_only");
+    assert_eq!(view_discovery(&path, EXCHANGE), (1, 1, 0));
+
+    let at_100 = windowed(100, 0xAA);
+    handle
+        .pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_100.coordinate(), ScanFrontierOrigin::Windowed),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        raw_row(&path, EXCHANGE),
+        Some((
+            1,
+            Some(100),
+            Some(at_100.coordinate().block_hash().to_string()),
+            Some(String::from("windowed")),
+        )),
+        "the frontier writer preserves covered_from_genesis=1"
+    );
+    assert_eq!(
+        classify(&path, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::Scanned {
+            covered_from_genesis: true,
+            coordinate: at_100.coordinate(),
+            origin: ScanFrontierOrigin::Windowed,
+        }
+    );
+    assert_eq!(view_discovery(&path, EXCHANGE), (1, 1, 1));
+}
+
+#[test]
+fn crash_between_commits_leaves_the_other_dimension_intact() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let at_100 = windowed(100, 0xAA);
     {
         let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
-        assert!(
-            !handle
-                .exchange_discovered_from_genesis(CHAIN, exchange)
-                .unwrap(),
-            "a row that never recorded the fact claims nothing"
-        );
         handle
-            .mark_exchange_discovered_from_genesis(CHAIN, exchange)
+            .pool_sync_transaction(EXCHANGE, |tx| {
+                tx.advance_scan_frontier(
+                    CHAIN,
+                    &ScanFrontierAdvance::advance(
+                        at_100.coordinate(),
+                        ScanFrontierOrigin::Windowed,
+                    ),
+                )
+            })
             .unwrap();
-        assert!(handle
-            .exchange_discovered_from_genesis(CHAIN, exchange)
+    }
+
+    {
+        let (restarted, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+        assert_eq!(
+            restarted
+                .pool_sync_transaction(EXCHANGE, |tx| tx.scan_frontier(CHAIN))
+                .unwrap(),
+            Some(at_100),
+            "a commit between the two writes leaves the frontier durable"
+        );
+        assert!(!restarted
+            .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
             .unwrap());
     }
 
-    let (restarted, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
-    assert!(
-        restarted
-            .exchange_discovered_from_genesis(CHAIN, exchange)
-            .unwrap(),
-        "a resumed process reads the coverage its predecessor recorded"
-    );
-}
-
-/// Both doors name an exchange that is not there instead of answering for it.
-#[test]
-fn a_missing_exchange_is_refused_by_both_doors() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("degenbot.db");
-    create_new_database(&path).unwrap();
-    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
-
-    for absent in [99, 100] {
-        assert!(matches!(
-            handle.mark_exchange_discovered_from_genesis(CHAIN, absent),
-            Err(DbError::MissingRow(_))
-        ));
-        assert!(matches!(
-            handle.exchange_discovered_from_genesis(CHAIN, absent),
-            Err(DbError::MissingRow(_))
-        ));
-    }
-}
-
-/// A pool exchange reset retires the claim with the rows it purges: the coverage
-/// fact described a registry that no longer exists, and a standing claim would
-/// let the next run report complete over it (ADR-120 P1).
-#[test]
-fn a_pool_reset_retires_the_coverage_claim() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("degenbot.db");
-    create_new_database(&path).unwrap();
-    let exchange = activate(&path);
     {
         let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
         handle
-            .mark_exchange_discovered_from_genesis(CHAIN, exchange)
+            .mark_exchange_discovered_from_genesis(CHAIN, EXCHANGE)
             .unwrap();
     }
-
-    let writer = PoolLifecycleWriter::open(&path).unwrap();
-    writer
-        .reset_exchange(exchange, "pool reset", 4_000)
-        .unwrap();
-    drop(writer);
-
-    let (handle, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
-    assert!(
-        !handle
-            .exchange_discovered_from_genesis(CHAIN, exchange)
+    let (restarted, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+    assert!(restarted
+        .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap());
+    assert_eq!(
+        restarted
+            .pool_sync_transaction(EXCHANGE, |tx| tx.scan_frontier(CHAIN))
             .unwrap(),
-        "the reset's purge removed the rows the claim was about"
+        Some(at_100),
+        "the later claim commit does not disturb the frontier"
+    );
+}
+
+#[test]
+fn crash_between_claim_first_commits_leaves_the_claim_only() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    {
+        let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+        handle
+            .mark_exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+            .unwrap();
+    }
+    let (restarted, _state) = PoolUpdaterDb::open_read_only(&path).unwrap();
+    assert!(restarted
+        .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap());
+    assert_eq!(
+        restarted
+            .pool_sync_transaction(EXCHANGE, |tx| tx.scan_frontier(CHAIN))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        classify(&path, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::ClaimOnly
+    );
+}
+
+#[test]
+fn rollback_of_each_writer_leaves_no_partial_change() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let at_100 = windowed(100, 0xAA);
+    let at_120 = windowed(120, 0xBB);
+
+    let refused_frontier_first: Result<ScanFrontier, PoolSyncError> =
+        handle.pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_100.coordinate(), ScanFrontierOrigin::Windowed),
+            )?;
+            Err(PoolSyncError::EmptyBatch)
+        });
+    assert!(matches!(
+        refused_frontier_first,
+        Err(PoolSyncError::EmptyBatch)
+    ));
+    assert_eq!(
+        raw_row(&path, EXCHANGE),
+        None,
+        "a rolled-back first frontier write leaves no row"
+    );
+
+    handle
+        .pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_100.coordinate(), ScanFrontierOrigin::Windowed),
+            )
+        })
+        .unwrap();
+    let before = raw_row(&path, EXCHANGE);
+    let refused_frontier: Result<ScanFrontier, PoolSyncError> =
+        handle.pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_120.coordinate(), ScanFrontierOrigin::Windowed),
+            )?;
+            Err(PoolSyncError::EmptyBatch)
+        });
+    assert!(matches!(refused_frontier, Err(PoolSyncError::EmptyBatch)));
+    assert_eq!(raw_row(&path, EXCHANGE), before);
+
+    let refused_claim: Result<(), PoolSyncError> = handle.pool_sync_transaction(EXCHANGE, |tx| {
+        tx.mark_exchange_discovered_from_genesis(CHAIN)?;
+        Err(PoolSyncError::EmptyBatch)
+    });
+    assert!(matches!(refused_claim, Err(PoolSyncError::EmptyBatch)));
+    assert_eq!(raw_row(&path, EXCHANGE), before);
+    assert!(!handle
+        .exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap());
+}
+
+#[test]
+fn wrong_chain_and_absent_exchange_are_refused_without_creating_rows() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let advance = ScanFrontierAdvance::advance(coordinate(100, 0xAA), ScanFrontierOrigin::Windowed);
+
+    for chain_id in [WRONG_CHAIN, CHAIN] {
+        let exchange_id = if chain_id == CHAIN {
+            ABSENT_EXCHANGE
+        } else {
+            EXCHANGE
+        };
+        assert!(matches!(
+            handle.mark_exchange_discovered_from_genesis(chain_id, exchange_id),
+            Err(DbError::MissingRow(_))
+        ));
+        assert!(matches!(
+            handle.exchange_discovered_from_genesis(chain_id, exchange_id),
+            Err(DbError::MissingRow(_))
+        ));
+        assert!(matches!(
+            discovery_state_on_conn(&Connection::open(&path).unwrap(), chain_id, exchange_id),
+            Err(DbError::MissingRow(_))
+        ));
+        let wrote: Result<ScanFrontier, PoolSyncError> = handle
+            .pool_sync_transaction(exchange_id, |tx| {
+                tx.advance_scan_frontier(chain_id, &advance)
+            });
+        assert!(matches!(
+            wrote,
+            Err(PoolSyncError::Db(DbError::MissingRow(_)))
+        ));
+        let read: Result<Option<ScanFrontier>, PoolSyncError> =
+            handle.pool_sync_transaction(exchange_id, |tx| tx.scan_frontier(chain_id));
+        assert!(matches!(
+            read,
+            Err(PoolSyncError::Db(DbError::MissingRow(_)))
+        ));
+    }
+    assert_eq!(state_row_count(&path), 0, "no refused call created a row");
+    assert_eq!(
+        classify(&path, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::NeverScanned
+    );
+    assert_eq!(
+        classify(&path, CHAIN, EXCHANGE).unwrap().label(),
+        "never_scanned"
+    );
+}
+
+#[test]
+fn wrong_chain_and_absent_exchange_are_refused_on_preexisting_rows() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    seed_exchange(&path, OTHER_EXCHANGE, CHAIN, "uniswap_v2");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let at_100 = windowed(100, 0xAA);
+    handle
+        .pool_sync_transaction(EXCHANGE, |tx| {
+            tx.advance_scan_frontier(
+                CHAIN,
+                &ScanFrontierAdvance::advance(at_100.coordinate(), ScanFrontierOrigin::Windowed),
+            )
+        })
+        .unwrap();
+    handle
+        .mark_exchange_discovered_from_genesis(CHAIN, EXCHANGE)
+        .unwrap();
+    handle
+        .mark_exchange_discovered_from_genesis(CHAIN, OTHER_EXCHANGE)
+        .unwrap();
+    let scanned_before = raw_row(&path, EXCHANGE);
+    let claim_only_before = raw_row(&path, OTHER_EXCHANGE);
+    assert_eq!(claim_only_before, Some((1, None, None, None)));
+
+    let advance_120 =
+        ScanFrontierAdvance::advance(coordinate(120, 0xBB), ScanFrontierOrigin::Genesis);
+    for (chain_id, exchange_id) in [
+        (WRONG_CHAIN, EXCHANGE),
+        (WRONG_CHAIN, OTHER_EXCHANGE),
+        (CHAIN, ABSENT_EXCHANGE),
+    ] {
+        assert!(matches!(
+            handle.mark_exchange_discovered_from_genesis(chain_id, exchange_id),
+            Err(DbError::MissingRow(_))
+        ));
+        assert!(matches!(
+            handle.exchange_discovered_from_genesis(chain_id, exchange_id),
+            Err(DbError::MissingRow(_))
+        ));
+        assert!(matches!(
+            discovery_state_on_conn(&Connection::open(&path).unwrap(), chain_id, exchange_id),
+            Err(DbError::MissingRow(_))
+        ));
+        let wrote: Result<ScanFrontier, PoolSyncError> = handle
+            .pool_sync_transaction(exchange_id, |tx| {
+                tx.advance_scan_frontier(chain_id, &advance_120)
+            });
+        assert!(matches!(
+            wrote,
+            Err(PoolSyncError::Db(DbError::MissingRow(_)))
+        ));
+        let read: Result<Option<ScanFrontier>, PoolSyncError> =
+            handle.pool_sync_transaction(exchange_id, |tx| tx.scan_frontier(chain_id));
+        assert!(matches!(
+            read,
+            Err(PoolSyncError::Db(DbError::MissingRow(_)))
+        ));
+    }
+    assert_eq!(
+        raw_row(&path, EXCHANGE),
+        scanned_before,
+        "a refused write mutates no preexisting scanned row"
+    );
+    assert_eq!(
+        raw_row(&path, OTHER_EXCHANGE),
+        claim_only_before,
+        "a refused write mutates no preexisting claim-only row"
+    );
+    assert_eq!(state_row_count(&path), 2);
+    assert_eq!(
+        classify(&path, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::Scanned {
+            covered_from_genesis: true,
+            coordinate: at_100.coordinate(),
+            origin: ScanFrontierOrigin::Windowed,
+        }
+    );
+    assert_eq!(
+        classify(&path, CHAIN, OTHER_EXCHANGE).unwrap(),
+        DiscoveryState::ClaimOnly
+    );
+}
+
+#[test]
+fn correct_chain_store_doors_pass_with_foreign_keys_on() {
+    let (_dir, path) = fresh_db();
+    seed_exchange(&path, EXCHANGE, CHAIN, "uniswap_v3");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(fk, 1);
+
+    assert!(
+        conn.execute(
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, scanned_block, scanned_hash, scanned_origin) \
+             VALUES (999, 1, ?1, 'windowed')",
+            params![B256::repeat_byte(0x01).to_string()],
+        )
+        .is_err(),
+        "the FK refuses a discovery row for an absent exchange"
+    );
+    assert_eq!(
+        discovery_state_on_conn(&conn, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::NeverScanned
+    );
+
+    let at_100 = windowed(100, 0xAA);
+    write_frontier_on_conn(&conn, CHAIN, EXCHANGE, at_100).unwrap();
+    assert_eq!(
+        read_frontier_on_conn(&conn, CHAIN, EXCHANGE).unwrap(),
+        Some(at_100)
+    );
+    mark_covered_on_conn(&conn, CHAIN, EXCHANGE).unwrap();
+    assert_eq!(
+        discovery_state_on_conn(&conn, CHAIN, EXCHANGE).unwrap(),
+        DiscoveryState::Scanned {
+            covered_from_genesis: true,
+            coordinate: at_100.coordinate(),
+            origin: ScanFrontierOrigin::Windowed,
+        }
     );
 }

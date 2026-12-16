@@ -1188,9 +1188,9 @@ mod tests {
             (2, 8453, '0x2222222222222222222222222222222222222222', 'TokB', 'TKB', 18),
             (3, 8453, '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', 'CurveNative', 'NATIVE', 18),
             (4, 8453, '0x0000000000000000000000000000000000000000', 'V4Native', 'NATIVE', 18);
-        INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
-            (1, 8453, 'uniswap_v3', 1, 500, '0x3333333333333333333333333333333333333333'),
-            (2, 8453, 'uniswap_v2', 1, 400, '0x4444444444444444444444444444444444444444');
+        INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
+            (1, 8453, 'uniswap_v3', 1, '0x3333333333333333333333333333333333333333'),
+            (2, 8453, 'uniswap_v2', 1, '0x4444444444444444444444444444444444444444');
         INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
             (10, '0x5555555555555555555555555555555555555555', 8453, 'uniswap_v3', 1, 2, 1),
             (11, '0x6666666666666666666666666666666666666666', 8453, 'uniswap_v3', 1, 2, 1),

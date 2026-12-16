@@ -547,7 +547,7 @@ fn mixed_pending_v3_map_is_bypassed_and_chain_truth_prevents_stale_liquidity() {
     fx.writer
         .lock()
         .execute(
-            "UPDATE pool_sync_cursors SET state = 'discovered' \
+            "UPDATE pool_sync_cursors SET state = 'pending' \
              WHERE subject_kind = 'pool' AND subject_id = ?1",
             rusqlite::params![pool_id],
         )

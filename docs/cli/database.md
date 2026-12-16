@@ -111,6 +111,182 @@ The backup file is created in the same directory as the database with a `.bak` s
 - Database: `/path/to/database.db`
 - Backup: `/path/to/database.db.bak`
 
+### `degenbot database restore`
+
+Restore a verified pre-upgrade backup onto the destination database (the v23
+rollback path), or run recovery-only manifest recovery with
+`--recover <path>`. The v24 contraction is irreversible to older binaries
+(`SchemaAhead` refusal), so restoring the verified pre-upgrade backup is the
+only rollback. The destination is fenced and never mutated before the source
+backup is digest/schema verified and the Stage-B golden is derived.
+
+```bash
+# Normal rollback restore (required flags shown; --force skips confirmation).
+degenbot database restore \
+  --source /state/degenbot.db.bak \
+  --destination /state/degenbot.db \
+  --expect-sha256 <64-hex-digest> \
+  --expect-schema-version 23 \
+  --row-probe probes.json \
+  --previous-binary /path/to/previous/degenbot \
+  --force --json
+
+# Recovery-only after ANY interrupted restore (new binary; never opens the schema).
+degenbot database restore --recover /state/degenbot.db [--json]
+```
+
+#### Required flags (normal mode)
+
+| Flag | Meaning |
+|---|---|
+| `--source <PATH>` | Verified pre-upgrade backup (the documented backup path). |
+| `--destination <PATH>` | Destination database path (main database; its sidecars are handled with it). |
+| `--expect-sha256 <HEX>` | Expected SHA-256 of the backup (64 hex characters). |
+| `--expect-schema-version <N>` | Expected schema version stamped in the backup. |
+| `--row-probe <JSON_OR_FILE>` | Stage-A read-only row expectation: inline JSON or a JSON file; repeatable; at least one required. Object shape `{"sql":"SELECT ...","expected":<json>}` (aliases `query`/`statement` and `expect`/`value`/`rows`); an array of objects is also accepted. |
+| `--previous-binary <PATH>` | **REQUIRED** previous release binary for Stage-B validation and automatic golden derivation. Omitting it rejects before any prompt, staging, or destination mutation (nonzero exit); there is no unvalidated rollback mode. |
+
+Optional: `--force` (skip the normal-mode confirmation prompt) and `--json`
+(one deterministic JSON object on stdout). No `--status-golden` flag exists:
+the canonical normalized Stage-B golden is derived automatically from a
+manifest-free copy of the digest-verified backup source using the required
+previous binary before any staging or destination mutation.
+
+#### Behavior
+
+1. **Validate and reject pre-mutation.** All required flags, the row-probe
+   JSON, and `--previous-binary` are validated before any prompt, staging,
+   or destination mutation; an unresolved sibling restore manifest refuses with
+   `RecoveryRequired` (exit `69`).
+2. **Fence both sides and stage the complete file set.** Acquires the source
+   `BackupGuard` and the destination exclusive `MaintenanceGuard`; a live
+   destination writer/participant is refused (`MaintenanceHeld`, nonzero) and
+   the destination stays byte-identical. Copies the backup into a
+   same-filesystem staging main + build file, fsyncs, verifies the expected
+   digest, schema version, and `PRAGMA integrity_check` read-only.
+3. **Derive the golden automatically.** Copies the digest-verified source to a
+   manifest-free sibling, runs exactly
+   `<previous-binary> --database <copy> database status`, canonicalizes the
+   output (header path, snapshot/continuous/clear-ack/heartbeat times, health
+   verdict line, fence device/inode and live fence health conditions become
+   fixed placeholders while projection/cursor/continuous/run-record/
+   disposition/footer fields stay exact), and removes the source copy. An
+   active-run-record shape that cannot be normalized deterministically rejects
+   before any staging/destination mutation with typed
+   `RestoreUnsupportedValidation`.
+4. **Write-ahead phase manifest, quarantine, publish.** Writes and fsyncs the
+   durable sibling `<destination>.restore-manifest.json` before any destination
+   mutation. Phases `STAGED -> QUARANTINING -> QUARANTINED -> PUBLISHING ->
+   PUBLISHED -> VERIFIED -> COMMITTED` are recorded before their mutations.
+   Original destination main + every sidecar (`-wal`, `-shm`, `-journal`, stale
+   temp files) are renamed into a same-filesystem quarantine directory with
+   digests recorded; nothing is deleted before validation succeeds. The staged
+   file is renamed onto the destination and fsynced.
+5. **Stage A and Stage B while the live destination remains fenced.** Stage A
+   checks schema version, `PRAGMA integrity_check`, and ALL row probes on the
+   published image with a raw read-only connection. Stage B copies the
+   published image to a manifest-free disposable validation directory, runs the
+   exact previous-binary status command on that copy, and compares exact exit
+   code plus normalized deterministic fields against the derived golden. The
+   live destination remains fenced, quarantined, and manifest-tracked
+   (`PUBLISHED`) for both stages; the disposable copy never carries a manifest.
+6. **Commit and clean up.** Only after both stages pass: manifest `VERIFIED`,
+   then `COMMITTED`; delete quarantine and the complete staging/validation copy
+   sets and directories first, fsync, remove the manifest last, fsync, release
+   the fence. Success leaves the destination main at the backup digest and no
+   `.restore-*` artifacts.
+7. **Fail-closed validation hold.** Any Stage-A or Stage-B failure (including a
+   wrong deterministic cursor/disposition field) exits nonzero, leaves the
+   published image + manifest in `PUBLISHED` + quarantine intact, records no
+   `VERIFIED`, and performs no automatic rollback. Normal open/commands then
+   refuse with `RecoveryRequired` until the operator runs
+   `database restore --recover <destination>`. Pre-publish failures
+   auto-rollback via the manifest phase table: originals restored
+   byte-for-byte, complete staging/validation artifacts and directories
+   removed, manifest removed last; if rollback/cleanup itself fails the
+   manifest and recovery copy are retained and reported.
+
+#### Outcomes, JSON output, and exit codes
+
+- **Success (text):** restore source/destination + digest/schema, Stage A
+  (schema/integrity/row probes), Stage B (golden and validation exits), and
+  cleanup/fence release lines.
+- **Success (`--json`):** one deterministic JSON object with keys
+  `command` (`"database restore"`), `outcome` (`"restored"`), `source`,
+  `destination`, `backup_sha256`, `schema_version`, `stage_a` (`"passed"`),
+  `stage_a_probes`, `stage_b` (`"passed"`), `golden_exit_code`,
+  `stage_b_exit_code`, `normalized_golden`, `commit_phase` (`"VERIFIED->COMMITTED"`), `staging` (`"removed"`),
+  `validation_copy` (`"removed"`), `quarantine` (`"removed"`), `manifest`
+  (`"removed"`), `fence` (`"released"`).
+- **Exit codes:** `0` success/`NoManifest` recovery; `1` missing/invalid flags
+  (including omitted `--previous-binary`), declined prompt, digest/schema/
+  Stage-A/Stage-B validation failure, recovery failure, or a retained
+  `PUBLISHED` hold; `69` `RecoveryRequired` when an unresolved manifest
+  blocks a normal open/command.
+
+#### Recovery-only mode: `degenbot database restore --recover <PATH>`
+
+Acquires the destination exclusive `MaintenanceGuard` and performs ONLY the
+manifest phase-table recovery/roll-forward/cleanup — never a schema open or
+fresh create. `<PATH>` is the destination database path (a sibling
+`.restore-manifest.json` path is normalized to its database path). Idempotent outcomes: `no_manifest`, `rolled_back` (pre-commit
+phases restore originals and clean complete staging/validation/quarantine/
+directories), `completed_committed` (commit-point phases finish cleanup and
+keep the published image). It exits nonzero on failure with the manifest and
+recovery copy retained. `--recover` is mutually exclusive with normal restore
+flags and never prompts; `--json` emits `command`, `outcome`, `destination`,
+`manifest_path`, `manifest` (`"removed"` or `"absent"`), and `fence`
+(`"released"`).
+
+#### Launcher guard and old-binary ordering
+
+- The canonical launcher (`run_bot.sh`) refuses **any** old/new-driver launch
+  whose resolved database path has a sibling `.restore-manifest.json`
+  (checking passthrough `--database`, `DEGENBOT_DB_PATH`, or the typed config)
+  with a `RecoveryRequired` error naming the path and the recovery command.
+- The new binary's normal opens and normal `database` commands (and the
+  database-backed command groups through their schema-gated opens) refuse an
+  unresolved manifest with `RecoveryRequired` (exit `69`), before any fresh
+  create, write, or schema open.
+- The previous release binary may run ONLY against the manifest-free disposable
+  Stage-B validation copy (or the manifest-free golden source copy) that
+  `database restore` creates; never against the live destination while the
+  restore manifest exists.
+
+#### Restore runbook and operator checklist
+
+**Owner:** the database/state owner (the `degenbot-db` restore core plus the
+console operator) executes rollback; the upgrade owner records the backup path
+and digest before upgrading. Keep the **new binary** available until recovery
+removes the manifest.
+
+Checklist:
+
+1. Stop every bot/writer and confirm no live participant holds the destination
+   fence. Keep the verified pre-upgrade backup path and its SHA-256 digest
+   (`degenbot database backup` writes `<database>.db.bak`).
+2. Run normal restore with the new binary, passing `--source`,
+   `--destination`, `--expect-sha256`, `--expect-schema-version`,
+   `--row-probe` (at least one Stage-A expectation), and the REQUIRED
+   `--previous-binary` path. Use `--json` for machine consumption; confirm
+   interactively or pass `--force`.
+3. On success (`restored`), verify the printed Stage A/Stage B/cleanup lines
+   and that no `.restore-*` artifacts remain beside the destination.
+4. On ANY failure or interruption, do **not** start any bot or previous binary
+   and do **not** delete `.restore-manifest.json` or `.restore-quarantine`
+   manually. Run the NEW binary:
+   `degenbot database restore --recover <destination>`. Repeat until it
+   reports `rolled_back` or `completed_committed`, then confirm the manifest is
+   gone before any old-binary invocation or normal open.
+5. If recovery itself fails, leave the manifest/quarantine intact and rerun
+   `--recover`; the retained manifest names the recovery path. Only after the
+   manifest is removed is the destination authoritative (restored originals on
+   rollback, published image on committed cleanup).
+6. The previous binary is used only by `database restore` on its disposable
+   manifest-free validation copy. The external launcher guard must stay in
+   place while any manifest exists; never invoke a previous binary directly
+   against a path carrying one.
+
 ### `degenbot database reset`
 
 Remove and recreate the database with an empty schema.
@@ -150,18 +326,90 @@ degenbot database upgrade --force
    typed contention error (`another maintenance operation holds …`) rather
    than waited out or raced; the lock file is created if absent and never
    unlinked.
-2. **Classify** the file: a Rust-owned file at the current stamp is a no-op, a
-   Rust-owned file stamped behind the binary applies the pending steps in
-   order (each its own transaction; a failed step rolls back to the last-good
-   stamp), an empty file is created fresh at the current schema, and a legacy
+2. **Shape-preflight before trusting the stamp.** A Rust-owned database whose
+   actual tables/columns/view/indexes match the verified current v24 target is
+   a true no-op (no writes, no re-stamp). A well-formed Rust-owned database
+   stamped behind the binary applies the pending steps in order (each its own
+   transaction; a failed step rolls back to the last-good stamp). A recognized
+   legacy/pre-v24 shape mismatch — notably the baseline bare-stamped v23 over a
+   v22-shaped database whose `exchange_scan_frontiers` is absent — routes through
+   the shared maintenance-fenced full target transformation: absent frontier is
+   treated as absent frontier, legacy claims/frontiers backfill
+   `exchange_discovery_state`, `discovered` cursor state rewrites to `pending`,
+   legacy objects contract, claims/data/FKs are preserved (verified by
+   `PRAGMA foreign_key_check` and the status view), and the v24 stamp is written
+   last. An empty file is created fresh at the current schema, and a legacy
    `alembic_version`-marked file is healed out-of-place (preserving the old
    file as `*.bak`).
-3. **Refuse a foreign file** — a `SQLite` file that is neither Rust-owned nor
-   legacy-marked is never adopted.
+3. **Refuse a malformed or foreign shape without mutation.** A foreign
+   `SQLite` file is never adopted (`UnrecognizedSchema` / foreign refusal). A
+   current-stamped or unrecognized shape that matches neither the target nor a
+   recognized legacy shape returns typed `SchemaShapeMismatch` (exit 1) and
+   leaves the stamp/schema untouched. The documented repair path is to restore
+   the verified pre-upgrade backup, then rerun `database upgrade` (or
+   `database heal` for a recognized legacy shape).
 
 Take a backup (`degenbot database backup`) first when the upgrade matters: the
 operation does not take one automatically, and rollback is restoring that
 backup.
+
+### `degenbot database cutover`
+
+Shape-preflighted one-way ownership conversion into the current Rust target
+(ADR-010). Prompts unless `--force`; `--dry-run` preflights and writes nothing.
+
+```bash
+degenbot database cutover --dry-run
+degenbot database cutover --force
+```
+
+#### Behavior
+
+1. **Preflight the shape before prompting or writing**: a verified current
+   target Rust-owned DB is a true no-op (`already Rust-owned`, no re-stamp); a
+   well-formed Rust-owned DB stamped behind the binary refuses
+   `MigrationRequired` (exit 69) and leaves schema/stamp/legacy objects
+   unchanged — run `degenbot database upgrade`; a recognized legacy-shaped
+   Rust-owned mismatch is reported as a shape repair; malformed/unrecognized
+   shapes refuse typed `SchemaShapeMismatch` (exit 1) without stamp mutation; a
+   fresh/empty file is refused as nothing to do; a foreign file is refused.
+2. **Transform under the maintenance fence**: LegacyAlembic conversion and a
+   recognized legacy-shaped mismatch route through the shared full target
+   transformation in one atomic transaction (discovery backfill from
+   claims/frontiers, pending cursor rewrite, legacy contraction, status
+   view/indexes, target-shape and count/FK/view verification) and write the v24
+   stamp last inside that transaction. A failure rolls back to the original
+   marker/schema/stamp and leaves the original file un-stamped.
+3. **Refuse bare stamps**: a fresh standalone file is never bare-restamped.
+
+### `degenbot database heal`
+
+Out-of-place dump-and-restore rebuild into the current Rust target (ADR-011),
+under the exclusive sibling `.maintenance.lock`. Prompts unless `--force`;
+`--dry-run` writes nothing.
+
+```bash
+degenbot database heal --dry-run
+degenbot database heal --force
+```
+
+#### Behavior
+
+1. **Shape-preflight the source**: a verified current target is a no-op (no
+   copy, no `*.bak`); a well-formed Rust-owned database stamped behind refuses
+   `MigrationRequired` (exit 69) without writes; a recognized legacy-shaped
+   Rust-owned mismatch is repaired; a malformed current-stamped shape refuses
+   `SchemaShapeMismatch` without writes; a foreign file refuses.
+2. **Legacy transformation before verification**: the fresh target is built
+   without stamping; rows are copied through the column mapping with
+   `pool_sync_cursors.state` `discovered` rewritten to `pending`;
+   `exchange_discovery_state` is derived from old claims/frontiers
+   (frontier-only, claim-only, both, neither, and an absent frontier table
+   treated as no frontier); existing discovery rows are preserved.
+3. **Verify before stamping**: per-table transformed counts, foreign-key
+   integrity, and the `exchange_sync_status` view are verified; only then is
+   the v24 stamp written into the temp database, which is atomically swapped
+   into place with the old database preserved as `*.bak`.
 
 ### `degenbot database compact`
 
@@ -257,12 +505,16 @@ stage by stage.
 ### `degenbot database status`
 
 The read-only updater status snapshot (ADR-112 D11): what every registered
-projection's cursor says, what its current run record says, and what its fence
-says, in one report.
+projection's cursor says, what its discovery/liquidity summary says, what its
+current run record says, and what its fence says, in one report.
 
 ```bash
-degenbot database status
+degenbot database status [--json]
 ```
+
+| Flag | Meaning |
+|---|---|
+| `--json` | Emit one deterministic JSON object on one line covering configured entries and explicit orphan registry entries; text output is the default. |
 
 #### Behavior
 
@@ -272,25 +524,84 @@ degenbot database status
    `MigrationRequired` (exit `69`), and a foreign `SQLite` file is refused. It
    never takes the exclusive maintenance hold, so it cannot interrupt a fleet.
 2. **Read one snapshot.** One query-only transaction covers the registry
-   (`updater_run_registry`) and the projection rows (`aave_v3_markets`,
-   `exchanges`), with each scope's fence probe taken beside it. A projection's
-   own row is authoritative for its cursor and continuous eligibility; the
-   registry row is the run's record. A registry record whose projection row is
-   gone is still reported, so an intervention cannot hide.
-3. **Acquire no chain observation.** The capability has no provider to call, so
+   (`updater_run_registry`), the projection rows (`aave_v3_markets`,
+   configuration-only `exchanges`), and the derived `exchange_sync_status`
+   view, with each scope's fence probe taken beside it. A projection's own row
+   is authoritative for its cursor and continuous eligibility; the registry row
+   is the run's record. A registry record whose projection row or exchange
+   configuration row is gone is still reported as an orphan so an intervention
+   cannot hide.
+3. **Compose pool-exchange status from the view, not an inner join.** Every
+   configured exchange appears once with its real discovery-state category
+   (`scanned`, `claim_only`, `frontier_unavailable`, or `never_scanned`),
+   per-pool counts, missing-cursor count, and sticky coverage/snapshot floors —
+   including a configured exchange that has never run (run fields null,
+   `run_health` `not_applicable`). An orphan registry entry preserves its run
+   identity, lifecycle, stop reason, disposition, and fence health while its
+   discovery/liquidity fields are null/unknown and its text says
+   `exchange configuration missing (orphan run)`. The inner-join view is never
+   the supervision source.
+4. **Acquire no chain observation.** The capability has no provider to call, so
    the report issues no RPC. Health is derived from the fence probe and the
-   record's own heartbeat; the cursor-lag axis needs a chain head this read never
-   takes, and the report says so.
-4. **Render** one block per projection: the `ProjectionId` and registered
-   identity, the cursor (origin, block, hash), continuous eligibility with the
-   finalized observation and time that produced it, the run record (lifecycle,
+   record's own heartbeat for pool-exchange and Aave projections alike:
+   `RunRecord::health(probe, None, now_ms)` is used and cursor lag is never
+   judged (the observation-backed read sessions keep their cursor-based Aave
+   health separately). A legacy or stale inherited registry cursor never makes a
+   pool exchange report `lagging`; genuine liquidity lag is visible only in the
+   per-pool counts and coverage floor.
+5. **Render** one block per projection: the `ProjectionId` and registered
+   identity, the pool-exchange discovery/liquidity lines when applicable, the
+   cursor (origin, block, hash), continuous eligibility with the finalized
+   observation and time that produced it, the run record (lifecycle,
    disposition, stop reason, `record_version`, origin, and the mode it stores),
    the refused target spec/family, the pending operator action, the predecessor `RunId` and
    `superseded_origin`, the declared administrative clear, the pinned `clear_ack`,
    the recovery evidence usage, the last error, and the fence-derived health.
-5. **Exit its most severe outstanding disposition** through the same table as
+6. **Exit its most severe outstanding disposition** through the same table as
    every other arm: `0` clean, `75` retryable, `64` operator action required, `69`
-   intervention required.
+   intervention required. Text and `--json` use the same folded disposition and
+   exit code.
+
+#### JSON schema
+
+`--json` emits one deterministic line (keys sorted, entries ordered by
+projection family). Top-level keys are `command` (`"database status"`),
+`path`, `snapshot_at_ms`, `projections`, `records`, `disposition`
+(string or `null` when no record exists), and `entries`.
+
+Each entry carries:
+
+- Projection identity: `projection_key`, `family` (`aave_market` or
+  `pool_exchange`), `orphan`, `chain_id`, `exchange_id`, `market_id`,
+  `name`, `active`.
+- Discovery/liquidity (pool exchanges; all `null` for Aave and orphans):
+  `discovery_state`, `discovery_state_present`, `discovery_from_genesis`,
+  `discovery_scanned`, `discovery_scanned_block`, `discovery_scanned_hash`,
+  `discovery_origin`, `total_pools`, `pending_pools`,
+  `missing_cursor_pools`, `snapshotting_pools`, `catching_up_pools`,
+  `ready_pools`, `resnapshot_required_pools`, `incomplete_pools`,
+  `liquidity_coverage_floor`, `snapshot_floor`.
+- Cursor/continuous (Aave rows; `null` for pool exchanges and orphans):
+  `cursor_origin`, `cursor_block`, `cursor_hash`,
+  `continuous_eligibility`, `continuous_observed_finalized`,
+  `continuous_observed_at_ms`, `continuous_evidence`.
+- Run and health: `run` (`null` when no record, otherwise the full stored
+  record including `run_id`, `writer_epoch`, `process_id`,
+  `record_origin`, `fence_device`/`fence_inode`, `record_version`,
+  lifecycle, stop reason, disposition, observed head/finalized, cursor mirror,
+  timestamps, error, predecessor, and clear satisfaction), `run_health`
+  (`not_applicable|live|stale|compromised|lagging`; never `lagging` for pool
+  or Aave reads here), flattened `run_id`, `writer_epoch`, `process_id`,
+  `record_origin`, `fence_device`, `fence_inode`, `record_version`,
+  `run_lifecycle`, `run_mode`, `run_observed_head`, `run_stop_reason`,
+  `run_disposition`, `run_heartbeat_at_ms`, `run_started_at_ms`,
+  `run_last_error`, `supervisor_disposition`, `heartbeat_age_ms`,
+  `fence_state`, `fence_probe_device`, and `fence_probe_inode`.
+
+For `claim_only`, `discovery_from_genesis` is `true`, `discovery_scanned` is
+`false`, and the scanned block/hash/origin fields are `null`. An orphan entry
+has `orphan: true`, parsed `chain_id`/`exchange_id` when available, null
+discovery/liquidity fields, and all run/disposition/health fields preserved.
 
 #### What the report will not overstate
 
@@ -299,6 +610,10 @@ degenbot database status
   `unavailable` with the reason, never as eligible.
 - A `live` verdict names the fence and heartbeat it rests on and states that the
   cursor lag was not evaluated.
+- A claim-only discovery row renders `from genesis: yes; scan frontier
+  unavailable (claim retained)` and is never reported as `never scanned`.
+- A configured exchange that has never run still reports real discovery and
+  liquidity data with `run: none` / `run_health: not_applicable`.
 - A record whose declared clear is acknowledged at its current `record_version`
   still reports its own disposition, but it no longer blocks the next
   acquisition, so it does not raise the report's exit code. Every later record
@@ -311,7 +626,7 @@ degenbot database status
 Example output:
 
 ```text
-Updater status for /state/degenbot.db: 2 projection(s), 1 with a run record; snapshot at 1767225600000 ms.
+Updater status for /state/degenbot.db: 3 projection(s), 2 with a run record; snapshot at 1767225600000 ms.
 aave-market:1 (AaveV3 Ethereum, chain 1, active)
   cursor: origin forward, block 23100000, hash 0x9f...
   continuous eligibility: eligible (observed finalized 23099990 at 1767225500000 ms)
@@ -320,12 +635,22 @@ aave-market:1 (AaveV3 Ethereum, chain 1, active)
   predecessor: runid-0000000017d1a0c3 (superseded run_owned)
   declared clear: clear-updater (degenbot database clear-updater --projection aave-market:1)
   health: not applicable (no active run)
-pool-exchange:1:3 (uniswap-v3, chain 1, inactive)
-  cursor: origin cold_boot, block none, hash none
+pool-exchange:1:3 (uniswap_v3, chain 1, active)
+  discovery:  scanned through 100 (genesis, from genesis: yes)
+  liquidity:  1 ready, 0 catching up, 0 pending, 0 snapshotting, 0 resnapshot required, 0 missing cursor, incomplete 0, coverage floor 100
+  cursor: origin unclassified, block none, hash none
   continuous eligibility: not_evaluated (no continuous evaluation recorded)
   record: none
   health: not applicable (no run record)
-Most severe outstanding disposition: intervention_required (1 record(s)).
+pool-exchange:1:4 (no projection row; exchange configuration missing (orphan run))
+  discovery:  unavailable (exchange configuration missing (orphan run))
+  liquidity:  unavailable (exchange configuration missing (orphan run))
+  cursor: none (no projection row)
+  continuous eligibility: none (no projection row)
+  record: lifecycle stopped, disposition intervention_required, stop reason reset_required, version 3, origin run_owned, mode continuous
+  declared clear: pool reset (degenbot pool reset)
+  health: not applicable (no active run)
+Most severe outstanding disposition: intervention_required (2 record(s)).
 Read-only: projection rows, registry records, and fence probes only; no chain observation, no maintenance hold.
 ```
 
@@ -334,7 +659,8 @@ Read-only: projection rows, registry records, and fence probes only; no chain ob
 As a supervisor's poll and an operator's first look after a stop: it answers what
 is registered, where each projection stands, why its last run stopped, what clear
 it declares, and whether its fence is intact — without a write, a lock hold, or
-an RPC call.
+an RPC call. Use `degenbot pool status --chain <CHAIN>` when you want only one
+chain's pool exchanges with their three discovery/liquidity/run groups.
 
 ## Database Initialization
 
@@ -390,9 +716,21 @@ than the database (schema N > binary M)" — upgrade the binary, never the file.
 writes nothing. Run `degenbot database upgrade` — the explicit, fenced
 application.
 
+**Schema shape mismatch** (`SchemaShapeMismatch`): the file's stamp is not
+trusted over incompatible actual objects. Nothing is written; restore the
+verified pre-upgrade backup via `degenbot database restore`, then run
+`degenbot database upgrade` (or `degenbot database heal` for a recognized
+legacy/pre-v24 shape).
+
+**Unresolved restore manifest** (`RecoveryRequired`, exit 69): an interrupted
+`database restore` left a sibling `.restore-manifest.json`. Normal opens and
+commands refuse instead of fresh-creating or opening the destination; run
+`degenbot database restore --recover <destination>` with the new binary before
+any other open or any previous-binary invocation.
+
 **Maintenance contention**: the sibling `[database_path].maintenance.lock`
 is the one global fence. Exclusive maintenance (`compact`, `cutover`, `heal`,
-`upgrade`, and reset) holds it exclusively: it refuses a second maintenance
+`upgrade`, `restore`/`restore --recover`, and reset) holds it exclusively: it refuses a second maintenance
 operation and every participant — read sessions, metadata writers, backups —
 with the typed contention error (`another maintenance operation holds …`,
 naming the held fence). A backup holds the fence shared: it refuses exclusive
@@ -617,17 +955,20 @@ Python exposes no pool-creation chunk, exchange-marker advance, or liquidity-map
 write door. Pool discovery and liquidity progress are written only by the Rust
 ``degenbot-pool-updater`` coordinator (``run_exchange_sync`` /
 ``run_exchange_forever``) behind ``degenbot pool update``. Its progress truth is
-per-pool ``pool_sync_cursors``, ``pool_sync_event_receipts``, and
-``exchange_scan_frontiers``; legacy ``exchanges`` marker fields
-(``last_update_block``, ``last_update_block_hash``, ``cursor_origin``) are
-metadata only and never snapshot-seed, completion, or resume authority.
+per-pool ``pool_sync_cursors``, ``pool_sync_event_receipts``, and the durable
+``exchange_discovery_state`` row (independent ``covered_from_genesis`` claim and
+canonical-hash-bearing scanned triple, with chain-qualified doors). At schema v24
+``exchanges`` is configuration only (``id, chain_id, name, active, factory, deployer``);
+the legacy marker columns and ``exchange_scan_frontiers`` table are dropped. The derived ``exchange_sync_status`` view and probe-backed ``pool
+status`` / ``database status --json`` surfaces read the same vocabulary.
 
 The surviving Python database write surface is configuration and maintenance:
 ``ExchangeConfigWriter`` owns exchange activation/deactivation and pool-manager
 registration under the shared maintenance fence, while ``db_upgrade_database``,
 ``db_backup_database``, ``db_compact_database``, and ``db_heal_database`` cover
 schema and file maintenance. Python tests seed read-model topology rows as
-fixtures and leave exchange markers at their activation cold-boot state.
+fixtures through the typed fixture doors; no pool progress or discovery-state
+writer is exposed.
 
 ### Exchange and pool-manager configuration is one capability
 
@@ -637,8 +978,8 @@ flag, and a V4 `pool_managers` row — are written through one capability,
 
 | Method | What one transaction covers |
 | --- | --- |
-| `upsert_exchange(chain_id, name, factory, deployer)` | the `(chain_id, name)` lookup and the insert: a new row is `active=False`, `last_update_block=NULL`, `cursor_origin='cold_boot'`; an existing row comes back unchanged |
-| `activate(seed)` | the get-or-create, the stored-cursor read and the flag write, and the V4 `pool_managers` row: ONE operator action |
+| `upsert_exchange(chain_id, name, factory, deployer)` | the `(chain_id, name)` lookup and the configuration insert: a new row is `active=False` and configuration only; an existing row comes back unchanged |
+| `activate(seed)` | the get-or-create, the flag write, and the V4 `pool_managers` row: ONE operator action |
 | `deactivate_named(chain_id, name)` | the name lookup on this chain and the flag write |
 | `upsert_pool_manager(address, chain, kind, state_view, exchange_id)` | the exchange-on-this-chain check and the `ON CONFLICT(address, chain)` upsert; a missing or cross-chain exchange writes no manager row |
 
@@ -664,9 +1005,11 @@ print(activation.exchange_id, activation.already_active)
 del writer  # the shared maintenance hold ends here
 ```
 
-Creation states the cold-boot origin. The coordinator (`pool update`) initializes
-that exchange through the coordinator; there is no retained forward engine
-until it is initialized, so no direct cursor write is needed.
+Activation writes only configuration: the exchange row's identity and `active`
+flag plus the optional V4 manager row. No cursor origin, marker, or discovery
+state is written; the coordinator (`pool update`) initializes discovery state
+and per-pool progress on its first run. There is no retained forward engine and
+no direct cursor write is needed.
 
 An activation of a row that is already active writes **nothing** and reports
 `already_active=True`, the supplied manager row included: a re-stated activation
@@ -678,7 +1021,8 @@ back together — no exchange row, no activation, and no manager row survive it.
 `"no_entry"` (this chain holds no such name), `"already_inactive"`, or
 `"deactivated"`, and `exchange_id` is the resolved `exchanges.id` (`None` only
 for `"no_entry"`). The first two write nothing. Deactivation moves the flag
-alone and preserves every stored cursor.
+alone and preserves every discovery-state row, per-pool cursor, receipt, and
+continuous-evidence row.
 
 The capability owns its database handle and the shared maintenance hold
 (ADR-112 D9) for its lifetime, and hands out neither: `degenbot database
@@ -687,50 +1031,55 @@ while a writer lives, and opening one raises `ValueError` while they run. No
 observation is involved: a configuration row is a fact about a deployment, not
 about a chain height.
 
-Activation is a cursor state machine, because the pair it reads is the resume
-claim the next chunk is validated against:
+Activation is a configuration transaction, not a cursor state machine:
+`activate` get-or-creates the configuration row, sets `active`, and registers
+the manager row in one transaction; an already-active row writes nothing and
+reports `already_active`. Nothing is guessed or erased for progress, and
+deactivation (`deactivate_named`) changes the flag alone while preserving the
+exchange's discovery state, per-pool cursors, receipts, and continuous evidence
+for the operator's reset. There is no `last_update_block`/`cursor_origin`
+activation claim to validate at v24.
 
-| Stored `(last_update_block, cursor_origin)` | `activate(...)` |
-| --- | --- |
-| `(NULL, NULL)` — a row that never claimed anything | stamps `cold_boot` beside the flag |
-| `(NULL, cold_boot)` — a cold-boot start (coordinator initializes it) | accepted unchanged |
-| `(marker, forward)` — exact forward progress | accepted unchanged |
-| `(marker, continuous)` — the resume state an initialized forward run writes | accepted unchanged |
-| `(marker, NULL)`, `(NULL, forward)`, `(NULL, continuous)`, `(marker, cold_boot)` | `ValueError`: an administrative reset is required |
-| `unknown`, any other origin | `ValueError`: an administrative reset is required |
+### Exchange-sync consolidation (implemented; schema v24, ADR-119 amendment 2026-12-16)
 
-An absent `cursor_origin` is the schema's spelling of `unknown` — the chunk
-validation reads it that way — so a marker without an origin is ambiguous
-progress, not a cold-boot start. Nothing is guessed or erased: a refused
-activation writes neither the flag nor the cursor, and deactivation
-(`deactivate_named`) changes the flag alone, keeping an ambiguous cursor for
-the operator's reset.
+Schema v24 drops the legacy exchange-marker columns and `exchange_scan_frontiers`:
+`exchanges` is configuration only (`id, chain_id, name, active, factory,
+deployer`). Per-pool `pool_sync_cursors` (snapshot and synced-through block +
+hash, state), `pool_sync_event_receipts`, and snapshot/resnapshot state are the
+only liquidity progress and completeness truth, with initial state `pending` and
+the aggregate non-ready count `incomplete`. Discovery completeness has one home
+per exchange: `exchange_discovery_state` (`covered_from_genesis DEFAULT 0`,
+`scanned_block`, `scanned_hash`, `scanned_origin`), preserving the genesis claim
+and scanned triple independently through column-preserving upserts. Every
+discovery-state read/write door is chain-qualified against `exchanges(chain_id, id)`
+in the same transaction and returns typed `MissingRow` for a wrong-chain or
+absent exchange; absent row means never scanned, and claim-only is a valid
+positive state rendered `claim_only`, never `never scanned`. Run records and
+`ProjectionWriterGuard` fences are single-writer exclusion only, never liquidity
+authority.
 
-### Unified pool-sync contract (deferred; ADR-119 amendment 2026-12-15)
-
-The unified target makes `pool_sync_cursors` (per-pool snapshot and
-synced-through block + hash, state), `pool_sync_event_receipts`, and
-snapshot/resnapshot state the only liquidity progress and completeness truth.
-Exchange rows (`last_update_block`, `last_update_block_hash`, `cursor_origin`)
-are configuration/metadata, not liquidity cursors; run records and
-`ProjectionWriterGuard` fences are single-writer exclusion only.
-
-A dedicated durable per-exchange scan frontier
-`(last_scanned_block, last_scanned_hash, origin)` records discovery/event
-scanning separately from per-pool coverage and is never a liquidity stamp;
-its coordinates are canonical-hash-verified and rewind only after canonical
-verification. `discovered_from_genesis` remains historical coverage evidence,
-and `pool_sync_migration_checkpoints` is the legacy migration table, not
-coordinator progress. Snapshot seed/bot resume consumers derive per-family
-three-state anchors (empty / proven minimum `synced_through_block` /
-unproven) over ready per-pool coverage and never read
-`exchanges.last_update_block`; an absent family contributes nothing, while any
-non-empty unproven family vetoes the seed (`S = None`) and the held cut
-bypasses all per-pool DB maps so the resume is a genuine chain cold start.
-Legacy exchange-marker columns remain reset metadata only. The forward-only
-pool follower and exchange-marker restart semantics retire at cutover
-(ADR-119 U10); shared Aave continuous machinery and shared transaction
-primitives stay.
+`exchange_sync_status` is the derived read-only view over configured `exchanges`
+LEFT JOIN `exchange_discovery_state`, the registered subject union (`pools` plus
+managed-V4 pools through `pool_managers`) LEFT JOIN `pool_sync_cursors`, and
+`updater_run_registry`: every configured exchange appears exactly once including
+a never-run one, while orphan registry rows whose exchange configuration was
+deleted are composed outside the view by the reader spine. A registered subject
+with no cursor row counts as `pending`, increments `missing_cursor` and
+`incomplete`, and forces both floors NULL; chain floors are sticky-unknown when
+any non-empty exchange floor is unknown, while an empty exchange does not poison
+them. The view is a SQL read model and is never liveness evidence;
+`degenbot pool status --chain CHAIN` and `degenbot database status [--json]` run
+the shared `read_updater_status` spine with live fence probes and
+`RunRecord::health(probe, None, now_ms)` (pool-exchange and Aave status never
+judge cursor lag; observation-backed read sessions keep cursor-based Aave
+health). `degenbot pool reset` clears the exchange's pools, maps,
+`exchange_discovery_state`, cursors, receipts, and continuous evidence while
+keeping configuration and managers; snapshot seed/bot resume consumers derive
+per-family three-state anchors from ready per-pool coverage and never read an
+exchange marker. The v24 contraction is irreversible to older binaries, so
+production upgrade requires a verified `degenbot database backup` and rollback
+uses the restore runbook above; `pool_sync_migration_checkpoints` remains a
+legacy migration table, not coordinator progress.
 
 ## Dependencies
 

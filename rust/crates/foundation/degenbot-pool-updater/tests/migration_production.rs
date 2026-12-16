@@ -170,7 +170,7 @@ fn the_production_runner_plans_and_applies_a_real_exchange() {
         states[0].1, "ready",
         "the caught-up pool keeps its evidence"
     );
-    assert_eq!(states[2].1, "discovered", "a bare identity is Discovered");
+    assert_eq!(states[2].1, "pending", "a bare identity is Pending");
     assert!(matches!(
         states[1].1.as_str(),
         "catching_up" | "resnapshot_required"

@@ -88,8 +88,6 @@ fn spec(exchange_id: i64) -> ExchangeSpec {
         fee_denominator: 1_000,
         v2_fee_token: Some(3),
         rpc_fee_call: None,
-        last_update_block: None,
-        cursor_origin: None,
     }
 }
 
@@ -137,16 +135,6 @@ fn coverages(path: &std::path::Path) -> Vec<(i64, Option<i64>, Option<i64>)> {
         .unwrap()
         .map(|row| row.unwrap())
         .collect()
-}
-
-fn exchange_marker(path: &std::path::Path) -> Option<i64> {
-    let conn = Connection::open(path).unwrap();
-    conn.query_row(
-        "SELECT last_update_block FROM exchanges WHERE id = 1",
-        [],
-        |row| row.get::<_, Option<i64>>(0),
-    )
-    .unwrap()
 }
 
 /// 1 — a cancelled run is CANCELLED, never complete.
@@ -302,11 +290,6 @@ fn a_ceiling_is_reached_per_pool_without_an_exchange_wide_pin() {
             report.view.min_synced_through()
         );
     }
-    assert_eq!(
-        exchange_marker(&path),
-        None,
-        "no exchange-wide pin/stamp is written"
-    );
 }
 
 fn coordinate(block: u64) -> degenbot_db::sync::BlockCoordinate {
@@ -341,7 +324,7 @@ fn target_reachability_is_distinguished_from_coverage() {
         !report.view.is_complete_for(coordinate(91)),
         "coverage at 90 is NOT complete for a target at 91"
     );
-    assert_eq!(report.view.pending_count(), 0, "coverage is per pool");
+    assert_eq!(report.view.incomplete_count(), 0, "coverage is per pool");
 }
 
 /// An exchange with a committed exchange row but NO pool rows: the factory
@@ -443,8 +426,6 @@ fn v3_spec(exchange_id: i64) -> ExchangeSpec {
         fee_denominator: 1_000_000,
         v2_fee_token: None,
         rpc_fee_call: None,
-        last_update_block: None,
-        cursor_origin: None,
     }
 }
 
@@ -495,8 +476,6 @@ fn v4_spec(exchange_id: i64) -> ExchangeSpec {
         fee_denominator: 1_000_000,
         v2_fee_token: None,
         rpc_fee_call: None,
-        last_update_block: None,
-        cursor_origin: None,
     }
 }
 
@@ -1019,8 +998,9 @@ fn genesis_claim(path: &std::path::Path, exchange_id: i64) -> Option<i64> {
     Connection::open(path)
         .unwrap()
         .query_row(
-            "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
-            params![CHAIN, exchange_id],
+            "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state \
+                     WHERE exchange_id = ?1)",
+            params![exchange_id],
             |row| row.get(0),
         )
         .unwrap()
@@ -1036,8 +1016,10 @@ fn refused_live_v4_run(
         Connection::open(path)
             .unwrap()
             .execute(
-                "UPDATE exchanges SET discovered_from_genesis = 1 WHERE chain_id = ?1 AND id = ?2",
-                params![CHAIN, exchange_id],
+                "INSERT INTO exchange_discovery_state (exchange_id, covered_from_genesis) \
+                 VALUES (?1, 1) \
+                 ON CONFLICT(exchange_id) DO UPDATE SET covered_from_genesis = 1",
+                params![exchange_id],
             )
             .unwrap();
     }
@@ -1120,8 +1102,10 @@ fn head_mismatched_v4_run(
         Connection::open(path)
             .unwrap()
             .execute(
-                "UPDATE exchanges SET discovered_from_genesis = 1 WHERE chain_id = ?1 AND id = ?2",
-                params![CHAIN, exchange_id],
+                "INSERT INTO exchange_discovery_state (exchange_id, covered_from_genesis) \
+                 VALUES (?1, 1) \
+                 ON CONFLICT(exchange_id) DO UPDATE SET covered_from_genesis = 1",
+                params![exchange_id],
             )
             .unwrap();
     }
@@ -1206,8 +1190,9 @@ fn an_unverified_live_v4_head_with_a_durable_claim_still_cannot_complete() {
 }
 
 /// B13-C2: the empty-live discovery branch verifies the SCANNED head before
-/// applying discovery, so an unverified reorg commits nothing, writes no claim,
-/// and cannot complete even though the scan itself ran.
+/// applying discovery, so an unverified reorg commits no cursor, writes no claim,
+/// and cannot complete even though the scan itself ran. A base row the scan named
+/// remains a cursor-less registered subject counted pending/incomplete.
 #[test]
 fn an_unverified_empty_live_v4_head_writes_no_claim_and_commits_no_discovery() {
     let (_dir, path, exchange_id) = seeded_v4_empty();
@@ -1227,8 +1212,16 @@ fn an_unverified_empty_live_v4_head_writes_no_claim_and_commits_no_discovery() {
     );
     assert_eq!(
         report.view.total(),
+        1,
+        "the scanned creation may name its base row, which stays a registered subject"
+    );
+    assert_eq!(report.view.pending(), 1);
+    assert_eq!(report.view.missing_cursor(), 1);
+    assert_eq!(report.view.incomplete_count(), 1);
+    assert_eq!(
+        report.view.ready(),
         0,
-        "no discovery commits on an unverified head"
+        "no cursor or claim commits on an unverified head"
     );
     assert_eq!(
         claim, None,
@@ -1952,8 +1945,9 @@ fn a_resumed_run_above_five_thousand_completes() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let claim: Option<i64> = conn
             .query_row(
-                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
-                rusqlite::params![CHAIN, exchange_id],
+                "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state \
+                         WHERE exchange_id = ?1)",
+                rusqlite::params![exchange_id],
                 |row| row.get(0),
             )
             .unwrap();
@@ -2008,8 +2002,9 @@ fn a_fully_synced_resumed_run_completes() {
             let conn = rusqlite::Connection::open(&path).unwrap();
             let claim: Option<i64> = conn
                 .query_row(
-                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
-                    rusqlite::params![CHAIN, exchange_id],
+                    "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state \
+                             WHERE exchange_id = ?1)",
+                    rusqlite::params![exchange_id],
                     |row| row.get(0),
                 )
                 .unwrap();
@@ -2307,8 +2302,6 @@ fn intervention_record_blocks_admission_until_clear_updater() {
         fee_denominator: 1_000_000,
         v2_fee_token: None,
         rpc_fee_call: None,
-        last_update_block: None,
-        cursor_origin: None,
     };
     let error = {
         let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
@@ -2596,8 +2589,6 @@ fn forever_preparation_error_terminalizes_record_and_releases_fence() {
         fee_denominator: 1_000_000,
         v2_fee_token: None,
         rpc_fee_call: None,
-        last_update_block: None,
-        cursor_origin: None,
     };
     let cancel = AtomicBool::new(false);
     let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![]));
@@ -3130,7 +3121,7 @@ fn forever_discovers_snapshots_and_catches_up_a_new_v2_pool() {
     assert_eq!(report.view.total(), 1, "the created pool was discovered");
     assert_eq!(report.view.ready(), 1, "the new pool reached Ready");
     assert_eq!(
-        report.view.pending_count(),
+        report.view.incomplete_count(),
         0,
         "the followed pool is fully caught up"
     );
@@ -3149,8 +3140,8 @@ fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_gene
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute(
-            "INSERT INTO exchange_scan_frontiers \
-             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, scanned_block, scanned_hash, scanned_origin) \
              VALUES (?1, ?2, ?3, 'genesis')",
             params![
                 exchange_id,
@@ -3161,12 +3152,17 @@ fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_gene
         .unwrap();
         let claim: Option<i64> = conn
             .query_row(
-                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
-                params![CHAIN, exchange_id],
+                "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state \
+                         WHERE exchange_id = ?1)",
+                params![exchange_id],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(claim, None, "precondition: frontier exists with NULL claim");
+        assert_eq!(
+            claim,
+            Some(0),
+            "precondition: frontier exists with no genesis claim"
+        );
     }
     let mut state = StubState::new(CHAIN as u64, 88, Vec::new());
     state.honor_log_address_filter = true;
@@ -3179,7 +3175,8 @@ fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_gene
         loop {
             let repaired: Option<i64> = Connection::open(&stopper_path).ok().and_then(|conn| {
                 conn.query_row(
-                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                    "SELECT covered_from_genesis FROM exchange_discovery_state \
+                     WHERE exchange_id = ?1",
                     params![exchange_id],
                     |row| row.get(0),
                 )
@@ -3214,7 +3211,8 @@ fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_gene
     let claim: Option<i64> = Connection::open(&path)
         .unwrap()
         .query_row(
-            "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+            "SELECT covered_from_genesis FROM exchange_discovery_state \
+             WHERE exchange_id = ?1",
             params![exchange_id],
             |row| row.get(0),
         )
@@ -3222,7 +3220,7 @@ fn forever_repairs_genesis_frontier_with_null_discovery_claim_by_rescanning_gene
     assert_eq!(
         claim,
         Some(1),
-        "a Genesis frontier with NULL claim recovers by rescanning genesis and recording the claim"
+        "a Genesis frontier without a claim recovers by rescanning genesis and recording the claim"
     );
     assert!(report.unreconciled.is_empty());
     assert!(report.scan_frontier.is_some());
@@ -3278,20 +3276,25 @@ fn forever_repairs_live_cursor_null_claim_from_genesis_for_v2_v3_and_v4() {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO exchange_scan_frontiers \
-                 (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+                "INSERT INTO exchange_discovery_state \
+                 (exchange_id, scanned_block, scanned_hash, scanned_origin) \
                  VALUES (?1, ?2, ?3, 'genesis')",
                 params![exchange_id, i64::try_from(head_block).unwrap(), head_hash],
             )
             .unwrap();
             let claim: Option<i64> = conn
                 .query_row(
-                    "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = ?1 AND id = ?2",
-                    params![CHAIN, exchange_id],
+                    "SELECT (SELECT covered_from_genesis FROM exchange_discovery_state \
+                             WHERE exchange_id = ?1)",
+                    params![exchange_id],
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(claim, None, "precondition: live cursor with NULL claim");
+            assert_eq!(
+                claim,
+                Some(0),
+                "precondition: live cursor with no genesis claim"
+            );
         }
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let stopper_cancel = std::sync::Arc::clone(&cancel);
@@ -3299,16 +3302,15 @@ fn forever_repairs_live_cursor_null_claim_from_genesis_for_v2_v3_and_v4() {
         let stopper = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                let repaired: Option<i64> = Connection::open(&stopper_path)
+                let repaired: Option<i64> = Connection::open(&stopper_path).ok().and_then(|conn| {
+                    conn.query_row(
+                        "SELECT covered_from_genesis FROM exchange_discovery_state \
+                             WHERE exchange_id = ?1",
+                        params![exchange_id],
+                        |row| row.get(0),
+                    )
                     .ok()
-                    .and_then(|conn| {
-                        conn.query_row(
-                            "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
-                            params![exchange_id],
-                            |row| row.get(0),
-                        )
-                        .ok()
-                    });
+                });
                 if repaired == Some(1) || std::time::Instant::now() >= deadline {
                     break;
                 }
@@ -3338,7 +3340,8 @@ fn forever_repairs_live_cursor_null_claim_from_genesis_for_v2_v3_and_v4() {
         let claim: Option<i64> = Connection::open(&path)
             .unwrap()
             .query_row(
-                "SELECT discovered_from_genesis FROM exchanges WHERE chain_id = 1 AND id = ?1",
+                "SELECT covered_from_genesis FROM exchange_discovery_state \
+                 WHERE exchange_id = ?1",
                 params![exchange_id],
                 |row| row.get(0),
             )
@@ -3359,7 +3362,7 @@ fn chain_follow_cancels_with_durable_partial_and_restarts_to_completion() {
     Connection::open(&path)
         .unwrap()
         .execute(
-            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            "UPDATE exchanges SET active = 1 WHERE id = ?1",
             params![exchange_id],
         )
         .unwrap();
@@ -3424,7 +3427,7 @@ fn chain_one_shot_empty_factory_with_explicit_ceiling_is_complete() {
     Connection::open(&path)
         .unwrap()
         .execute(
-            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            "UPDATE exchanges SET active = 1 WHERE id = ?1",
             params![exchange_id],
         )
         .unwrap();
@@ -3466,12 +3469,12 @@ fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
         {
             let conn = db.lock();
             conn.execute(
-                "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+                "UPDATE exchanges SET active = 1 WHERE id = ?1",
                 params![first],
             )
             .unwrap();
             conn.execute(
-                "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+                "UPDATE exchanges SET active = 1 WHERE id = ?1",
                 params![second],
             )
             .unwrap();
@@ -3496,7 +3499,7 @@ fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
             .unwrap();
             conn.execute(
                 "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
-                 VALUES ('pool', 1, ?1, 'discovered'), ('pool', 2, ?2, 'discovered')",
+                 VALUES ('pool', 1, ?1, 'pending'), ('pool', 2, ?2, 'pending')",
                 params![first, second],
             )
             .unwrap();
@@ -3504,7 +3507,8 @@ fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
         let hash = B256::repeat_byte(0xab).to_string();
         let conn = Connection::open(&path).unwrap();
         conn.execute(
-            "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, scanned_block, scanned_hash, scanned_origin) \
              VALUES (?1, 80, ?3, 'windowed'), (?2, 80, ?3, 'windowed')",
             params![first, second, hash],
         )
@@ -3525,8 +3529,9 @@ fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
     .unwrap();
     assert_eq!(report.outcome, ChainSyncOutcome::Cancelled);
     assert_eq!(report.total, 2);
-    assert_eq!(report.pending(), 2);
-    assert_eq!(report.discovered, 2);
+    assert_eq!(report.incomplete_count(), 2);
+    assert_eq!(report.pending, 2);
+    assert_eq!(report.missing_cursor, 0);
     assert_eq!(report.exchanges.len(), 2);
     assert!(report
         .exchanges
@@ -3535,7 +3540,7 @@ fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
     assert!(report
         .exchanges
         .iter()
-        .all(|exchange| exchange.pending == 1));
+        .all(|exchange| exchange.incomplete == 1 && exchange.pending == 1));
     assert!(report
         .exchanges
         .iter()

@@ -925,7 +925,7 @@ fn an_event_for_a_pending_pool_is_discarded_and_the_snapshot_includes_it() {
     ));
     assert_eq!(
         cursor(&path, 2),
-        (String::from("discovered"), None, None),
+        (String::from("pending"), None, None),
         "pool 2 is still pending"
     );
 
@@ -1067,11 +1067,11 @@ fn an_initialize_during_bootstrap_registers_the_pool_and_a_later_batch_snapshots
     );
     assert_eq!(
         cursor(&path, 3),
-        (String::from("discovered"), None, None),
-        "the second new pool enters Discovered and waits for a later batch"
+        (String::from("pending"), None, None),
+        "the second new pool enters Pending and waits for a later batch"
     );
     let report = lane.report();
-    assert_eq!((report.total(), report.discovered()), (3, 1));
+    assert_eq!((report.total(), report.pending()), (3, 1));
     assert!(
         !report.is_complete_for(pin(100)),
         "a discovered pool makes completeness false"
@@ -1095,7 +1095,7 @@ fn an_initialize_during_bootstrap_registers_the_pool_and_a_later_batch_snapshots
 
     assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(110) });
     let report = lane.report();
-    assert_eq!(report.pending_count(), 0);
+    assert_eq!(report.incomplete_count(), 0);
     assert!(report.is_complete_for(pin(110)));
     assert_eq!(
         cursor(&path, 2),
@@ -1246,7 +1246,7 @@ fn readiness_is_derived_only_after_pending_is_zero_and_coverage_reaches_target()
     // One pool snapshotted, one pending: no coverage reaches the target yet.
     let report = lane.report();
     assert_eq!(
-        (report.total(), report.ready(), report.discovered()),
+        (report.total(), report.ready(), report.pending()),
         (2, 0, 1)
     );
     assert_eq!(report.catching_up(), 1, "a fresh snapshot is not yet ready");
@@ -1264,13 +1264,13 @@ fn readiness_is_derived_only_after_pending_is_zero_and_coverage_reaches_target()
     assert!(matches!(lane.step().0, StepOutcome::Snapshotted { .. }));
     let report = lane.report();
     assert_eq!(
-        report.pending_count(),
+        report.incomplete_count(),
         1,
         "the fresh snapshot awaits its pass"
     );
     assert_eq!(lane.step().0, StepOutcome::CaughtUpOnly { head: pin(100) });
     let report = lane.report();
-    assert_eq!(report.pending_count(), 0);
+    assert_eq!(report.incomplete_count(), 0);
     assert_eq!(report.min_synced_through(), Some(pin(100)));
     assert!(report.is_complete_for(pin(100)));
     assert_eq!(cursor(&path, 1).1, Some(90), "mixed snapshot heights");

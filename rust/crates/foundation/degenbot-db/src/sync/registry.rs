@@ -868,6 +868,7 @@ impl RunRegistry {
     /// # Errors
     ///
     /// Same conditions as the fixture lane's `stop`.
+    #[cfg(any(test, feature = "sql-ledger"))]
     #[expect(clippy::unused_self)]
     #[expect(clippy::needless_pass_by_value)]
     pub(crate) fn stop_on(
@@ -896,8 +897,8 @@ impl RunRegistry {
     /// other.
     ///
     /// The status of a terminal write carries no lifecycle: the outcome's terminal
-    /// lifecycle is the record's, exactly as [`Self::stop_on`] writes it, because
-    /// the machine's last edge is the caller's to take.
+    /// lifecycle is the record's, exactly as the fixture lane's `stop_on` writes
+    /// it, because the machine's last edge is the caller's to take.
     ///
     /// # Errors
     ///

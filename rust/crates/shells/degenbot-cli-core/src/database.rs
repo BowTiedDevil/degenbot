@@ -37,7 +37,40 @@ pub(crate) fn execute(
     ctx: &CliContext<'_>,
     prompter: &dyn Prompter,
 ) -> Result<DatabaseReport, CliError> {
+    match command {
+        DatabaseCommand::Restore {
+            source,
+            destination,
+            expect_sha256,
+            expect_schema_version,
+            row_probes,
+            previous_binary,
+            force,
+            json,
+        } => {
+            return restore_normal(
+                source,
+                destination,
+                expect_sha256,
+                expect_schema_version,
+                row_probes,
+                previous_binary,
+                *force,
+                *json,
+                prompter,
+            );
+        }
+        DatabaseCommand::Recover { destination, json } => {
+            return recover(destination, *json);
+        }
+        _ => {}
+    }
     let path = ctx.database_path()?.value;
+    if ops::has_unresolved_restore_manifest(&path) {
+        return Err(CliError::RecoveryRequired {
+            manifest_path: ops::restore_manifest_path(&path).display().to_string(),
+        });
+    }
     let plan = command.prompt_plan(ctx);
     match command {
         DatabaseCommand::Backup => backup(&path, plan, prompter),
@@ -65,11 +98,172 @@ pub(crate) fn execute(
         }
         DatabaseCommand::Heal { dry_run, force } => heal(&path, plan, *dry_run, *force, prompter),
         DatabaseCommand::Inspect => inspect(&path),
-        DatabaseCommand::Status => status(&path),
+        DatabaseCommand::Status { json } => status(&path, *json),
         DatabaseCommand::ClearUpdater { projection, reason } => {
             clear_updater(&path, projection, reason.as_deref())
         }
+        DatabaseCommand::Restore { .. } | DatabaseCommand::Recover { .. } => Err(
+            CliError::InvalidArgument("restore dispatch was not handled".to_string()),
+        ),
     }
+}
+
+/// `database restore`: normal console rollback path. Every flag is required;
+/// omission rejects before any prompt, staging, or destination mutation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per required operator flag keeps the arm's validation explicit"
+)]
+fn restore_normal(
+    source: &Option<PathBuf>,
+    destination: &Option<PathBuf>,
+    expect_sha256: &Option<String>,
+    expect_schema_version: &Option<u32>,
+    row_probes: &[String],
+    previous_binary: &Option<PathBuf>,
+    force: bool,
+    json: bool,
+    prompter: &dyn Prompter,
+) -> Result<DatabaseReport, CliError> {
+    let source = source.as_ref().ok_or_else(|| {
+        CliError::InvalidArgument("database restore requires --source <backup-path>".to_string())
+    })?;
+    let destination = destination.as_ref().ok_or_else(|| {
+        CliError::InvalidArgument("database restore requires --destination <db-path>".to_string())
+    })?;
+    let expect_sha256 = expect_sha256.as_ref().ok_or_else(|| {
+        CliError::InvalidArgument("database restore requires --expect-sha256 <hex>".to_string())
+    })?;
+    let expect_schema_version = expect_schema_version.as_ref().ok_or_else(|| {
+        CliError::InvalidArgument(
+            "database restore requires --expect-schema-version <N>".to_string(),
+        )
+    })?;
+    let previous_binary = previous_binary.as_ref().ok_or_else(|| {
+        CliError::InvalidArgument(
+            "database restore requires --previous-binary <path> for Stage-B validation".to_string(),
+        )
+    })?;
+    if row_probes.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "database restore requires at least one --row-probe <json-file-or-inline>".to_string(),
+        ));
+    }
+    let probes = parse_row_probes(row_probes)?;
+    if ops::has_unresolved_restore_manifest(destination) {
+        return Err(CliError::RecoveryRequired {
+            manifest_path: ops::restore_manifest_path(destination)
+                .display()
+                .to_string(),
+        });
+    }
+    if !force && !prompter.confirm(&restore_prompt(destination, source, expect_sha256), false) {
+        return Err(CliError::Aborted);
+    }
+    let request = ops::RestoreRequest {
+        source: source.clone(),
+        destination: destination.clone(),
+        expect_sha256: expect_sha256.clone(),
+        expect_schema_version: *expect_schema_version,
+        row_probes: probes,
+        previous_binary: previous_binary.clone(),
+    };
+    let report = ops::restore_database(&request)?;
+    tracing::info!(
+        source = %source.display(),
+        destination = %destination.display(),
+        schema_version = report.schema_version,
+        stage_a_probes = report.stage_a_probes,
+        stage_b_exit_code = report.stage_b_exit_code,
+        "restored SQLite database from verified backup"
+    );
+    Ok(DatabaseReport::Restored {
+        destination: destination.clone(),
+        report,
+        json,
+    })
+}
+
+/// `database restore --recover <path>`: recovery-only manifest phase-table
+/// recovery/roll-forward/cleanup under the destination maintenance fence.
+fn recover(destination: &Path, json: bool) -> Result<DatabaseReport, CliError> {
+    if destination.as_os_str().is_empty() {
+        return Err(CliError::InvalidArgument(
+            "database restore --recover requires a database path".to_string(),
+        ));
+    }
+    let normalized = destination
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|name| name.strip_suffix(degenbot_db::RESTORE_MANIFEST_SUFFIX))
+        .filter(|stripped| !stripped.is_empty())
+        .map(|stripped| {
+            let mut path = destination.to_path_buf();
+            path.set_file_name(stripped);
+            path
+        })
+        .unwrap_or_else(|| destination.to_path_buf());
+    let destination = normalized.as_path();
+    let outcome = ops::recover_interrupted_restore(destination)?;
+    tracing::info!(
+        path = %destination.display(),
+        outcome = outcome.as_str(),
+        "recovered interrupted restore"
+    );
+    Ok(DatabaseReport::Recovered {
+        destination: destination.to_path_buf(),
+        outcome,
+        json,
+    })
+}
+
+fn parse_row_probes(entries: &[String]) -> Result<Vec<ops::RowProbe>, CliError> {
+    let mut probes = Vec::new();
+    for entry in entries {
+        let trimmed = entry.trim_start();
+        let text = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            entry.clone()
+        } else {
+            std::fs::read_to_string(entry).map_err(|error| {
+                CliError::InvalidArgument(format!(
+                    "--row-probe {entry:?} is neither inline JSON nor a readable JSON file: {error}"
+                ))
+            })?
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            CliError::InvalidArgument(format!("--row-probe JSON is invalid: {error}"))
+        })?;
+        match value {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    probes.push(serde_json::from_value(item).map_err(probe_shape_error)?);
+                }
+            }
+            other => probes.push(serde_json::from_value(other).map_err(probe_shape_error)?),
+        }
+    }
+    if probes.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "database restore requires at least one row probe".to_string(),
+        ));
+    }
+    Ok(probes)
+}
+
+fn probe_shape_error(error: serde_json::Error) -> CliError {
+    CliError::InvalidArgument(format!(
+        "--row-probe must be a JSON object {{sql, expected}} or an array of them: {error}"
+    ))
+}
+
+fn restore_prompt(destination: &Path, source: &Path, expect_sha256: &str) -> String {
+    format!(
+        "Replace the database at {} with backup {} (sha-256 {expect_sha256}) under the \
+         destination maintenance fence? The original database and all sidecars are quarantined \
+         until validation passes.",
+        destination.display(),
+        source.display()
+    )
 }
 
 /// `migrate-pool-sync`: classify the exchange's legacy per-pool sync rows and,
@@ -154,7 +348,7 @@ fn migrate_pool_sync(
         match &row.disposition {
             Disposition::Current { .. } => {}
             Disposition::CatchUp { .. } => needs_catch_up += 1,
-            Disposition::Discovered => needs_first_snapshot += 1,
+            Disposition::Pending => needs_first_snapshot += 1,
         }
     }
     let recommended = match choice {
@@ -381,6 +575,12 @@ fn cutover(
 ) -> Result<DatabaseReport, CliError> {
     let state = ops::inspect_schema_state(path)?;
     if dry_run {
+        if matches!(
+            state,
+            SchemaState::LegacyAlembic | SchemaState::RustOwned { .. }
+        ) {
+            ops::cutover_disposition(path)?;
+        }
         return Ok(DatabaseReport::DryRun {
             path: path.to_path_buf(),
             state,
@@ -392,13 +592,18 @@ fn cutover(
         SchemaState::FreshStandalone { .. } => return Err(CliError::DatabaseNothingToDo),
         SchemaState::LegacyAlembic | SchemaState::RustOwned { .. } => {}
     }
+    let disposition = ops::cutover_disposition(path)?;
     if plan.asks(force) && !prompter.confirm(&cutover_prompt(path), false) {
         return Err(CliError::Aborted);
     }
-    let outcome = if matches!(state, SchemaState::RustOwned { .. }) {
-        CutoverOutcome::AlreadyRustOwned
-    } else {
-        CutoverOutcome::Converted
+    let outcome = match disposition {
+        ops::CutoverDisposition::AlreadyRustOwned => CutoverOutcome::AlreadyRustOwned,
+        ops::CutoverDisposition::ConvertLegacy => CutoverOutcome::Converted,
+        ops::CutoverDisposition::RepairShapeMismatch { from } => CutoverOutcome::RepairedShape {
+            from,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION,
+        },
+        ops::CutoverDisposition::NothingToDo => return Err(CliError::DatabaseNothingToDo),
     };
     ops::convert_alembic_to_rust_owned(&MaintenanceGuard::acquire(path)?)?;
     tracing::info!(path = %path.display(), "database schema ownership cutover");
@@ -421,6 +626,12 @@ fn heal(
 ) -> Result<DatabaseReport, CliError> {
     let state = ops::inspect_schema_state(path)?;
     if dry_run {
+        if matches!(
+            state,
+            SchemaState::LegacyAlembic | SchemaState::RustOwned { .. }
+        ) {
+            ops::cutover_disposition(path)?;
+        }
         return Ok(DatabaseReport::DryRun {
             path: path.to_path_buf(),
             state,
@@ -458,7 +669,7 @@ fn inspect(path: &Path) -> Result<DatabaseReport, CliError> {
 /// this arm takes no hold, opens no connection, and acquires no chain
 /// observation. Nothing here can issue RPC: `read_updater_status` has no
 /// provider to call.
-fn status(path: &Path) -> Result<DatabaseReport, CliError> {
+fn status(path: &Path, json: bool) -> Result<DatabaseReport, CliError> {
     let snapshot = read_updater_status(path, now_ms()?).map_err(status_failure)?;
     tracing::info!(
         path = %path.display(),
@@ -469,6 +680,7 @@ fn status(path: &Path) -> Result<DatabaseReport, CliError> {
     Ok(DatabaseReport::Status {
         path: path.to_path_buf(),
         snapshot,
+        json,
     })
 }
 

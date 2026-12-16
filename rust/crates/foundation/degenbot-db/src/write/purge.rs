@@ -44,11 +44,10 @@
 //! # The pool exchange purge
 //!
 //! [`DegenbotDb::reset_pool_exchange_on_conn`] clears every row ONE exchange's
-//! pool probe populated and rewinds the exchange's cursor to the cold-boot pair
-//! (`last_update_block` absent, `cursor_origin = 'cold_boot'`, no terminal
-//! hash, and no discovery-coverage claim), so the same bootstrap the updater
-//! takes over an empty database re-populates that exchange from block 1. Every
-//! other exchange's pools, and the rows no exchange keys, are untouched.
+//! pool probe populated together with its discovery state, per-pool cursors, event
+//! receipts, and continuous evidence, so the same bootstrap the updater takes
+//! over an empty database re-populates that exchange from block 1. Every other
+//! exchange's pools, and the rows no exchange keys, are untouched.
 //!
 //! Three relations stay, because the cold boot resolves them and this door
 //! cannot infer them:
@@ -69,8 +68,8 @@
 //! 1. `pool_exchange_continuous_deltas` — the frames' own evidence.
 //! 2. `pool_exchange_continuous_frames` and `pool_exchange_continuous_checkpoints`
 //!    — exchange-keyed.
-//! 3. `exchange_scan_frontiers` — the exchange-keyed discovery/event scan
-//!    frontier, so a reset restores a clean cold boot (no durable scan evidence).
+//! 3. `exchange_discovery_state` — the exchange-keyed discovery frontier and
+//!    genesis claim, so a reset restores a clean never-scanned state.
 //! 4. `managed_pool_liquidity_positions` — the V4 tick map, referencing
 //!    `managed_pools`.
 //! 5. `liquidity_positions` — the V3 tick map, referencing `pools`.
@@ -291,15 +290,6 @@ const EXCHANGE_MANAGED_POOLS: &str = "managed_pool_id IN (SELECT mp.id FROM mana
 const EXCHANGE_MANAGERS: &str =
     "manager_id IN (SELECT id FROM pool_managers WHERE exchange_id = ?1)";
 
-/// The cold-boot triple a pool reset states: no numeric marker, no terminal
-/// hash, and the bootstrap origin the run's resume resolution accepts. It
-/// retires the discovery-coverage claim in the same statement: the purge removes
-/// the rows that claim was about, and a standing claim would let the next run
-/// report complete over the registry the purge just emptied (ADR-120 P1).
-const EXCHANGE_COLD_BOOT_REWIND: &str = "\
-UPDATE exchanges SET last_update_block = NULL, last_update_block_hash = NULL, \
-    discovered_from_genesis = NULL, cursor_origin = ?2 WHERE id = ?1";
-
 /// The per-exchange relations a pool purge clears, in foreign-key-safe order,
 /// each with the predicate that selects its rows for `?1` = the exchange id.
 ///
@@ -321,7 +311,7 @@ fn pool_purge_steps() -> Vec<PurgeStep> {
             predicate: EXCHANGE_ROWS,
         },
         PurgeStep {
-            table: "exchange_scan_frontiers",
+            table: "exchange_discovery_state",
             predicate: EXCHANGE_ROWS,
         },
         PurgeStep {
@@ -434,12 +424,8 @@ impl DegenbotDb {
         Ok(counts)
     }
 
-    /// Purge `exchange_id` and rewind it to the cold-boot cursor, so the
+    /// Purge `exchange_id`'s projection and progress relations, so the
     /// exchange's next run re-enters the bootstrap at block 1.
-    ///
-    /// The rewind rides the caller's purge transaction: a failure between the two
-    /// steps must not leave a purged exchange pointing at a cursor that describes
-    /// rows the purge removed.
     ///
     /// # Errors
     ///
@@ -448,9 +434,7 @@ impl DegenbotDb {
         conn: &Connection,
         exchange_id: i64,
     ) -> Result<Vec<PoolExchangePurgeCount>, DbError> {
-        let counts = Self::purge_pool_exchange_on_conn(conn, exchange_id)?;
-        set_exchange_cold_boot_cursor_on_conn(conn, exchange_id)?;
-        Ok(counts)
+        Self::purge_pool_exchange_on_conn(conn, exchange_id)
     }
 }
 
@@ -473,25 +457,4 @@ fn require_exchange(conn: &Connection, exchange_id: i64) -> Result<(), DbError> 
             "exchanges id={exchange_id} (purge target)"
         ))),
     }
-}
-
-/// Establish `exchange_id`'s cold-boot cursor triple, refusing an id with no
-/// row.
-fn set_exchange_cold_boot_cursor_on_conn(
-    conn: &Connection,
-    exchange_id: i64,
-) -> Result<(), DbError> {
-    let updated = conn.execute(
-        EXCHANGE_COLD_BOOT_REWIND,
-        params![
-            exchange_id,
-            crate::sync::lifecycle::CursorOrigin::ColdBoot.as_str()
-        ],
-    )?;
-    if updated == 0 {
-        return Err(DbError::MissingRow(format!(
-            "exchanges id={exchange_id} (cold-boot cursor)"
-        )));
-    }
-    Ok(())
 }

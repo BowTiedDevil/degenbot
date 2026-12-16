@@ -126,6 +126,7 @@ impl BackupGuard {
     /// database, and [`DbError::Io`] when the source's fence or backup lock
     /// cannot be opened.
     pub fn acquire(source: &Path) -> Result<Self, DbError> {
+        crate::restore::ensure_no_unresolved_restore_manifest(source)?;
         let source = canonical_database_path(source)?;
         let participation = ParticipantGuard::acquire(&source)?;
         let backup_lock = AdvisoryLock::acquire(&sibling_with_suffix(&source, ".backup.lock"))?;
@@ -252,6 +253,7 @@ struct PinnedSnapshot {
 
 impl PinnedSnapshot {
     fn open(src: &Path) -> Result<Self, DbError> {
+        crate::restore::ensure_no_unresolved_restore_manifest(src)?;
         let conn = Connection::open_with_flags(
             file_ro_uri(src),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,

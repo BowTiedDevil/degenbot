@@ -47,24 +47,13 @@ def _reader(db_path: pathlib.Path, chain_id: int, node: FakeHeadNode) -> Databas
     return DatabaseChainReader(str(db_path), chain_id, node.url)
 
 
-def _cursor(db_path: pathlib.Path, exchange_id: int) -> tuple[int | None, str]:
-    """The exchange's stored marker and cursor origin, read back raw."""
-    with sqlite_connection(db_path) as connection:
-        marker, origin = connection.execute(
-            "SELECT last_update_block, cursor_origin FROM exchanges WHERE id = ?",
-            (exchange_id,),
-        ).fetchone()
-    return marker, origin
-
-
 # ---------------------------------------------------------------------
 # Exchange and pool-manager configuration.
 # Round-trips the one configuration capability over a fresh DB:
-# `ExchangeConfigWriter.upsert_exchange` → an `ExchangeRow` born `cold_boot`
-# and inactive; `activate` leaving it resumable (or refusing an ambiguous
-# stored cursor) and a `DatabaseChainReader` reading the flag back;
-# `upsert_pool_manager` round-tripping, staying idempotent, and refusing an
-# exchange on another chain.
+# `ExchangeConfigWriter.upsert_exchange` → an `ExchangeRow` configuration row
+# hit inactive; `activate` flipping the flag and a `DatabaseChainReader`
+# reading it back; `upsert_pool_manager` round-tripping, staying idempotent,
+# and refusing an exchange on another chain.
 
 FACTORY: ChecksummedAddress = get_checksum_address("0x" + "f" * 40)
 DEPLOYER: ChecksummedAddress = get_checksum_address("0x" + "d" * 40)
@@ -89,30 +78,15 @@ def _active(db_path: pathlib.Path, exchange_id: int) -> bool:
     return bool(active)
 
 
-def _store_cursor(
-    db_path: pathlib.Path,
-    exchange_id: int,
-    marker: int | None,
-    origin: str | None,
-) -> None:
-    """Write a pre-cutover stored claim, which no configuration door produces."""
-    with sqlite_connection(db_path) as connection:
-        connection.execute(
-            "UPDATE exchanges SET last_update_block = ?, cursor_origin = ? WHERE id = ?",
-            (marker, origin, exchange_id),
-        )
-
-
 def _manager_count(db_path: pathlib.Path) -> int:
     with sqlite_connection(db_path) as connection:
         (count,) = connection.execute("SELECT COUNT(*) FROM pool_managers").fetchone()
     return count
 
 
-def test_a_new_exchange_is_born_resumable(tmp_path: pathlib.Path) -> None:
-    """Creation states `active=False`, no marker, and the `cold_boot` origin:
-    the exchange a fixture or an operator creates can be chunked from block 1
-    without any direct cursor write."""
+def test_a_new_exchange_is_pure_configuration(tmp_path: pathlib.Path) -> None:
+    """Creation states the deployment identity and `active=False`; progress
+    belongs to the per-pool cursor and discovery-state rows."""
     db_path = tmp_path / "exchange.db"
     writer = _config_writer(db_path)
 
@@ -127,15 +101,14 @@ def test_a_new_exchange_is_born_resumable(tmp_path: pathlib.Path) -> None:
     assert row.chain_id == CHAIN
     assert row.name == "uniswap_v3"
     assert row.active is False
-    assert row.last_update_block is None
     assert row.factory == FACTORY
     assert row.deployer == DEPLOYER
-    assert _cursor(db_path, row.id) == (None, "cold_boot")
+    assert _active(db_path, row.id) is False
 
 
-def test_an_existing_exchange_keeps_its_cursor(tmp_path: pathlib.Path) -> None:
-    """The second call returns the SAME id — even with different factory and
-    deployer arguments — and never rewrites the stored resume claim."""
+def test_an_existing_exchange_is_returned_unchanged(tmp_path: pathlib.Path) -> None:
+    """The second call returns the SAME configuration id — even with different
+    factory and deployer arguments — and never rewrites the row."""
     db_path = tmp_path / "exchange_idempotent.db"
     writer = _config_writer(db_path)
     first = writer.upsert_exchange(
@@ -144,7 +117,6 @@ def test_an_existing_exchange_keeps_its_cursor(tmp_path: pathlib.Path) -> None:
         factory=FACTORY,
         deployer=DEPLOYER,
     )
-    _store_cursor(db_path, first.id, 19_000_000, "forward")
 
     second = writer.upsert_exchange(
         chain_id=CHAIN,
@@ -158,7 +130,6 @@ def test_an_existing_exchange_keeps_its_cursor(tmp_path: pathlib.Path) -> None:
     assert second.factory == FACTORY
     assert second.deployer == DEPLOYER
     assert second.active is False
-    assert _cursor(db_path, first.id) == (19_000_000, "forward")
 
 
 def test_activation_flips_the_flag_for_a_reader(
@@ -166,8 +137,7 @@ def test_activation_flips_the_flag_for_a_reader(
     node: FakeHeadNode,
 ) -> None:
     """`activate` flips the flag false→true and `deactivate_named` back; every
-    reader read is a fresh session over a new WAL snapshot, and the cold-boot
-    cursor activation accepts is left exactly as it was."""
+    reader read is a fresh session over a new WAL snapshot."""
     db_path = tmp_path / "exchange_active.db"
     writer = _config_writer(db_path)
     row = writer.upsert_exchange(
@@ -185,7 +155,6 @@ def test_activation_flips_the_flag_for_a_reader(
     fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is True
-    assert _cursor(db_path, row.id) == (None, "cold_boot")
 
     outcome = writer.deactivate_named(CHAIN, "uniswap_v2")
     del writer
@@ -194,14 +163,12 @@ def test_activation_flips_the_flag_for_a_reader(
     fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is False
-    assert _cursor(db_path, row.id) == (None, "cold_boot")
 
 
-def test_activation_makes_a_never_written_row_resumable(tmp_path: pathlib.Path) -> None:
-    """A legacy row that claimed nothing at all is REPAIRED: activation stamps
-    the `cold_boot` origin beside the flag, leaving the exchange resumable for
-    the coordinator."""
-    db_path = tmp_path / "exchange_legacy.db"
+def test_activation_reactivates_a_deactivated_configuration_row(tmp_path: pathlib.Path) -> None:
+    """Deactivation then activation moves only the `active` flag; the
+    configuration row keeps its identity."""
+    db_path = tmp_path / "exchange_reactivate.db"
     writer = _config_writer(db_path)
     row = writer.upsert_exchange(
         chain_id=CHAIN,
@@ -209,49 +176,17 @@ def test_activation_makes_a_never_written_row_resumable(tmp_path: pathlib.Path) 
         factory=FACTORY,
         deployer=None,
     )
-    _store_cursor(db_path, row.id, None, None)
-
+    writer.activate(
+        ExchangeActivationSeed(chain_id=CHAIN, name="uniswap_v3", factory=FACTORY, deployer=None)
+    )
+    writer.deactivate_named(CHAIN, "uniswap_v3")
     activation = writer.activate(
         ExchangeActivationSeed(chain_id=CHAIN, name="uniswap_v3", factory=FACTORY, deployer=None)
     )
     del writer
     assert activation.exchange_id == row.id
-
+    assert activation.already_active is False
     assert _active(db_path, row.id) is True
-    assert _cursor(db_path, row.id) == (None, "cold_boot")
-
-
-def test_activation_refuses_an_ambiguous_legacy_cursor(tmp_path: pathlib.Path) -> None:
-    """A stamped marker with no carried claim is ambiguous progress: activation
-    raises rather than guessing, and neither the flag nor the cursor moves.
-    Deactivation of the still-inactive row reports `already_inactive`, writes
-    nothing, and preserves the cursor for the reset."""
-    db_path = tmp_path / "exchange_ambiguous.db"
-    writer = _config_writer(db_path)
-    row = writer.upsert_exchange(
-        chain_id=CHAIN,
-        name="uniswap_v3",
-        factory=FACTORY,
-        deployer=None,
-    )
-    _store_cursor(db_path, row.id, 123, None)
-
-    with pytest.raises(ValueError, match="administrative cursor reset"):
-        writer.activate(
-            ExchangeActivationSeed(
-                chain_id=CHAIN, name="uniswap_v3", factory=FACTORY, deployer=None
-            )
-        )
-
-    assert _active(db_path, row.id) is False
-    assert _cursor(db_path, row.id) == (123, None)
-
-    outcome = writer.deactivate_named(CHAIN, "uniswap_v3")
-    del writer
-    assert outcome.kind == "already_inactive"
-    assert outcome.exchange_id == row.id
-    assert _active(db_path, row.id) is False
-    assert _cursor(db_path, row.id) == (123, None)
 
 
 def test_a_missing_exchange_id_raises_value_error(tmp_path: pathlib.Path) -> None:
@@ -432,7 +367,6 @@ def test_an_activation_registers_the_exchange_and_its_manager_together(
 
     assert activation.already_active is False
     assert _active(db_path, activation.exchange_id) is True
-    assert _cursor(db_path, activation.exchange_id) == (None, "cold_boot")
     assert _manager_row(db_path) == (
         STATE_VIEW,
         "uniswap_v4",
@@ -473,36 +407,6 @@ def test_a_re_stated_activation_is_a_no_op_that_repairs_no_manager(tmp_path: pat
     assert _manager_row(db_path)[0] == other_state_view
 
 
-def test_a_refused_activation_rolls_back_the_manager_registration(tmp_path: pathlib.Path) -> None:
-    """A refused activation writes NONE of the action's effects, the manager row
-    included: nothing may leave an active exchange behind.
-
-    The row this activation addressed was pre-registered at an ambiguous cursor,
-    so this is the cursor-state-machine refusal: the manager write shares the
-    activation's transaction and rolls back with the refused flag. The companion
-    case — a refused MANAGER registration rolling back a fresh exchange creation
-    — is `test_a_refused_manager_registration_rolls_back_the_exchange_creation`."""
-    db_path = tmp_path / "activate_rollback.db"
-    writer = _config_writer(db_path)
-    row = writer.upsert_exchange(
-        chain_id=CHAIN,
-        name="uniswap_v4",
-        factory=POOL_MANAGER,
-        deployer=DEPLOYER,
-    )
-    del writer
-    _store_cursor(db_path, row.id, 123, None)
-
-    writer = _config_writer(db_path)
-    with pytest.raises(ValueError, match="administrative cursor reset"):
-        writer.activate(_activation_seed())
-    del writer
-
-    assert _active(db_path, row.id) is False
-    assert _cursor(db_path, row.id) == (123, None)
-    assert _manager_count(db_path) == 0
-
-
 def test_a_refused_manager_registration_rolls_back_the_exchange_creation(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -537,8 +441,7 @@ def test_a_refused_manager_registration_rolls_back_the_exchange_creation(
 
 def test_deactivate_named_reports_what_it_found(tmp_path: pathlib.Path) -> None:
     """A name this chain does not hold, and a row that is already inactive, are
-    distinct answers — and deactivation moves the flag alone, preserving every
-    stored cursor."""
+    distinct answers — and deactivation moves the flag alone."""
     db_path = tmp_path / "deactivate_named.db"
     writer = _config_writer(db_path)
 
@@ -548,7 +451,6 @@ def test_deactivate_named_reports_what_it_found(tmp_path: pathlib.Path) -> None:
 
     activation = writer.activate(_activation_seed())
     del writer
-    _store_cursor(db_path, activation.exchange_id, 19_000_000, "forward")
 
     writer = _config_writer(db_path)
     deactivated = writer.deactivate_named(CHAIN, "uniswap_v4")
@@ -561,7 +463,6 @@ def test_deactivate_named_reports_what_it_found(tmp_path: pathlib.Path) -> None:
     del writer
 
     assert _active(db_path, activation.exchange_id) is False
-    assert _cursor(db_path, activation.exchange_id) == (19_000_000, "forward")
 
 
 def test_deactivate_named_reads_its_own_chain(tmp_path: pathlib.Path) -> None:

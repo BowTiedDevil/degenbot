@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use alloy::primitives::{B256, U256};
 use degenbot_db::maintenance::MaintenanceGuard;
+use degenbot_db::migrations::V1_BASELINE_DDL;
 use degenbot_db::ops::{create_new_database, upgrade_database, UpgradeOutcome};
 use degenbot_db::schema::{table, RUST_SCHEMA_VERSION};
 use rusqlite::{params, Connection};
@@ -100,11 +101,31 @@ fn table_sql(path: &Path, name: &str) -> String {
         .unwrap()
 }
 
-/// A genuine v11 file: the current head minus the continuous-evidence relations,
-/// stamped at 11 — the shape the v11 step left behind.
+/// A genuine v11 file: the frozen released baseline shape minus the
+/// continuous-evidence relations, stamped at 11 — the shape the v11 step left
+/// behind.
 fn as_v11(path: &Path) {
     let conn = Connection::open(path).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    let objects: Vec<(String, String)> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT type, name FROM sqlite_master \
+                 WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
+                 AND name <> '_degenbot_db_schema_version' ORDER BY type, name",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for (kind, name) in objects {
+        conn.execute_batch(&format!("DROP {kind} IF EXISTS \"{name}\";"))
+            .unwrap();
+    }
+    conn.execute_batch(V1_BASELINE_DDL).unwrap();
     for name in CONTINUOUS_TABLES {
         conn.execute_batch(&format!("DROP TABLE {name};")).unwrap();
     }
@@ -205,14 +226,31 @@ fn fresh_and_upgraded_v11_converge_on_one_continuous_evidence_definition() {
         )
         .unwrap();
     assert_eq!(market, (CHAIN, 1));
-    let exchange: (i64, Option<i64>) = conn
+    let exchange: (i64, i64, String, i64) = conn
         .query_row(
-            "SELECT id, last_update_block FROM exchanges WHERE id = 1",
+            "SELECT id, chain_id, name, active FROM exchanges WHERE id = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .unwrap();
-    assert_eq!(exchange, (1, Some(900)), "the exchange row survives intact");
+    assert_eq!(
+        exchange,
+        (1, CHAIN, "dex".to_string(), 1),
+        "the configuration-only exchange row survives intact"
+    );
+    let legacy_exchange_columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('exchanges') \
+             WHERE name IN ('last_update_block', 'last_update_block_hash', \
+                           'cursor_origin', 'discovered_from_genesis')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        legacy_exchange_columns, 0,
+        "the v24 cutover contracts exchanges to configuration only"
+    );
     let registry: (String, Option<i64>, i64) = conn
         .query_row(
             "SELECT lifecycle, cursor, record_version FROM updater_run_registry \

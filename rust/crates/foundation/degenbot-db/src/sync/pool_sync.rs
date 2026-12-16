@@ -29,9 +29,11 @@ use crate::error::DbError;
 use crate::sync::error::SyncError;
 use crate::sync::pool_continuous::PoolSubject;
 
-/// The relation's DDL: the schema head's copy and the v17 migration step's
-/// copy are one source (this constant), so a fresh file and an upgraded
-/// file cannot state different tables.
+/// The frozen v17 historical relation DDL. The v17 step creates and backfills
+/// this `discovered`-state shape; the v24 cutover rebuilds the table to the
+/// target `pending` CHECK. The fresh head carries the v24 shape in
+/// `schema_head.sql`, so historical replay and fresh creation never share a
+/// mutable definition. The live runtime never reads or writes this spelling.
 pub const POOL_SYNC_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS pool_sync_cursors (\n\
 \tsubject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),\n\
@@ -70,7 +72,7 @@ CREATE INDEX IF NOT EXISTS ix_pool_sync_event_receipts_exchange ON pool_sync_eve
 /// discovery/event coordinate and the origin its verified interval is anchored
 /// to (ADR-119 amendment U4). This relation is NOT a completeness stamp — the
 /// per-pool cursors remain the only liquidity truth and
-/// `exchanges.discovered_from_genesis` remains the historical discovery fact.
+/// `exchange_discovery_state.covered_from_genesis` remains the historical discovery fact.
 pub const EXCHANGE_SCAN_FRONTIERS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS exchange_scan_frontiers (\n\
 \texchange_id INTEGER NOT NULL,\n\
@@ -83,12 +85,13 @@ CREATE TABLE IF NOT EXISTS exchange_scan_frontiers (\n\
 \tCHECK (substr(last_scanned_hash, 1, 2) = '0x' AND length(last_scanned_hash) = 66)\n\
 );\n";
 
-/// Apply the v17 step inside the caller's transaction: create the relation
-/// and indexes, then register every pool the registry already holds as
-/// `Discovered` with no coordinates. A legacy pool carries no per-pool
-/// cursor evidence yet (ADR-119: legacy fixed-pin rows are a migration,
-/// not an assumption), so classification beyond `Discovered` is the later
-/// migration card's explicit work — this step invents none.
+/// Apply the frozen v17 step inside the caller's transaction: create the
+/// historical relation and indexes, then register every pool the registry
+/// already holds as legacy `discovered` with no coordinates. A legacy pool
+/// carries no per-pool cursor evidence yet (ADR-119: legacy fixed-pin rows are
+/// a migration, not an assumption), so classification beyond the initial state
+/// is the later migration card's explicit work — this step invents none. The
+/// v24 cutover rewrites these rows to `pending`.
 ///
 /// # Errors
 ///
@@ -115,7 +118,7 @@ pub(crate) fn apply_pool_sync_step(conn: &Connection) -> Result<(), rusqlite::Er
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PoolSyncState {
     /// Identity known; no snapshot committed. Pending.
-    Discovered,
+    Pending,
     /// A bounded batch containing this pool is being read at one fresh
     /// pin; nothing from the batch is visible until the atomic commit.
     Snapshotting,
@@ -132,7 +135,7 @@ pub enum PoolSyncState {
 impl PoolSyncState {
     /// Every sync state, in lifecycle order.
     pub const ALL: &'static [Self] = &[
-        Self::Discovered,
+        Self::Pending,
         Self::Snapshotting,
         Self::CatchingUp,
         Self::Ready,
@@ -143,7 +146,7 @@ impl PoolSyncState {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Discovered => "discovered",
+            Self::Pending => "pending",
             Self::Snapshotting => "snapshotting",
             Self::CatchingUp => "catching_up",
             Self::Ready => "ready",
@@ -218,7 +221,7 @@ impl std::fmt::Display for BlockCoordinate {
 
 /// How a durable scan frontier's verified interval is anchored (ADR-119
 /// amendment U4). This is provenance for the scan high-water mark, never a
-/// liquidity or completeness stamp: `exchanges.discovered_from_genesis`
+/// liquidity or completeness stamp: `exchange_discovery_state.covered_from_genesis`
 /// remains the durable historical discovery-coverage fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScanFrontierOrigin {
@@ -382,14 +385,18 @@ impl PoolSyncCursor {
 }
 
 /// The derived sync report for one exchange (ADR-119 D8): counts and
-/// minimum coverage read from the per-pool rows on every call. No
-/// exchange-wide stamp is ever written, so this derivation cannot drift
-/// from the cursors it summarizes.
+/// minimum coverage read from the registered subject union
+/// (`pools` ∪ managed V4 pools) LEFT JOIN `pool_sync_cursors` on every call.
+/// A registered subject with no cursor row is synthesized as `pending`,
+/// increments `missing_cursor`, and counts as `incomplete`. No exchange-wide
+/// stamp is ever written, so this derivation cannot drift from the view or
+/// cursors it summarizes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSyncReport {
     exchange_id: i64,
     total: u64,
-    discovered: u64,
+    pending: u64,
+    missing_cursor: u64,
     snapshotting: u64,
     catching_up: u64,
     ready: u64,
@@ -404,16 +411,24 @@ impl PoolSyncReport {
         self.exchange_id
     }
 
-    /// Every managed pool registered for the exchange.
+    /// Every registered pool subject for the exchange.
     #[must_use]
     pub const fn total(&self) -> u64 {
         self.total
     }
 
-    /// Pools with no snapshot committed (`Discovered`).
+    /// Pools in the initial `Pending` state, including cursor-less registered
+    /// subjects.
     #[must_use]
-    pub const fn discovered(&self) -> u64 {
-        self.discovered
+    pub const fn pending(&self) -> u64 {
+        self.pending
+    }
+
+    /// Registered subjects with no `pool_sync_cursors` row (also counted in
+    /// `pending` and `incomplete`).
+    #[must_use]
+    pub const fn missing_cursor(&self) -> u64 {
+        self.missing_cursor
     }
 
     /// Pools inside an in-flight snapshot batch (`Snapshotting`).
@@ -442,28 +457,28 @@ impl PoolSyncReport {
         self.resnapshot_required
     }
 
-    /// Pools that still block completeness: every registered pool that
-    /// is not `Ready`.
+    /// Pools that still block completeness: every registered subject that is
+    /// not `Ready` (including cursor-less subjects).
     #[must_use]
-    pub const fn pending_count(&self) -> u64 {
+    pub const fn incomplete_count(&self) -> u64 {
         self.total - self.ready
     }
 
     /// The smallest synced-through coordinate over the exchange, or
-    /// `None` when any pool states no coverage yet (or the exchange
-    /// registers no pool): unknown coverage is never reported as a
-    /// number.
+    /// `None` when any registered subject is not live or states no coverage
+    /// yet (or the exchange registers no pool): unknown coverage is never
+    /// reported as a number.
     #[must_use]
     pub const fn min_synced_through(&self) -> Option<BlockCoordinate> {
         self.min_synced_through
     }
 
     /// Whether the exchange is complete for `target`'s height (ADR-119 D8):
-    /// no pending pool remains and the minimum coverage reaches the target
+    /// no incomplete pool remains and the minimum coverage reaches the target
     /// height. The target's hash is not part of the completeness claim.
     #[must_use]
     pub fn is_complete_for(&self, target: BlockCoordinate) -> bool {
-        self.pending_count() == 0
+        self.incomplete_count() == 0
             && self
                 .min_synced_through
                 .is_some_and(|minimum| minimum.reaches(target))
@@ -663,61 +678,31 @@ fn decode_coordinate(
     }
 }
 
-fn require_exchange_row_on(conn: &Connection, exchange_id: i64) -> Result<(), PoolSyncError> {
-    let found: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM exchanges WHERE id = ?1",
-            params![exchange_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if found.is_none() {
-        return Err(PoolSyncError::Db(DbError::MissingRow(format!(
+fn exchange_chain_id_on_conn(conn: &Connection, exchange_id: i64) -> Result<i64, PoolSyncError> {
+    conn.query_row(
+        "SELECT chain_id FROM exchanges WHERE id = ?1",
+        params![exchange_id],
+        |row| row.get(0),
+    )
+    .map_err(|error| match error {
+        rusqlite::Error::QueryReturnedNoRows => PoolSyncError::Db(DbError::MissingRow(format!(
             "exchanges row for exchange {exchange_id}"
-        ))));
-    }
-    Ok(())
+        ))),
+        other => PoolSyncError::Sqlite(other),
+    })
 }
 
 fn read_scan_frontier_row(
     conn: &Connection,
+    chain_id: i64,
     exchange_id: i64,
 ) -> Result<Option<ScanFrontier>, PoolSyncError> {
-    let row = conn
-        .query_row(
-            "SELECT last_scanned_block, last_scanned_hash, origin \
-             FROM exchange_scan_frontiers WHERE exchange_id = ?1",
-            params![exchange_id],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    row.map(|(block, hash, origin)| decode_scan_frontier(block, &hash, &origin))
-        .transpose()
-}
-
-fn decode_scan_frontier(
-    block: i64,
-    hash: &str,
-    origin: &str,
-) -> Result<ScanFrontier, PoolSyncError> {
-    let block_number = u64::try_from(block).map_err(|_| {
-        PoolSyncError::Decode(format!("scan frontier block {block} is not a block height"))
-    })?;
-    let block_hash = hash.parse::<B256>().map_err(|_| {
-        PoolSyncError::Decode(format!("scan frontier hash {hash:?} is not a block hash"))
-    })?;
-    let origin = ScanFrontierOrigin::parse(origin)
-        .ok_or_else(|| PoolSyncError::Decode(format!("unknown scan frontier origin {origin:?}")))?;
-    Ok(ScanFrontier::new(
-        BlockCoordinate::new(block_number, block_hash),
-        origin,
-    ))
+    crate::discovery_coverage::read_frontier_on_conn(conn, chain_id, exchange_id).map_err(|error| {
+        match error {
+            DbError::Decode(detail) => PoolSyncError::Decode(detail),
+            other => PoolSyncError::Db(other),
+        }
+    })
 }
 
 fn merged_scan_frontier_origin(
@@ -733,42 +718,40 @@ fn merged_scan_frontier_origin(
 
 fn write_scan_frontier_row_on(
     conn: &Connection,
+    chain_id: i64,
     exchange_id: i64,
     through: BlockCoordinate,
     origin: ScanFrontierOrigin,
 ) -> Result<ScanFrontier, PoolSyncError> {
-    let block = encode_block(through.block_number())?;
-    let hash = through.block_hash().to_string();
-    let changed = conn.execute(
-        "UPDATE exchange_scan_frontiers \
-         SET last_scanned_block = ?2, last_scanned_hash = ?3, origin = ?4 \
-         WHERE exchange_id = ?1",
-        params![exchange_id, block, hash, origin.as_str()],
-    )?;
-    if changed == 0 {
-        conn.execute(
-            "INSERT INTO exchange_scan_frontiers \
-             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![exchange_id, block, hash, origin.as_str()],
-        )?;
-    }
-    Ok(ScanFrontier::new(through, origin))
+    let frontier = ScanFrontier::new(through, origin);
+    crate::discovery_coverage::write_frontier_on_conn(conn, chain_id, exchange_id, frontier)
+        .map_err(PoolSyncError::Db)?;
+    Ok(frontier)
 }
 
-/// Read one exchange's durable scan frontier, or `None` when no verified scan
-/// has recorded one yet.
+/// Read one exchange's durable scan frontier on `chain_id`, or `None` when
+/// no verified scan has recorded one yet.
 ///
 /// # Errors
 ///
-/// [`PoolSyncError::Db`] when the exchange row does not exist, or
+/// [`PoolSyncError::Db`] when the exchange row does not exist on `chain_id`, or
 /// [`PoolSyncError::Decode`] when a stored row does not decode.
+pub(crate) fn scan_frontier_for_chain_on(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+) -> Result<Option<ScanFrontier>, PoolSyncError> {
+    read_scan_frontier_row(conn, chain_id, exchange_id)
+}
+
+/// Data-derived chain lookup used only by the legacy exchange-id-only
+/// `PoolUpdaterDb` wrapper; production coordinator doors pass `chain_id`.
 pub(crate) fn scan_frontier_on(
     conn: &Connection,
     exchange_id: i64,
 ) -> Result<Option<ScanFrontier>, PoolSyncError> {
-    require_exchange_row_on(conn, exchange_id)?;
-    read_scan_frontier_row(conn, exchange_id)
+    let chain_id = exchange_chain_id_on_conn(conn, exchange_id)?;
+    scan_frontier_for_chain_on(conn, chain_id, exchange_id)
 }
 
 /// Advance one exchange's scan frontier to a canonical-verified coordinate.
@@ -781,15 +764,15 @@ pub(crate) fn scan_frontier_on(
 /// [`PoolSyncError::Db`] for a missing exchange, or
 /// [`PoolSyncError::ScanFrontierRegression`] /
 /// [`PoolSyncError::ScanFrontierConflict`] for a non-monotonic coordinate.
-pub(crate) fn advance_scan_frontier_on(
+pub(crate) fn advance_scan_frontier_for_chain_on(
     conn: &Connection,
+    chain_id: i64,
     exchange_id: i64,
     through: BlockCoordinate,
     origin: ScanFrontierOrigin,
 ) -> Result<ScanFrontier, PoolSyncError> {
-    require_exchange_row_on(conn, exchange_id)?;
-    let Some(current) = read_scan_frontier_row(conn, exchange_id)? else {
-        return write_scan_frontier_row_on(conn, exchange_id, through, origin);
+    let Some(current) = read_scan_frontier_row(conn, chain_id, exchange_id)? else {
+        return write_scan_frontier_row_on(conn, chain_id, exchange_id, through, origin);
     };
     let current_coordinate = current.coordinate();
     if through.block_number() == current_coordinate.block_number() {
@@ -805,7 +788,7 @@ pub(crate) fn advance_scan_frontier_on(
         if merged == current.origin() {
             return Ok(current);
         }
-        return write_scan_frontier_row_on(conn, exchange_id, through, merged);
+        return write_scan_frontier_row_on(conn, chain_id, exchange_id, through, merged);
     }
     if through.block_number() < current_coordinate.block_number() {
         return Err(PoolSyncError::ScanFrontierRegression {
@@ -815,7 +798,7 @@ pub(crate) fn advance_scan_frontier_on(
         });
     }
     let merged = merged_scan_frontier_origin(Some(current.origin()), origin);
-    write_scan_frontier_row_on(conn, exchange_id, through, merged)
+    write_scan_frontier_row_on(conn, chain_id, exchange_id, through, merged)
 }
 
 /// Explicitly rewrite an exchange's scan frontier after canonical verification
@@ -827,17 +810,17 @@ pub(crate) fn advance_scan_frontier_on(
 /// [`PoolSyncError::Db`] for a missing exchange,
 /// [`PoolSyncError::ScanFrontierMissing`] when no frontier row exists, or a
 /// decode failure.
-pub(crate) fn rewind_scan_frontier_on(
+pub(crate) fn rewind_scan_frontier_for_chain_on(
     conn: &Connection,
+    chain_id: i64,
     exchange_id: i64,
     through: BlockCoordinate,
     origin: ScanFrontierOrigin,
 ) -> Result<ScanFrontier, PoolSyncError> {
-    require_exchange_row_on(conn, exchange_id)?;
-    let current = read_scan_frontier_row(conn, exchange_id)?
+    let current = read_scan_frontier_row(conn, chain_id, exchange_id)?
         .ok_or(PoolSyncError::ScanFrontierMissing { exchange_id })?;
     let merged = merged_scan_frontier_origin(Some(current.origin()), origin);
-    write_scan_frontier_row_on(conn, exchange_id, through, merged)
+    write_scan_frontier_row_on(conn, chain_id, exchange_id, through, merged)
 }
 
 /// Apply one caller-verified frontier update, choosing the monotonic advance
@@ -846,16 +829,40 @@ pub(crate) fn rewind_scan_frontier_on(
 /// # Errors
 ///
 /// The door's `PoolSyncError`.
+pub(crate) fn apply_scan_frontier_advance_for_chain_on(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+    advance: &ScanFrontierAdvance,
+) -> Result<ScanFrontier, PoolSyncError> {
+    if advance.rewinds() {
+        rewind_scan_frontier_for_chain_on(
+            conn,
+            chain_id,
+            exchange_id,
+            advance.coordinate(),
+            advance.origin(),
+        )
+    } else {
+        advance_scan_frontier_for_chain_on(
+            conn,
+            chain_id,
+            exchange_id,
+            advance.coordinate(),
+            advance.origin(),
+        )
+    }
+}
+
+/// Data-derived chain lookup for the legacy exchange-id-only `PoolUpdaterDb`
+/// wrapper; the chain-qualified door above is the production path.
 pub(crate) fn apply_scan_frontier_advance_on(
     conn: &Connection,
     exchange_id: i64,
     advance: &ScanFrontierAdvance,
 ) -> Result<ScanFrontier, PoolSyncError> {
-    if advance.rewinds() {
-        rewind_scan_frontier_on(conn, exchange_id, advance.coordinate(), advance.origin())
-    } else {
-        advance_scan_frontier_on(conn, exchange_id, advance.coordinate(), advance.origin())
-    }
+    let chain_id = exchange_chain_id_on_conn(conn, exchange_id)?;
+    apply_scan_frontier_advance_for_chain_on(conn, chain_id, exchange_id, advance)
 }
 
 impl crate::sync::pool_sync_tx::PoolSyncTransaction<'_> {
@@ -864,8 +871,8 @@ impl crate::sync::pool_sync_tx::PoolSyncTransaction<'_> {
     /// # Errors
     ///
     /// [`PoolSyncError`] for a missing exchange or a stored row that does not decode.
-    pub fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError> {
-        scan_frontier_on(self.connection(), self.exchange_id())
+    pub fn scan_frontier(&self, chain_id: i64) -> Result<Option<ScanFrontier>, PoolSyncError> {
+        scan_frontier_for_chain_on(self.connection(), chain_id, self.exchange_id())
     }
 
     /// Record this exchange's canonical-verified scan frontier inside the
@@ -876,9 +883,15 @@ impl crate::sync::pool_sync_tx::PoolSyncTransaction<'_> {
     /// [`PoolSyncError`] for a refused frontier transition.
     pub fn advance_scan_frontier(
         &self,
+        chain_id: i64,
         advance: &ScanFrontierAdvance,
     ) -> Result<ScanFrontier, PoolSyncError> {
-        apply_scan_frontier_advance_on(self.connection(), self.exchange_id(), advance)
+        apply_scan_frontier_advance_for_chain_on(
+            self.connection(),
+            chain_id,
+            self.exchange_id(),
+            advance,
+        )
     }
 }
 
@@ -1005,7 +1018,7 @@ fn require_cursor_on(
     })
 }
 
-/// Register subjects as `Discovered` for `exchange_id`, returning how
+/// Register subjects as `Pending` for `exchange_id`, returning how
 /// many rows were newly inserted. Registration is idempotent: a subject
 /// that already carries a cursor keeps it untouched, so a duplicate
 /// discovery delivery changes no state.
@@ -1032,7 +1045,7 @@ pub(crate) fn register_on(
     for subject in &subjects {
         let changed = conn.execute(
             "INSERT OR IGNORE INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
-             VALUES (?1, ?2, ?3, 'discovered')",
+             VALUES (?1, ?2, ?3, 'pending')",
             params![subject_kind(*subject), subject.id(), exchange_id],
         )?;
         inserted += u64::try_from(changed).unwrap_or(0);
@@ -1054,7 +1067,7 @@ pub(crate) fn cursor_on(
     read_cursor_on(conn, subject)
 }
 
-/// Move a batch from `Discovered` / `ResnapshotRequired` into
+/// Move a batch from `Pending` / `ResnapshotRequired` into
 /// `Snapshotting`, returning how many pools moved. The whole batch is
 /// validated before any row moves, so a refused pool leaves every
 /// subject in the batch untouched.
@@ -1076,7 +1089,7 @@ pub(crate) fn begin_snapshot_on(
         let cursor = require_cursor_on(conn, exchange_id, *subject)?;
         if !matches!(
             cursor.state,
-            PoolSyncState::Discovered | PoolSyncState::ResnapshotRequired
+            PoolSyncState::Pending | PoolSyncState::ResnapshotRequired
         ) {
             return Err(PoolSyncError::IllegalTransition {
                 subject: subject_label(*subject),
@@ -1090,7 +1103,7 @@ pub(crate) fn begin_snapshot_on(
         let changed = conn.execute(
             "UPDATE pool_sync_cursors SET state = 'snapshotting' \
              WHERE subject_kind = ?1 AND subject_id = ?2 AND exchange_id = ?3 \
-             AND state IN ('discovered', 'resnapshot_required')",
+             AND state IN ('pending', 'resnapshot_required')",
             params![subject_kind(*subject), subject.id(), exchange_id],
         )?;
         moved += u64::try_from(changed).unwrap_or(0);
@@ -1545,7 +1558,7 @@ pub(crate) fn advance_coverage_on(
 /// longer usable (orphaned hashes, unavailable event range — ADR-119
 /// D7/D9). The stored coordinates stay as evidence until a fresh
 /// snapshot overwrites them. Marking an already-marked pool is an
-/// idempotent no-op; a `Discovered` pool has nothing committed to
+/// idempotent no-op; a `Pending` pool has nothing committed to
 /// invalidate and is refused.
 ///
 /// # Errors
@@ -1563,7 +1576,7 @@ pub(crate) fn mark_resnapshot_on(
     for subject in &subjects {
         let cursor = require_cursor_on(conn, exchange_id, *subject)?;
         match cursor.state {
-            PoolSyncState::Discovered => {
+            PoolSyncState::Pending => {
                 return Err(PoolSyncError::IllegalTransition {
                     subject: subject_label(*subject),
                     from: cursor.state,
@@ -1598,7 +1611,7 @@ pub(crate) fn mark_resnapshot_on(
 }
 
 /// The next snapshot batch to read: at most `limit` subjects in
-/// `Discovered` or `ResnapshotRequired`, in stable `(subject_kind,
+/// `Pending` or `ResnapshotRequired`, in stable `(subject_kind,
 /// subject_id)` order, served by the `(exchange_id, state, ...)` index
 /// rather than a whole-table scan.
 ///
@@ -1619,7 +1632,7 @@ pub(crate) fn pending_batch_on(
     })?;
     let mut statement = conn.prepare(
         "SELECT subject_kind, subject_id FROM pool_sync_cursors \
-         WHERE exchange_id = ?1 AND state IN ('discovered', 'resnapshot_required') \
+         WHERE exchange_id = ?1 AND state IN ('pending', 'resnapshot_required') \
          ORDER BY subject_kind, subject_id LIMIT ?2",
     )?;
     let rows = statement
@@ -2076,88 +2089,126 @@ pub(crate) fn exchange_subject_ids_on(
     Ok((pools, managed))
 }
 
-/// The derived report for one exchange, read from its cursor rows in
-/// two indexed statements (state counts, then minimum coverage).
+/// The shared subject-union enumeration used by every Rust report and resume
+/// read: every registered `pools` row plus every managed V4 pool attributed
+/// through its manager's `exchange_id`. Mirrors the SQL view's `subjects` CTE
+/// so cursor-less registered subjects are never invisible.
+pub(crate) const SUBJECT_UNION_SQL: &str = "SELECT 'pool' AS subject_kind, p.id AS subject_id, \
+    p.exchange_id AS exchange_id FROM pools p \
+    UNION ALL \
+    SELECT 'managed_pool' AS subject_kind, m.id AS subject_id, pm.exchange_id AS exchange_id \
+    FROM managed_pools m JOIN pool_managers pm ON pm.id = m.manager_id";
+
+fn decode_report_count(value: i64, name: &str, exchange_id: i64) -> Result<u64, PoolSyncError> {
+    u64::try_from(value).map_err(|_| {
+        PoolSyncError::Decode(format!(
+            "pool sync {name} count {value} for exchange {exchange_id} is negative"
+        ))
+    })
+}
+
+/// The derived report for one exchange, read from the shared
+/// `exchange_sync_status` subject-union view plus the minimum coverage
+/// coordinate it names.
 ///
 /// # Errors
 ///
-/// A decode failure on a stored row the report reads, or the underlying
+/// A decode failure on a stored coordinate the report reads, or the underlying
 /// SQLite failure.
 pub(crate) fn report_on(
     conn: &Connection,
     exchange_id: i64,
 ) -> Result<PoolSyncReport, PoolSyncError> {
-    let mut discovered = 0u64;
-    let mut snapshotting = 0u64;
-    let mut catching_up = 0u64;
-    let mut ready = 0u64;
-    let mut resnapshot_required = 0u64;
-    {
-        let mut statement = conn.prepare(
-            "SELECT state, COUNT(*) FROM pool_sync_cursors \
-             WHERE exchange_id = ?1 GROUP BY state",
-        )?;
-        let rows = statement
-            .query_map(params![exchange_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (state, count) in rows {
-            let count = u64::try_from(count).map_err(|_| {
-                PoolSyncError::Decode(format!("pool sync count {count} is negative"))
-            })?;
-            match PoolSyncState::parse(&state) {
-                Some(PoolSyncState::Discovered) => discovered = count,
-                Some(PoolSyncState::Snapshotting) => snapshotting = count,
-                Some(PoolSyncState::CatchingUp) => catching_up = count,
-                Some(PoolSyncState::Ready) => ready = count,
-                Some(PoolSyncState::ResnapshotRequired) => resnapshot_required = count,
-                None => {
-                    return Err(PoolSyncError::Decode(format!(
-                        "unknown pool sync state {state:?} for exchange {exchange_id}"
-                    )));
-                }
-            }
-        }
-    }
-    let total = discovered + snapshotting + catching_up + ready + resnapshot_required;
-    let uncovered: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pool_sync_cursors \
-         WHERE exchange_id = ?1 AND synced_through_block IS NULL",
-        params![exchange_id],
-        |row| row.get(0),
-    )?;
-    let min_synced_through = if total == 0 || uncovered > 0 {
-        None
-    } else {
-        let row = conn
-            .query_row(
-                "SELECT subject_kind, subject_id, synced_through_block, synced_through_hash \
-                 FROM pool_sync_cursors WHERE exchange_id = ?1 \
-                 ORDER BY synced_through_block ASC, synced_through_hash ASC LIMIT 1",
-                params![exchange_id],
-                |row| {
+    let row = conn
+        .query_row(
+            "SELECT total_pools, pending_pools, missing_cursor_pools, \
+                    snapshotting_pools, catching_up_pools, ready_pools, \
+                    resnapshot_required_pools, liquidity_coverage_floor \
+             FROM exchange_sync_status WHERE exchange_id = ?1",
+            params![exchange_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        total,
+        pending,
+        missing_cursor,
+        snapshotting,
+        catching_up,
+        ready,
+        resnapshot_required,
+        liquidity_coverage_floor,
+    )) = row
+    else {
+        return Ok(PoolSyncReport {
+            exchange_id,
+            total: 0,
+            pending: 0,
+            missing_cursor: 0,
+            snapshotting: 0,
+            catching_up: 0,
+            ready: 0,
+            resnapshot_required: 0,
+            min_synced_through: None,
+        });
+    };
+    let total = decode_report_count(total, "total", exchange_id)?;
+    let pending = decode_report_count(pending, "pending", exchange_id)?;
+    let missing_cursor = decode_report_count(missing_cursor, "missing cursor", exchange_id)?;
+    let snapshotting = decode_report_count(snapshotting, "snapshotting", exchange_id)?;
+    let catching_up = decode_report_count(catching_up, "catching up", exchange_id)?;
+    let ready = decode_report_count(ready, "ready", exchange_id)?;
+    let resnapshot_required =
+        decode_report_count(resnapshot_required, "resnapshot required", exchange_id)?;
+    let min_synced_through = match liquidity_coverage_floor {
+        None => None,
+        Some(floor_block) => {
+            let sql = format!(
+                "WITH subjects AS ({SUBJECT_UNION_SQL}) \
+                 SELECT c.subject_kind, c.subject_id, c.synced_through_block, c.synced_through_hash \
+                 FROM subjects s \
+                 JOIN pool_sync_cursors c \
+                   ON c.subject_kind = s.subject_kind AND c.subject_id = s.subject_id \
+                  AND c.exchange_id = s.exchange_id \
+                 WHERE s.exchange_id = ?1 AND c.state IN ('catching_up', 'ready') \
+                   AND c.synced_through_block IS NOT NULL \
+                 ORDER BY c.synced_through_block ASC, c.synced_through_hash ASC LIMIT 1"
+            );
+            let coordinate = conn
+                .query_row(&sql, params![exchange_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, Option<i64>>(2)?,
                         row.get::<_, Option<String>>(3)?,
                     ))
-                },
-            )
-            .optional()?;
-        match row {
-            Some((kind, id, block, hash)) => {
-                let subject = decode_subject(&kind, id)?;
-                decode_coordinate(block, hash, subject, "synced_through")?
-            }
-            None => None,
+                })
+                .optional()?;
+            let Some((kind, id, block, hash)) = coordinate else {
+                return Err(PoolSyncError::Decode(format!(
+                    "exchange {exchange_id} reports a coverage floor at {floor_block} with no live coordinate"
+                )));
+            };
+            let subject = decode_subject(&kind, id)?;
+            decode_coordinate(block, hash, subject, "synced_through")?
         }
     };
     Ok(PoolSyncReport {
         exchange_id,
         total,
-        discovered,
+        pending,
+        missing_cursor,
         snapshotting,
         catching_up,
         ready,
@@ -2208,7 +2259,7 @@ mod tests {
     }
 
     #[test]
-    fn the_step_registers_existing_pools_as_discovered_without_evidence() {
+    fn the_frozen_v17_step_registers_existing_pools_as_legacy_discovered_without_evidence() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::schema::SCHEMA_HEAD).unwrap();
         conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
@@ -2222,27 +2273,24 @@ mod tests {
              INSERT INTO managed_pools (id, kind, manager_id) VALUES (21, 'uniswap_v4', 5);",
         )
         .unwrap();
-        // A fresh head already carries the relation, empty: the step's
-        // backfill is what populates it for a file that predates it.
-        assert_eq!(report_on(&conn, 1).unwrap().total(), 0);
+        // The historical step is frozen on its released `discovered` shape; the
+        // v24 fresh-head pending CHECK must be removed before replaying it.
+        conn.execute_batch("DROP VIEW exchange_sync_status; DROP TABLE pool_sync_cursors;")
+            .unwrap();
         apply_pool_sync_step(&conn).unwrap();
-        let report = report_on(&conn, 1).unwrap();
-        assert_eq!(report.total(), 2);
-        assert_eq!(report.discovered(), 2);
-        assert_eq!(report.pending_count(), 2);
-        assert_eq!(report.min_synced_through(), None);
-        for subject in [
-            PoolSubject::Pool { id: 11 },
-            PoolSubject::ManagedPool { id: 21 },
-        ] {
-            let cursor = cursor_on(&conn, subject).unwrap().unwrap();
-            assert_eq!(cursor.state(), PoolSyncState::Discovered);
-            assert_eq!(cursor.snapshot(), None);
-            assert_eq!(cursor.synced_through(), None);
-        }
+        let count = |state: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pool_sync_cursors WHERE state = ?1",
+                params![state],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("discovered"), 2);
+        assert_eq!(count("pending"), 0);
         // Replaying the step invents and overwrites nothing.
         apply_pool_sync_step(&conn).unwrap();
-        assert_eq!(report_on(&conn, 1).unwrap().total(), 2);
+        assert_eq!(count("discovered"), 2);
     }
 
     fn frontier_coord(block: u64, seed: u8) -> BlockCoordinate {
@@ -2265,32 +2313,54 @@ mod tests {
     #[test]
     fn scan_frontier_round_trips_and_enforces_its_column_contract() {
         let conn = frontier_conn();
-        assert_eq!(scan_frontier_on(&conn, 1).unwrap(), None);
+        assert_eq!(scan_frontier_for_chain_on(&conn, 1, 1).unwrap(), None);
 
         let at_100 = ScanFrontier::new(frontier_coord(100, 0xAA), ScanFrontierOrigin::Windowed);
         assert_eq!(
-            advance_scan_frontier_on(&conn, 1, at_100.coordinate(), ScanFrontierOrigin::Windowed)
-                .unwrap(),
+            advance_scan_frontier_for_chain_on(
+                &conn,
+                1,
+                1,
+                at_100.coordinate(),
+                ScanFrontierOrigin::Windowed
+            )
+            .unwrap(),
             at_100
         );
-        assert_eq!(scan_frontier_on(&conn, 1).unwrap(), Some(at_100));
+        assert_eq!(
+            scan_frontier_for_chain_on(&conn, 1, 1).unwrap(),
+            Some(at_100)
+        );
 
         let at_110 = ScanFrontier::new(frontier_coord(110, 0xBB), ScanFrontierOrigin::Windowed);
         assert_eq!(
-            advance_scan_frontier_on(&conn, 1, at_110.coordinate(), ScanFrontierOrigin::Windowed)
-                .unwrap(),
+            advance_scan_frontier_for_chain_on(
+                &conn,
+                1,
+                1,
+                at_110.coordinate(),
+                ScanFrontierOrigin::Windowed
+            )
+            .unwrap(),
             at_110,
             "a monotonic advance replaces the coordinate"
         );
         assert_eq!(
-            advance_scan_frontier_on(&conn, 1, at_110.coordinate(), ScanFrontierOrigin::Windowed)
-                .unwrap(),
+            advance_scan_frontier_for_chain_on(
+                &conn,
+                1,
+                1,
+                at_110.coordinate(),
+                ScanFrontierOrigin::Windowed
+            )
+            .unwrap(),
             at_110,
             "re-delivery of the identical coordinate is idempotent"
         );
         assert!(matches!(
-            advance_scan_frontier_on(
+            advance_scan_frontier_for_chain_on(
                 &conn,
+                1,
                 1,
                 frontier_coord(110, 0xCC),
                 ScanFrontierOrigin::Windowed
@@ -2302,8 +2372,9 @@ mod tests {
             })
         ));
         assert!(matches!(
-            advance_scan_frontier_on(
+            advance_scan_frontier_for_chain_on(
                 &conn,
+                1,
                 1,
                 frontier_coord(105, 0xDD),
                 ScanFrontierOrigin::Windowed
@@ -2311,16 +2382,18 @@ mod tests {
             Err(PoolSyncError::ScanFrontierRegression { exchange_id: 1, .. })
         ));
 
-        let declared_genesis = advance_scan_frontier_on(
+        let declared_genesis = advance_scan_frontier_for_chain_on(
             &conn,
+            1,
             1,
             frontier_coord(120, 0xEE),
             ScanFrontierOrigin::Genesis,
         )
         .unwrap();
         assert_eq!(declared_genesis.origin(), ScanFrontierOrigin::Genesis);
-        let still_genesis = advance_scan_frontier_on(
+        let still_genesis = advance_scan_frontier_for_chain_on(
             &conn,
+            1,
             1,
             frontier_coord(130, 0x11),
             ScanFrontierOrigin::Windowed,
@@ -2331,8 +2404,9 @@ mod tests {
             ScanFrontierOrigin::Genesis,
             "a genesis-anchored frontier never downgrades on advance"
         );
-        let rewound = rewind_scan_frontier_on(
+        let rewound = rewind_scan_frontier_for_chain_on(
             &conn,
+            1,
             1,
             frontier_coord(115, 0x22),
             ScanFrontierOrigin::Windowed,
@@ -2341,8 +2415,9 @@ mod tests {
         assert_eq!(rewound.coordinate(), frontier_coord(115, 0x22));
         assert_eq!(rewound.origin(), ScanFrontierOrigin::Genesis);
         assert!(matches!(
-            rewind_scan_frontier_on(
+            rewind_scan_frontier_for_chain_on(
                 &conn,
+                1,
                 2,
                 frontier_coord(10, 0x33),
                 ScanFrontierOrigin::Windowed
@@ -2350,16 +2425,16 @@ mod tests {
             Err(PoolSyncError::ScanFrontierMissing { exchange_id: 2 })
         ));
         assert!(matches!(
-            scan_frontier_on(&conn, 999),
+            scan_frontier_for_chain_on(&conn, 1, 999),
             Err(PoolSyncError::Db(DbError::MissingRow(_)))
         ));
 
         for bad in [
-            "UPDATE exchange_scan_frontiers SET last_scanned_block = -1 WHERE exchange_id = 1",
-            "UPDATE exchange_scan_frontiers SET last_scanned_hash = '0x1234' WHERE exchange_id = 1",
-            "UPDATE exchange_scan_frontiers SET origin = 'cold_boot' WHERE exchange_id = 1",
-            "INSERT INTO exchange_scan_frontiers \
-             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+            "UPDATE exchange_discovery_state SET scanned_block = -1 WHERE exchange_id = 1",
+            "UPDATE exchange_discovery_state SET scanned_hash = '0x1234' WHERE exchange_id = 1",
+            "UPDATE exchange_discovery_state SET scanned_origin = 'cold_boot' WHERE exchange_id = 1",
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, scanned_block, scanned_hash, scanned_origin) \
              VALUES (999, 1, '0x01', 'windowed')",
         ] {
             assert!(
@@ -2372,8 +2447,9 @@ mod tests {
     #[test]
     fn pool_sync_transaction_rolls_back_frontier_with_scan_evidence() {
         let mut conn = frontier_conn();
-        let start = advance_scan_frontier_on(
+        let start = advance_scan_frontier_for_chain_on(
             &conn,
+            1,
             1,
             frontier_coord(100, 0xAA),
             ScanFrontierOrigin::Windowed,
@@ -2391,21 +2467,30 @@ mod tests {
         let subject = PoolSubject::Pool { id: 7 };
         assert_eq!(scoped.register(&[subject]).unwrap(), 1);
         scoped
-            .advance_scan_frontier(&ScanFrontierAdvance::advance(
-                frontier_coord(120, 0xCC),
-                ScanFrontierOrigin::Windowed,
-            ))
+            .advance_scan_frontier(
+                1,
+                &ScanFrontierAdvance::advance(
+                    frontier_coord(120, 0xCC),
+                    ScanFrontierOrigin::Windowed,
+                ),
+            )
             .unwrap();
         assert!(matches!(
-            scoped.advance_scan_frontier(&ScanFrontierAdvance::advance(
-                frontier_coord(110, 0xDD),
-                ScanFrontierOrigin::Windowed,
-            )),
+            scoped.advance_scan_frontier(
+                1,
+                &ScanFrontierAdvance::advance(
+                    frontier_coord(110, 0xDD),
+                    ScanFrontierOrigin::Windowed,
+                ),
+            ),
             Err(PoolSyncError::ScanFrontierRegression { .. })
         ));
         transaction.rollback().unwrap();
 
-        assert_eq!(scan_frontier_on(&conn, 1).unwrap(), Some(start));
+        assert_eq!(
+            scan_frontier_for_chain_on(&conn, 1, 1).unwrap(),
+            Some(start)
+        );
         assert_eq!(cursor_on(&conn, subject).unwrap(), None);
     }
 }

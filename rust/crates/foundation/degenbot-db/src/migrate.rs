@@ -35,7 +35,7 @@
 use std::path::Path;
 
 use degenbot_core::{op_info, op_warn};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::DbError;
 use crate::heal::{heal_database, HealReport};
@@ -145,6 +145,7 @@ pub(crate) fn ensure_schema_at_open<F>(
 where
     F: FnMut(&Path) -> Result<Connection, DbError>,
 {
+    crate::restore::ensure_no_unresolved_restore_manifest(path)?;
     ensure_parent_dir(path)?;
     let conn = open(path)?;
     let state = ensure_schema(&conn)?;
@@ -330,40 +331,635 @@ pub(crate) fn classify_schema(conn: &Connection) -> Result<SchemaState, DbError>
     }
 }
 
-/// The opt-in cutover operation (ADR-010 §2): flip a legacy
-/// `alembic_version`-marked DB into Rust ownership. Drops the marker table and
-/// stamps [`SCHEMA_VERSION_TABLE`] with [`RUST_SCHEMA_VERSION`]. Refuses
-/// [`SchemaState::Unrecognized`] (foreign file).
-///
-/// This is the ONE operation that writes schema to an otherwise-legacy DB, and
-/// only because the DB is LEAVING legacy ownership. Already-Rust-owned (and a
-/// fresh standalone) DB is an idempotent re-stamp — `ensure_schema` returns
-/// [`SchemaState::RustOwned`] / [`SchemaState::FreshStandalone`], and we just
-/// re-stamp the version table (a `DELETE + INSERT` no-op).
+/// The shape disposition of a Rust-owned database before an upgrade or
+/// cutover trusts its stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RustOwnedShape {
+    /// The actual objects match the current v24 target shape.
+    CurrentTarget,
+    /// A recognized earlier shape whose normal forward migrations can run.
+    WellFormedBehind,
+    /// A recognized legacy/pre-v24 shape whose stamp cannot be trusted (for
+    /// example a baseline bare-stamped v23 over a v22 shape missing the scan
+    /// frontier relation): route through the shared full target transform.
+    LegacyRepair,
+    /// Shape does not match any recognized claimed or target pattern.
+    Malformed(String),
+}
+
+/// The target v24 tables a shape-verified database must carry.
+const TARGET_CORE_TABLES: &[&str] = &[
+    "exchanges",
+    "exchange_discovery_state",
+    "pool_sync_cursors",
+    "pools",
+    "pool_managers",
+    "managed_pools",
+    "updater_run_registry",
+    "pool_sync_event_receipts",
+    "erc20_tokens",
+    "liquidity_positions",
+];
+
+/// The minimal core relations any recognized legacy/pre-v24 database carries.
+const LEGACY_CORE_TABLES: &[&str] = &["exchanges", "pools", "erc20_tokens"];
+
+/// The target configuration-only exchange columns.
+const TARGET_EXCHANGE_COLUMNS: &[&str] =
+    &["id", "chain_id", "name", "active", "factory", "deployer"];
+
+/// Legacy exchange columns a recognized pre-v24 shape may still carry.
+const LEGACY_EXCHANGE_COLUMNS: &[&str] = &[
+    "last_update_block",
+    "last_update_block_hash",
+    "cursor_origin",
+    "discovered_from_genesis",
+];
+
+/// The complete v23 exchange column set (legacy progress/claim columns included).
+const V23_EXCHANGE_COLUMNS: &[&str] = &[
+    "id",
+    "chain_id",
+    "name",
+    "active",
+    "last_update_block",
+    "factory",
+    "deployer",
+    "cursor_origin",
+    "last_update_block_hash",
+    "discovered_from_genesis",
+];
+
+/// Target discovery-state columns.
+const TARGET_DISCOVERY_COLUMNS: &[&str] = &[
+    "exchange_id",
+    "covered_from_genesis",
+    "scanned_block",
+    "scanned_hash",
+    "scanned_origin",
+];
+
+/// Target/legacy per-pool cursor columns.
+const POOL_CURSOR_COLUMNS: &[&str] = &[
+    "subject_kind",
+    "subject_id",
+    "exchange_id",
+    "state",
+    "snapshot_block",
+    "snapshot_hash",
+    "synced_through_block",
+    "synced_through_hash",
+];
+
+/// Legacy scan-frontier columns.
+const FRONTIER_COLUMNS: &[&str] = &[
+    "exchange_id",
+    "last_scanned_block",
+    "last_scanned_hash",
+    "origin",
+];
+
+/// Target cursor index shapes: the exchange/state cursor index plus the
+/// benchmark-selected covering summary index (the redundant coverage index is
+/// not part of the target shape).
+const TARGET_CURSOR_INDEXES: &[(&str, &[&str])] = &[
+    (
+        "ix_pool_sync_cursors_exchange_state",
+        &["exchange_id", "state", "subject_kind", "subject_id"],
+    ),
+    (
+        "ix_pool_sync_cursors_exchange_summary",
+        &[
+            "exchange_id",
+            "state",
+            "snapshot_block",
+            "synced_through_block",
+        ],
+    ),
+];
+
+/// Target subject-table exchange attribution indexes used by the restructured
+/// `exchange_sync_status` view (managed pools keep `ix_managed_pools_manager_id`).
+const TARGET_SUBJECT_INDEXES: &[(&str, &[&str])] = &[
+    ("ix_pools_exchange_id", &["exchange_id"]),
+    ("ix_pool_managers_exchange_id", &["exchange_id"]),
+];
+
+/// Tables whose rows must survive a full target transform unchanged.
+const PRESERVED_TABLES: &[&str] = &[
+    "exchanges",
+    "erc20_tokens",
+    "pools",
+    "pool_managers",
+    "managed_pools",
+    "managed_pool_identities",
+    "pool_sync_cursors",
+    "pool_sync_event_receipts",
+    "pool_sync_migration_checkpoints",
+    "liquidity_positions",
+    "updater_run_registry",
+    "liquidity_verification_passes",
+];
+
+fn table_columns_on(conn: &Connection, table: &str) -> Result<Vec<String>, DbError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info(\"{table}\");"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(columns)
+}
+
+fn object_sql_on(conn: &Connection, kind: &str, name: &str) -> Result<Option<String>, DbError> {
+    let row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2",
+            rusqlite::params![kind, name],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    Ok(row.flatten())
+}
+
+fn normalized_ddl(sql: &str) -> String {
+    sql.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn require_columns(conn: &Connection, table: &str, required: &[&str]) -> Result<(), String> {
+    let columns = table_columns_on(conn, table).map_err(|error| error.to_string())?;
+    for column in required {
+        if !columns.iter().any(|found| found == column) {
+            return Err(format!("table {table} is missing column {column}"));
+        }
+    }
+    Ok(())
+}
+
+fn require_exact_columns(conn: &Connection, table: &str, expected: &[&str]) -> Result<(), String> {
+    let mut columns = table_columns_on(conn, table).map_err(|error| error.to_string())?;
+    columns.sort();
+    let mut expected_sorted = expected
+        .iter()
+        .map(|c| (*c).to_string())
+        .collect::<Vec<_>>();
+    expected_sorted.sort();
+    if columns != expected_sorted {
+        return Err(format!(
+            "table {table} has columns {columns:?}, expected {expected_sorted:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn require_index_shape(conn: &Connection, index: &str, expected: &[&str]) -> Result<(), String> {
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            rusqlite::params![index],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if exists == 0 {
+        return Err(format!("required index {index} is missing"));
+    }
+    let mut statement = conn
+        .prepare(&format!("PRAGMA index_info(\"{index}\");"))
+        .map_err(|error| error.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(2))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    if columns
+        != expected
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect::<Vec<_>>()
+    {
+        return Err(format!(
+            "index {index} has columns {columns:?}, expected {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that `conn` carries the complete v24 target shape: configuration-only
+/// `exchanges`, `exchange_discovery_state`, pending-state
+/// `pool_sync_cursors`, the target cursor indexes, the `exchange_sync_status`
+/// view (and its query compiles), and no legacy frontier table.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::UnrecognizedSchema`] for a foreign file, or
-/// [`DbError::Sqlite`] on a query/DDL failure.
+/// A human-readable detail naming the first missing or incompatible object.
+pub(crate) fn validate_target_shape(conn: &Connection) -> Result<(), String> {
+    for table in TARGET_CORE_TABLES {
+        let exists = table_exists(conn, table).map_err(|error| error.to_string())?;
+        if !exists {
+            return Err(format!("missing required table {table}"));
+        }
+    }
+
+    require_exact_columns(conn, "exchanges", TARGET_EXCHANGE_COLUMNS)?;
+    let exchange_columns =
+        table_columns_on(conn, "exchanges").map_err(|error| error.to_string())?;
+    if let Some(column) = LEGACY_EXCHANGE_COLUMNS
+        .iter()
+        .find(|legacy| exchange_columns.iter().any(|found| found == *legacy))
+    {
+        return Err(format!("exchanges still carries legacy column {column}"));
+    }
+
+    require_exact_columns(conn, "exchange_discovery_state", TARGET_DISCOVERY_COLUMNS)?;
+    let discovery_ddl = object_sql_on(conn, "table", "exchange_discovery_state")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| String::from("exchange_discovery_state has no stored DDL"))?;
+    let discovery_ddl = normalized_ddl(&discovery_ddl);
+    for fragment in [
+        "default 0",
+        "covered_from_genesis in (0, 1)",
+        "scanned_origin in ('genesis', 'windowed')",
+        "references exchanges",
+    ] {
+        if !discovery_ddl.contains(fragment) {
+            return Err(format!(
+                "exchange_discovery_state DDL is missing {fragment:?}"
+            ));
+        }
+    }
+
+    require_exact_columns(conn, "pool_sync_cursors", POOL_CURSOR_COLUMNS)?;
+    let cursor_ddl = object_sql_on(conn, "table", "pool_sync_cursors")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| String::from("pool_sync_cursors has no stored DDL"))?;
+    let cursor_ddl = normalized_ddl(&cursor_ddl);
+    if cursor_ddl.contains("'discovered'") {
+        return Err(String::from(
+            "pool_sync_cursors still carries the legacy discovered CHECK",
+        ));
+    }
+    if !cursor_ddl.contains(
+        "state in ('pending', 'snapshotting', 'catching_up', 'ready', 'resnapshot_required')",
+    ) {
+        return Err(String::from(
+            "pool_sync_cursors does not carry the target pending state CHECK",
+        ));
+    }
+    for (index, columns) in TARGET_CURSOR_INDEXES {
+        require_index_shape(conn, index, columns)?;
+    }
+    for (index, columns) in TARGET_SUBJECT_INDEXES {
+        require_index_shape(conn, index, columns)?;
+    }
+
+    let view_sql = object_sql_on(conn, "view", "exchange_sync_status")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| String::from("missing required view exchange_sync_status"))?;
+    let view_ddl = normalized_ddl(&view_sql);
+    for fragment in [
+        "exchange_discovery_state",
+        "pool_sync_cursors",
+        "updater_run_registry",
+    ] {
+        if !view_ddl.contains(fragment) {
+            return Err(format!(
+                "exchange_sync_status view does not reference {fragment}"
+            ));
+        }
+    }
+    conn.query_row("SELECT COUNT(*) FROM exchange_sync_status", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_err(|error| format!("exchange_sync_status view does not compile: {error}"))?;
+
+    let has_frontier =
+        table_exists(conn, "exchange_scan_frontiers").map_err(|error| error.to_string())?;
+    if has_frontier {
+        return Err(String::from(
+            "legacy table exchange_scan_frontiers is still present",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that a LegacyAlembic database carries the minimal recognizable
+/// degenbot schema (and any legacy optional relations have their known shape)
+/// before its marker is trusted.
+///
+/// # Errors
+///
+/// A human-readable detail naming the unrecognized/malformed object.
+pub(crate) fn validate_legacy_shape(conn: &Connection) -> Result<(), String> {
+    for table in LEGACY_CORE_TABLES {
+        let exists = table_exists(conn, table).map_err(|error| error.to_string())?;
+        if !exists {
+            return Err(format!("legacy database is missing required table {table}"));
+        }
+    }
+    require_columns(conn, "exchanges", TARGET_EXCHANGE_COLUMNS)?;
+    let has_frontier =
+        table_exists(conn, "exchange_scan_frontiers").map_err(|error| error.to_string())?;
+    if has_frontier {
+        require_columns(conn, "exchange_scan_frontiers", FRONTIER_COLUMNS)?;
+    }
+    let has_cursors = table_exists(conn, "pool_sync_cursors").map_err(|error| error.to_string())?;
+    if has_cursors {
+        require_columns(conn, "pool_sync_cursors", POOL_CURSOR_COLUMNS)?;
+    }
+    let has_discovery =
+        table_exists(conn, "exchange_discovery_state").map_err(|error| error.to_string())?;
+    if has_discovery {
+        require_exact_columns(conn, "exchange_discovery_state", TARGET_DISCOVERY_COLUMNS)?;
+    }
+    Ok(())
+}
+
+/// Preflight a Rust-owned database's actual shape before trusting its stamp.
+///
+/// # Errors
+///
+/// [`DbError::SchemaAhead`] when the stamp is newer than this binary; SQL
+/// inspection failures propagate as [`DbError::Sqlite`].
+pub(crate) fn preflight_rust_owned_shape(
+    conn: &Connection,
+    schema_version: u32,
+) -> Result<RustOwnedShape, DbError> {
+    if schema_version > RUST_SCHEMA_VERSION {
+        return Err(DbError::SchemaAhead {
+            db: schema_version,
+            binary: RUST_SCHEMA_VERSION,
+        });
+    }
+
+    let target = validate_target_shape(conn);
+    if schema_version == RUST_SCHEMA_VERSION {
+        return Ok(match target {
+            Ok(()) => RustOwnedShape::CurrentTarget,
+            Err(detail) => RustOwnedShape::Malformed(detail),
+        });
+    }
+    if target.is_ok() {
+        return Ok(RustOwnedShape::WellFormedBehind);
+    }
+
+    for table in LEGACY_CORE_TABLES {
+        if !table_exists(conn, table)? {
+            return Ok(RustOwnedShape::Malformed(format!(
+                "missing required table {table}"
+            )));
+        }
+    }
+    let exchange_columns = table_columns_on(conn, "exchanges")?;
+    for column in TARGET_EXCHANGE_COLUMNS {
+        if !exchange_columns.iter().any(|found| found == column) {
+            return Ok(RustOwnedShape::Malformed(format!(
+                "exchanges is missing base column {column}"
+            )));
+        }
+    }
+    let has_legacy = exchange_columns
+        .iter()
+        .any(|column| LEGACY_EXCHANGE_COLUMNS.contains(&column.as_str()));
+    if !has_legacy {
+        // A late-shaped database stamped behind the binary (for example a
+        // single rewound target relation in an upgrade test) still has the
+        // configuration-only exchanges table and the core relations; let the
+        // pending historical steps run rather than misclassifying it as foreign
+        // when its stamp is behind.
+        return Ok(RustOwnedShape::WellFormedBehind);
+    }
+
+    let has_frontier = table_exists(conn, "exchange_scan_frontiers")?;
+    if has_frontier {
+        let frontier_columns = table_columns_on(conn, "exchange_scan_frontiers")?;
+        for column in FRONTIER_COLUMNS {
+            if !frontier_columns.iter().any(|found| found == column) {
+                return Ok(RustOwnedShape::Malformed(format!(
+                    "exchange_scan_frontiers is missing column {column}"
+                )));
+            }
+        }
+    }
+    let has_cursors = table_exists(conn, "pool_sync_cursors")?;
+    let cursors_discovered = if has_cursors {
+        let cursor_columns = table_columns_on(conn, "pool_sync_cursors")?;
+        for column in POOL_CURSOR_COLUMNS {
+            if !cursor_columns.iter().any(|found| found == column) {
+                return Ok(RustOwnedShape::Malformed(format!(
+                    "pool_sync_cursors is missing column {column}"
+                )));
+            }
+        }
+        object_sql_on(conn, "table", "pool_sync_cursors")?
+            .map(|sql| normalized_ddl(&sql).contains("'discovered'"))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if schema_version == 23 {
+        let v23_columns_present = V23_EXCHANGE_COLUMNS
+            .iter()
+            .all(|required| exchange_columns.iter().any(|found| found == required));
+        if has_frontier && v23_columns_present && cursors_discovered {
+            Ok(RustOwnedShape::WellFormedBehind)
+        } else {
+            Ok(RustOwnedShape::LegacyRepair)
+        }
+    } else {
+        Ok(RustOwnedShape::WellFormedBehind)
+    }
+}
+
+fn preserved_table_counts(conn: &Connection) -> Result<Vec<(String, i64)>, DbError> {
+    let mut counts = Vec::new();
+    for table in PRESERVED_TABLES {
+        if table_exists(conn, table)? {
+            let count: i64 =
+                conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                })?;
+            counts.push(((*table).to_string(), count));
+        }
+    }
+    Ok(counts)
+}
+
+fn verify_preserved_counts(conn: &Connection, before: &[(String, i64)]) -> Result<(), DbError> {
+    for (table, old_count) in before {
+        if !table_exists(conn, table)? {
+            return Err(DbError::HealVerificationFailed {
+                table: table.clone(),
+                old_count: *old_count,
+                new_count: 0,
+            });
+        }
+        let new_count: i64 =
+            conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                row.get(0)
+            })?;
+        if new_count != *old_count {
+            return Err(DbError::HealVerificationFailed {
+                table: table.clone(),
+                old_count: *old_count,
+                new_count,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rows `PRAGMA foreign_key_check` reports for `conn`.
+pub(crate) fn foreign_key_violations(
+    conn: &Connection,
+) -> Result<Vec<(String, i64, String, i64)>, DbError> {
+    let mut statement = conn.prepare("PRAGMA foreign_key_check;")?;
+    let violations = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(violations)
+}
+
+/// Verify a transform introduced no foreign-key violation that the source did
+/// not already carry. Pre-existing legacy violations are preserved as data
+/// (healing never invents or silently deletes rows); any NEW violation fails
+/// the transform. Both lists are compared as multisets.
+fn verify_no_new_foreign_keys(
+    before: &[(String, i64, String, i64)],
+    after: Vec<(String, i64, String, i64)>,
+) -> Result<(), DbError> {
+    let mut remaining = before.to_vec();
+    let mut new_violations = Vec::new();
+    for violation in after {
+        if let Some(index) = remaining.iter().position(|old| old == &violation) {
+            remaining.swap_remove(index);
+        } else {
+            new_violations.push(violation);
+        }
+    }
+    if !new_violations.is_empty() {
+        return Err(DbError::IntegrityCheckFailed(format!(
+            "foreign key check found new violations after schema transform: {new_violations:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_status_view(conn: &Connection) -> Result<(), DbError> {
+    let view_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM exchange_sync_status", [], |row| {
+            row.get(0)
+        })?;
+    let exchange_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM exchanges", [], |row| row.get(0))?;
+    if view_count != exchange_count {
+        return Err(DbError::HealVerificationFailed {
+            table: String::from("exchange_sync_status"),
+            old_count: exchange_count,
+            new_count: view_count,
+        });
+    }
+    Ok(())
+}
+
+/// Shared maintenance-fenced full target conversion: apply the versioned v24
+/// cutover body (discovery backfill, pending rewrite, contraction, view/index),
+/// drop an Alembic marker when converting legacy ownership, verify the target
+/// shape, preserved row counts, FKs and status view, and write the v24 stamp
+/// LAST inside the same transaction. Any failure rolls the whole transform back
+/// to the original marker/schema/stamp.
+///
+/// # Errors
+///
+/// [`DbError::SchemaShapeMismatch`] if the transformed shape is not the target,
+/// [`DbError::HealVerificationFailed`] on count/view mismatch,
+/// [`DbError::IntegrityCheckFailed`] on FK violations, or SQLite errors.
+pub(crate) fn in_place_target_transform(
+    conn: &Connection,
+    drop_alembic_marker: bool,
+) -> Result<RustOwnedInfo, DbError> {
+    let enforced = conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))? != 0;
+    if enforced {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+    let result = (|| -> Result<RustOwnedInfo, DbError> {
+        let tx = conn.unchecked_transaction()?;
+        let before = preserved_table_counts(&tx)?;
+        let before_violations = foreign_key_violations(&tx)?;
+        crate::migrations::apply_v24_cutover(&tx)?;
+        // Ensure every target relation/index the v24 cutover body does not
+        // itself create exists on a legacy source (the idempotent target head
+        // only adds missing objects; it never rewrites existing rows).
+        tx.execute_batch(SCHEMA_HEAD)?;
+        if drop_alembic_marker {
+            tx.execute_batch("DROP TABLE IF EXISTS alembic_version;")?;
+        }
+        validate_target_shape(&tx).map_err(|detail| DbError::SchemaShapeMismatch { detail })?;
+        verify_preserved_counts(&tx, &before)?;
+        verify_no_new_foreign_keys(&before_violations, foreign_key_violations(&tx)?)?;
+        verify_status_view(&tx)?;
+        stamp_rust_schema_version(&tx)?;
+        tx.commit()?;
+        Ok(RustOwnedInfo {
+            schema_version: RUST_SCHEMA_VERSION,
+        })
+    })();
+    let restore = if enforced {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+    } else {
+        Ok(())
+    };
+    match (result, restore) {
+        (Ok(info), Ok(())) => Ok(info),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(DbError::Sqlite(error)),
+    }
+}
+
+/// The opt-in cutover operation (ADR-010 §2): flip a legacy
+/// `alembic_version`-marked DB into Rust ownership. Shape-preflights the file
+/// rather than trusting a stamp: a verified current target Rust-owned DB is a
+/// true no-op (no write/re-stamp), a well-formed Rust-owned DB stamped behind
+/// refuses [`DbError::MigrationRequired`] (the operator runs upgrade), a
+/// recognized legacy/pre-v24 shape routes through the shared full target
+/// transform (which verifies and writes the v24 stamp last in one transaction),
+/// a malformed shape refuses [`DbError::SchemaShapeMismatch`], and a fresh
+/// standalone file is never bare-restamped.
+///
+/// # Errors
+///
+/// See above, plus [`DbError::UnrecognizedSchema`] for a foreign file and
+/// [`DbError::NothingToCutOver`] for a fresh standalone file.
 pub(crate) fn convert_alembic_to_rust_owned(conn: &Connection) -> Result<RustOwnedInfo, DbError> {
-    let state = ensure_schema(conn)?;
+    let state = classify_schema(conn)?;
     match state {
         SchemaState::LegacyAlembic => {
-            // Drop the Alembic stamp table + stamp the Rust-owned version table.
-            conn.execute_batch("DROP TABLE IF EXISTS alembic_version;")?;
-            stamp_rust_schema_version(conn)?;
-            Ok(RustOwnedInfo {
-                schema_version: RUST_SCHEMA_VERSION,
-            })
+            validate_legacy_shape(conn)
+                .map_err(|detail| DbError::SchemaShapeMismatch { detail })?;
+            in_place_target_transform(conn, true)
         }
         SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
-        // Idempotent re-stamp: the DB is already Rust-owned (or freshly
-        // standalone) — reassert the stamp table (DELETE + INSERT no-op).
-        SchemaState::RustOwned { .. } | SchemaState::FreshStandalone { .. } => {
-            stamp_rust_schema_version(conn)?;
-            Ok(RustOwnedInfo {
-                schema_version: RUST_SCHEMA_VERSION,
-            })
+        SchemaState::FreshStandalone { .. } => Err(DbError::NothingToCutOver),
+        SchemaState::RustOwned { schema_version } => {
+            match preflight_rust_owned_shape(conn, schema_version)? {
+                RustOwnedShape::CurrentTarget => Ok(RustOwnedInfo {
+                    schema_version: RUST_SCHEMA_VERSION,
+                }),
+                RustOwnedShape::WellFormedBehind => Err(DbError::MigrationRequired {
+                    current: schema_version,
+                    required: RUST_SCHEMA_VERSION,
+                }),
+                RustOwnedShape::LegacyRepair => in_place_target_transform(conn, false),
+                RustOwnedShape::Malformed(detail) => Err(DbError::SchemaShapeMismatch { detail }),
+            }
         }
     }
 }

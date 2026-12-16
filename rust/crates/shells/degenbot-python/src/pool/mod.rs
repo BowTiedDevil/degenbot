@@ -262,8 +262,9 @@ fn chain_sync_report_to_dict(
     dict.set_item("poll_interval_ms", report.policy.poll_interval_ms())?;
     dict.set_item("target", report.target)?;
     dict.set_item("total", report.total)?;
-    dict.set_item("pending", report.pending())?;
-    dict.set_item("discovered", report.discovered)?;
+    dict.set_item("incomplete", report.incomplete_count())?;
+    dict.set_item("pending", report.pending)?;
+    dict.set_item("missing_cursor", report.missing_cursor)?;
     dict.set_item("snapshotting", report.snapshotting)?;
     dict.set_item("catching_up", report.catching_up)?;
     dict.set_item("ready", report.ready)?;
@@ -310,6 +311,8 @@ fn chain_sync_report_to_dict(
             entry.set_item("name", &exchange.name)?;
             entry.set_item("stop", run_stop_text(&exchange.stop))?;
             entry.set_item("pending", exchange.pending)?;
+            entry.set_item("missing_cursor", exchange.missing_cursor)?;
+            entry.set_item("incomplete", exchange.incomplete)?;
             entry.set_item("coverage", exchange.coverage)?;
             match exchange.scan_frontier {
                 Some(frontier) => {
@@ -395,7 +398,7 @@ impl Drop for SigintCancelBridge {
 ///
 /// Drive the shared Rust pool coordinator for every active exchange on
 /// `chain_id`. One-shot mode drives toward the `to_block` target ceiling
-/// (`None` drives until no pool is pending) and returns only a complete or
+/// (`None` drives until no incomplete pool remains) and returns only a complete or
 /// cancelled report; an incomplete run raises `ValueError`. `follow=True`
 /// follows every active exchange until `cancel_handle.cancel()` or SIGINT and
 /// returns the durable partial report with `outcome == "cancelled"`; `follow`
@@ -410,9 +413,11 @@ impl Drop for SigintCancelBridge {
 /// stops, while a handler that returns normally (for example one calling
 /// `cancel_handle.cancel()`) lets the cancelled report dict be returned.
 ///
-/// The report dict carries the derived per-pool state counts, target, coverage
-/// floor, committed batches, per-exchange terminal state, scan frontier, and
-/// last head — no exchange-wide liquidity stamp. A cooperative cancel returns a
+/// The report dict carries the derived per-pool state counts (`incomplete`,
+/// `pending`, `missing_cursor`, `snapshotting`, `catching_up`, `ready`,
+/// `resnapshot_required`), target, coverage floor, committed batches,
+/// per-exchange terminal state, scan frontier, and last head — no exchange-wide
+/// liquidity stamp. A cooperative cancel returns a
 /// report rather than raising; only a real coordinator/transport failure or an
 /// incomplete one-shot raises `ValueError`.
 ///
@@ -493,9 +498,9 @@ fn run_pool_update(
                 ChainSyncOutcome::Cancelled => Ok(report),
                 _ if report.is_complete() => Ok(report),
                 _ => Err(format!(
-                    "the update did not reach its target — {}; {} pool(s) pending, minimum                      synced-through coverage {}",
+                    "the update did not reach its target — {}; {} pool(s) incomplete, minimum                      synced-through coverage {}",
                     chain_outcome_text(&report.outcome),
-                    report.pending(),
+                    report.incomplete_count(),
                     report
                         .min_synced_through
                         .map_or_else(|| String::from("unknown"), |block| block.to_string())

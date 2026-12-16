@@ -103,9 +103,14 @@ pub struct ChainSyncExchange {
     pub name: String,
     /// The run's own terminal state, verbatim.
     pub stop: RunStop,
-    /// Pools of this exchange that are not ready.
+    /// Pools of this exchange in the initial pending state (including
+    /// cursor-less registered subjects).
     pub pending: u64,
-    /// The smallest synced-through block this exchange states, when it states one.
+    /// Registered subjects of this exchange with no cursor row.
+    pub missing_cursor: u64,
+    /// Pools of this exchange that are not ready.
+    pub incomplete: u64,
+    /// The exchange's sticky synced-through coverage floor, when known.
     pub coverage: Option<u64>,
     /// The durable discovery/event scan frontier at report time.
     pub scan_frontier: Option<ScanFrontier>,
@@ -145,10 +150,12 @@ pub struct ChainSyncReport {
     pub policy: ChainSyncPolicy,
     /// The target ceiling for a one-shot run; `None` for follow.
     pub target: Option<u64>,
-    /// Every managed pool across the run's active exchanges.
+    /// Every registered pool subject across the run's active exchanges.
     pub total: u64,
-    /// Pools with no snapshot committed.
-    pub discovered: u64,
+    /// Pools in the initial pending state (including cursor-less subjects).
+    pub pending: u64,
+    /// Registered subjects with no cursor row.
+    pub missing_cursor: u64,
     /// Pools inside an in-flight snapshot batch.
     pub snapshotting: u64,
     /// Pools committed but not yet caught up to the target.
@@ -157,7 +164,12 @@ pub struct ChainSyncReport {
     pub ready: u64,
     /// Pools whose committed evidence is no longer usable.
     pub resnapshot_required: u64,
-    /// The smallest synced-through block any pool states.
+    /// Pools that block completeness: every registered subject that is not
+    /// ready (including cursor-less subjects).
+    pub incomplete: u64,
+    /// The sticky synced-through block floor: `None` when any non-empty
+    /// exchange lacks coverage, while a legitimately empty exchange does not
+    /// poison it.
     pub min_synced_through: Option<u64>,
     /// The freshest pin any committed batch used in this run.
     pub fresh_pin: Option<u64>,
@@ -181,11 +193,13 @@ impl ChainSyncReport {
             policy,
             target: policy.ceiling(),
             total: 0,
-            discovered: 0,
+            pending: 0,
+            missing_cursor: 0,
             snapshotting: 0,
             catching_up: 0,
             ready: 0,
             resnapshot_required: 0,
+            incomplete: 0,
             min_synced_through: None,
             fresh_pin: None,
             batches: Vec::new(),
@@ -214,8 +228,8 @@ impl ChainSyncReport {
 
     /// Pools that block completeness: every registered pool that is not ready.
     #[must_use]
-    pub const fn pending(&self) -> u64 {
-        self.discovered + self.snapshotting + self.catching_up + self.resnapshot_required
+    pub const fn incomplete_count(&self) -> u64 {
+        self.incomplete
     }
 
     /// Whether no pending work remains and the coverage floor reaches the target.
@@ -227,7 +241,7 @@ impl ChainSyncReport {
     /// exchange reports) is not complete.
     #[must_use]
     pub fn coverage_reaches_target(&self) -> bool {
-        if self.pending() != 0 {
+        if self.incomplete_count() != 0 {
             return false;
         }
         if self.total == 0 {
@@ -374,19 +388,30 @@ fn aggregate(policy: ChainSyncPolicy, runs: Vec<ExchangeRun>) -> ChainSyncReport
     let mut exchanges = Vec::with_capacity(runs.len());
     let mut outcome = ChainSyncOutcome::Complete;
     let mut coverage: Option<u64> = None;
+    let mut sticky_unknown_floor = false;
     for run in runs {
         let view = &run.report.view;
         state.total += view.total();
-        state.discovered += view.discovered();
+        state.pending += view.pending();
+        state.missing_cursor += view.missing_cursor();
         state.snapshotting += view.snapshotting();
         state.catching_up += view.catching_up();
         state.ready += view.ready();
         state.resnapshot_required += view.resnapshot_required();
+        state.incomplete += view.incomplete_count();
         state.aborted_batches += run.report.aborted_batches;
         state.resnapshot_marks += run.report.resnapshot_marks;
-        if let Some(minimum) = view.min_synced_through() {
-            let block = minimum.block_number();
-            coverage = Some(coverage.map_or(block, |current| current.min(block)));
+        // Sticky unknown floors: a non-empty exchange with unknown coverage
+        // forces the chain floor to unknown; a legitimately empty exchange
+        // (total_pools = 0) never poisons it.
+        if view.total() > 0 {
+            match view.min_synced_through() {
+                Some(minimum) => {
+                    let block = minimum.block_number();
+                    coverage = Some(coverage.map_or(block, |current| current.min(block)));
+                }
+                None => sticky_unknown_floor = true,
+            }
         }
         for batch in &run.report.batches {
             let pin = batch.pin.block_number();
@@ -396,14 +421,16 @@ fn aggregate(policy: ChainSyncPolicy, runs: Vec<ExchangeRun>) -> ChainSyncReport
         exchanges.push(ChainSyncExchange {
             name: run.name,
             stop: run.report.stop.clone(),
-            pending: view.pending_count(),
+            pending: view.pending(),
+            missing_cursor: view.missing_cursor(),
+            incomplete: view.incomplete_count(),
             coverage: view.min_synced_through().map(BlockCoordinate::block_number),
             scan_frontier: run.report.scan_frontier,
             last_head: run.report.last_head,
         });
         outcome = worse(outcome, &run.report);
     }
-    state.min_synced_through = coverage;
+    state.min_synced_through = if sticky_unknown_floor { None } else { coverage };
     state.batches = batches;
     state.exchanges = exchanges;
     state.outcome = outcome;
@@ -467,7 +494,7 @@ mod tests {
         let hash = B256::repeat_byte(0xab).to_string();
         let conn = fixture.lock();
         conn.execute(
-            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id IN (?1, ?2)",
+            "UPDATE exchanges SET active = 1 WHERE id IN (?1, ?2)",
             params![first, second],
         )
         .unwrap();
@@ -505,12 +532,13 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) \
-             VALUES ('pool', 1, ?1, 'discovered'), ('pool', 2, ?2, 'discovered')",
+             VALUES ('pool', 1, ?1, 'pending'), ('pool', 2, ?2, 'pending')",
             params![first, second],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO exchange_scan_frontiers (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, scanned_block, scanned_hash, scanned_origin) \
              VALUES (?1, 80, ?3, 'windowed'), (?2, 80, ?3, 'windowed')",
             params![first, second, hash],
         )
@@ -532,8 +560,10 @@ mod tests {
         let pre_cancel = cancelled_report(&updater, policy, &specs).unwrap();
         assert_eq!(pre_cancel.outcome, ChainSyncOutcome::Cancelled);
         assert_eq!(pre_cancel.total, 2);
-        assert_eq!(pre_cancel.pending(), 2);
-        assert_eq!(pre_cancel.discovered, 2);
+        assert_eq!(pre_cancel.incomplete_count(), 2);
+        assert_eq!(pre_cancel.incomplete, 2);
+        assert_eq!(pre_cancel.pending, 2);
+        assert_eq!(pre_cancel.missing_cursor, 0);
         assert_eq!(pre_cancel.exchanges.len(), 2);
         assert!(pre_cancel
             .exchanges
@@ -542,7 +572,7 @@ mod tests {
         assert!(pre_cancel
             .exchanges
             .iter()
-            .all(|exchange| exchange.pending == 1));
+            .all(|exchange| exchange.pending == 1 && exchange.incomplete == 1));
         assert!(pre_cancel
             .exchanges
             .iter()
@@ -555,7 +585,7 @@ mod tests {
 
         let pin = BlockCoordinate::new(88, B256::repeat_byte(0xaa));
         let visited = CoordinatorRunReport {
-            view: SyncReportView::new(first, 1, 0, 0, 0, 1, 0, Some(pin)),
+            view: SyncReportView::new(first, 1, 0, 0, 0, 0, 1, 0, Some(pin)),
             stop: RunStop::Complete,
             batches: vec![BatchTiming {
                 pin,
@@ -572,13 +602,64 @@ mod tests {
         let partial = finish_chain_report(&updater, policy, &specs, vec![visited]).unwrap();
         assert_eq!(partial.outcome, ChainSyncOutcome::Cancelled);
         assert_eq!(partial.total, 2);
-        assert_eq!(partial.pending(), 1);
+        assert_eq!(partial.incomplete_count(), 1);
         assert_eq!(partial.batches.len(), 1);
         assert_eq!(partial.exchanges.len(), 2);
         assert_eq!(partial.exchanges[0].stop, RunStop::Complete);
         assert_eq!(partial.exchanges[1].stop, RunStop::Cancelled);
-        assert_eq!(partial.exchanges[1].pending, 1);
+        assert_eq!(partial.exchanges[1].incomplete, 1);
         assert!(partial.exchanges[1].last_head.is_none());
         assert!(partial.exchanges[1].scan_frontier.is_some());
+    }
+
+    #[test]
+    fn sticky_unknown_chain_floor_and_cursorless_counts_aggregate() {
+        let policy = ChainSyncPolicy::OneShot { ceiling: Some(100) };
+        let pin = BlockCoordinate::new(100, B256::repeat_byte(0xaa));
+        let make = |name: &str, view: SyncReportView| ExchangeRun {
+            name: name.to_string(),
+            report: CoordinatorRunReport {
+                view,
+                stop: RunStop::Cancelled,
+                batches: Vec::new(),
+                aborted_batches: 0,
+                resnapshot_marks: 0,
+                reconciliation_overshoot: 0,
+                unreconciled: Vec::new(),
+                scan_frontier: None,
+                last_head: None,
+            },
+        };
+        let ready_a = SyncReportView::new(1, 1, 0, 0, 0, 0, 1, 0, Some(pin));
+        let cursorless_b = SyncReportView::new(2, 1, 1, 1, 0, 0, 0, 0, None);
+        let empty_c = SyncReportView::new(3, 0, 0, 0, 0, 0, 0, 0, None);
+
+        let report = aggregate(
+            policy,
+            vec![
+                make("a", ready_a.clone()),
+                make("b", cursorless_b),
+                make("c", empty_c.clone()),
+            ],
+        );
+        assert_eq!(report.total, 2);
+        assert_eq!(report.ready, 1);
+        assert_eq!(report.pending, 1);
+        assert_eq!(report.missing_cursor, 1);
+        assert_eq!(report.incomplete, 1);
+        assert_eq!(report.incomplete_count(), 1);
+        assert_eq!(
+            report.min_synced_through, None,
+            "a non-empty exchange with a cursor-less subject poisons the chain floor"
+        );
+
+        let report = aggregate(policy, vec![make("a", ready_a), make("c", empty_c)]);
+        assert_eq!(
+            report.min_synced_through,
+            Some(100),
+            "a legitimately empty exchange does not poison a numeric floor"
+        );
+        assert_eq!(report.incomplete, 0);
+        assert_eq!(report.missing_cursor, 0);
     }
 }

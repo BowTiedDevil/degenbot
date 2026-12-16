@@ -25,6 +25,10 @@ UNISWAP_V3_FACTORY = get_checksum_address("0x1F98431c8aD98523631AE4a59f267346ea3
 UNROUTABLE_RPC = "http://127.0.0.1:1"
 
 
+def _addr(byte: str) -> str:
+    return get_checksum_address("0x" + byte * 20)
+
+
 def _active_db(path: pathlib.Path) -> pathlib.Path:
     """A migrated DB with one active cold-boot exchange (no RPC needed)."""
     db_upgrade_database(str(path))
@@ -110,17 +114,54 @@ def test_cancelled_follow_returns_truthful_partial_report(
     assert report["policy"] == "follow"
     assert report["poll_interval_ms"] == 10
     assert report["target"] is None
+    assert report["incomplete"] == 0
     assert report["pending"] == 0
+    assert report["missing_cursor"] == 0
     assert report["total"] == 0
     assert report["batches"] == []
+    assert set(report) == {
+        "chain_id",
+        "policy",
+        "follow",
+        "poll_interval_ms",
+        "target",
+        "total",
+        "incomplete",
+        "pending",
+        "missing_cursor",
+        "snapshotting",
+        "catching_up",
+        "ready",
+        "resnapshot_required",
+        "min_synced_through",
+        "fresh_pin",
+        "aborted_batches",
+        "resnapshot_marks",
+        "outcome",
+        "complete",
+        "batches",
+        "exchanges",
+    }
     assert len(report["exchanges"]) == 1
     exchange = report["exchanges"][0]
     assert exchange["name"] == "uniswap_v3"
     assert exchange["stop"] == "cancelled"
     assert exchange["pending"] == 0
+    assert exchange["missing_cursor"] == 0
+    assert exchange["incomplete"] == 0
     assert exchange["coverage"] is None
     assert exchange["scan_frontier"] is None
     assert exchange["last_head"] is None
+    assert set(exchange) == {
+        "name",
+        "stop",
+        "pending",
+        "missing_cursor",
+        "incomplete",
+        "coverage",
+        "scan_frontier",
+        "last_head",
+    }
     assert "min_synced_through" in report
     assert report["aborted_batches"] == 0
 
@@ -144,7 +185,9 @@ def test_one_shot_no_active_exchange_returns_complete_report(
     assert report["follow"] is False
     assert report["policy"] == "one_shot"
     assert report["target"] == 100
+    assert report["incomplete"] == 0
     assert report["pending"] == 0
+    assert report["missing_cursor"] == 0
     assert report["batches"] == []
 
 
@@ -237,12 +280,17 @@ def test_one_shot_empty_exchange_with_explicit_ceiling_is_complete(
     assert report["complete"] is True
     assert report["target"] == 100
     assert report["total"] == 0
+    assert report["incomplete"] == 0
+    assert report["pending"] == 0
+    assert report["missing_cursor"] == 0
     assert report["min_synced_through"] is None
     assert len(report["exchanges"]) == 1
     exchange = report["exchanges"][0]
     assert exchange["name"] == "uniswap_v3"
     assert exchange["stop"] == "complete"
     assert exchange["pending"] == 0
+    assert exchange["missing_cursor"] == 0
+    assert exchange["incomplete"] == 0
     assert exchange["coverage"] is None
     assert exchange["scan_frontier"] == {
         "block": 100,
@@ -307,13 +355,13 @@ def test_pre_cancel_reports_durable_pending_state(tmp_path: pathlib.Path) -> Non
         )
         con.executemany(
             "INSERT INTO pool_sync_cursors (subject_kind, subject_id, exchange_id, state) "
-            "VALUES ('pool', ?, ?, 'discovered')",
+            "VALUES ('pool', ?, ?, 'pending')",
             [(1, exchanges["uniswap_v2"]), (2, exchanges["pancakeswap_v2"])],
         )
         con.executemany(
-            "INSERT INTO exchange_scan_frontiers "
-            "(exchange_id, last_scanned_block, last_scanned_hash, origin) "
-            "VALUES (?, 80, ?, 'windowed')",
+            "INSERT INTO exchange_discovery_state "
+            "(exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin) "
+            "VALUES (?, 0, 80, ?, 'windowed')",
             [
                 (exchanges["uniswap_v2"], "0x" + "ab" * 32),
                 (exchanges["pancakeswap_v2"], "0x" + "ab" * 32),
@@ -334,8 +382,9 @@ def test_pre_cancel_reports_durable_pending_state(tmp_path: pathlib.Path) -> Non
     assert report["outcome"] == "cancelled"
     assert report["complete"] is False
     assert report["total"] == 2
+    assert report["incomplete"] == 2
     assert report["pending"] == 2
-    assert report["discovered"] == 2
+    assert report["missing_cursor"] == 0
     assert report["min_synced_through"] is None
     assert [entry["name"] for entry in report["exchanges"]] == [
         "uniswap_v2",
@@ -344,6 +393,8 @@ def test_pre_cancel_reports_durable_pending_state(tmp_path: pathlib.Path) -> Non
     for entry in report["exchanges"]:
         assert entry["stop"] == "cancelled"
         assert entry["pending"] == 1
+        assert entry["missing_cursor"] == 0
+        assert entry["incomplete"] == 1
         assert entry["coverage"] is None
         assert entry["last_head"] is None
         assert entry["scan_frontier"] == {
@@ -351,6 +402,253 @@ def test_pre_cancel_reports_durable_pending_state(tmp_path: pathlib.Path) -> Non
             "hash": "0x" + "ab" * 32,
             "origin": "windowed",
         }
+
+
+def _view_row(db: pathlib.Path, name: str) -> tuple[object, ...]:
+    con = sqlite3.connect(db)
+    try:
+        return con.execute(
+            "SELECT total_pools, pending_pools, missing_cursor_pools, snapshotting_pools, "
+            "catching_up_pools, ready_pools, resnapshot_required_pools, incomplete_pools, "
+            "liquidity_coverage_floor, snapshot_floor "
+            "FROM exchange_sync_status WHERE chain_id = ? AND name = ?",
+            (CHAIN_ID, name),
+        ).fetchone()
+    finally:
+        con.close()
+
+
+def test_cursor_less_subjects_match_view_counts_and_sticky_floor(
+    tmp_path: pathlib.Path,
+) -> None:
+    db = tmp_path / "cursorless.db"
+    db_upgrade_database(str(db))
+    con = sqlite3.connect(db)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.executemany(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES (?, ?, ?, 1, ?)",
+            [
+                (1, CHAIN_ID, "uniswap_v3", _addr("f1")),
+                (2, CHAIN_ID, "uniswap_v4", _addr("f2")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO erc20_tokens (id, chain, address) VALUES (?, ?, ?)",
+            [
+                (1, CHAIN_ID, _addr("01")),
+                (2, CHAIN_ID, _addr("02")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) "
+            "VALUES (?, ?, ?, 'uniswap_v3', 1, 2, 1)",
+            [
+                (1, _addr("a1"), CHAIN_ID),
+                (2, _addr("a2"), CHAIN_ID),
+            ],
+        )
+        con.execute(
+            "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) "
+            "VALUES (1, ?, ?, 'uniswap_v4', 2)",
+            (_addr("b1"), CHAIN_ID),
+        )
+        con.execute("INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)")
+        con.execute(
+            "INSERT INTO pool_sync_cursors "
+            "(subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, "
+            "synced_through_block, synced_through_hash) "
+            "VALUES ('pool', 1, 1, 'ready', 100, ?, 100, ?)",
+            ("0x" + "11" * 32, "0x" + "11" * 32),
+        )
+        con.commit()
+    finally:
+        con.close()
+    cancel = CancelHandle()
+    cancel.cancel()
+    report = run_pool_update(
+        database_path=str(db),
+        chain_id=CHAIN_ID,
+        to_block=100,
+        rpc_url=UNROUTABLE_RPC,
+        cancel_handle=cancel,
+    )
+    assert report["total"] == 3
+    assert report["pending"] == 2
+    assert report["missing_cursor"] == 2
+    assert report["ready"] == 1
+    assert report["incomplete"] == 2
+    assert report["min_synced_through"] is None
+    by_name = {entry["name"]: entry for entry in report["exchanges"]}
+    assert set(by_name) == {"uniswap_v3", "uniswap_v4"}
+    assert by_name["uniswap_v3"]["pending"] == 1
+    assert by_name["uniswap_v3"]["missing_cursor"] == 1
+    assert by_name["uniswap_v3"]["incomplete"] == 1
+    assert by_name["uniswap_v3"]["coverage"] is None
+    assert by_name["uniswap_v4"]["pending"] == 1
+    assert by_name["uniswap_v4"]["missing_cursor"] == 1
+    assert by_name["uniswap_v4"]["incomplete"] == 1
+    assert by_name["uniswap_v4"]["coverage"] is None
+    assert _view_row(db, "uniswap_v3") == (2, 1, 1, 0, 0, 1, 0, 1, None, None)
+    assert _view_row(db, "uniswap_v4") == (1, 1, 1, 0, 0, 0, 0, 1, None, None)
+
+
+def test_mixed_pending_and_catching_up_counts_are_independent(
+    tmp_path: pathlib.Path,
+) -> None:
+    db = tmp_path / "mixed.db"
+    db_upgrade_database(str(db))
+    con = sqlite3.connect(db)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) "
+            "VALUES (1, ?, 'uniswap_v3', 1, ?)",
+            (CHAIN_ID, _addr("f1")),
+        )
+        con.executemany(
+            "INSERT INTO erc20_tokens (id, chain, address) VALUES (?, ?, ?)",
+            [
+                (1, CHAIN_ID, _addr("01")),
+                (2, CHAIN_ID, _addr("02")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) "
+            "VALUES (?, ?, ?, 'uniswap_v3', 1, 2, 1)",
+            [
+                (1, _addr("a1"), CHAIN_ID),
+                (2, _addr("a2"), CHAIN_ID),
+                (3, _addr("a3"), CHAIN_ID),
+            ],
+        )
+        con.execute(
+            "INSERT INTO pool_sync_cursors "
+            "(subject_kind, subject_id, exchange_id, state) "
+            "VALUES ('pool', 1, 1, 'pending')"
+        )
+        hash_a = "0x" + "11" * 32
+        hash_b = "0x" + "22" * 32
+        con.executemany(
+            "INSERT INTO pool_sync_cursors "
+            "(subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, "
+            "synced_through_block, synced_through_hash) "
+            "VALUES ('pool', ?, 1, 'catching_up', 100, ?, 100, ?)",
+            [(2, hash_a, hash_a), (3, hash_b, hash_b)],
+        )
+        con.commit()
+    finally:
+        con.close()
+    cancel = CancelHandle()
+    cancel.cancel()
+    report = run_pool_update(
+        database_path=str(db),
+        chain_id=CHAIN_ID,
+        to_block=100,
+        rpc_url=UNROUTABLE_RPC,
+        cancel_handle=cancel,
+    )
+    assert report["total"] == 3
+    assert report["pending"] == 1
+    assert report["missing_cursor"] == 0
+    assert report["catching_up"] == 2
+    assert report["ready"] == 0
+    assert report["incomplete"] == 3
+    assert report["min_synced_through"] is None
+    entry = report["exchanges"][0]
+    assert entry["pending"] == 1
+    assert entry["missing_cursor"] == 0
+    assert entry["incomplete"] == 3
+    assert _view_row(db, "uniswap_v3") == (3, 1, 0, 0, 2, 0, 0, 3, None, None)
+
+
+def test_sticky_chain_floor_ignores_only_legitimately_empty_exchanges(
+    tmp_path: pathlib.Path,
+) -> None:
+    db = tmp_path / "sticky-floor.db"
+    db_upgrade_database(str(db))
+    con = sqlite3.connect(db)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.executemany(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES (?, ?, ?, 1, ?)",
+            [
+                (1, CHAIN_ID, "uniswap_v3", _addr("f1")),
+                (2, CHAIN_ID, "uniswap_v4", _addr("f2")),
+                (3, CHAIN_ID, "uniswap_v2", _addr("f3")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO erc20_tokens (id, chain, address) VALUES (?, ?, ?)",
+            [
+                (1, CHAIN_ID, _addr("01")),
+                (2, CHAIN_ID, _addr("02")),
+            ],
+        )
+        con.execute(
+            "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) "
+            "VALUES (1, ?, ?, 'uniswap_v3', 1, 2, 1)",
+            (_addr("a1"), CHAIN_ID),
+        )
+        con.execute(
+            "INSERT INTO pool_managers (id, address, chain, kind, exchange_id) "
+            "VALUES (1, ?, ?, 'uniswap_v4', 2)",
+            (_addr("b1"), CHAIN_ID),
+        )
+        con.execute("INSERT INTO managed_pools (id, kind, manager_id) VALUES (1, 'uniswap_v4', 1)")
+        hash_ready = "0x" + "11" * 32
+        con.execute(
+            "INSERT INTO pool_sync_cursors "
+            "(subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, "
+            "synced_through_block, synced_through_hash) "
+            "VALUES ('pool', 1, 1, 'ready', 100, ?, 100, ?)",
+            (hash_ready, hash_ready),
+        )
+        con.commit()
+    finally:
+        con.close()
+    cancel = CancelHandle()
+    cancel.cancel()
+    report = run_pool_update(
+        database_path=str(db),
+        chain_id=CHAIN_ID,
+        to_block=100,
+        rpc_url=UNROUTABLE_RPC,
+        cancel_handle=cancel,
+    )
+    assert report["total"] == 2
+    assert report["pending"] == 1
+    assert report["missing_cursor"] == 1
+    assert report["ready"] == 1
+    assert report["incomplete"] == 1
+    assert report["min_synced_through"] is None, (
+        "a non-empty exchange with unknown coverage poisons the chain floor"
+    )
+    con = sqlite3.connect(db)
+    try:
+        con.execute("DELETE FROM managed_pools WHERE id = 1")
+        con.commit()
+    finally:
+        con.close()
+    report = run_pool_update(
+        database_path=str(db),
+        chain_id=CHAIN_ID,
+        to_block=100,
+        rpc_url=UNROUTABLE_RPC,
+        cancel_handle=cancel,
+    )
+    assert report["total"] == 1
+    assert report["ready"] == 1
+    assert report["incomplete"] == 0
+    assert report["missing_cursor"] == 0
+    assert report["min_synced_through"] == 100, (
+        "the legitimately empty exchange does not poison the numeric floor"
+    )
+    by_name = {entry["name"]: entry for entry in report["exchanges"]}
+    assert by_name["uniswap_v2"]["incomplete"] == 0
+    assert by_name["uniswap_v2"]["coverage"] is None
+    assert by_name["uniswap_v3"]["coverage"] == 100
+    assert _view_row(db, "uniswap_v3") == (1, 0, 0, 0, 0, 1, 0, 0, 100, 100)
 
 
 def _sigint_child_script() -> str:
@@ -399,12 +697,16 @@ def test_follow_sigint_stops_detached_run_without_hanging(
         report = json.loads(stdout.strip().splitlines()[-1])
         assert report["outcome"] == "cancelled"
         assert report["complete"] is False
+        assert report["incomplete"] == 0
         assert report["pending"] == 0
+        assert report["missing_cursor"] == 0
         assert len(report["exchanges"]) == 1
         exchange = report["exchanges"][0]
         assert exchange["name"] == "uniswap_v3"
         assert exchange["stop"] == "cancelled"
         assert exchange["pending"] == 0
+        assert exchange["missing_cursor"] == 0
+        assert exchange["incomplete"] == 0
         assert exchange["scan_frontier"]["block"] == 100
         assert exchange["last_head"] == 100
     else:

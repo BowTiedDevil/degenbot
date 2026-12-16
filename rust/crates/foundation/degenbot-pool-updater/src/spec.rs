@@ -103,14 +103,6 @@ pub struct ExchangeSpec {
     /// `aerodrome_v3` (`getSwapFee(address)→uint24`) — their fees come from
     /// an on-chain call per pool rather than a constant or the event.
     pub rpc_fee_call: Option<RpcFeeCall>,
-    /// Legacy `exchanges.last_update_block` metadata retained only for the
-    /// retiring forward chunk follower; it is never a snapshot-seed or resume
-    /// authority (the coordinator's per-pool `pool_sync_cursors` are the
-    /// liquidity progress truth).
-    pub last_update_block: Option<i64>,
-    /// Legacy `exchanges.cursor_origin` metadata retained only for the
-    /// retiring forward chunk follower; not part of the derived resume state.
-    pub cursor_origin: Option<String>,
 }
 
 /// The RPC fee-override call an Aerodrome exchange requires: the call it makes,
@@ -230,10 +222,7 @@ fn resolve_static_config(name: &str) -> Option<StaticExchangeConfig> {
 }
 
 /// Build an [`ExchangeSpec`] from a DB row + the static config map.
-fn build_spec(
-    row: ExchangeRow,
-    cursor_origin: Option<String>,
-) -> Result<ExchangeSpec, degenbot_db::DbError> {
+fn build_spec(row: ExchangeRow) -> Result<ExchangeSpec, degenbot_db::DbError> {
     let cfg =
         resolve_static_config(&row.name).ok_or_else(|| degenbot_db::DbError::UnknownExchange {
             name: row.name.clone(),
@@ -248,8 +237,6 @@ fn build_spec(
         fee_denominator: cfg.fee_denominator,
         v2_fee_token: cfg.v2_fee_token,
         rpc_fee_call: cfg.rpc_fee_call,
-        last_update_block: row.last_update_block,
-        cursor_origin,
     })
 }
 
@@ -279,13 +266,7 @@ pub fn load_active_exchange_specs(
     chain_id: i64,
 ) -> Result<Vec<ExchangeSpec>, degenbot_db::DbError> {
     let rows = db.active_exchanges(chain_id)?;
-    let mut origins = db.active_exchange_cursor_origins(chain_id)?;
-    rows.into_iter()
-        .map(|row| {
-            let origin = origins.remove(&row.id).flatten();
-            build_spec(row, origin)
-        })
-        .collect()
+    rows.into_iter().map(build_spec).collect()
 }
 
 #[cfg(test)]
@@ -502,5 +483,28 @@ mod tests {
         assert_eq!(spec.event_topic, AERODROME_V3_POOL_CREATED_TOPIC);
         assert_ne!(spec.event_topic, V3_POOL_CREATED_TOPIC);
         assert_eq!(spec.rpc_fee_call, Some(RpcFeeCall::AerodromeV3));
+    }
+
+    #[test]
+    fn v24_spec_loading_tracks_the_configuration_only_active_flag() {
+        let db = write_db();
+        let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
+        let row = db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+
+        assert!(
+            load_active_exchange_specs(&handle, 1).unwrap().is_empty(),
+            "an inactive configuration row yields no spec"
+        );
+        db.set_exchange_active(row.id, true).unwrap();
+        let specs = load_active_exchange_specs(&handle, 1).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].id, row.id);
+        assert_eq!(specs[0].chain_id, 1);
+        assert_eq!(specs[0].name, "uniswap_v3");
+        assert_eq!(specs[0].factory, factory);
+        assert_eq!(specs[0].family, PoolFamily::V3);
+        db.set_exchange_active(row.id, false).unwrap();
+        assert!(load_active_exchange_specs(&handle, 1).unwrap().is_empty());
     }
 }

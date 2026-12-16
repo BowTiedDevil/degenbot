@@ -321,10 +321,9 @@ pub fn map_pool_creation(
 /// early-return (a `UNIQUE` violation, a decode failure, ...) leaves the
 /// caller's `Transaction` uncommitted → it drops → the whole chunk reverts.
 ///
-/// The cursor is the caller's: every scope's cursor, registry mirror, and fence
-/// reconciliation are written through
-/// [`degenbot_db::sync::PoolChunkTx`] after the same relational work,
-/// in the same transaction.
+/// The cursor is the caller's: per-subject cursors, registry mirrors, and fence
+/// reconciliation are written by the coordinator's own transaction after the
+/// same relational work, in the same transaction.
 ///
 /// # The RPC and the map compute live OUTSIDE this fn
 ///
@@ -758,9 +757,9 @@ pub enum RunError {
     #[error("runtime error: {0}")]
     Runtime(#[from] std::io::Error),
     /// The pre-commit on-chain-truth gate (Full per-pool verification) found
-    /// divergences: the chunk's transaction was rolled back + the exchange's
-    /// `last_update_block` was NOT advanced (the restart-invariant holds — the
-    /// next run re-processes the same chunk). Carries the diverging pool's
+    /// divergences: the chunk's transaction was rolled back (the restart-invariant
+    /// holds — the next run re-processes the same chunk). Carries the diverging
+    /// pool's
     /// identifier + the verify-at block + the named divergence list (empty
     /// would be GREEN). Mirrors the aave `RunError::Verification`.
     #[error(

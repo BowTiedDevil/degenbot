@@ -69,7 +69,15 @@
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::DbError;
-use crate::schema::{RUST_SCHEMA_VERSION, SCHEMA_HEAD, SCHEMA_VERSION_TABLE};
+use crate::schema::{RUST_SCHEMA_VERSION, SCHEMA_VERSION_TABLE};
+
+/// The frozen released baseline schema head (v1 baseline DDL): the v23
+/// `schema_head.sql` concatenated with its unchanged `continuous_evidence.sql`.
+///
+/// Migration step 1 executes this immutable snapshot so a version-0 replay
+/// starts from the released baseline shape rather than the moving target head.
+/// The fresh-standalone path never executes it (it applies `SCHEMA_HEAD`).
+pub const V1_BASELINE_DDL: &str = include_str!("v1_baseline.sql");
 
 /// What one migration step actually does, inside its own transaction.
 ///
@@ -129,6 +137,11 @@ pub enum MigrationBody {
     /// such a table to the head's checked shape while leaving a valid checked v21
     /// file untouched.
     DiscoveryCoverageRepair,
+    /// The versioned v23-to-v24 cutover: backfill `exchange_discovery_state`
+    /// from the v23 discovery columns/table, rebuild `pool_sync_cursors` from
+    /// `discovered` to `pending`, contract `exchanges` to configuration-only,
+    /// drop the legacy frontier table, and create the target view/indexes.
+    V24Cutover,
 }
 
 impl MigrationBody {
@@ -158,10 +171,220 @@ impl MigrationBody {
                 crate::connection::DegenbotDb::apply_managed_pool_identities_strict_hash_step(conn)
             }
             Self::DiscoveryCoverage | Self::DiscoveryCoverageRepair => {
-                crate::discovery_coverage::apply_step(conn)
+                apply_historical_discovery_coverage_step(conn)
             }
+            Self::V24Cutover => apply_v24_cutover(conn),
         }
     }
+}
+
+/// The released v21/v22 `exchanges` DDL, frozen so the historical coverage
+/// steps execute on the shape they shipped rather than the v24 target head.
+const V21_EXCHANGES_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS exchanges (
+	id INTEGER NOT NULL,
+	chain_id INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	active BOOLEAN NOT NULL,
+	last_update_block INTEGER,
+	factory VARCHAR(42) NOT NULL,
+	deployer VARCHAR(42),
+	cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous')),
+	last_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),
+	discovered_from_genesis BOOLEAN CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1),
+	PRIMARY KEY (id)
+);";
+
+/// The v21 coverage column definition, frozen with its checked shape.
+const V21_DISCOVERY_COLUMN_DEF: &str =
+    "discovered_from_genesis BOOLEAN CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis = 1)";
+
+/// Column names of `table` in declaration order (SQLite error form).
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names)
+}
+
+/// Whether `table` exists in `conn`'s catalog (SQLite error form).
+fn sqlite_table_exists(conn: &Connection, table_name: &str) -> Result<bool, rusqlite::Error> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        rusqlite::params![table_name],
+        |row| row.get(0),
+    )?;
+    Ok(exists > 0)
+}
+
+/// The frozen v21/v22 discovery-coverage body: add the checked
+/// `discovered_from_genesis` column when absent, and rebuild a preexisting
+/// plain/unchecked column to the historical v21 table shape. The v24 target no
+/// longer carries the column; the v24 step moves the claim into
+/// `exchange_discovery_state`.
+fn apply_historical_discovery_coverage_step(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let old_columns = table_columns(conn, "exchanges")?;
+    if !old_columns
+        .iter()
+        .any(|name| name == "discovered_from_genesis")
+    {
+        conn.execute_batch(&format!(
+            "ALTER TABLE exchanges ADD COLUMN {V21_DISCOVERY_COLUMN_DEF};"
+        ))?;
+        return Ok(());
+    }
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'exchanges'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if stored
+        .as_deref()
+        .is_some_and(|ddl| ddl.contains(V21_DISCOVERY_COLUMN_DEF))
+    {
+        return Ok(());
+    }
+    let rebuilt_ddl = V21_EXCHANGES_DDL.replacen(
+        "CREATE TABLE IF NOT EXISTS exchanges",
+        "CREATE TABLE exchanges_rebuild",
+        1,
+    );
+    conn.execute_batch(&rebuilt_ddl)?;
+    let new_columns = table_columns(conn, "exchanges_rebuild")?;
+    let columns = new_columns
+        .into_iter()
+        .filter(|name| old_columns.contains(name))
+        .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    conn.execute_batch(&format!(
+        "INSERT INTO exchanges_rebuild ({columns}) SELECT {columns} FROM exchanges;\
+         DROP TABLE exchanges;\
+         ALTER TABLE exchanges_rebuild RENAME TO exchanges;"
+    ))
+}
+
+/// The v24 target `exchanges` DDL, kept token-identical to `schema_head.sql`;
+/// the rebuild stages it under a temporary name, drops the legacy table, and
+/// renames it onto the target name so child foreign keys keep naming
+/// `exchanges`.
+const V24_EXCHANGES_DDL: &str = "\
+CREATE TABLE exchanges__v24 (
+	id INTEGER NOT NULL,
+	chain_id INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	active BOOLEAN NOT NULL,
+	factory VARCHAR(42) NOT NULL,
+	deployer VARCHAR(42),
+	PRIMARY KEY (id)
+);";
+
+/// The v24 target `pool_sync_cursors` table DDL.
+const V24_POOL_SYNC_TABLE_DDL: &str = "\
+CREATE TABLE pool_sync_cursors (
+	subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),
+	subject_id INTEGER NOT NULL,
+	exchange_id INTEGER NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('pending', 'snapshotting', 'catching_up', 'ready', 'resnapshot_required')),
+	snapshot_block INTEGER,
+	snapshot_hash VARCHAR(66),
+	synced_through_block INTEGER,
+	synced_through_hash VARCHAR(66),
+	PRIMARY KEY (subject_kind, subject_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK ((snapshot_block IS NULL) = (snapshot_hash IS NULL)),
+	CHECK ((synced_through_block IS NULL) = (synced_through_hash IS NULL)),
+	CHECK (snapshot_block IS NULL OR snapshot_block >= 0),
+	CHECK (synced_through_block IS NULL OR synced_through_block >= 0),
+	CHECK (snapshot_hash IS NULL OR (substr(snapshot_hash, 1, 2) = '0x' AND length(snapshot_hash) = 66)),
+	CHECK (synced_through_hash IS NULL OR (substr(synced_through_hash, 1, 2) = '0x' AND length(synced_through_hash) = 66))
+);";
+
+/// The v24 target `pool_sync_cursors` indexes: the exchange/state cursor index
+/// plus the benchmark-selected covering summary index (replacing the redundant
+/// coverage index, keeping two cursor indexes for the write/storage budgets).
+const V24_POOL_SYNC_INDEX_DDL: &str = "\
+CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_state ON pool_sync_cursors (exchange_id, state, subject_kind, subject_id);
+CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_summary ON pool_sync_cursors (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready');";
+
+/// The versioned v23-to-v24 migration body, referenced only by step 24 (and
+/// any full-target heal path that needs the same cutover); never by
+/// `SCHEMA_HEAD`. Runs inside the step's maintenance-fenced transaction.
+pub(crate) fn apply_v24_cutover(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // Create the target discovery-state table first (and the view, which is
+    // dropped and re-created around the table rebuilds below).
+    conn.execute_batch(include_str!("schema_v24.sql"))?;
+
+    let has_claim = table_columns(conn, "exchanges")?
+        .iter()
+        .any(|name| name == "discovered_from_genesis");
+    let has_frontier = sqlite_table_exists(conn, "exchange_scan_frontiers")?;
+    if has_claim && has_frontier {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO exchange_discovery_state              (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin)              SELECT e.id,                     CASE WHEN e.discovered_from_genesis = 1 THEN 1 ELSE 0 END,                     f.last_scanned_block, f.last_scanned_hash, f.origin              FROM exchanges e              LEFT JOIN exchange_scan_frontiers f ON f.exchange_id = e.id              WHERE e.discovered_from_genesis = 1 OR f.exchange_id IS NOT NULL;",
+        )?;
+    } else if has_claim {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO exchange_discovery_state              (exchange_id, covered_from_genesis)              SELECT id, 1 FROM exchanges WHERE discovered_from_genesis = 1;",
+        )?;
+    } else if has_frontier {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO exchange_discovery_state              (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin)              SELECT e.id, 0, f.last_scanned_block, f.last_scanned_hash, f.origin              FROM exchanges e              JOIN exchange_scan_frontiers f ON f.exchange_id = e.id;",
+        )?;
+    }
+
+    let pool_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pool_sync_cursors'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match pool_sql {
+        Some(sql) if sql.contains("'discovered'") => {
+            conn.execute_batch("ALTER TABLE pool_sync_cursors RENAME TO pool_sync_cursors__v23;")?;
+            conn.execute_batch(V24_POOL_SYNC_TABLE_DDL)?;
+            conn.execute_batch(
+                "INSERT INTO pool_sync_cursors                  (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,                   synced_through_block, synced_through_hash)                  SELECT subject_kind, subject_id, exchange_id,                         CASE state WHEN 'discovered' THEN 'pending' ELSE state END,                         snapshot_block, snapshot_hash, synced_through_block, synced_through_hash                  FROM pool_sync_cursors__v23;",
+            )?;
+            conn.execute_batch("DROP TABLE pool_sync_cursors__v23;")?;
+            conn.execute_batch(V24_POOL_SYNC_INDEX_DDL)?;
+        }
+        Some(_) => {}
+        None => {
+            conn.execute_batch(V24_POOL_SYNC_TABLE_DDL)?;
+            conn.execute_batch(V24_POOL_SYNC_INDEX_DDL)?;
+        }
+    }
+
+    conn.execute_batch("DROP VIEW IF EXISTS exchange_sync_status;")?;
+
+    let exchange_columns = table_columns(conn, "exchanges")?;
+    let has_legacy_exchange_column = [
+        "last_update_block",
+        "last_update_block_hash",
+        "cursor_origin",
+        "discovered_from_genesis",
+    ]
+    .iter()
+    .any(|legacy| exchange_columns.iter().any(|name| name == legacy));
+    if has_legacy_exchange_column {
+        conn.execute_batch(V24_EXCHANGES_DDL)?;
+        conn.execute_batch(
+            "INSERT INTO exchanges__v24 (id, chain_id, name, active, factory, deployer)              SELECT id, chain_id, name, active, factory, deployer FROM exchanges;",
+        )?;
+        conn.execute_batch(
+            "DROP TABLE exchanges; \
+             ALTER TABLE exchanges__v24 RENAME TO exchanges;",
+        )?;
+    }
+
+    conn.execute_batch("DROP TABLE IF EXISTS exchange_scan_frontiers;")?;
+    conn.execute_batch(include_str!("schema_v24.sql"))?;
+    Ok(())
 }
 
 /// One forward-only Rust-owned schema step.
@@ -190,7 +413,7 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         version: 1,
         name: "baseline",
-        body: MigrationBody::Sql(SCHEMA_HEAD),
+        body: MigrationBody::Sql(V1_BASELINE_DDL),
     },
     MigrationStep {
         version: 2,
@@ -305,6 +528,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 23,
         name: "exchange_scan_frontiers",
         body: MigrationBody::Sql(crate::sync::pool_sync::EXCHANGE_SCAN_FRONTIERS_DDL),
+    },
+    MigrationStep {
+        version: 24,
+        name: "v24_exchange_sync_cutover",
+        body: MigrationBody::V24Cutover,
     },
 ];
 
@@ -971,7 +1199,7 @@ mod tests {
     use crate::maintenance::MaintenanceGuard;
     use crate::migrate::{ensure_schema_at_open, SchemaState};
     use crate::ops::{upgrade_database, UpgradeOutcome};
-    use crate::schema::table;
+    use crate::schema::{table, SCHEMA_HEAD};
     use crate::sync::cursor_migration::RETIRED_PROJECTION_TABLES;
     use std::path::Path;
 
@@ -1415,20 +1643,25 @@ mod tests {
         RETIRED_PROJECTION_TABLES.map(str::to_string).to_vec()
     }
 
-    /// An old-version fixture: the current head's live tables plus whatever
-    /// retired projection tables that stamp's steps had created, stamped behind
-    /// the binary.
+    /// An old-version fixture built from the frozen released baseline head
+    /// (`V1_BASELINE_DDL`), plus whatever retired projection tables that
+    /// stamp's steps had created, stamped behind the binary. A pre-v23 stamp
+    /// also lacks the v23 scan-frontier relation.
     fn old_version_file(path: &Path, stamp: u32, legacy: &[&str]) {
         let conn = Connection::open(path).unwrap();
-        crate::migrate::ensure_schema(&conn).unwrap();
+        conn.execute_batch(V1_BASELINE_DDL).unwrap();
         conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
-        conn.execute_batch("DROP TABLE IF EXISTS exchange_scan_frontiers;")
-            .unwrap();
+        if stamp < 23 {
+            conn.execute_batch("DROP TABLE IF EXISTS exchange_scan_frontiers;")
+                .unwrap();
+        }
         for ddl in legacy {
             conn.execute_batch(ddl).unwrap();
         }
         conn.execute_batch(&format!(
-            "DELETE FROM {SCHEMA_VERSION_TABLE}; \
+            "CREATE TABLE IF NOT EXISTS {SCHEMA_VERSION_TABLE} \
+             (schema_version INTEGER NOT NULL);\
+             DELETE FROM {SCHEMA_VERSION_TABLE}; \
              INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES ({stamp});"
         ))
         .unwrap();
@@ -1441,6 +1674,46 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    /// Normalize SQLite's stored DDL for fresh-vs-upgraded comparison: renamed
+    /// tables carry quoted names and collapsed whitespace, so quotes and
+    /// whitespace are formatting here while tokens and constraints must agree.
+    fn normalized_sql(sql: &str) -> String {
+        sql.replace('"', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    }
+
+    fn normalized_schema(conn: &Connection) -> Vec<(String, String, String)> {
+        let mut statement = conn
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_master \
+                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name <> ?1 \
+                 ORDER BY type, name",
+            )
+            .unwrap();
+        statement
+            .query_map(rusqlite::params![SCHEMA_VERSION_TABLE], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    normalized_sql(&row.get::<_, String>(2)?),
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn assert_converges_on_fresh_head(upgraded: &Connection, fresh: &Connection) {
+        assert_eq!(
+            normalized_schema(upgraded),
+            normalized_schema(fresh),
+            "the upgraded schema's tables, views, and indexes equal the fresh head"
+        );
     }
 
     /// The v15 registry as that release shipped it: `RUN_REGISTRY_DDL`'s
@@ -1557,11 +1830,12 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         );
     }
 
-    /// RRR2AK: a v22 release fixture gains the durable scan frontier table
-    /// with the head's exact DDL and keeps the historical
-    /// `exchanges.discovered_from_genesis` fact untouched.
+    /// A v22 release fixture (claim only, no frontier table) upgrades through
+    /// the v23 frontier step and the v24 cutover: its discovery claim moves into
+    /// `exchange_discovery_state`, the legacy exchange columns and frontier
+    /// table are gone, and the schema converges on the fresh v24 head.
     #[test]
-    fn a_v22_file_gains_the_scan_frontier_and_preserves_discovery_coverage() {
+    fn a_v22_file_carries_its_claim_into_v24_discovery_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v22.db");
         old_version_file(&path, 22, &[]);
@@ -1599,24 +1873,30 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         crate::ops::create_new_database(&fresh_path).unwrap();
         let fresh = Connection::open(&fresh_path).unwrap();
         let upgraded = Connection::open(&path).unwrap();
-        assert_eq!(
-            table_sql(&upgraded, "exchange_scan_frontiers"),
-            table_sql(&fresh, "exchange_scan_frontiers"),
-            "the v23 migration DDL equals the fresh head"
-        );
-        let preserved: (Option<i64>, Option<String>, Option<String>, Option<i64>) = upgraded
+        assert_converges_on_fresh_head(&upgraded, &fresh);
+        let legacy_table: i64 = upgraded
             .query_row(
-                "SELECT discovered_from_genesis, last_update_block_hash, cursor_origin, \
-                 last_update_block FROM exchanges WHERE id = 7",
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'exchange_scan_frontiers'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_table, 0, "the legacy frontier table is gone");
+        let explanation: (i64, i64, Option<i64>, i64) = upgraded
+            .query_row(
+                "SELECT discovery_state_present, discovery_from_genesis, \
+                 discovery_scanned_block, discovery_scanned \
+                 FROM exchange_sync_status WHERE exchange_id = 7",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        let expected_hash = format!("0x{}", "11".repeat(32));
-        assert_eq!(preserved.0, Some(1));
-        assert_eq!(preserved.1.as_deref(), Some(expected_hash.as_str()));
-        assert_eq!(preserved.2.as_deref(), Some("continuous"));
-        assert_eq!(preserved.3, Some(100));
+        assert_eq!(
+            explanation,
+            (1, 1, None, 0),
+            "a claim-only v22 row becomes an explicit claim-only discovery state"
+        );
     }
 
     #[test]
@@ -1627,7 +1907,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         let fresh = Connection::open(&fresh_path).unwrap();
         let head_tables = table_names(&fresh);
 
-        let fixtures: [(u32, &[&str]); 9] = [
+        let fixtures: [(u32, &[&str]); 14] = [
             (3, &[]),
             (4, &[PROJECTION_PERSISTENCE_DDL]),
             (5, &[PROJECTION_PERSISTENCE_DDL, PROJECTION_CHECKPOINTS_DDL]),
@@ -1642,9 +1922,14 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
             ),
             (10, &[]),
             (11, &[]),
+            (12, &[]),
+            (13, &[]),
+            (14, &[]),
             (15, &[RUN_REGISTRY_V15_DROP, RUN_REGISTRY_DDL]),
+            (17, &[]),
             (21, &[]),
             (22, &[]),
+            (23, &[]),
         ];
         for (stamp, legacy) in fixtures {
             let path = dir.path().join(format!("v{stamp}.db"));
@@ -1681,11 +1966,11 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
                 head_tables,
                 "a v{stamp} file converges on the head's table set"
             );
+            assert_converges_on_fresh_head(&conn, &fresh);
             for name in &head_tables {
-                assert_eq!(
-                    table_sql(&conn, name),
-                    table_sql(&fresh, name),
-                    "a v{stamp} file carries the head's DDL for {name}"
+                assert!(
+                    !name.contains("__v23") && !name.contains("__v24"),
+                    "a v{stamp} file leaves no staging table ({name})"
                 );
             }
             for retired in retired_tables() {
@@ -1710,5 +1995,777 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
                 );
             }
         }
+    }
+
+    /// The fresh v24 head is idempotent, uses only target shapes with
+    /// `CREATE ... IF NOT EXISTS`, carries no legacy exchange/frontier/cursor
+    /// forms, and the migration body is not part of it.
+    #[test]
+    fn fresh_v24_head_is_idempotent_and_target_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_HEAD).unwrap();
+        let once = normalized_schema(&conn);
+        conn.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_eq!(normalized_schema(&conn), once);
+
+        for source in [
+            include_str!("schema_head.sql"),
+            include_str!("schema_v24.sql"),
+        ] {
+            for forbidden in [
+                "ALTER TABLE",
+                "DROP TABLE",
+                "DROP COLUMN",
+                "discovered_from_genesis",
+                "exchange_scan_frontiers",
+                "'discovered'",
+                "INSERT INTO",
+            ] {
+                assert!(
+                    !source.contains(forbidden),
+                    "fresh head DDL must not contain {forbidden}"
+                );
+            }
+        }
+
+        assert_eq!(
+            table_columns(&conn, "exchanges").unwrap(),
+            vec!["id", "chain_id", "name", "active", "factory", "deployer"]
+        );
+        assert!(!sqlite_table_exists(&conn, "exchange_scan_frontiers").unwrap());
+        assert!(sqlite_table_exists(&conn, "exchange_discovery_state").unwrap());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'view' AND name = 'exchange_sync_status'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+        let pool_sql = table_sql(&conn, "pool_sync_cursors");
+        assert!(pool_sql.contains("'pending'"));
+        assert!(!pool_sql.contains("'discovered'"));
+
+        assert_eq!(
+            RUST_MIGRATIONS[0].body,
+            MigrationBody::Sql(V1_BASELINE_DDL),
+            "migration step 1 references the frozen released baseline"
+        );
+        assert_ne!(SCHEMA_HEAD, V1_BASELINE_DDL);
+        for marker in [
+            "INSERT OR IGNORE INTO exchange_discovery_state",
+            "ALTER TABLE pool_sync_cursors RENAME",
+            "DROP TABLE IF EXISTS exchange_scan_frontiers",
+        ] {
+            assert!(
+                !SCHEMA_HEAD.contains(marker),
+                "fresh SCHEMA_HEAD must not carry the v24 migration body ({marker})"
+            );
+        }
+    }
+
+    #[test]
+    fn fresh_standalone_never_runs_the_v1_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        crate::ops::create_new_database(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(read_schema_version(&conn).unwrap(), RUST_SCHEMA_VERSION);
+        assert_eq!(
+            table_columns(&conn, "exchanges").unwrap(),
+            vec!["id", "chain_id", "name", "active", "factory", "deployer"]
+        );
+        assert!(!sqlite_table_exists(&conn, "exchange_scan_frontiers").unwrap());
+        assert!(sqlite_table_exists(&conn, "exchange_discovery_state").unwrap());
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_converges_on_fresh_head(&conn, &fresh);
+    }
+
+    #[test]
+    fn version_zero_replay_from_frozen_baseline_reaches_the_fresh_v24_head() {
+        let replayed = Connection::open_in_memory().unwrap();
+        assert_eq!(
+            apply_forward_migrations(&replayed, RUST_MIGRATIONS, RUST_SCHEMA_VERSION).unwrap(),
+            MigrationOutcome::Applied {
+                from: 0,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        assert_eq!(stamp(&replayed), RUST_SCHEMA_VERSION);
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_converges_on_fresh_head(&replayed, &fresh);
+    }
+
+    fn execute_count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn seed_legacy_exchange(
+        conn: &Connection,
+        id: i64,
+        name: &str,
+        marker: Option<i64>,
+        origin: Option<&str>,
+        genesis: Option<i64>,
+    ) {
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
+             deployer, cursor_origin, last_update_block_hash, discovered_from_genesis) \
+             VALUES (?1, 1, ?2, 1, ?3, '0xf1', NULL, ?4, ?5, ?6)",
+            rusqlite::params![
+                id,
+                name,
+                marker,
+                origin,
+                marker.map(|_| format!("0x{}", "11".repeat(32))),
+                genesis
+            ],
+        )
+        .unwrap();
+    }
+
+    fn seed_v23_with_all_fixtures(conn: &Connection) {
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let h1 = format!("0x{}", "a1".repeat(32));
+        let h2 = format!("0x{}", "a2".repeat(32));
+        let h3 = format!("0x{}", "a3".repeat(32));
+        let h4 = format!("0x{}", "a4".repeat(32));
+        seed_legacy_exchange(conn, 1, "frontier_only", Some(10), Some("forward"), None);
+        seed_legacy_exchange(conn, 2, "claim_only", None, Some("cold_boot"), Some(1));
+        seed_legacy_exchange(conn, 3, "both", Some(20), Some("continuous"), Some(1));
+        seed_legacy_exchange(conn, 4, "neither", None, None, None);
+        seed_legacy_exchange(conn, 5, "empty", None, None, None);
+
+        conn.execute_batch(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, 1, '0x01', 'T0', 'T0', 18), (2, 1, '0x02', 'T1', 'T1', 18); \
+             INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+             VALUES (5, '0xbb', 1, 'uniswap_v4', 2); \
+             INSERT INTO managed_pools (id, kind, manager_id) \
+             VALUES (20, 'uniswap_v4', 5); \
+             INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (10, '0xaa', 1, 'uniswap_v3', 1, 2, 1), \
+                    (11, '0xab', 1, 'uniswap_v3', 1, 2, 1), \
+                    (30, '0xac', 1, 'uniswap_v3', 1, 2, 3), \
+                    (40, '0xad', 1, 'uniswap_v3', 1, 2, 4); \
+             INSERT INTO pool_sync_event_receipts \
+             (exchange_id, subject_kind, subject_id, block_number, log_index) \
+             VALUES (1, 'pool', 10, 99, 0); \
+             INSERT INTO pool_sync_migration_checkpoints \
+             (exchange_id, completed, target, updated_at_ms) \
+             VALUES (1, 1, 10, 5); \
+             INSERT INTO updater_run_registry \
+             (projection_key, database_identity, lifecycle, stop_reason, disposition, \
+              record_origin, record_version) \
+             VALUES ('pool-exchange:1:3', 'db', 'stopped', 'target_complete', 'clean', \
+                     'run_owned', 1);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchange_scan_frontiers \
+             (exchange_id, last_scanned_block, last_scanned_hash, origin) \
+             VALUES (1, 100, ?1, 'windowed'), (3, 200, ?2, 'genesis')",
+            rusqlite::params![h1, h2],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             VALUES ('pool', 10, 1, 'ready', 100, ?1, 100, ?1), \
+                    ('managed_pool', 20, 2, 'discovered', NULL, NULL, NULL, NULL), \
+                    ('pool', 30, 3, 'catching_up', 150, ?2, 180, ?3), \
+                    ('pool', 40, 4, 'resnapshot_required', 10, ?2, 20, ?3)",
+            rusqlite::params![h1, h3, h4],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v23_to_v24_migrates_all_discovery_shapes_and_cursor_states() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V1_BASELINE_DDL).unwrap();
+        seed_v23_with_all_fixtures(&conn);
+        write_schema_version(&conn, 23).unwrap();
+        let before_counts = (
+            execute_count(&conn, "SELECT COUNT(*) FROM exchanges"),
+            execute_count(&conn, "SELECT COUNT(*) FROM pools"),
+            execute_count(&conn, "SELECT COUNT(*) FROM managed_pools"),
+            execute_count(&conn, "SELECT COUNT(*) FROM pool_sync_cursors"),
+            execute_count(&conn, "SELECT COUNT(*) FROM pool_sync_event_receipts"),
+            execute_count(
+                &conn,
+                "SELECT COUNT(*) FROM pool_sync_migration_checkpoints",
+            ),
+        );
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, RUST_SCHEMA_VERSION).unwrap(),
+            MigrationOutcome::Applied {
+                from: 23,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        assert_eq!(stamp(&conn), RUST_SCHEMA_VERSION);
+        assert_eq!(
+            execute_count(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0,
+            "foreign keys remain intact after the v24 rebuilds"
+        );
+        assert_eq!(
+            before_counts,
+            (
+                execute_count(&conn, "SELECT COUNT(*) FROM exchanges"),
+                execute_count(&conn, "SELECT COUNT(*) FROM pools"),
+                execute_count(&conn, "SELECT COUNT(*) FROM managed_pools"),
+                execute_count(&conn, "SELECT COUNT(*) FROM pool_sync_cursors"),
+                execute_count(&conn, "SELECT COUNT(*) FROM pool_sync_event_receipts"),
+                execute_count(
+                    &conn,
+                    "SELECT COUNT(*) FROM pool_sync_migration_checkpoints"
+                ),
+            ),
+            "table row counts survive the migration"
+        );
+        assert_eq!(
+            table_columns(&conn, "exchanges").unwrap(),
+            vec!["id", "chain_id", "name", "active", "factory", "deployer"]
+        );
+        assert!(!sqlite_table_exists(&conn, "exchange_scan_frontiers").unwrap());
+
+        let discovery: Vec<(i64, i64, Option<i64>, Option<String>, Option<String>)> = conn
+            .prepare(
+                "SELECT exchange_id, covered_from_genesis, scanned_block, scanned_hash, \
+                 scanned_origin FROM exchange_discovery_state ORDER BY exchange_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let h1 = format!("0x{}", "a1".repeat(32));
+        let h2 = format!("0x{}", "a2".repeat(32));
+        assert_eq!(
+            discovery,
+            vec![
+                (
+                    1,
+                    0,
+                    Some(100),
+                    Some(h1.clone()),
+                    Some("windowed".to_string())
+                ),
+                (2, 1, None, None, None),
+                (
+                    3,
+                    1,
+                    Some(200),
+                    Some(h2.clone()),
+                    Some("genesis".to_string())
+                ),
+            ],
+            "frontier-only, claim-only, and both shapes backfill only exchanges with data"
+        );
+
+        let states: Vec<(String, i64, String)> = conn
+            .prepare(
+                "SELECT subject_kind, subject_id, state FROM pool_sync_cursors \
+                 ORDER BY subject_kind, subject_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("managed_pool".to_string(), 20, "pending".to_string()),
+                ("pool".to_string(), 10, "ready".to_string()),
+                ("pool".to_string(), 30, "catching_up".to_string()),
+                ("pool".to_string(), 40, "resnapshot_required".to_string()),
+            ],
+            "discovered rewrites to pending and every other state survives"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE pool_sync_cursors SET state = 'discovered' WHERE subject_id = 10",
+                [],
+            )
+            .is_err(),
+            "the rebuilt cursor CHECK refuses the retired spelling"
+        );
+
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory) \
+             VALUES (6, 1, 'new_exchange', 1, '0xf2');",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, scanned_block, scanned_hash, scanned_origin) \
+             VALUES (6, 300, ?1, 'windowed')",
+            rusqlite::params![format!("0x{}", "b1".repeat(32))],
+        )
+        .unwrap();
+        let default_claim: i64 = conn
+            .query_row(
+                "SELECT covered_from_genesis FROM exchange_discovery_state WHERE exchange_id = 6",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            default_claim, 0,
+            "frontier-first insertion defaults the claim to 0"
+        );
+        for bad in [
+            "UPDATE exchange_discovery_state SET covered_from_genesis = 2 WHERE exchange_id = 1",
+            "UPDATE exchange_discovery_state SET scanned_hash = NULL WHERE exchange_id = 1",
+            "UPDATE exchange_discovery_state SET scanned_origin = 'bad' WHERE exchange_id = 1",
+            "UPDATE exchange_discovery_state SET scanned_hash = '0x1234' WHERE exchange_id = 1",
+        ] {
+            assert!(
+                conn.execute_batch(bad).is_err(),
+                "schema check refuses {bad}"
+            );
+        }
+
+        let discovery_view: Vec<(
+            i64,
+            i64,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+        )> = conn
+            .prepare(
+                "SELECT exchange_id, discovery_state_present, discovery_scanned_block, \
+                 discovery_scanned_hash, discovery_origin, discovery_from_genesis, \
+                 discovery_scanned FROM exchange_sync_status \
+                 WHERE exchange_id <= 5 ORDER BY exchange_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            discovery_view,
+            vec![
+                (
+                    1,
+                    1,
+                    Some(100),
+                    Some(h1),
+                    Some("windowed".to_string()),
+                    0,
+                    1
+                ),
+                (2, 1, None, None, None, 1, 0),
+                (3, 1, Some(200), Some(h2), Some("genesis".to_string()), 1, 1),
+                (4, 0, None, None, None, 0, 0),
+                (5, 0, None, None, None, 0, 0),
+            ],
+            "discovery columns classify every configured exchange exactly once"
+        );
+        let liquidity_view: Vec<(
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+        )> = conn
+            .prepare(
+                "SELECT exchange_id, total_pools, pending_pools, missing_cursor_pools, \
+                 snapshotting_pools, catching_up_pools, ready_pools, \
+                 resnapshot_required_pools, incomplete_pools, liquidity_coverage_floor, \
+                 snapshot_floor FROM exchange_sync_status \
+                 WHERE exchange_id <= 5 ORDER BY exchange_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            liquidity_view,
+            vec![
+                (1, 2, 1, 1, 0, 0, 1, 0, 1, None, None),
+                (2, 1, 1, 0, 0, 0, 0, 0, 1, None, None),
+                (3, 1, 0, 0, 0, 1, 0, 0, 1, Some(180), Some(150)),
+                (4, 1, 0, 0, 0, 0, 0, 1, 1, None, None),
+                (5, 0, 0, 0, 0, 0, 0, 0, 0, None, None),
+            ],
+            "subject-union counts and sticky NULL floors match the seeded states"
+        );
+        let run_view: Vec<(i64, Option<String>)> = conn
+            .prepare(
+                "SELECT exchange_id, run_lifecycle FROM exchange_sync_status \
+                 WHERE exchange_id <= 5 ORDER BY exchange_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            run_view,
+            vec![
+                (1, None),
+                (2, None),
+                (3, Some("stopped".to_string())),
+                (4, None),
+                (5, None),
+            ],
+            "the run registry joins by projection key and every exchange stays one row"
+        );
+
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_converges_on_fresh_head(&conn, &fresh);
+        conn.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_converges_on_fresh_head(&conn, &fresh);
+        assert_eq!(
+            execute_count(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0
+        );
+    }
+
+    #[test]
+    fn populated_v1_replay_exercises_v10_classification_v17_discovered_and_v24() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V1_BASELINE_DDL).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; \
+             INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
+             VALUES (1, 1, 'v1_forward', 1, 777, '0xf1'), \
+                    (2, 1, 'v1_claim', 1, NULL, '0xf2'); \
+             UPDATE exchanges SET discovered_from_genesis = 1 WHERE id = 2; \
+             INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+             VALUES (1, 1, '0x01', 'T0', 'T0', 18), (2, 1, '0x02', 'T1', 'T1', 18); \
+             INSERT INTO pool_managers (id, address, chain, kind, exchange_id) \
+             VALUES (5, '0xbb', 1, 'uniswap_v4', 2); \
+             INSERT INTO managed_pools (id, kind, manager_id) \
+             VALUES (20, 'uniswap_v4', 5); \
+             INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+             VALUES (10, '0xaa', 1, 'uniswap_v3', 1, 2, 1);",
+        )
+        .unwrap();
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, 10).unwrap(),
+            MigrationOutcome::Applied { from: 0, to: 10 }
+        );
+        let origins: Vec<(i64, Option<String>)> = conn
+            .prepare("SELECT id, cursor_origin FROM exchanges ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                (1, Some("forward".to_string())),
+                (2, Some("cold_boot".to_string()))
+            ],
+            "v10 classifies the populated historical exchange markers"
+        );
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, 17).unwrap(),
+            MigrationOutcome::Applied { from: 10, to: 17 }
+        );
+        assert!(
+            table_sql(&conn, "pool_sync_cursors").contains("'discovered'"),
+            "v17 creates the released discovered-state cursor table"
+        );
+        assert_eq!(
+            execute_count(&conn, "SELECT COUNT(*) FROM pool_sync_cursors"),
+            2,
+            "v17 backfills pool and managed-pool subjects"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE pool_sync_cursors SET state = 'pending' WHERE subject_id = 10",
+                [],
+            )
+            .is_err(),
+            "the historical v17 CHECK refuses the future pending spelling"
+        );
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, RUST_SCHEMA_VERSION).unwrap(),
+            MigrationOutcome::Applied {
+                from: 17,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        let pending_count = execute_count(
+            &conn,
+            "SELECT COUNT(*) FROM pool_sync_cursors WHERE state = 'pending'",
+        );
+        assert_eq!(pending_count, 2);
+        let claim: (i64, i64) = conn
+            .query_row(
+                "SELECT discovery_state_present, discovery_from_genesis \
+                 FROM exchange_sync_status WHERE exchange_id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(claim, (1, 1), "the v21 claim survives into discovery state");
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_converges_on_fresh_head(&conn, &fresh);
+    }
+
+    const EXCHANGES_V13_DDL: &str = "\
+CREATE TABLE exchanges (
+	id INTEGER NOT NULL,
+	chain_id INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	active BOOLEAN NOT NULL,
+	last_update_block INTEGER,
+	factory VARCHAR(42) NOT NULL,
+	deployer VARCHAR(42),
+	cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward')),
+	PRIMARY KEY (id)
+);";
+
+    const EXCHANGES_V20_DDL: &str = "\
+CREATE TABLE exchanges (
+	id INTEGER NOT NULL,
+	chain_id INTEGER NOT NULL,
+	name TEXT NOT NULL,
+	active BOOLEAN NOT NULL,
+	last_update_block INTEGER,
+	factory VARCHAR(42) NOT NULL,
+	deployer VARCHAR(42),
+	cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous')),
+	last_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),
+	PRIMARY KEY (id)
+);";
+
+    fn replace_exchanges_table(conn: &Connection, ddl: &str) {
+        conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE exchanges;")
+            .unwrap();
+        conn.execute_batch(ddl).unwrap();
+    }
+
+    #[test]
+    fn historical_v14_step_rebuilds_the_released_v13_exchange_shape() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V1_BASELINE_DDL).unwrap();
+        replace_exchanges_table(&conn, EXCHANGES_V13_DDL);
+        conn.execute_batch("DROP TABLE IF EXISTS exchange_scan_frontiers;")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
+             deployer, cursor_origin) VALUES (1, 1, 'uniswap_v3', 1, 7, '0xf1', NULL, 'forward')",
+            [],
+        )
+        .unwrap();
+        write_schema_version(&conn, 13).unwrap();
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, 14).unwrap(),
+            MigrationOutcome::Applied { from: 13, to: 14 }
+        );
+        let ddl = table_sql(&conn, "exchanges");
+        assert!(
+            ddl.contains("last_update_block_hash") && ddl.contains("'continuous'"),
+            "v14 widens the historical exchange shape: {ddl}"
+        );
+        let row: (i64, Option<String>) = conn
+            .query_row(
+                "SELECT last_update_block, last_update_block_hash FROM exchanges WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (7, None), "the v13 marker survives unanchored");
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, RUST_SCHEMA_VERSION).unwrap(),
+            MigrationOutcome::Applied {
+                from: 14,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA_HEAD).unwrap();
+        assert_converges_on_fresh_head(&conn, &fresh);
+        assert_eq!(
+            table_columns(&conn, "exchanges").unwrap(),
+            vec!["id", "chain_id", "name", "active", "factory", "deployer"]
+        );
+    }
+
+    #[test]
+    fn historical_v21_v22_steps_run_on_the_released_v20_shape() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _degenbot_db_schema_version (schema_version INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(EXCHANGES_V20_DDL).unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, \
+             cursor_origin) VALUES (7, 1, 'uniswap_v3', 1, 6100, '0xf1', 'forward')",
+            [],
+        )
+        .unwrap();
+        write_schema_version(&conn, 20).unwrap();
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, 21).unwrap(),
+            MigrationOutcome::Applied { from: 20, to: 21 }
+        );
+        assert!(table_columns(&conn, "exchanges")
+            .unwrap()
+            .contains(&"discovered_from_genesis".to_string()));
+        conn.execute(
+            "UPDATE exchanges SET discovered_from_genesis = 1 WHERE id = 7",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = 7",
+                [],
+            )
+            .is_err());
+
+        assert_eq!(
+            apply_forward_migrations(&conn, RUST_MIGRATIONS, 22).unwrap(),
+            MigrationOutcome::Applied { from: 21, to: 22 }
+        );
+        let before = table_sql(&conn, "exchanges");
+        conn.execute(
+            "UPDATE exchanges SET cursor_origin = 'continuous' WHERE id = 7",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            table_sql(&conn, "exchanges"),
+            before,
+            "a valid v21 table is left untouched by the v22 repair"
+        );
+
+        let repaired = Connection::open_in_memory().unwrap();
+        repaired
+            .execute_batch(
+                "CREATE TABLE _degenbot_db_schema_version (schema_version INTEGER NOT NULL);",
+            )
+            .unwrap();
+        repaired.execute_batch(EXCHANGES_V20_DDL).unwrap();
+        repaired
+            .execute_batch("ALTER TABLE exchanges ADD COLUMN discovered_from_genesis BOOLEAN;")
+            .unwrap();
+        repaired
+            .execute_batch(
+                "INSERT INTO exchanges (id, chain_id, name, active, factory, \
+                 discovered_from_genesis) VALUES (7, 1, 'uniswap_v3', 1, '0xf1', 1);",
+            )
+            .unwrap();
+        write_schema_version(&repaired, 21).unwrap();
+        assert_eq!(
+            apply_forward_migrations(&repaired, RUST_MIGRATIONS, 22).unwrap(),
+            MigrationOutcome::Applied { from: 21, to: 22 }
+        );
+        let repaired_ddl = table_sql(&repaired, "exchanges");
+        assert!(repaired_ddl.contains(V21_DISCOVERY_COLUMN_DEF));
+        assert!(repaired
+            .execute(
+                "UPDATE exchanges SET discovered_from_genesis = 0 WHERE id = 7",
+                [],
+            )
+            .is_err());
+
+        let refused = Connection::open_in_memory().unwrap();
+        refused
+            .execute_batch(
+                "CREATE TABLE _degenbot_db_schema_version (schema_version INTEGER NOT NULL);",
+            )
+            .unwrap();
+        refused.execute_batch(EXCHANGES_V20_DDL).unwrap();
+        refused
+            .execute_batch("ALTER TABLE exchanges ADD COLUMN discovered_from_genesis BOOLEAN;")
+            .unwrap();
+        refused
+            .execute_batch(
+                "INSERT INTO exchanges (id, chain_id, name, active, factory, \
+                 discovered_from_genesis) VALUES (7, 1, 'uniswap_v3', 1, '0xf1', 0);",
+            )
+            .unwrap();
+        write_schema_version(&refused, 21).unwrap();
+        let before_refused = table_sql(&refused, "exchanges");
+        let err = apply_forward_migrations(&refused, RUST_MIGRATIONS, 22).unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::MigrationStepFailed {
+                version: 22,
+                at: 21,
+                ..
+            }
+        ));
+        assert_eq!(stamp(&refused), 21);
+        assert_eq!(table_sql(&refused, "exchanges"), before_refused);
+        assert_eq!(
+            refused
+                .query_row(
+                    "SELECT discovered_from_genesis FROM exchanges WHERE id = 7",
+                    [],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .unwrap(),
+            Some(0)
+        );
+        assert!(!sqlite_table_exists(&refused, "exchanges_rebuild").unwrap());
     }
 }

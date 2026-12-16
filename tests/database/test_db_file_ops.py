@@ -20,7 +20,7 @@ from degenbot.db import (
     db_schema_version,
     db_upgrade_database,
 )
-from tests.helpers.database import sqlite_connection
+from tests.helpers.database import create_v23_rust_owned_database, sqlite_connection
 from tests.helpers.fake_head_node import FakeHeadNode
 
 if TYPE_CHECKING:
@@ -49,11 +49,6 @@ def _rust_stamp(db_path: pathlib.Path) -> int:
         return int(
             connection.execute(f"SELECT schema_version FROM {RUST_STAMP_TABLE}").fetchone()[0]  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
         )
-
-
-def _roll_stamp_back(db_path: pathlib.Path, version: int) -> None:
-    with sqlite_connection(db_path) as connection:
-        connection.execute(f"UPDATE {RUST_STAMP_TABLE} SET schema_version = ?", (version,))  # ruff: ignore[hardcoded-sql-expression] -- internal table name; no user input reaches the query
 
 
 @pytest.fixture
@@ -145,8 +140,7 @@ def test_upgrade_on_legacy_marker_heals(tmp_path: pathlib.Path):
 
 def test_upgrade_on_a_stale_rust_owned_db_migrates(tmp_path: pathlib.Path):
     db_path = tmp_path / "stale.db"
-    db_upgrade_database(str(db_path))
-    _roll_stamp_back(db_path, 1)
+    create_v23_rust_owned_database(db_path)
 
     assert db_upgrade_database(str(db_path)) == "migrated"
     assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION
@@ -157,21 +151,21 @@ def test_open_of_a_stale_rust_owned_db_refuses_migration_required(
     node: FakeHeadNode,
 ):
     db_path = tmp_path / "refuse.db"
-    db_upgrade_database(str(db_path))
-    _roll_stamp_back(db_path, 1)
+    create_v23_rust_owned_database(db_path)
 
     with pytest.raises(ValueError, match="requires migration"):
         _reader(db_path, node)
 
-    assert _rust_stamp(db_path) == 1, "the refusing open wrote nothing"
+    assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION - 1, (
+        "the refusing open wrote nothing"
+    )
 
 
 def test_upgrade_refuses_while_the_maintenance_fence_is_held(
     tmp_path: pathlib.Path,
 ):
     db_path = tmp_path / "fenced.db"
-    db_upgrade_database(str(db_path))
-    _roll_stamp_back(db_path, 1)
+    create_v23_rust_owned_database(db_path)
 
     lock_path = _maintenance_lock_path(db_path)
     with lock_path.open("a") as holder:
@@ -182,7 +176,9 @@ def test_upgrade_refuses_while_the_maintenance_fence_is_held(
         finally:
             fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
 
-    assert _rust_stamp(db_path) == 1, "the refused upgrade migrated nothing"
+    assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION - 1, (
+        "the refused upgrade migrated nothing"
+    )
     assert db_upgrade_database(str(db_path)) == "migrated"
     assert lock_path.exists(), "the fence file is never unlinked"
 

@@ -1,0 +1,2088 @@
+{
+  "baseline_commit": "06d883b0d485570a83b4ac2c85b4de80bb0ba64e",
+  "candidates": {
+    "consolidated_partial_summary_replaces_coverage": {
+      "arm": "consolidated_partial_summary_replaces_coverage",
+      "budgets": {
+        "all_pass": true,
+        "checks": {
+          "added_storage_pct_of_mandatory": {
+            "added_bytes": 0.0,
+            "added_pct": 0.0,
+            "budget_pct": 10.0,
+            "candidate_size_bytes": 1838518272.0,
+            "mandatory_size_bytes": 1838518272.0,
+            "pass": true
+          },
+          "bulk_coverage_p95_within_10pct_control": {
+            "budget": 1926.4396327,
+            "control": 1751.3087569999998,
+            "measured": 1688.195812,
+            "pass": true
+          },
+          "bulk_coverage_wal_p95_within_10pct_control": {
+            "budget": 70436379.2,
+            "control": 64033072.0,
+            "measured": 62187312.0,
+            "pass": true
+          },
+          "explain_no_full_table_scans": {
+            "pass": true
+          },
+          "optional_index_build_p95_within_2x_mandatory": {
+            "budget": 30084.208726,
+            "mandatory_median": 15042.104363,
+            "measured": 2367.827988,
+            "pass": true
+          },
+          "read_warm_p95_ms": {
+            "budget": 500.0,
+            "measured": 430.215948,
+            "median_ms": 417.636304,
+            "pass": true
+          },
+          "snapshot_batch_p95_within_10pct_control": {
+            "budget": 96.8490864,
+            "control": 88.044624,
+            "measured": 87.82301000000001,
+            "pass": true
+          },
+          "snapshot_begin_wal_p95_within_10pct_control": {
+            "budget": 951755.2,
+            "control": 865232.0,
+            "measured": 848752.0,
+            "pass": true
+          },
+          "snapshot_commit_wal_p95_within_10pct_control": {
+            "budget": 2769087.2,
+            "control": 2517352.0,
+            "measured": 2480272.0,
+            "pass": true
+          },
+          "total_migration_p95_ms": {
+            "budget": 60000.0,
+            "measured_median": 17667.96671,
+            "measured_p95": 18264.40719,
+            "pass": true
+          },
+          "write_peak_rss_within_10pct_control": {
+            "budget": 12760.000000000002,
+            "control": 11600.0,
+            "measured": 10404.0,
+            "pass": true
+          }
+        }
+      },
+      "migration": {
+        "db_size_bytes_median": 1838518272,
+        "db_size_bytes_p95": 1838518272,
+        "latency": {
+          "median_ms": 17667.96671,
+          "p95_ms": 18264.40719,
+          "repetitions": 5,
+          "samples_ms": [
+            17573.547167,
+            17489.694268,
+            17693.284133999998,
+            18264.40719,
+            17667.96671
+          ]
+        },
+        "patch_latency": {
+          "median_ms": 2310.811391,
+          "p95_ms": 2367.827988,
+          "repetitions": 5,
+          "samples_ms": [
+            2301.675002,
+            2367.827988,
+            2310.811391,
+            2333.184851,
+            2292.644706
+          ]
+        },
+        "peak_rss_kb": 11720,
+        "raw_samples": [
+          {
+            "arm": "consolidated_partial_summary_replaces_coverage",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17573.547167,
+            "patch_ms": 2301.675002,
+            "peak_rss_kb": 10776,
+            "stamp": 24
+          },
+          {
+            "arm": "consolidated_partial_summary_replaces_coverage",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17489.694268,
+            "patch_ms": 2367.827988,
+            "peak_rss_kb": 11064,
+            "stamp": 24
+          },
+          {
+            "arm": "consolidated_partial_summary_replaces_coverage",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17693.284133999998,
+            "patch_ms": 2310.811391,
+            "peak_rss_kb": 11720,
+            "stamp": 24
+          },
+          {
+            "arm": "consolidated_partial_summary_replaces_coverage",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 18264.40719,
+            "patch_ms": 2333.184851,
+            "peak_rss_kb": 11380,
+            "stamp": 24
+          },
+          {
+            "arm": "consolidated_partial_summary_replaces_coverage",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17667.96671,
+            "patch_ms": 2292.644706,
+            "peak_rss_kb": 11616,
+            "stamp": 24
+          }
+        ],
+        "size_samples_bytes": [
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272
+        ]
+      },
+      "patch_sql": "CREATE INDEX IF NOT EXISTS ix_pools_exchange_id ON pools(exchange_id);\nCREATE INDEX IF NOT EXISTS ix_pool_managers_exchange_id ON pool_managers(exchange_id);\nCREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_summary ON pool_sync_cursors (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready');\nDROP INDEX IF EXISTS ix_pool_sync_cursors_exchange_coverage;\nDROP VIEW IF EXISTS exchange_sync_status;\nCREATE VIEW IF NOT EXISTS exchange_sync_status AS\nWITH\nsubject_totals AS MATERIALIZED (\n\tSELECT e.id AS exchange_id,\n\t\tCOALESCE((SELECT COUNT(*) FROM pools p WHERE p.exchange_id = e.id), 0)\n\t\t+ COALESCE((SELECT COUNT(*) FROM managed_pools m\n\t\t\tJOIN pool_managers pm ON pm.id = m.manager_id\n\t\t\tWHERE pm.exchange_id = e.id), 0) AS total_pools\n\tFROM exchanges e\n),\ncursor_json AS MATERIALIZED (\n\tSELECT e.id AS exchange_id,\n\t\t(SELECT json_group_object(state, json_array(cnt, min_snap, min_sync))\n\t\t FROM (\n\t\t\tSELECT c.state AS state, COUNT(*) AS cnt,\n\t\t\t\tMIN(COALESCE(c.snapshot_block, -1)) AS min_snap,\n\t\t\t\tMIN(COALESCE(c.synced_through_block, -1)) AS min_sync\n\t\t\tFROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state IN ('catching_up', 'ready')\n\t\t\tGROUP BY c.state\n\t\t\tUNION ALL\n\t\t\tSELECT 'pending', COUNT(*), 0, 0 FROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state = 'pending'\n\t\t\tUNION ALL\n\t\t\tSELECT 'snapshotting', COUNT(*), 0, 0 FROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state = 'snapshotting'\n\t\t\tUNION ALL\n\t\t\tSELECT 'resnapshot_required', COUNT(*), 0, 0 FROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state = 'resnapshot_required'\n\t\t )) AS summary\n\tFROM exchanges e\n),\ncursor_summary AS MATERIALIZED (\n\tSELECT exchange_id,\n\t\tCOALESCE(CAST(json_extract(summary, '$.pending[0]') AS INTEGER), 0) AS pending_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.snapshotting[0]') AS INTEGER), 0) AS snapshotting_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.catching_up[0]') AS INTEGER), 0) AS catching_up_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.ready[0]') AS INTEGER), 0) AS ready_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.resnapshot_required[0]') AS INTEGER), 0) AS resnapshot_required_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.catching_up[1]') AS INTEGER), 0) AS catching_min_snap,\n\t\tCOALESCE(CAST(json_extract(summary, '$.catching_up[2]') AS INTEGER), 0) AS catching_min_sync,\n\t\tCOALESCE(CAST(json_extract(summary, '$.ready[1]') AS INTEGER), 0) AS ready_min_snap,\n\t\tCOALESCE(CAST(json_extract(summary, '$.ready[2]') AS INTEGER), 0) AS ready_min_sync\n\tFROM cursor_json\n),\nliquidity AS MATERIALIZED (\n\tSELECT st.exchange_id AS exchange_id,\n\t\tst.total_pools AS total_pools,\n\t\tcs.pending_pools + CASE WHEN st.total_pools > (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tTHEN st.total_pools - (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tELSE 0 END AS pending_pools,\n\t\tCASE WHEN st.total_pools > (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tTHEN st.total_pools - (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tELSE 0 END AS missing_cursor_pools,\n\t\tcs.snapshotting_pools AS snapshotting_pools,\n\t\tcs.catching_up_pools AS catching_up_pools,\n\t\tcs.ready_pools AS ready_pools,\n\t\tcs.resnapshot_required_pools AS resnapshot_required_pools,\n\t\tst.total_pools - cs.ready_pools AS incomplete_pools,\n\t\tCASE WHEN st.total_pools > 0\n\t\t\tAND (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools) = st.total_pools\n\t\t\tAND (cs.catching_up_pools + cs.ready_pools) = st.total_pools\n\t\t\tAND cs.catching_min_snap >= 0 AND cs.catching_min_sync >= 0\n\t\t\tAND cs.ready_min_snap >= 0 AND cs.ready_min_sync >= 0\n\t\t\tTHEN CASE\n\t\t\t\tWHEN cs.catching_up_pools = 0 THEN cs.ready_min_sync\n\t\t\t\tWHEN cs.ready_pools = 0 THEN cs.catching_min_sync\n\t\t\t\tELSE MIN(cs.catching_min_sync, cs.ready_min_sync)\n\t\t\tEND\n\t\t\tELSE NULL END AS liquidity_coverage_floor,\n\t\tCASE WHEN st.total_pools > 0\n\t\t\tAND (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools) = st.total_pools\n\t\t\tAND (cs.catching_up_pools + cs.ready_pools) = st.total_pools\n\t\t\tAND cs.catching_min_snap >= 0 AND cs.catching_min_sync >= 0\n\t\t\tAND cs.ready_min_snap >= 0 AND cs.ready_min_sync >= 0\n\t\t\tTHEN CASE\n\t\t\t\tWHEN cs.catching_up_pools = 0 THEN cs.ready_min_snap\n\t\t\t\tWHEN cs.ready_pools = 0 THEN cs.catching_min_snap\n\t\t\t\tELSE MIN(cs.catching_min_snap, cs.ready_min_snap)\n\t\t\tEND\n\t\t\tELSE NULL END AS snapshot_floor\n\tFROM subject_totals st LEFT JOIN cursor_summary cs ON cs.exchange_id = st.exchange_id\n)\nSELECT e.id AS exchange_id, e.chain_id AS chain_id, e.name AS name, e.active AS active,\n\tCASE WHEN d.exchange_id IS NULL THEN 0 ELSE 1 END AS discovery_state_present,\n\td.scanned_block AS discovery_scanned_block, d.scanned_hash AS discovery_scanned_hash, d.scanned_origin AS discovery_origin,\n\tCASE WHEN d.covered_from_genesis = 1 THEN 1 ELSE 0 END AS discovery_from_genesis,\n\tCASE WHEN d.scanned_block IS NOT NULL THEN 1 ELSE 0 END AS discovery_scanned,\n\tCOALESCE(l.total_pools, 0) AS total_pools,\n\tCOALESCE(l.pending_pools, 0) AS pending_pools,\n\tCOALESCE(l.missing_cursor_pools, 0) AS missing_cursor_pools,\n\tCOALESCE(l.snapshotting_pools, 0) AS snapshotting_pools,\n\tCOALESCE(l.catching_up_pools, 0) AS catching_up_pools,\n\tCOALESCE(l.ready_pools, 0) AS ready_pools,\n\tCOALESCE(l.resnapshot_required_pools, 0) AS resnapshot_required_pools,\n\tCOALESCE(l.incomplete_pools, 0) AS incomplete_pools,\n\tl.liquidity_coverage_floor AS liquidity_coverage_floor,\n\tl.snapshot_floor AS snapshot_floor,\n\tr.run_id AS run_id, r.writer_epoch AS writer_epoch, r.process_id AS process_id, r.record_origin AS record_origin,\n\tr.fence_device AS fence_device, r.fence_inode AS fence_inode, r.lifecycle AS run_lifecycle, r.mode AS run_mode,\n\tr.observed_head AS run_observed_head, r.stop_reason AS run_stop_reason, r.disposition AS run_disposition,\n\tr.heartbeat_at_ms AS run_heartbeat_at_ms, r.started_at_ms AS run_started_at_ms,\n\tr.record_version AS run_record_version, r.last_error AS run_last_error\nFROM exchanges e\nLEFT JOIN exchange_discovery_state d ON d.exchange_id = e.id\nLEFT JOIN liquidity l ON l.exchange_id = e.id\nLEFT JOIN updater_run_registry r ON r.projection_key = 'pool-exchange:' || e.chain_id || ':' || e.id;",
+      "read": {
+        "arm": "consolidated_partial_summary_replaces_coverage",
+        "explain_filtered": [
+          "MATERIALIZE liquidity",
+          "MATERIALIZE subject_totals",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 5",
+          "SEARCH p USING COVERING INDEX ix_pools_exchange_id (exchange_id=?)",
+          "CORRELATED SCALAR SUBQUERY 6",
+          "SEARCH pm USING COVERING INDEX ix_pool_managers_exchange_id (exchange_id=?)",
+          "SEARCH m USING COVERING INDEX ix_managed_pools_manager_id (manager_id=?)",
+          "MATERIALIZE cursor_summary",
+          "MATERIALIZE cursor_json",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 9",
+          "CO-ROUTINE (subquery-10)",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_summary (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "SCAN (subquery-10)",
+          "SCAN cursor_json",
+          "SCAN st",
+          "BLOOM FILTER ON cs (exchange_id=?)",
+          "SEARCH cs USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "SCAN l LEFT-JOIN"
+        ],
+        "explain_full": [
+          "MATERIALIZE liquidity",
+          "MATERIALIZE subject_totals",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 5",
+          "SEARCH p USING COVERING INDEX ix_pools_exchange_id (exchange_id=?)",
+          "CORRELATED SCALAR SUBQUERY 6",
+          "SEARCH pm USING COVERING INDEX ix_pool_managers_exchange_id (exchange_id=?)",
+          "SEARCH m USING COVERING INDEX ix_managed_pools_manager_id (manager_id=?)",
+          "MATERIALIZE cursor_summary",
+          "MATERIALIZE cursor_json",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 9",
+          "CO-ROUTINE (subquery-10)",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_summary (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "SCAN (subquery-10)",
+          "SCAN cursor_json",
+          "SCAN st",
+          "BLOOM FILTER ON cs (exchange_id=?)",
+          "SEARCH cs USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON l (exchange_id=?)",
+          "SEARCH l USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN"
+        ],
+        "explain_full_view_joins": [
+          "MATERIALIZE liquidity",
+          "MATERIALIZE subject_totals",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 5",
+          "SEARCH p USING COVERING INDEX ix_pools_exchange_id (exchange_id=?)",
+          "CORRELATED SCALAR SUBQUERY 6",
+          "SEARCH pm USING COVERING INDEX ix_pool_managers_exchange_id (exchange_id=?)",
+          "SEARCH m USING COVERING INDEX ix_managed_pools_manager_id (manager_id=?)",
+          "MATERIALIZE cursor_summary",
+          "MATERIALIZE cursor_json",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 9",
+          "CO-ROUTINE (subquery-10)",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_summary (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "SCAN (subquery-10)",
+          "SCAN cursor_json",
+          "SCAN st",
+          "BLOOM FILTER ON cs (exchange_id=?)",
+          "SEARCH cs USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON l (exchange_id=?)",
+          "SEARCH l USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH r USING INDEX sqlite_autoindex_updater_run_registry_1 (projection_key=?) LEFT-JOIN"
+        ],
+        "filtered_plan_has_target_table_scan": false,
+        "filtered_rows": 1,
+        "filtered_view": {
+          "median_ms": 404.665099,
+          "p95_ms": 418.511765,
+          "repetitions": 5,
+          "samples_ms": [
+            409.51371,
+            418.511765,
+            399.591462,
+            404.665099,
+            399.201372
+          ]
+        },
+        "full_joins_plan_has_target_table_scan": false,
+        "full_plan_has_target_table_scan": false,
+        "full_view": {
+          "median_ms": 417.636304,
+          "p95_ms": 430.215948,
+          "repetitions": 5,
+          "samples_ms": [
+            416.852474,
+            418.851654,
+            430.215948,
+            411.156462,
+            417.636304
+          ]
+        },
+        "peak_rss_kb": 8236
+      },
+      "write": {
+        "arm": "consolidated_partial_summary_replaces_coverage",
+        "bulk_coverage": {
+          "latency": {
+            "median_ms": 1552.4750090000002,
+            "p95_ms": 1688.195812,
+            "repetitions": 5,
+            "samples_ms": [
+              1688.195812,
+              1563.12025,
+              1536.871846,
+              1552.4750090000002,
+              1520.918586
+            ]
+          },
+          "wal_bytes": {
+            "median_bytes": 62179072.0,
+            "p95_bytes": 62187312.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              62187312.0,
+              62179072.0,
+              62179072.0,
+              62179072.0,
+              62179072.0
+            ]
+          }
+        },
+        "peak_rss_kb": 10404,
+        "pending_state": "pending",
+        "snapshot_batch": {
+          "batch_size": 8192,
+          "begin_latency": {
+            "median_ms": 31.996794,
+            "p95_ms": 35.190591,
+            "repetitions": 5,
+            "samples_ms": [
+              30.070407,
+              31.996794,
+              32.042114,
+              35.190591,
+              31.498972
+            ]
+          },
+          "begin_wal_bytes": {
+            "median_bytes": 840512.0,
+            "p95_bytes": 848752.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              840512.0,
+              848752.0,
+              848752.0,
+              836392.0,
+              832272.0
+            ]
+          },
+          "commit_latency": {
+            "median_ms": 54.57128599999999,
+            "p95_ms": 55.780896000000006,
+            "repetitions": 5,
+            "samples_ms": [
+              49.788720000000005,
+              54.57128599999999,
+              55.780896000000006,
+              50.925077,
+              55.759046
+            ]
+          },
+          "commit_wal_bytes": {
+            "median_bytes": 2443192.0,
+            "p95_bytes": 2480272.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              2480272.0,
+              2443192.0,
+              2451432.0,
+              2443192.0,
+              2439072.0
+            ]
+          },
+          "cycle_latency": {
+            "median_ms": 86.56808,
+            "p95_ms": 87.82301000000001,
+            "repetitions": 5,
+            "samples_ms": [
+              79.859127,
+              86.56808,
+              87.82301000000001,
+              86.115668,
+              87.25801799999999
+            ]
+          }
+        }
+      }
+    },
+    "narrow_current_view": {
+      "arm": "narrow_current_view",
+      "budgets": {
+        "all_pass": false,
+        "checks": {
+          "added_storage_pct_of_mandatory": {
+            "added_bytes": 0.0,
+            "added_pct": 0.0,
+            "budget_pct": 10.0,
+            "candidate_size_bytes": 1838518272.0,
+            "mandatory_size_bytes": 1838518272.0,
+            "pass": true
+          },
+          "bulk_coverage_p95_within_10pct_control": {
+            "budget": 1926.4396327,
+            "control": 1751.3087569999998,
+            "measured": 1948.119492,
+            "pass": false
+          },
+          "bulk_coverage_wal_p95_within_10pct_control": {
+            "budget": 70436379.2,
+            "control": 64033072.0,
+            "measured": 68161312.0,
+            "pass": true
+          },
+          "explain_no_full_table_scans": {
+            "pass": false
+          },
+          "optional_index_build_p95_within_2x_mandatory": {
+            "budget": 30084.208726,
+            "mandatory_median": 15042.104363,
+            "measured": 1688.785481,
+            "pass": true
+          },
+          "read_warm_p95_ms": {
+            "budget": 500.0,
+            "measured": 7174.647475999999,
+            "median_ms": 7143.65323,
+            "pass": false
+          },
+          "snapshot_batch_p95_within_10pct_control": {
+            "budget": 96.8490864,
+            "control": 88.044624,
+            "measured": 113.892111,
+            "pass": false
+          },
+          "snapshot_begin_wal_p95_within_10pct_control": {
+            "budget": 951755.2,
+            "control": 865232.0,
+            "measured": 1108312.0,
+            "pass": false
+          },
+          "snapshot_commit_wal_p95_within_10pct_control": {
+            "budget": 2769087.2,
+            "control": 2517352.0,
+            "measured": 2727472.0,
+            "pass": true
+          },
+          "total_migration_p95_ms": {
+            "budget": 60000.0,
+            "measured_median": 17351.258872,
+            "measured_p95": 17590.934312,
+            "pass": true
+          },
+          "write_peak_rss_within_10pct_control": {
+            "budget": 12760.000000000002,
+            "control": 11600.0,
+            "measured": 10172.0,
+            "pass": true
+          }
+        }
+      },
+      "migration": {
+        "db_size_bytes_median": 1838518272,
+        "db_size_bytes_p95": 1838518272,
+        "latency": {
+          "median_ms": 17351.258872,
+          "p95_ms": 17590.934312,
+          "repetitions": 5,
+          "samples_ms": [
+            16920.907401,
+            17590.934312,
+            17358.164636,
+            17044.429653000003,
+            17351.258872
+          ]
+        },
+        "patch_latency": {
+          "median_ms": 1639.352094,
+          "p95_ms": 1688.785481,
+          "repetitions": 5,
+          "samples_ms": [
+            1668.7742,
+            1606.0195,
+            1688.785481,
+            1629.543308,
+            1639.352094
+          ]
+        },
+        "peak_rss_kb": 11120,
+        "raw_samples": [
+          {
+            "arm": "narrow_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 16920.907401,
+            "patch_ms": 1668.7742,
+            "peak_rss_kb": 10868,
+            "stamp": 24
+          },
+          {
+            "arm": "narrow_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17590.934312,
+            "patch_ms": 1606.0195,
+            "peak_rss_kb": 11120,
+            "stamp": 24
+          },
+          {
+            "arm": "narrow_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17358.164636,
+            "patch_ms": 1688.785481,
+            "peak_rss_kb": 10928,
+            "stamp": 24
+          },
+          {
+            "arm": "narrow_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17044.429653000003,
+            "patch_ms": 1629.543308,
+            "peak_rss_kb": 11060,
+            "stamp": 24
+          },
+          {
+            "arm": "narrow_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17351.258872,
+            "patch_ms": 1639.352094,
+            "peak_rss_kb": 10656,
+            "stamp": 24
+          }
+        ],
+        "size_samples_bytes": [
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272
+        ]
+      },
+      "patch_sql": "CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_state_only ON pool_sync_cursors (exchange_id, state);",
+      "read": {
+        "arm": "narrow_current_view",
+        "explain_filtered": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "SCAN a LEFT-JOIN"
+        ],
+        "explain_full": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON a (exchange_id=?)",
+          "SEARCH a USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN"
+        ],
+        "explain_full_view_joins": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON a (exchange_id=?)",
+          "SEARCH a USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH r USING INDEX sqlite_autoindex_updater_run_registry_1 (projection_key=?) LEFT-JOIN"
+        ],
+        "filtered_plan_has_target_table_scan": true,
+        "filtered_rows": 1,
+        "filtered_view": {
+          "median_ms": 7134.568263,
+          "p95_ms": 7245.023207,
+          "repetitions": 5,
+          "samples_ms": [
+            7134.568263,
+            7036.659661,
+            7245.023207,
+            7153.25207,
+            7064.082708
+          ]
+        },
+        "full_joins_plan_has_target_table_scan": true,
+        "full_plan_has_target_table_scan": true,
+        "full_view": {
+          "median_ms": 7143.65323,
+          "p95_ms": 7174.647475999999,
+          "repetitions": 5,
+          "samples_ms": [
+            7143.65323,
+            7174.647475999999,
+            7068.791346,
+            7156.886881,
+            7135.188199
+          ]
+        },
+        "peak_rss_kb": 10032
+      },
+      "write": {
+        "arm": "narrow_current_view",
+        "bulk_coverage": {
+          "latency": {
+            "median_ms": 1913.872026,
+            "p95_ms": 1948.119492,
+            "repetitions": 5,
+            "samples_ms": [
+              1948.119492,
+              1913.872026,
+              1940.362229,
+              1906.434489,
+              1899.887396
+            ]
+          },
+          "wal_bytes": {
+            "median_bytes": 68157192.0,
+            "p95_bytes": 68161312.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              68157192.0,
+              68153072.0,
+              68161312.0,
+              68161312.0,
+              68157192.0
+            ]
+          }
+        },
+        "peak_rss_kb": 10172,
+        "pending_state": "pending",
+        "snapshot_batch": {
+          "batch_size": 8192,
+          "begin_latency": {
+            "median_ms": 38.506954,
+            "p95_ms": 46.516434,
+            "repetitions": 5,
+            "samples_ms": [
+              37.362805,
+              38.506954,
+              46.516434,
+              38.266308,
+              38.719349
+            ]
+          },
+          "begin_wal_bytes": {
+            "median_bytes": 1091832.0,
+            "p95_bytes": 1108312.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              1087712.0,
+              1108312.0,
+              1104192.0,
+              1079472.0,
+              1091832.0
+            ]
+          },
+          "commit_latency": {
+            "median_ms": 67.375677,
+            "p95_ms": 69.472279,
+            "repetitions": 5,
+            "samples_ms": [
+              62.353041,
+              69.472279,
+              67.375677,
+              66.101065,
+              67.62550300000001
+            ]
+          },
+          "commit_wal_bytes": {
+            "median_bytes": 2690392.0,
+            "p95_bytes": 2727472.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              2727472.0,
+              2686272.0,
+              2686272.0,
+              2690392.0,
+              2698632.0
+            ]
+          },
+          "cycle_latency": {
+            "median_ms": 106.344852,
+            "p95_ms": 113.892111,
+            "repetitions": 5,
+            "samples_ms": [
+              99.715846,
+              107.979233,
+              113.892111,
+              104.367373,
+              106.344852
+            ]
+          }
+        }
+      }
+    },
+    "optimized_summary_subject": {
+      "arm": "optimized_summary_subject",
+      "budgets": {
+        "all_pass": false,
+        "checks": {
+          "added_storage_pct_of_mandatory": {
+            "added_bytes": 0.0,
+            "added_pct": 0.0,
+            "budget_pct": 10.0,
+            "candidate_size_bytes": 1838518272.0,
+            "mandatory_size_bytes": 1838518272.0,
+            "pass": true
+          },
+          "bulk_coverage_p95_within_10pct_control": {
+            "budget": 1926.4396327,
+            "control": 1751.3087569999998,
+            "measured": 1905.828524,
+            "pass": true
+          },
+          "bulk_coverage_wal_p95_within_10pct_control": {
+            "budget": 70436379.2,
+            "control": 64033072.0,
+            "measured": 70744552.0,
+            "pass": false
+          },
+          "explain_no_full_table_scans": {
+            "pass": true
+          },
+          "optional_index_build_p95_within_2x_mandatory": {
+            "budget": 30084.208726,
+            "mandatory_median": 15042.104363,
+            "measured": 2477.967355,
+            "pass": true
+          },
+          "read_warm_p95_ms": {
+            "budget": 500.0,
+            "measured": 422.121106,
+            "median_ms": 416.581887,
+            "pass": true
+          },
+          "snapshot_batch_p95_within_10pct_control": {
+            "budget": 96.8490864,
+            "control": 88.044624,
+            "measured": 91.562072,
+            "pass": true
+          },
+          "snapshot_begin_wal_p95_within_10pct_control": {
+            "budget": 951755.2,
+            "control": 865232.0,
+            "measured": 848752.0,
+            "pass": true
+          },
+          "snapshot_commit_wal_p95_within_10pct_control": {
+            "budget": 2769087.2,
+            "control": 2517352.0,
+            "measured": 2826352.0,
+            "pass": false
+          },
+          "total_migration_p95_ms": {
+            "budget": 60000.0,
+            "measured_median": 17818.773914,
+            "measured_p95": 18059.89394,
+            "pass": true
+          },
+          "write_peak_rss_within_10pct_control": {
+            "budget": 12760.000000000002,
+            "control": 11600.0,
+            "measured": 10504.0,
+            "pass": true
+          }
+        }
+      },
+      "migration": {
+        "db_size_bytes_median": 1838518272,
+        "db_size_bytes_p95": 1838518272,
+        "latency": {
+          "median_ms": 17818.773914,
+          "p95_ms": 18059.89394,
+          "repetitions": 5,
+          "samples_ms": [
+            18059.89394,
+            17498.829736,
+            17967.694742,
+            17818.773914,
+            17613.767893
+          ]
+        },
+        "patch_latency": {
+          "median_ms": 2271.348954,
+          "p95_ms": 2477.967355,
+          "repetitions": 5,
+          "samples_ms": [
+            2239.62912,
+            2348.7597,
+            2477.967355,
+            2271.348954,
+            2260.221615
+          ]
+        },
+        "peak_rss_kb": 11340,
+        "raw_samples": [
+          {
+            "arm": "optimized_summary_subject",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 18059.89394,
+            "patch_ms": 2239.62912,
+            "peak_rss_kb": 10732,
+            "stamp": 24
+          },
+          {
+            "arm": "optimized_summary_subject",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17498.829736,
+            "patch_ms": 2348.7597,
+            "peak_rss_kb": 10660,
+            "stamp": 24
+          },
+          {
+            "arm": "optimized_summary_subject",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17967.694742,
+            "patch_ms": 2477.967355,
+            "peak_rss_kb": 11120,
+            "stamp": 24
+          },
+          {
+            "arm": "optimized_summary_subject",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17818.773914,
+            "patch_ms": 2271.348954,
+            "peak_rss_kb": 11340,
+            "stamp": 24
+          },
+          {
+            "arm": "optimized_summary_subject",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17613.767893,
+            "patch_ms": 2260.221615,
+            "peak_rss_kb": 10648,
+            "stamp": 24
+          }
+        ],
+        "size_samples_bytes": [
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272
+        ]
+      },
+      "patch_sql": "CREATE INDEX IF NOT EXISTS ix_pools_exchange_id ON pools(exchange_id);\nCREATE INDEX IF NOT EXISTS ix_pool_managers_exchange_id ON pool_managers(exchange_id);\nCREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_summary ON pool_sync_cursors (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready');\nDROP VIEW IF EXISTS exchange_sync_status;\nCREATE VIEW IF NOT EXISTS exchange_sync_status AS\nWITH\nsubject_totals AS MATERIALIZED (\n\tSELECT e.id AS exchange_id,\n\t\tCOALESCE((SELECT COUNT(*) FROM pools p WHERE p.exchange_id = e.id), 0)\n\t\t+ COALESCE((SELECT COUNT(*) FROM managed_pools m\n\t\t\tJOIN pool_managers pm ON pm.id = m.manager_id\n\t\t\tWHERE pm.exchange_id = e.id), 0) AS total_pools\n\tFROM exchanges e\n),\ncursor_json AS MATERIALIZED (\n\tSELECT e.id AS exchange_id,\n\t\t(SELECT json_group_object(state, json_array(cnt, min_snap, min_sync))\n\t\t FROM (\n\t\t\tSELECT c.state AS state, COUNT(*) AS cnt,\n\t\t\t\tMIN(COALESCE(c.snapshot_block, -1)) AS min_snap,\n\t\t\t\tMIN(COALESCE(c.synced_through_block, -1)) AS min_sync\n\t\t\tFROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state IN ('catching_up', 'ready')\n\t\t\tGROUP BY c.state\n\t\t\tUNION ALL\n\t\t\tSELECT 'pending', COUNT(*), 0, 0 FROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state = 'pending'\n\t\t\tUNION ALL\n\t\t\tSELECT 'snapshotting', COUNT(*), 0, 0 FROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state = 'snapshotting'\n\t\t\tUNION ALL\n\t\t\tSELECT 'resnapshot_required', COUNT(*), 0, 0 FROM pool_sync_cursors c\n\t\t\tWHERE c.exchange_id = e.id AND c.state = 'resnapshot_required'\n\t\t )) AS summary\n\tFROM exchanges e\n),\ncursor_summary AS MATERIALIZED (\n\tSELECT exchange_id,\n\t\tCOALESCE(CAST(json_extract(summary, '$.pending[0]') AS INTEGER), 0) AS pending_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.snapshotting[0]') AS INTEGER), 0) AS snapshotting_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.catching_up[0]') AS INTEGER), 0) AS catching_up_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.ready[0]') AS INTEGER), 0) AS ready_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.resnapshot_required[0]') AS INTEGER), 0) AS resnapshot_required_pools,\n\t\tCOALESCE(CAST(json_extract(summary, '$.catching_up[1]') AS INTEGER), 0) AS catching_min_snap,\n\t\tCOALESCE(CAST(json_extract(summary, '$.catching_up[2]') AS INTEGER), 0) AS catching_min_sync,\n\t\tCOALESCE(CAST(json_extract(summary, '$.ready[1]') AS INTEGER), 0) AS ready_min_snap,\n\t\tCOALESCE(CAST(json_extract(summary, '$.ready[2]') AS INTEGER), 0) AS ready_min_sync\n\tFROM cursor_json\n),\nliquidity AS MATERIALIZED (\n\tSELECT st.exchange_id AS exchange_id,\n\t\tst.total_pools AS total_pools,\n\t\tcs.pending_pools + CASE WHEN st.total_pools > (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tTHEN st.total_pools - (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tELSE 0 END AS pending_pools,\n\t\tCASE WHEN st.total_pools > (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tTHEN st.total_pools - (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools)\n\t\t\tELSE 0 END AS missing_cursor_pools,\n\t\tcs.snapshotting_pools AS snapshotting_pools,\n\t\tcs.catching_up_pools AS catching_up_pools,\n\t\tcs.ready_pools AS ready_pools,\n\t\tcs.resnapshot_required_pools AS resnapshot_required_pools,\n\t\tst.total_pools - cs.ready_pools AS incomplete_pools,\n\t\tCASE WHEN st.total_pools > 0\n\t\t\tAND (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools) = st.total_pools\n\t\t\tAND (cs.catching_up_pools + cs.ready_pools) = st.total_pools\n\t\t\tAND cs.catching_min_snap >= 0 AND cs.catching_min_sync >= 0\n\t\t\tAND cs.ready_min_snap >= 0 AND cs.ready_min_sync >= 0\n\t\t\tTHEN CASE\n\t\t\t\tWHEN cs.catching_up_pools = 0 THEN cs.ready_min_sync\n\t\t\t\tWHEN cs.ready_pools = 0 THEN cs.catching_min_sync\n\t\t\t\tELSE MIN(cs.catching_min_sync, cs.ready_min_sync)\n\t\t\tEND\n\t\t\tELSE NULL END AS liquidity_coverage_floor,\n\t\tCASE WHEN st.total_pools > 0\n\t\t\tAND (cs.pending_pools + cs.snapshotting_pools + cs.catching_up_pools + cs.ready_pools + cs.resnapshot_required_pools) = st.total_pools\n\t\t\tAND (cs.catching_up_pools + cs.ready_pools) = st.total_pools\n\t\t\tAND cs.catching_min_snap >= 0 AND cs.catching_min_sync >= 0\n\t\t\tAND cs.ready_min_snap >= 0 AND cs.ready_min_sync >= 0\n\t\t\tTHEN CASE\n\t\t\t\tWHEN cs.catching_up_pools = 0 THEN cs.ready_min_snap\n\t\t\t\tWHEN cs.ready_pools = 0 THEN cs.catching_min_snap\n\t\t\t\tELSE MIN(cs.catching_min_snap, cs.ready_min_snap)\n\t\t\tEND\n\t\t\tELSE NULL END AS snapshot_floor\n\tFROM subject_totals st LEFT JOIN cursor_summary cs ON cs.exchange_id = st.exchange_id\n)\nSELECT e.id AS exchange_id, e.chain_id AS chain_id, e.name AS name, e.active AS active,\n\tCASE WHEN d.exchange_id IS NULL THEN 0 ELSE 1 END AS discovery_state_present,\n\td.scanned_block AS discovery_scanned_block, d.scanned_hash AS discovery_scanned_hash, d.scanned_origin AS discovery_origin,\n\tCASE WHEN d.covered_from_genesis = 1 THEN 1 ELSE 0 END AS discovery_from_genesis,\n\tCASE WHEN d.scanned_block IS NOT NULL THEN 1 ELSE 0 END AS discovery_scanned,\n\tCOALESCE(l.total_pools, 0) AS total_pools,\n\tCOALESCE(l.pending_pools, 0) AS pending_pools,\n\tCOALESCE(l.missing_cursor_pools, 0) AS missing_cursor_pools,\n\tCOALESCE(l.snapshotting_pools, 0) AS snapshotting_pools,\n\tCOALESCE(l.catching_up_pools, 0) AS catching_up_pools,\n\tCOALESCE(l.ready_pools, 0) AS ready_pools,\n\tCOALESCE(l.resnapshot_required_pools, 0) AS resnapshot_required_pools,\n\tCOALESCE(l.incomplete_pools, 0) AS incomplete_pools,\n\tl.liquidity_coverage_floor AS liquidity_coverage_floor,\n\tl.snapshot_floor AS snapshot_floor,\n\tr.run_id AS run_id, r.writer_epoch AS writer_epoch, r.process_id AS process_id, r.record_origin AS record_origin,\n\tr.fence_device AS fence_device, r.fence_inode AS fence_inode, r.lifecycle AS run_lifecycle, r.mode AS run_mode,\n\tr.observed_head AS run_observed_head, r.stop_reason AS run_stop_reason, r.disposition AS run_disposition,\n\tr.heartbeat_at_ms AS run_heartbeat_at_ms, r.started_at_ms AS run_started_at_ms,\n\tr.record_version AS run_record_version, r.last_error AS run_last_error\nFROM exchanges e\nLEFT JOIN exchange_discovery_state d ON d.exchange_id = e.id\nLEFT JOIN liquidity l ON l.exchange_id = e.id\nLEFT JOIN updater_run_registry r ON r.projection_key = 'pool-exchange:' || e.chain_id || ':' || e.id;",
+      "read": {
+        "arm": "optimized_summary_subject",
+        "explain_filtered": [
+          "MATERIALIZE liquidity",
+          "MATERIALIZE subject_totals",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 5",
+          "SEARCH p USING COVERING INDEX ix_pools_exchange_id (exchange_id=?)",
+          "CORRELATED SCALAR SUBQUERY 6",
+          "SEARCH pm USING COVERING INDEX ix_pool_managers_exchange_id (exchange_id=?)",
+          "SEARCH m USING COVERING INDEX ix_managed_pools_manager_id (manager_id=?)",
+          "MATERIALIZE cursor_summary",
+          "MATERIALIZE cursor_json",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 9",
+          "CO-ROUTINE (subquery-10)",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_summary (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "SCAN (subquery-10)",
+          "SCAN cursor_json",
+          "SCAN st",
+          "BLOOM FILTER ON cs (exchange_id=?)",
+          "SEARCH cs USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "SCAN l LEFT-JOIN"
+        ],
+        "explain_full": [
+          "MATERIALIZE liquidity",
+          "MATERIALIZE subject_totals",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 5",
+          "SEARCH p USING COVERING INDEX ix_pools_exchange_id (exchange_id=?)",
+          "CORRELATED SCALAR SUBQUERY 6",
+          "SEARCH pm USING COVERING INDEX ix_pool_managers_exchange_id (exchange_id=?)",
+          "SEARCH m USING COVERING INDEX ix_managed_pools_manager_id (manager_id=?)",
+          "MATERIALIZE cursor_summary",
+          "MATERIALIZE cursor_json",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 9",
+          "CO-ROUTINE (subquery-10)",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_summary (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "SCAN (subquery-10)",
+          "SCAN cursor_json",
+          "SCAN st",
+          "BLOOM FILTER ON cs (exchange_id=?)",
+          "SEARCH cs USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON l (exchange_id=?)",
+          "SEARCH l USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN"
+        ],
+        "explain_full_view_joins": [
+          "MATERIALIZE liquidity",
+          "MATERIALIZE subject_totals",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 5",
+          "SEARCH p USING COVERING INDEX ix_pools_exchange_id (exchange_id=?)",
+          "CORRELATED SCALAR SUBQUERY 6",
+          "SEARCH pm USING COVERING INDEX ix_pool_managers_exchange_id (exchange_id=?)",
+          "SEARCH m USING COVERING INDEX ix_managed_pools_manager_id (manager_id=?)",
+          "MATERIALIZE cursor_summary",
+          "MATERIALIZE cursor_json",
+          "SCAN e",
+          "CORRELATED SCALAR SUBQUERY 9",
+          "CO-ROUTINE (subquery-10)",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_summary (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "UNION ALL",
+          "SEARCH c USING COVERING INDEX ix_pool_sync_cursors_exchange_state (exchange_id=? AND state=?)",
+          "SCAN (subquery-10)",
+          "SCAN cursor_json",
+          "SCAN st",
+          "BLOOM FILTER ON cs (exchange_id=?)",
+          "SEARCH cs USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON l (exchange_id=?)",
+          "SEARCH l USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH r USING INDEX sqlite_autoindex_updater_run_registry_1 (projection_key=?) LEFT-JOIN"
+        ],
+        "filtered_plan_has_target_table_scan": false,
+        "filtered_rows": 1,
+        "filtered_view": {
+          "median_ms": 413.371927,
+          "p95_ms": 442.395903,
+          "repetitions": 5,
+          "samples_ms": [
+            404.560787,
+            400.118605,
+            442.395903,
+            418.728231,
+            413.371927
+          ]
+        },
+        "full_joins_plan_has_target_table_scan": false,
+        "full_plan_has_target_table_scan": false,
+        "full_view": {
+          "median_ms": 416.581887,
+          "p95_ms": 422.121106,
+          "repetitions": 5,
+          "samples_ms": [
+            412.29473,
+            416.581887,
+            414.107875,
+            421.629994,
+            422.121106
+          ]
+        },
+        "peak_rss_kb": 7940
+      },
+      "write": {
+        "arm": "optimized_summary_subject",
+        "bulk_coverage": {
+          "latency": {
+            "median_ms": 1863.066504,
+            "p95_ms": 1905.828524,
+            "repetitions": 5,
+            "samples_ms": [
+              1905.828524,
+              1845.615136,
+              1882.860759,
+              1850.709234,
+              1863.066504
+            ]
+          },
+          "wal_bytes": {
+            "median_bytes": 70744552.0,
+            "p95_bytes": 70744552.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              70740432.0,
+              70740432.0,
+              70744552.0,
+              70744552.0,
+              70744552.0
+            ]
+          }
+        },
+        "peak_rss_kb": 10504,
+        "pending_state": "pending",
+        "snapshot_batch": {
+          "batch_size": 8192,
+          "begin_latency": {
+            "median_ms": 30.209146,
+            "p95_ms": 31.424546,
+            "repetitions": 5,
+            "samples_ms": [
+              30.209146,
+              30.790831,
+              29.859727,
+              29.817446,
+              31.424546
+            ]
+          },
+          "begin_wal_bytes": {
+            "median_bytes": 840512.0,
+            "p95_bytes": 848752.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              840512.0,
+              848752.0,
+              848752.0,
+              836392.0,
+              832272.0
+            ]
+          },
+          "commit_latency": {
+            "median_ms": 58.449333,
+            "p95_ms": 60.771241,
+            "repetitions": 5,
+            "samples_ms": [
+              55.12392,
+              60.771241,
+              58.449333,
+              58.175206,
+              59.40633699999999
+            ]
+          },
+          "commit_wal_bytes": {
+            "median_bytes": 2797512.0,
+            "p95_bytes": 2826352.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              2826352.0,
+              2801632.0,
+              2793392.0,
+              2789272.0,
+              2797512.0
+            ]
+          },
+          "cycle_latency": {
+            "median_ms": 88.30905999999999,
+            "p95_ms": 91.562072,
+            "repetitions": 5,
+            "samples_ms": [
+              85.333066,
+              91.562072,
+              88.30905999999999,
+              87.992652,
+              90.830883
+            ]
+          }
+        }
+      }
+    },
+    "subject_indexes": {
+      "arm": "subject_indexes",
+      "budgets": {
+        "all_pass": false,
+        "checks": {
+          "added_storage_pct_of_mandatory": {
+            "added_bytes": 0.0,
+            "added_pct": 0.0,
+            "budget_pct": 10.0,
+            "candidate_size_bytes": 1838518272.0,
+            "mandatory_size_bytes": 1838518272.0,
+            "pass": true
+          },
+          "bulk_coverage_p95_within_10pct_control": {
+            "budget": 1926.4396327,
+            "control": 1751.3087569999998,
+            "measured": 1720.489385,
+            "pass": true
+          },
+          "bulk_coverage_wal_p95_within_10pct_control": {
+            "budget": 70436379.2,
+            "control": 64033072.0,
+            "measured": 64045432.0,
+            "pass": true
+          },
+          "explain_no_full_table_scans": {
+            "pass": false
+          },
+          "optional_index_build_p95_within_2x_mandatory": {
+            "budget": 30084.208726,
+            "mandatory_median": 15042.104363,
+            "measured": 10.116313,
+            "pass": true
+          },
+          "read_warm_p95_ms": {
+            "budget": 500.0,
+            "measured": 7038.5795,
+            "median_ms": 6959.800328,
+            "pass": false
+          },
+          "snapshot_batch_p95_within_10pct_control": {
+            "budget": 96.8490864,
+            "control": 88.044624,
+            "measured": 92.766311,
+            "pass": true
+          },
+          "snapshot_begin_wal_p95_within_10pct_control": {
+            "budget": 951755.2,
+            "control": 865232.0,
+            "measured": 848752.0,
+            "pass": true
+          },
+          "snapshot_commit_wal_p95_within_10pct_control": {
+            "budget": 2769087.2,
+            "control": 2517352.0,
+            "measured": 2496752.0,
+            "pass": true
+          },
+          "total_migration_p95_ms": {
+            "budget": 60000.0,
+            "measured_median": 14891.707369,
+            "measured_p95": 15442.495715,
+            "pass": true
+          },
+          "write_peak_rss_within_10pct_control": {
+            "budget": 12760.000000000002,
+            "control": 11600.0,
+            "measured": 10320.0,
+            "pass": true
+          }
+        }
+      },
+      "migration": {
+        "db_size_bytes_median": 1838518272,
+        "db_size_bytes_p95": 1838518272,
+        "latency": {
+          "median_ms": 14891.707369,
+          "p95_ms": 15442.495715,
+          "repetitions": 5,
+          "samples_ms": [
+            14790.982977,
+            15442.495715,
+            14605.712681,
+            15133.007549,
+            14891.707369
+          ]
+        },
+        "patch_latency": {
+          "median_ms": 9.009635,
+          "p95_ms": 10.116313,
+          "repetitions": 5,
+          "samples_ms": [
+            10.116313,
+            9.009635,
+            9.524648,
+            8.76351,
+            8.747988
+          ]
+        },
+        "peak_rss_kb": 11244,
+        "raw_samples": [
+          {
+            "arm": "subject_indexes",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 14790.982977,
+            "patch_ms": 10.116313,
+            "peak_rss_kb": 11244,
+            "stamp": 24
+          },
+          {
+            "arm": "subject_indexes",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 15442.495715,
+            "patch_ms": 9.009635,
+            "peak_rss_kb": 11148,
+            "stamp": 24
+          },
+          {
+            "arm": "subject_indexes",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 14605.712681,
+            "patch_ms": 9.524648,
+            "peak_rss_kb": 11000,
+            "stamp": 24
+          },
+          {
+            "arm": "subject_indexes",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 15133.007549,
+            "patch_ms": 8.76351,
+            "peak_rss_kb": 10948,
+            "stamp": 24
+          },
+          {
+            "arm": "subject_indexes",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 14891.707369,
+            "patch_ms": 8.747988,
+            "peak_rss_kb": 10776,
+            "stamp": 24
+          }
+        ],
+        "size_samples_bytes": [
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272
+        ]
+      },
+      "patch_sql": "CREATE INDEX IF NOT EXISTS ix_pools_exchange_id ON pools(exchange_id);\nCREATE INDEX IF NOT EXISTS ix_pool_managers_exchange_id ON pool_managers(exchange_id);",
+      "read": {
+        "arm": "subject_indexes",
+        "explain_filtered": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p USING COVERING INDEX ix_pools_exchange_id",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "SCAN a LEFT-JOIN"
+        ],
+        "explain_full": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p USING COVERING INDEX ix_pools_exchange_id",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON a (exchange_id=?)",
+          "SEARCH a USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN"
+        ],
+        "explain_full_view_joins": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p USING COVERING INDEX ix_pools_exchange_id",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON a (exchange_id=?)",
+          "SEARCH a USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH r USING INDEX sqlite_autoindex_updater_run_registry_1 (projection_key=?) LEFT-JOIN"
+        ],
+        "filtered_plan_has_target_table_scan": true,
+        "filtered_rows": 1,
+        "filtered_view": {
+          "median_ms": 7006.238719999999,
+          "p95_ms": 7025.585485,
+          "repetitions": 5,
+          "samples_ms": [
+            7019.80689,
+            7006.238719999999,
+            6958.507685,
+            7025.585485,
+            6995.241736
+          ]
+        },
+        "full_joins_plan_has_target_table_scan": true,
+        "full_plan_has_target_table_scan": true,
+        "full_view": {
+          "median_ms": 6959.800328,
+          "p95_ms": 7038.5795,
+          "repetitions": 5,
+          "samples_ms": [
+            6949.0746899999995,
+            6959.800328,
+            7029.602435,
+            6928.498815,
+            7038.5795
+          ]
+        },
+        "peak_rss_kb": 9728
+      },
+      "write": {
+        "arm": "subject_indexes",
+        "bulk_coverage": {
+          "latency": {
+            "median_ms": 1691.338766,
+            "p95_ms": 1720.489385,
+            "repetitions": 5,
+            "samples_ms": [
+              1691.338766,
+              1718.475435,
+              1720.489385,
+              1688.272638,
+              1680.227977
+            ]
+          },
+          "wal_bytes": {
+            "median_bytes": 64045432.0,
+            "p95_bytes": 64045432.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              64045432.0,
+              64045432.0,
+              64045432.0,
+              64045432.0,
+              64045432.0
+            ]
+          }
+        },
+        "peak_rss_kb": 10320,
+        "pending_state": "pending",
+        "snapshot_batch": {
+          "batch_size": 8192,
+          "begin_latency": {
+            "median_ms": 32.609826,
+            "p95_ms": 33.150809,
+            "repetitions": 5,
+            "samples_ms": [
+              33.150809,
+              32.844143,
+              32.221526,
+              32.609826,
+              30.646197
+            ]
+          },
+          "begin_wal_bytes": {
+            "median_bytes": 840512.0,
+            "p95_bytes": 848752.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              840512.0,
+              848752.0,
+              848752.0,
+              836392.0,
+              832272.0
+            ]
+          },
+          "commit_latency": {
+            "median_ms": 55.937151,
+            "p95_ms": 60.544785,
+            "repetitions": 5,
+            "samples_ms": [
+              56.288679,
+              55.937151,
+              60.544785,
+              55.93241,
+              55.706414
+            ]
+          },
+          "commit_wal_bytes": {
+            "median_bytes": 2467912.0,
+            "p95_bytes": 2496752.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              2496752.0,
+              2472032.0,
+              2459672.0,
+              2459672.0,
+              2467912.0
+            ]
+          },
+          "cycle_latency": {
+            "median_ms": 88.781294,
+            "p95_ms": 92.766311,
+            "repetitions": 5,
+            "samples_ms": [
+              89.43948800000001,
+              88.781294,
+              92.766311,
+              88.542236,
+              86.352611
+            ]
+          }
+        }
+      }
+    },
+    "summary_current_view": {
+      "arm": "summary_current_view",
+      "budgets": {
+        "all_pass": false,
+        "checks": {
+          "added_storage_pct_of_mandatory": {
+            "added_bytes": 0.0,
+            "added_pct": 0.0,
+            "budget_pct": 10.0,
+            "candidate_size_bytes": 1838518272.0,
+            "mandatory_size_bytes": 1838518272.0,
+            "pass": true
+          },
+          "bulk_coverage_p95_within_10pct_control": {
+            "budget": 1926.4396327,
+            "control": 1751.3087569999998,
+            "measured": 1986.76421,
+            "pass": false
+          },
+          "bulk_coverage_wal_p95_within_10pct_control": {
+            "budget": 70436379.2,
+            "control": 64033072.0,
+            "measured": 70744552.0,
+            "pass": false
+          },
+          "explain_no_full_table_scans": {
+            "pass": false
+          },
+          "optional_index_build_p95_within_2x_mandatory": {
+            "budget": 30084.208726,
+            "mandatory_median": 15042.104363,
+            "measured": 2283.1593190000003,
+            "pass": true
+          },
+          "read_warm_p95_ms": {
+            "budget": 500.0,
+            "measured": 7156.224015000001,
+            "median_ms": 7033.494602,
+            "pass": false
+          },
+          "snapshot_batch_p95_within_10pct_control": {
+            "budget": 96.8490864,
+            "control": 88.044624,
+            "measured": 96.29644,
+            "pass": true
+          },
+          "snapshot_begin_wal_p95_within_10pct_control": {
+            "budget": 951755.2,
+            "control": 865232.0,
+            "measured": 848752.0,
+            "pass": true
+          },
+          "snapshot_commit_wal_p95_within_10pct_control": {
+            "budget": 2769087.2,
+            "control": 2517352.0,
+            "measured": 2826352.0,
+            "pass": false
+          },
+          "total_migration_p95_ms": {
+            "budget": 60000.0,
+            "measured_median": 17367.023528,
+            "measured_p95": 17950.925243,
+            "pass": true
+          },
+          "write_peak_rss_within_10pct_control": {
+            "budget": 12760.000000000002,
+            "control": 11600.0,
+            "measured": 10064.0,
+            "pass": true
+          }
+        }
+      },
+      "migration": {
+        "db_size_bytes_median": 1838518272,
+        "db_size_bytes_p95": 1838518272,
+        "latency": {
+          "median_ms": 17367.023528,
+          "p95_ms": 17950.925243,
+          "repetitions": 5,
+          "samples_ms": [
+            17950.925243,
+            17303.065536,
+            17458.345563000003,
+            17329.771295,
+            17367.023528
+          ]
+        },
+        "patch_latency": {
+          "median_ms": 2247.65923,
+          "p95_ms": 2283.1593190000003,
+          "repetitions": 5,
+          "samples_ms": [
+            2240.46768,
+            2283.1593190000003,
+            2247.65923,
+            2275.4783270000003,
+            2213.540336
+          ]
+        },
+        "peak_rss_kb": 11740,
+        "raw_samples": [
+          {
+            "arm": "summary_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17950.925243,
+            "patch_ms": 2240.46768,
+            "peak_rss_kb": 11740,
+            "stamp": 24
+          },
+          {
+            "arm": "summary_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17303.065536,
+            "patch_ms": 2283.1593190000003,
+            "peak_rss_kb": 11484,
+            "stamp": 24
+          },
+          {
+            "arm": "summary_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17458.345563000003,
+            "patch_ms": 2247.65923,
+            "peak_rss_kb": 11228,
+            "stamp": 24
+          },
+          {
+            "arm": "summary_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17329.771295,
+            "patch_ms": 2275.4783270000003,
+            "peak_rss_kb": 11260,
+            "stamp": 24
+          },
+          {
+            "arm": "summary_current_view",
+            "db_size_bytes": 1838518272,
+            "migration_ms": 17367.023528,
+            "patch_ms": 2213.540336,
+            "peak_rss_kb": 11488,
+            "stamp": 24
+          }
+        ],
+        "size_samples_bytes": [
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272,
+          1838518272
+        ]
+      },
+      "patch_sql": "CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_summary ON pool_sync_cursors (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready');",
+      "read": {
+        "arm": "summary_current_view",
+        "explain_filtered": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "SCAN a LEFT-JOIN"
+        ],
+        "explain_full": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON a (exchange_id=?)",
+          "SEARCH a USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN"
+        ],
+        "explain_full_view_joins": [
+          "MATERIALIZE aggregate",
+          "CO-ROUTINE subjects",
+          "COMPOUND QUERY",
+          "LEFT-MOST SUBQUERY",
+          "SCAN p",
+          "UNION ALL",
+          "SCAN m USING COVERING INDEX ix_managed_pools_manager_id",
+          "SEARCH pm USING INTEGER PRIMARY KEY (rowid=?)",
+          "SCAN s",
+          "SEARCH c USING INDEX sqlite_autoindex_pool_sync_cursors_1 (subject_kind=? AND subject_id=?) LEFT-JOIN",
+          "USE TEMP B-TREE FOR GROUP BY",
+          "SCAN e",
+          "SEARCH d USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN",
+          "BLOOM FILTER ON a (exchange_id=?)",
+          "SEARCH a USING AUTOMATIC COVERING INDEX (exchange_id=?) LEFT-JOIN",
+          "SEARCH r USING INDEX sqlite_autoindex_updater_run_registry_1 (projection_key=?) LEFT-JOIN"
+        ],
+        "filtered_plan_has_target_table_scan": true,
+        "filtered_rows": 1,
+        "filtered_view": {
+          "median_ms": 7062.1202490000005,
+          "p95_ms": 7132.083600999999,
+          "repetitions": 5,
+          "samples_ms": [
+            6921.891169,
+            7132.083600999999,
+            7062.1202490000005,
+            6994.1206569999995,
+            7079.3388110000005
+          ]
+        },
+        "full_joins_plan_has_target_table_scan": true,
+        "full_plan_has_target_table_scan": true,
+        "full_view": {
+          "median_ms": 7033.494602,
+          "p95_ms": 7156.224015000001,
+          "repetitions": 5,
+          "samples_ms": [
+            7062.268023,
+            7001.792889,
+            7156.224015000001,
+            7033.494602,
+            6954.978258
+          ]
+        },
+        "peak_rss_kb": 9744
+      },
+      "write": {
+        "arm": "summary_current_view",
+        "bulk_coverage": {
+          "latency": {
+            "median_ms": 1905.887155,
+            "p95_ms": 1986.76421,
+            "repetitions": 5,
+            "samples_ms": [
+              1883.129386,
+              1905.887155,
+              1986.76421,
+              1911.372633,
+              1903.789783
+            ]
+          },
+          "wal_bytes": {
+            "median_bytes": 70744552.0,
+            "p95_bytes": 70744552.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              70740432.0,
+              70740432.0,
+              70744552.0,
+              70744552.0,
+              70744552.0
+            ]
+          }
+        },
+        "peak_rss_kb": 10064,
+        "pending_state": "pending",
+        "snapshot_batch": {
+          "batch_size": 8192,
+          "begin_latency": {
+            "median_ms": 33.771164999999996,
+            "p95_ms": 36.167625,
+            "repetitions": 5,
+            "samples_ms": [
+              33.771164999999996,
+              31.563089,
+              31.787606000000004,
+              33.836247,
+              36.167625
+            ]
+          },
+          "begin_wal_bytes": {
+            "median_bytes": 840512.0,
+            "p95_bytes": 848752.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              840512.0,
+              848752.0,
+              848752.0,
+              836392.0,
+              832272.0
+            ]
+          },
+          "commit_latency": {
+            "median_ms": 60.128815,
+            "p95_ms": 61.248733,
+            "repetitions": 5,
+            "samples_ms": [
+              57.658454,
+              61.248733,
+              58.995017,
+              60.71096,
+              60.128815
+            ]
+          },
+          "commit_wal_bytes": {
+            "median_bytes": 2797512.0,
+            "p95_bytes": 2826352.0,
+            "repetitions": 5,
+            "samples_bytes": [
+              2826352.0,
+              2801632.0,
+              2793392.0,
+              2789272.0,
+              2797512.0
+            ]
+          },
+          "cycle_latency": {
+            "median_ms": 92.811822,
+            "p95_ms": 96.29644,
+            "repetitions": 5,
+            "samples_ms": [
+              91.429619,
+              92.811822,
+              90.782623,
+              94.547207,
+              96.29644
+            ]
+          }
+        }
+      }
+    }
+  },
+  "fixture": {
+    "basis": "frozen V1_BASELINE_DDL v23 schema + stamp 23",
+    "generation_ms": 28995.312588,
+    "row_counts": {
+      "cursor_less_managed_pools": 7,
+      "cursor_less_pools": 60,
+      "cursors": 3530153,
+      "cursors_by_state": [
+        [
+          "catching_up",
+          46006
+        ],
+        [
+          "discovered",
+          51004
+        ],
+        [
+          "ready",
+          3432141
+        ],
+        [
+          "resnapshot_required",
+          601
+        ],
+        [
+          "snapshotting",
+          401
+        ]
+      ],
+      "exchanges": 20,
+      "foreign_key_violations": 0,
+      "managed_pools": 3500010,
+      "pool_managers": 19,
+      "pools": 30210,
+      "run_registry_rows": 2
+    },
+    "seed": "exch-v24-status-bench-seed-1",
+    "sha256": "245395672b3b386cd52ed21040e609054f060fdd477d7a12ba45749ccd1d5490",
+    "size_bytes": 1086296064
+  },
+  "host": {
+    "cpu_model": "AMD Ryzen 9 5900X 12-Core Processor",
+    "host_class": "4 vCPU, 8 GiB RAM, local SSD",
+    "kernel": "7.3.6-300.fc45.x86_64",
+    "logical_cpus": 8,
+    "mem_total_gib": 62.68083953857422,
+    "mem_total_kb": 65725624,
+    "profile": "release-tests (opt-level=3, lto=false, debug_assertions off)",
+    "timestamp_unix_ms": 1797382916254
+  },
+  "mandatory_arm": {
+    "db_size_bytes_median": 1838518272,
+    "digest": {
+      "composite_digest": "8f4d282d50f815b2f29dd41c5d494f8f4ddb460587a934466ff44b5de284811c",
+      "fixture_seed": "exch-v24-status-bench-seed-1",
+      "harness_sha256": "4517905737472b0e0f6f8062c69f1409a1b94a63be496a58d3e086d3cfc2feff",
+      "mandatory_sql_sha256": "b96f7ae691fe10cd69e4404722ea1558fd9aa68bdd5e8cbb2a6306de54c3ea3f",
+      "procedure_sha256": "2b5e66fdd621a355ed97805fec9af8ebe253e930f8e573cef4ba6792cf6ae2d7",
+      "procedure_version": "v24-sync-status-bench/1"
+    },
+    "latency": {
+      "median_ms": 15042.104363,
+      "p95_ms": 15478.592469,
+      "repetitions": 5,
+      "samples_ms": [
+        14835.117732,
+        14774.810562,
+        15042.104363,
+        15052.492643,
+        15478.592469
+      ]
+    },
+    "patch_latency": {
+      "median_ms": 0.0,
+      "p95_ms": 0.0,
+      "repetitions": 5,
+      "samples_ms": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "peak_rss_kb": 11348,
+    "raw_samples": [
+      {
+        "arm": "mandatory",
+        "db_size_bytes": 1838518272,
+        "migration_ms": 14835.117732,
+        "patch_ms": 0.0,
+        "peak_rss_kb": 10864,
+        "stamp": 24
+      },
+      {
+        "arm": "mandatory",
+        "db_size_bytes": 1838518272,
+        "migration_ms": 14774.810562,
+        "patch_ms": 0.0,
+        "peak_rss_kb": 10812,
+        "stamp": 24
+      },
+      {
+        "arm": "mandatory",
+        "db_size_bytes": 1838518272,
+        "migration_ms": 15042.104363,
+        "patch_ms": 0.0,
+        "peak_rss_kb": 11348,
+        "stamp": 24
+      },
+      {
+        "arm": "mandatory",
+        "db_size_bytes": 1838518272,
+        "migration_ms": 15052.492643,
+        "patch_ms": 0.0,
+        "peak_rss_kb": 11096,
+        "stamp": 24
+      },
+      {
+        "arm": "mandatory",
+        "db_size_bytes": 1838518272,
+        "migration_ms": 15478.592469,
+        "patch_ms": 0.0,
+        "peak_rss_kb": 11152,
+        "stamp": 24
+      }
+    ],
+    "recorded_unix_ms": 1797382916254,
+    "size_samples_bytes": [
+      1838518272,
+      1838518272,
+      1838518272,
+      1838518272,
+      1838518272
+    ],
+    "sql_file": "rust/crates/foundation/degenbot-db/benches/v24_mandatory_arm.sql"
+  },
+  "procedure_version": "v24-sync-status-bench/1",
+  "production_probe": {
+    "peak_rss_kb": 8644,
+    "read_exchange_status": {
+      "median_ms": 404.540137,
+      "p95_ms": 405.89992,
+      "repetitions": 5,
+      "samples_ms": [
+        404.801943,
+        403.03394999999995,
+        404.540137,
+        401.3971499999999,
+        405.89992
+      ]
+    },
+    "rendered_text_json_bytes": 790
+  },
+  "repetitions": {
+    "measured": 5,
+    "statistic": "median and nearest-rank p95",
+    "warmup": 1
+  },
+  "schema": "degenbot-v24-sync-status-benchmark/1",
+  "selected": {
+    "all_pass": true,
+    "arm": "consolidated_partial_summary_replaces_coverage",
+    "budgets": {
+      "all_pass": true,
+      "checks": {
+        "added_storage_pct_of_mandatory": {
+          "added_bytes": 0.0,
+          "added_pct": 0.0,
+          "budget_pct": 10.0,
+          "candidate_size_bytes": 1838518272.0,
+          "mandatory_size_bytes": 1838518272.0,
+          "pass": true
+        },
+        "bulk_coverage_p95_within_10pct_control": {
+          "budget": 1926.4396327,
+          "control": 1751.3087569999998,
+          "measured": 1688.195812,
+          "pass": true
+        },
+        "bulk_coverage_wal_p95_within_10pct_control": {
+          "budget": 70436379.2,
+          "control": 64033072.0,
+          "measured": 62187312.0,
+          "pass": true
+        },
+        "explain_no_full_table_scans": {
+          "pass": true
+        },
+        "optional_index_build_p95_within_2x_mandatory": {
+          "budget": 30084.208726,
+          "mandatory_median": 15042.104363,
+          "measured": 2367.827988,
+          "pass": true
+        },
+        "read_warm_p95_ms": {
+          "budget": 500.0,
+          "measured": 430.215948,
+          "median_ms": 417.636304,
+          "pass": true
+        },
+        "snapshot_batch_p95_within_10pct_control": {
+          "budget": 96.8490864,
+          "control": 88.044624,
+          "measured": 87.82301000000001,
+          "pass": true
+        },
+        "snapshot_begin_wal_p95_within_10pct_control": {
+          "budget": 951755.2,
+          "control": 865232.0,
+          "measured": 848752.0,
+          "pass": true
+        },
+        "snapshot_commit_wal_p95_within_10pct_control": {
+          "budget": 2769087.2,
+          "control": 2517352.0,
+          "measured": 2480272.0,
+          "pass": true
+        },
+        "total_migration_p95_ms": {
+          "budget": 60000.0,
+          "measured_median": 17667.96671,
+          "measured_p95": 18264.40719,
+          "pass": true
+        },
+        "write_peak_rss_within_10pct_control": {
+          "budget": 12760.000000000002,
+          "control": 11600.0,
+          "measured": 10404.0,
+          "pass": true
+        }
+      }
+    },
+    "recorded_unix_ms": 1797383855012,
+    "selection_rationale": "Selected consolidated_partial_summary_replaces_coverage: all hard read/write/migration/storage budgets passed; chosen by lowest warm read p95 among arms passing all budgets.",
+    "shape": {
+      "indexes": [
+        "ix_pool_sync_cursors_exchange_state (exchange_id, state, subject_kind, subject_id)",
+        "ix_pool_sync_cursors_exchange_summary (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready')",
+        "ix_pools_exchange_id (exchange_id)",
+        "ix_pool_managers_exchange_id (exchange_id)"
+      ],
+      "removed_indexes": [
+        "ix_pool_sync_cursors_exchange_coverage (exchange_id, synced_through_block, subject_kind, subject_id)"
+      ],
+      "view": "optimized correlated subject totals + per-exchange JSON-packed partial-live cursor summary + exchange_state non-live counts"
+    }
+  },
+  "v23_write_control": {
+    "arm": "v23_control",
+    "bulk_coverage": {
+      "latency": {
+        "median_ms": 1677.93618,
+        "p95_ms": 1751.3087569999998,
+        "repetitions": 5,
+        "samples_ms": [
+          1676.521454,
+          1694.513234,
+          1751.3087569999998,
+          1675.638072,
+          1677.93618
+        ]
+      },
+      "wal_bytes": {
+        "median_bytes": 64033072.0,
+        "p95_bytes": 64033072.0,
+        "repetitions": 5,
+        "samples_bytes": [
+          64033072.0,
+          64033072.0,
+          64033072.0,
+          64033072.0,
+          64033072.0
+        ]
+      }
+    },
+    "peak_rss_kb": 11600,
+    "pending_state": "discovered",
+    "snapshot_batch": {
+      "batch_size": 8192,
+      "begin_latency": {
+        "median_ms": 29.607721,
+        "p95_ms": 31.512329,
+        "repetitions": 5,
+        "samples_ms": [
+          30.681188,
+          29.607721,
+          29.206831,
+          31.512329,
+          29.312923
+        ]
+      },
+      "begin_wal_bytes": {
+        "median_bytes": 836392.0,
+        "p95_bytes": 865232.0,
+        "repetitions": 5,
+        "samples_bytes": [
+          865232.0,
+          844632.0,
+          836392.0,
+          828152.0,
+          819912.0
+        ]
+      },
+      "commit_latency": {
+        "median_ms": 55.193801,
+        "p95_ms": 57.094429000000005,
+        "repetitions": 5,
+        "samples_ms": [
+          54.774052,
+          55.193801,
+          51.807997,
+          56.532295000000005,
+          57.094429000000005
+        ]
+      },
+      "commit_wal_bytes": {
+        "median_bytes": 2500872.0,
+        "p95_bytes": 2517352.0,
+        "repetitions": 5,
+        "samples_bytes": [
+          2500872.0,
+          2517352.0,
+          2463792.0,
+          2488512.0,
+          2504992.0
+        ]
+      },
+      "cycle_latency": {
+        "median_ms": 85.45524,
+        "p95_ms": 88.044624,
+        "repetitions": 5,
+        "samples_ms": [
+          85.45524,
+          84.801522,
+          81.014828,
+          88.044624,
+          86.407352
+        ]
+      }
+    }
+  }
+}

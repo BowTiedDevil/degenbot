@@ -514,7 +514,6 @@ mod tests {
                 chain_id: 1,
                 name: "uniswap_v2".to_owned(),
                 active: true,
-                last_update_block: None,
                 factory: Address::ZERO,
                 deployer: None,
             },

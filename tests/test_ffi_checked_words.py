@@ -173,8 +173,8 @@ def test_assemble_v3_tracked_snapshot_without_chain_transport_refused(tmp_path):
             ],
         )
         conn.execute(
-            "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory, deployer) "  # ruff: ignore[line-too-long] -- the expected-output row is one line by construction
-            "VALUES (1, 1, 'uniswap_v3', 1, NULL, ?, NULL)",
+            "INSERT INTO exchanges (id, chain_id, name, active, factory, deployer) "
+            "VALUES (1, 1, 'uniswap_v3', 1, ?, NULL)",
             ["0x1F98431c8aD98523631AE4a59f267346ea31F984"],
         )
         conn.execute(

@@ -275,7 +275,7 @@ impl PoolSyncStore for FakeStore {
             if !self.cursors.contains_key(subject) {
                 self.cursors.insert(
                     *subject,
-                    StoredCursor::new(*subject, PoolSyncState::Discovered, None, None),
+                    StoredCursor::new(*subject, PoolSyncState::Pending, None, None),
                 );
                 inserted += 1;
             }
@@ -300,7 +300,7 @@ impl PoolSyncStore for FakeStore {
             .filter(|cursor| {
                 matches!(
                     cursor.state(),
-                    PoolSyncState::Discovered | PoolSyncState::ResnapshotRequired
+                    PoolSyncState::Pending | PoolSyncState::ResnapshotRequired
                 )
             })
             .take(limit)
@@ -321,7 +321,7 @@ impl PoolSyncStore for FakeStore {
                 })?;
             if !matches!(
                 cursor.state(),
-                PoolSyncState::Discovered | PoolSyncState::ResnapshotRequired
+                PoolSyncState::Pending | PoolSyncState::ResnapshotRequired
             ) {
                 return Err(PoolSyncError::IllegalTransition {
                     subject: label(*subject),
@@ -486,7 +486,7 @@ impl PoolSyncStore for FakeStore {
                 .ok_or_else(|| PoolSyncError::CursorMissing {
                     subject: label(*subject),
                 })?;
-            if cursor.state() == PoolSyncState::Discovered {
+            if cursor.state() == PoolSyncState::Pending {
                 return Err(PoolSyncError::IllegalTransition {
                     subject: label(*subject),
                     from: cursor.state(),
@@ -619,7 +619,7 @@ impl PoolSyncStore for FakeStore {
         let mut uncovered = false;
         for cursor in self.cursors.values() {
             match cursor.state() {
-                PoolSyncState::Discovered => discovered += 1,
+                PoolSyncState::Pending => discovered += 1,
                 PoolSyncState::Snapshotting => snapshotting += 1,
                 PoolSyncState::CatchingUp => catching_up += 1,
                 PoolSyncState::Ready => ready += 1,
@@ -642,6 +642,7 @@ impl PoolSyncStore for FakeStore {
             EXCHANGE,
             total,
             discovered,
+            0,
             snapshotting,
             catching_up,
             ready,
@@ -1425,7 +1426,7 @@ fn stale_pin_behind_a_pending_discard_is_refused() {
     ));
     assert_eq!(
         coordinator.store().cursor(b).state(),
-        PoolSyncState::Discovered
+        PoolSyncState::Pending
     );
     assert_eq!(coordinator.adapter().persisted, []);
 }
@@ -1626,7 +1627,7 @@ fn a_discovery_event_registers_the_pool_and_a_later_batch_snapshots_it() {
         "the pre-existing pool is already caught up"
     );
     assert_eq!(
-        midway.pending_count(),
+        midway.incomplete_count(),
         1,
         "the discovered pool alone makes the exchange incomplete"
     );
@@ -1647,7 +1648,7 @@ fn a_discovery_event_registers_the_pool_and_a_later_batch_snapshots_it() {
         Some(coord(112))
     );
     assert!(report.is_complete_for(coord(120)));
-    assert_eq!(report.pending_count(), 0);
+    assert_eq!(report.incomplete_count(), 0);
 }
 
 /// Boundary-1 finding B1-C1 residual: a snapshot taken at the CURRENT
@@ -1681,7 +1682,7 @@ fn a_constant_head_reaches_ready_instead_of_looping() {
         Some(coord(100))
     );
     assert!(report.is_complete_for(coord(100)));
-    assert_eq!(report.pending_count(), 0);
+    assert_eq!(report.incomplete_count(), 0);
     assert_eq!(report.min_synced_through(), Some(coord(100)));
 }
 
@@ -1959,7 +1960,7 @@ fn a_same_branch_discard_still_refuses_a_pin_behind_it() {
     ));
     assert_eq!(
         coordinator.store().cursor(b).state(),
-        PoolSyncState::Discovered
+        PoolSyncState::Pending
     );
     assert_eq!(coordinator.adapter().persisted, []);
     assert!(coordinator.trace().iter().any(|entry| matches!(
@@ -2016,7 +2017,7 @@ fn fake_store_invalidates_receipts_like_the_shipped_doors() {
         snapshotted(a, 100),
         snapshotted(b, 100),
         snapshotted(c, 9000),
-        StoredCursor::new(d, PoolSyncState::Discovered, None, None),
+        StoredCursor::new(d, PoolSyncState::Pending, None, None),
     ]);
     let positions = |blocks: &[u64]| -> Vec<EventPosition> {
         blocks
@@ -2092,7 +2093,7 @@ fn a_pin_hash_read_failure_returns_the_batch_to_pending() {
     adapter.faults.hash_read_at = Some(110);
     let store = FakeStore::seeded(vec![StoredCursor::new(
         subject,
-        PoolSyncState::Discovered,
+        PoolSyncState::Pending,
         None,
         None,
     )]);
@@ -2150,7 +2151,7 @@ fn a_rolled_back_chunk_guard_does_not_refuse_a_rewound_head() {
     ];
     let store = FakeStore::seeded(vec![
         snapshotted(live, 100),
-        StoredCursor::new(pending, PoolSyncState::Discovered, None, None),
+        StoredCursor::new(pending, PoolSyncState::Pending, None, None),
     ]);
     let mut coordinator = coordinator(adapter, store, 16, &[pending, live]);
 
@@ -2203,7 +2204,7 @@ fn a_same_branch_discard_survives_and_still_refuses_a_pin_behind_it() {
     adapter.events = vec![FakeAdapter::event(pending, 105, 1, 7)];
     let store = FakeStore::seeded(vec![
         snapshotted(live, 110),
-        StoredCursor::new(pending, PoolSyncState::Discovered, None, None),
+        StoredCursor::new(pending, PoolSyncState::Pending, None, None),
     ]);
     let mut coordinator = coordinator(adapter, store, 16, &[pending, live]);
 
@@ -2280,7 +2281,7 @@ fn an_eighty_thousand_pool_backlog_completes_within_the_production_step_budget()
     let subjects: Vec<PoolSubject> = (1..=BACKLOG_SUBJECTS).map(pool).collect();
     let cursors: Vec<StoredCursor> = subjects
         .iter()
-        .map(|subject| StoredCursor::new(*subject, PoolSyncState::Discovered, None, None))
+        .map(|subject| StoredCursor::new(*subject, PoolSyncState::Pending, None, None))
         .collect();
     let batch_size = degenbot_pool_updater::coordinator_run::DEFAULT_SNAPSHOT_BATCH_SIZE;
     let max_steps = degenbot_pool_updater::coordinator_run::MAX_STEPS;
@@ -2301,7 +2302,7 @@ fn an_eighty_thousand_pool_backlog_completes_within_the_production_step_budget()
 
     assert_eq!(view.total(), BACKLOG_VIEW);
     assert_eq!(view.ready(), BACKLOG_VIEW);
-    assert_eq!(view.pending_count(), 0);
+    assert_eq!(view.incomplete_count(), 0);
     assert_eq!(view.min_synced_through(), Some(coord(110)));
     assert_eq!(
         coordinator.adapter().persisted.len(),
@@ -2400,7 +2401,7 @@ fn snapshot_batch_waits_until_bounded_catch_up_reaches_the_head() {
     let adapter = FakeAdapter::new(&[250_000]);
     let store = FakeStore::seeded(vec![
         snapshotted(live, 0),
-        StoredCursor::new(pending, PoolSyncState::Discovered, None, None),
+        StoredCursor::new(pending, PoolSyncState::Pending, None, None),
     ]);
     let mut coordinator = coordinator(adapter, store, 16, &[live, pending]);
 
@@ -2415,7 +2416,7 @@ fn snapshot_batch_waits_until_bounded_catch_up_reaches_the_head() {
         );
         assert_eq!(
             coordinator.store().cursor(pending).state(),
-            PoolSyncState::Discovered,
+            PoolSyncState::Pending,
             "no snapshot begins while catch-up is incomplete"
         );
         assert!(coordinator.adapter().read_pins.is_empty());

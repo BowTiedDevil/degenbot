@@ -1,6 +1,6 @@
 # ADR-120 — Discovery completeness is a two-sided predicate
 
-- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4); amended 2026-12-15 to bind the durable scan frontier and target-scoped UntilTarget completeness (ADR-119 amendment U4/U9; implementation deferred to the named follow-up cards)**
+- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4); amended 2026-12-15 to bind the durable scan frontier and target-scoped UntilTarget completeness (ADR-119 amendment U4/U9); amended 2026-12-16: v24 implements `exchange_discovery_state` (durable frontier + genesis claim), chain-qualified doors, claim-only classification, and target-scoped UntilTarget**
 - Decided: during `ITMPEG` boundary 6
 - Supersedes: nothing
 - Related: [ADR-119](ADR-119-moving-pin-pool-synchronization.md) (the coordinator this predicate governs), [ADR-073](ADR-073-central-dispatch-census.md) (the census whose scan is broader than its rule)
@@ -63,11 +63,12 @@ binds how it is evaluated:
 
 - **Durable scan frontier.** Discovery completeness is evaluated against one
 durable, canonical-hash-bearing per-exchange scan frontier
-`(last_scanned_block, last_scanned_hash, origin)`, not a process-local scan
-receipt. The frontier is separate from per-pool coverage and is never a
-liquidity completeness stamp; `discovered_from_genesis` remains the historical
-start-of-history fact. A frontier rewind/reorg is accepted only after canonical
-verification and classifies affected pools per pool.
+`(scanned_block, scanned_hash, scanned_origin)` in `exchange_discovery_state`,
+not a process-local scan receipt. The table also holds the independent
+historical start-of-history claim `covered_from_genesis`; the frontier is
+separate from per-pool coverage and is never a liquidity completeness stamp.
+A frontier rewind/reorg is accepted only after canonical verification and
+classifies affected pools per pool.
 - **Target-scoped `UntilTarget`.** One-shot completion considers only pools
 discovered at or before the resolved target. Post-target creations remain
 durable pending work for the next invocation/follow and are reported truthfully;
@@ -78,10 +79,34 @@ of factory enumeration for V4 and canonical V3 factories and the undetectable
 withheld `Initialize`; the durable frontier records what was scanned, not proof
 about what the chain withheld.
 
-The current tree implements the boundary-14 predicate over process-local scan
-receipts and the legacy exchange marker split; the frontier and policy changes
-land in the schema/coordinator and cutover follow-up cards named in ADR-119 U11.
-No code is implemented by this amendment.
+At v24 this amendment is implemented; the boundary-14 process-local receipt /
+legacy exchange-marker split is retired. `exchanges` is configuration only
+(`id, chain_id, name, active, factory, deployer`); `discovered_from_genesis` and
+`exchange_scan_frontiers` are replaced by one row per exchange in
+`exchange_discovery_state(exchange_id PRIMARY KEY, covered_from_genesis DEFAULT
+0, scanned_block, scanned_hash, scanned_origin)`.
+
+The two facts are independent and written by column-preserving upserts: the
+frontier writer inserts an absent row with `covered_from_genesis=0` and the
+scanned triple and on conflict updates only the scanned triple; the claim
+writer inserts/updates only `covered_from_genesis=1` and preserves the scanned
+triple. Every read and write door is chain-qualified against `exchanges(chain_id, id)`
+in the same transaction: a wrong-chain or absent exchange returns typed
+`DbError::MissingRow`, writes nothing, and is never classified as `never_scanned`
+or genesis.
+
+Absent row means never scanned. A present row with `covered_from_genesis=1` and
+a NULL scanned triple is the valid positive claim-only state: `exchange_sync_status`
+exposes `discovery_state_present=1`, `discovery_from_genesis=1`,
+`discovery_scanned=0` with NULL scanned fields, and `degenbot pool status` /
+`degenbot database status` classify it as `claim_only` and render
+`from genesis: yes; scan frontier unavailable (claim retained)` — never `never scanned`.
+`frontier_unavailable` defensively preserves a present row with
+`covered_from_genesis=0` and a NULL triple; `scanned` names a non-null triple.
+Target-scoped `UntilTarget` is implemented: completion considers only pools
+discovered at or before the resolved target, post-target creations remain
+durable pending work, and `Forever` absorbs continuous churn. P1–P4 and known
+limits 1–5 are unchanged.
 
 ## Known limits
 
