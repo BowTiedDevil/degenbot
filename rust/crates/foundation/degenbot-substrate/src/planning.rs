@@ -510,6 +510,24 @@ impl Workspace {
         self.state.pool_reserves(pool_id)
     }
 
+    /// The admitted registry behind this scope — the READ-ONLY view of what an
+    /// admission actually registered.
+    ///
+    /// Admission writes through `register_with_state`, so a probe that wants
+    /// the identity slice or the storage-view layout the state owner serves
+    /// for an admitted address must read THAT state; rebuilding the params in a
+    /// second `BotState` would observe the reconstruction, not the write.
+    ///
+    /// Gated because no production caller needs the registry: `cfg(test)` for
+    /// the crate's own probes, and the declared `test-fixtures` door for a
+    /// foreign test (the two directions the seed door beside it already
+    /// serves).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub fn bot_state(&self) -> &BotState {
+        &self.state
+    }
+
     /// Declare a cycle from family-tagged hops (cycle order = hop order).
     /// Hops referencing unadmitted pools stay invalid for this scope
     /// (dropped loudly at resolve, never admitted lazily). Returns the
@@ -635,6 +653,105 @@ fn classify_verbose(
 impl Default for Workspace {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The ONE Aerodrome volatile fixture the INV 676HC6 probe edge shares.
+///
+/// The edge has two sides describing the same pool: the substrate probe admits
+/// it through [`crate::PoolIngress::admit`], and the builder target in
+/// `degenbot-bot` constructs it through `pool_builder::build_aerodrome_v2`.
+/// Describing it separately on each side let the two descriptions drift onto
+/// different addresses, which is the class this module retires: one home for the
+/// pool, its token pair, the factory, the identity, the reserves, the fee and the
+/// decimals.
+///
+/// The pool address is the EIP-1167 clone address the shipped Base (`8453`)
+/// `Aerodrome V2` row would deploy for the token pair — computed through the
+/// same `degenbot_uniswap::create2` helper the builder's parity guard uses — so
+/// the fixture names a pair that could exist on chain, not an arbitrary address.
+///
+/// Gated like the accessor above it: `cfg(test)` for the crate's own probes and
+/// the declared `test-fixtures` door for the foreign builder target.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod aerodrome_volatile_fixture {
+    use alloy::primitives::aliases::U112;
+    use alloy::primitives::{address, Address};
+    use degenbot_uniswap::dex_identity::DexVariant;
+    use degenbot_uniswap::{create2, deployments};
+
+    /// The chain the shipped `Aerodrome V2` deployment row lives on (Base).
+    pub const CHAIN_ID: u64 = 8453;
+    /// The chain head every probe read is served at.
+    pub const BLOCK: u64 = 19_000_000;
+    /// The shipped Base Aerodrome `PoolFactory`.
+    pub const FACTORY: Address = address!("420DD381b31aEf6683db6B902084cB0FFECe40Da");
+    /// That row's EIP-1167 clone implementation — the pair contract template.
+    pub const IMPLEMENTATION: Address = address!("A4e46b4f701c62e14DF11B48dCe76A7d793CD6d7");
+    /// The fixture pair's first token.
+    pub const TOKEN0: Address = address!("1111111111111111111111111111111111111111");
+    /// The fixture pair's second token.
+    pub const TOKEN1: Address = address!("2222222222222222222222222222222222222222");
+    /// The clone address `(TOKEN0, TOKEN1, volatile)` derives at `FACTORY` —
+    /// the pool both probe sides describe.
+    pub const POOL: Address = address!("77847920ce92a62be356a364130719654748521c");
+
+    /// One Aerodrome VOLATILE pair and every fact both probe sides read.
+    #[derive(Clone, Copy, Debug)]
+    pub struct AerodromeVolatileFixture {
+        /// The pair contract — the CREATE2 clone address for `token0`/`token1`.
+        pub pool: Address,
+        /// The pair's first token.
+        pub token0: Address,
+        /// The pair's second token.
+        pub token1: Address,
+        /// The `PoolFactory` that deployed (or would deploy) the pair.
+        pub factory: Address,
+        /// The DEX+variant the pair's `stable()` flag selects.
+        pub variant: DexVariant,
+        /// The pair's `stable()` answer (false — the volatile invariant).
+        pub stable: bool,
+        /// The pair's `getReserves()` answer, token0 side.
+        pub reserve0: U112,
+        /// The pair's `getReserves()` answer, token1 side.
+        pub reserve1: U112,
+        /// The factory's `getFee` answer, as a CHARGED fraction numerator.
+        pub fee_numerator: u64,
+        /// That fraction's denominator (`10_000` — Aerodrome's).
+        pub fee_denominator: u64,
+        /// Token0's ERC-20 decimal count.
+        pub token0_decimals: u8,
+        /// Token1's ERC-20 decimal count.
+        pub token1_decimals: u8,
+        /// The block every probe read is stamped with.
+        pub block: u64,
+    }
+
+    /// The shared fixture.
+    ///
+    /// Infallible: every input is a constant, and
+    /// [`deployments::resolve_deployer`] answers the row's effective deployer
+    /// (the factory itself for this deployment).
+    #[must_use]
+    pub fn aerodrome_volatile() -> AerodromeVolatileFixture {
+        let deployer = deployments::resolve_deployer(CHAIN_ID, FACTORY);
+        let pool =
+            create2::compute_aerodrome_v2_address(deployer, TOKEN0, TOKEN1, false, IMPLEMENTATION);
+        AerodromeVolatileFixture {
+            pool,
+            token0: TOKEN0,
+            token1: TOKEN1,
+            factory: FACTORY,
+            variant: DexVariant::AerodromeV2Volatile,
+            stable: false,
+            reserve0: U112::from(500_000u64),
+            reserve1: U112::from(1_000u64),
+            fee_numerator: 30,
+            fee_denominator: 10_000,
+            token0_decimals: 18,
+            token1_decimals: 6,
+            block: BLOCK,
+        }
     }
 }
 

@@ -687,6 +687,277 @@ fn prefix_cache_chains_through_v2_hops() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// T1 probe (INV 676HC6): profit-envelope prefix-cache key SCOPE.
+//
+// `compose_path_bound` clears its content-key chain whenever a hop is
+// non-chainable (only `HopMath::V2` and `ConcentratedLiquidity` produce a
+// `HopCacheKey`; weighted/stable/curve/reserve-cap fall into `_ => None`), but
+// the value it stores under the surviving SUFFIX key is the hull composed over
+// EVERY hop `0..=k`. Two paths that share only the chainable suffix therefore
+// share an entry composed over a different PREFIX. The probes below drive one
+// shared `PrefixCache` at one epoch with `A = [Weighted, V2(R)]` and then
+// `B = [Weighted, V2(R)]`: the weighted hop sits in the key chain's blind spot,
+// so B's V2 tail carries the same content key as A's tail.
+// ---------------------------------------------------------------------------
+
+/// The probe's input ladder: `x` values inside the weighted leaf's
+/// 30%-of-`balance_in` window (3e14 for a 1e15 input reserve).
+const PROBE_PROFIT_X_LADDER: [u64; 15] = [
+    1,
+    10,
+    1_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    200_000_000_000_000,
+    300_000_000_000_000,
+];
+
+/// The Balancer weighted leaf's true output for a native input (unit scaling
+/// factors) — the oracle, mirroring `simulate_balancer_weighted_hop`.
+fn probe_weighted_true_out(
+    native_in: U256,
+    balance_in: U256,
+    balance_out: U256,
+    weight_in: U256,
+    weight_out: U256,
+    swap_fee: U256,
+) -> Option<U256> {
+    use degenbot_math::balancer::constants::PowVersion;
+    use degenbot_math::balancer::fixed_point::mul_up;
+    use degenbot_math::balancer::weighted_math::calc_out_given_in;
+
+    if native_in.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let fee = mul_up(native_in, swap_fee).ok()?;
+    calc_out_given_in(
+        balance_in,
+        weight_in,
+        balance_out,
+        weight_out,
+        native_in - fee,
+        PowVersion::V2,
+    )
+    .ok()
+}
+
+/// The `[Weighted, V2]` path's true-profit oracle: `max_x [V2(Weighted(x)) − x]`
+/// over the ladder, plus the `x` that achieves it.
+fn probe_true_path_profit(
+    balance_in: U256,
+    balance_out: U256,
+    swap_fee: U256,
+    v2: &IntHopState,
+) -> (U256, U256) {
+    use degenbot_math::balancer::constants::ONE;
+
+    let half = ONE / U256::from(2u64);
+    let mut best = (U256::ZERO, U256::ZERO);
+    for &x in &PROBE_PROFIT_X_LADDER {
+        let x = U256::from(x);
+        let Some(y1) = probe_weighted_true_out(x, balance_in, balance_out, half, half, swap_fee)
+        else {
+            continue;
+        };
+        let Some(y2) = narrow512(mobius(v2.reserve_in, v2.reserve_out, 997, 1000, y1)) else {
+            continue;
+        };
+        if y2 <= x {
+            continue;
+        }
+        let profit = y2 - x;
+        if profit > best.0 {
+            best = (profit, x);
+        }
+    }
+    best
+}
+
+/// One run of the shared-store probe: A populates, B is served.
+struct ProbeSuffixKeyOutcome {
+    warm_a: U256,
+    cold_a: U256,
+    warm_b: U256,
+    cold_b: U256,
+    true_b: U256,
+    x_best: U256,
+    suffix_hits: u64,
+    oracle_at_best: U256,
+}
+
+fn probe_suffix_key_outcome() -> ProbeSuffixKeyOutcome {
+    use degenbot_math::balancer::constants::ONE;
+    use degenbot_pools::solve::gate::{path_profit_bound_with_stats, PrefixCache};
+
+    let swap_fee = U256::from(3u64) * ONE / U256::from(1000u64);
+    let half = ONE / U256::from(2u64);
+    // One input reserve for both weighted hops; A's output reserve is 1e6x
+    // smaller than B's, so the two prefixes price very differently.
+    let balance_in = U256::from(10u64).pow(U256::from(15u64));
+    let a_out = U256::from(10u64).pow(U256::from(18u64));
+    let b_out = U256::from(10u64).pow(U256::from(24u64));
+    let v2 = IntHopState::new(
+        U256::from(10u64).pow(U256::from(24u64)),
+        U256::from(10u64).pow(U256::from(24u64)),
+        997,
+        1000,
+    );
+    let a_views = [
+        Some(HopMath::Weighted {
+            balance_in,
+            balance_out: a_out,
+            weight_in: half,
+            weight_out: half,
+            scaling_in: U256::ONE,
+            scaling_out: U256::ONE,
+        }),
+        Some(HopMath::V2(&v2)),
+    ];
+    let b_views = [
+        Some(HopMath::Weighted {
+            balance_in,
+            balance_out: b_out,
+            weight_in: half,
+            weight_out: half,
+            scaling_in: U256::ONE,
+            scaling_out: U256::ONE,
+        }),
+        Some(HopMath::V2(&v2)),
+    ];
+    // The fixture's hops always derive; `Option` + `expect` is this file's
+    // fail-fast idiom (see the `bound` helper above), so a broken fixture
+    // surfaces as a test failure without a panicking macro.
+    let envelope_bound = |env: Envelope| match env {
+        Envelope::Bound(b) => Some(b),
+        Envelope::Unsupported(_) => None,
+    };
+
+    let cold_a = envelope_bound(path_profit_bound(&a_views, &GateDeps::offline()))
+        .expect("the probe fixture must derive");
+    let cold_b = envelope_bound(path_profit_bound(&b_views, &GateDeps::offline()))
+        .expect("the probe fixture must derive");
+
+    // One shared store, one epoch: A populates the suffix key, then B runs.
+    let store = PrefixCache::new();
+    let warm_a = envelope_bound(path_profit_bound(
+        &a_views,
+        &GateDeps::per_block(1, &store, None, None, SolveRuntimeConfig::default()),
+    ))
+    .expect("the probe fixture must derive");
+    let (warm_b_env, stats_b) = path_profit_bound_with_stats(
+        &b_views,
+        &GateDeps::per_block(1, &store, None, None, SolveRuntimeConfig::default()),
+    );
+    let warm_b = envelope_bound(warm_b_env).expect("the probe fixture must derive");
+
+    let (true_b, x_best) = probe_true_path_profit(balance_in, b_out, swap_fee, &v2);
+    let oracle_at_best = path_output_bound_at(&b_views, &x_best, &SolveRuntimeConfig::default())
+        .expect("B's own hull derives");
+
+    ProbeSuffixKeyOutcome {
+        warm_a,
+        cold_a,
+        warm_b,
+        cold_b,
+        true_b,
+        x_best,
+        suffix_hits: stats_b.prefix_hits,
+        oracle_at_best,
+    }
+}
+
+/// Characterization of CURRENT behavior: the suffix-keyed hit really does
+/// serve a hull composed over a different prefix, and that hull under-cuts the
+/// true path output. This test PINS the defect — fixing the key scope (SP-4)
+/// must update it deliberately.
+#[test]
+fn probe_prefix_cache_suffix_key_leaks_prefix_current_behavior() {
+    let o = probe_suffix_key_outcome();
+    eprintln!(
+        "T1 probe: cold_a={} warm_a={} cold_b={} warm_b={} suffix_hits={} \
+true_b_profit={} x_best={} oracle_at_best={}",
+        o.cold_a, o.warm_a, o.cold_b, o.warm_b, o.suffix_hits, o.true_b, o.x_best, o.oracle_at_best
+    );
+    assert_eq!(
+        o.warm_a, o.cold_a,
+        "populating the store must not move A's own bound"
+    );
+    assert_eq!(
+        o.suffix_hits, 1,
+        "B's V2 tail must hit the suffix key A's tail populated"
+    );
+    assert_ne!(
+        o.warm_b, o.cold_b,
+        "the shared store must move B's bound (cache-observable behavior)"
+    );
+    assert!(
+        o.cold_b >= o.true_b,
+        "the cacheless bound must dominate B's true profit: cold={} true={}",
+        o.cold_b,
+        o.true_b
+    );
+    // CURRENT behavior (the defect under probe): A's prefix hull is served to
+    // B, so B's bound sits BELOW B's own true profit and below the value the
+    // path's own hull yields at the oracle's argmax.
+    assert!(
+        o.warm_b < o.true_b,
+        "characterization: warm_b={} must under-cut true_b={}",
+        o.warm_b,
+        o.true_b
+    );
+    assert!(
+        o.warm_b < o.oracle_at_best,
+        "characterization: warm_b={} must sit below B's own hull at x={}: {}",
+        o.warm_b,
+        o.x_best,
+        o.oracle_at_best
+    );
+    // ...and it is A's hull verbatim, not merely a looser B hull.
+    assert_eq!(
+        o.warm_b, o.cold_a,
+        "characterization: B's warm bound reproduces A's bound, i.e. A's composed \
+prefix hull was served"
+    );
+    // The skip decision that follows: a min-profit floor between the leaked
+    // bound and the true profit skips a path that clears the floor.
+    let floor = U256::from(10u64).pow(U256::from(18u64));
+    assert!(
+        o.warm_b < floor && floor <= o.true_b,
+        "characterization: a floor of {floor} sits between the leaked bound {} and the \
+true profit {} — that path is FALSELY skipped",
+        o.warm_b,
+        o.true_b
+    );
+}
+
+/// The invariant the gate's contract owes (and that the suffix-keyed hit
+/// breaks): the bound must dominate the true path output under a shared cache.
+#[test]
+#[ignore = "T1 probe invariant: fails until the prefix key covers the composed prefix (SP-4)"]
+fn probe_prefix_bound_dominates_true_profit_under_shared_cache() {
+    let o = probe_suffix_key_outcome();
+    eprintln!(
+        "T1 probe invariant: warm_b={} true_b={} x_best={} suffix_hits={}",
+        o.warm_b, o.true_b, o.x_best, o.suffix_hits
+    );
+    assert!(
+        o.warm_b >= o.true_b,
+        "GATE VIOLATION: bound {} < true path profit {} at x={} — the suffix-keyed hit served a hull composed over a different prefix",
+        o.warm_b,
+        o.true_b,
+        o.x_best
+    );
+}
+
 #[test]
 fn bound_dominates_golden_profit_on_heavy_concentrated_liquidity_captures() {
     let mut n_checked = 0u32;
@@ -1292,10 +1563,10 @@ fn dominance_case<F: DominanceFamily>(
 /// The counters accumulate across the WHOLE strategy-driven run (not per case),
 /// so the lower bounds stay the ones the hand-rolled matrix asserted — the same
 /// coverage breadth, now with shrinking.
-// The harness must surface proptest's shrunken minimal shape AS the test
-// failure; a `#[test]` fn has no non-panicking way to report one.
-#[expect(clippy::panic)]
-fn run_dominance_suite<F: DominanceFamily>() {
+// The harness surfaces proptest's shrunken minimal shape AS the test failure by
+// RETURNING it: `TestCaseError` carries the message and a `#[test]` fn
+// propagates the `Result`, so no panicking macro is needed.
+fn run_dominance_suite<F: DominanceFamily>() -> Result<(), TestCaseError> {
     let cfg = SolveRuntimeConfig::default();
     // `TestRunner::run` takes an `Fn` closure, so the run-wide counters live
     // behind a `RefCell` (interior mutability) rather than a captured `&mut`.
@@ -1319,17 +1590,15 @@ fn run_dominance_suite<F: DominanceFamily>() {
     if let Err(err) = runner.run(&F::strategy(), |shape| {
         dominance_case::<F>(&shape, &cfg, &mut counters.borrow_mut())
     }) {
-        match err {
-            prop::test_runner::TestError::Fail(reason, shape) => {
-                panic!(
-                    "{} dominance failed: {reason}\nminimal failing shape: {shape:#?}",
-                    F::NAME
-                );
-            }
+        return Err(match err {
+            prop::test_runner::TestError::Fail(reason, shape) => TestCaseError::fail(format!(
+                "{} dominance failed: {reason}\nminimal failing shape: {shape:#?}",
+                F::NAME
+            )),
             prop::test_runner::TestError::Abort(reason) => {
-                panic!("{} dominance run aborted: {reason}", F::NAME);
+                TestCaseError::fail(format!("{} dominance run aborted: {reason}", F::NAME))
             }
-        }
+        });
     }
 
     let counters = counters.into_inner();
@@ -1351,26 +1620,27 @@ fn run_dominance_suite<F: DominanceFamily>() {
     // its case count (see `DOMINANCE_OLD_CASES`), so the strategy-driven run's
     // coverage breadth is at least as strong as before; `guard_fired > 0`
     // stays the qualitative "the wide matrix reaches the guard at all" witness.
-    assert!(
+    prop_assert!(
         counters.shapes >= 300 * DOMINANCE_OLD_CASES,
         "matrix too small: {} shapes",
         counters.shapes
     );
-    assert!(
+    prop_assert!(
         counters.asserts >= 2_000 * DOMINANCE_OLD_CASES,
         "vacuous matrix: {} assertions",
         counters.asserts
     );
-    assert!(
+    prop_assert!(
         counters.rise_active >= 200 * DOMINANCE_OLD_CASES,
         "the tangent rise was never the active line: {} probes",
         counters.rise_active
     );
-    assert!(
+    prop_assert!(
         counters.guard_fired > 0,
         "the wide matrix never exercised the guard: {} cap-only shapes",
         counters.guard_fired
     );
+    Ok(())
 }
 
 /// The four decimals pairs the Solidly matrix draws (18/18, 6/18, 18/6, 6/6).
@@ -1461,8 +1731,8 @@ impl DominanceFamily for SolidlyFamily {
 }
 
 #[test]
-fn solidly_stable_entry_tangent_dominates_real_leaves() {
-    run_dominance_suite::<SolidlyFamily>();
+fn solidly_stable_entry_tangent_dominates_real_leaves() -> Result<(), TestCaseError> {
+    run_dominance_suite::<SolidlyFamily>()
 }
 
 /// Tightening: on an imbalanced pool the composed bound with the tangent is
@@ -1789,8 +2059,8 @@ impl DominanceFamily for BalancerFamily {
 }
 
 #[test]
-fn balancer_stable_entry_tangent_dominates_real_leaf() {
-    run_dominance_suite::<BalancerFamily>();
+fn balancer_stable_entry_tangent_dominates_real_leaf() -> Result<(), TestCaseError> {
+    run_dominance_suite::<BalancerFamily>()
 }
 
 // ---------------------------------------------------------------------------

@@ -1122,7 +1122,16 @@ mod tests {
     use degenbot_db::ChainPosition;
     use degenbot_db::{ApplyLiquidityAtTick, ExchangeFamily};
     use degenbot_pools::PoolTickCoverage;
-    use degenbot_pools::{FetchedTickWord, TickWordFetchError, TickWordKey, TickWordSource};
+    use degenbot_pools::{
+        pack_v2_reserves_word, AerodromeV2PoolIdentity, FetchedTickWord,
+        RegisterAerodromeV2PoolParams, TickWordFetchError, TickWordKey, TickWordSource,
+        V2PoolIdentity,
+    };
+
+    use crate::planning::aerodrome_volatile_fixture;
+    use crate::{BotState, TrackedSlotKind};
+    use degenbot_core::fee::V2Fee;
+    use degenbot_uniswap::dex_identity::DexVariant;
 
     const CHAIN: i64 = 1;
     const POOL: Address = Address::new([0x11; 20]);
@@ -1463,6 +1472,325 @@ mod tests {
         assert_eq!(ws.pool_id_by_address(&POOL), None);
     }
 
+    // ---------------------------------------------------------------------
+    // INV 676HC6 probe - the V2 admission's identity stamp.
+    //
+    // The V2 solve lane also admits Aerodrome VOLATILE pairs (the reserve-pair
+    // family's second species), but `PoolAdmission::V2`'s `V2Identity` carries
+    // only address + token pair: there is no DEX channel in the request. So
+    // `v2_explicit_state` stamps the V2-neutral default the scope contract says
+    // the CALLER owns (`ExplicitPoolState::V2`'s doc: "the scope never invents
+    // an identity for the pool it admits"). These two probes read that stamp
+    // back from the SAME workspace the admission mutated - identity AND the
+    // storage-view layout the address is served - and compare it with
+    // `aerodrome_volatile_fixture::aerodrome_volatile()`, the ONE fixture both sides of this
+    // edge describe: the same pool, token pair, factory, identity, reserves, fee
+    // and decimals that `degenbot-bot/tests/aerodrome_v2_identity_truth.rs`
+    // feeds to an executed `build_aerodrome_v2`.
+    // ---------------------------------------------------------------------
+
+    /// A canonical Uniswap V2 pair's packed `reserves` word slot - the storage
+    /// index `probe_tracked_storage_slot` serves a `PoolEntry::V2` entry at.
+    const V2_RESERVES_SLOT: u64 = 8;
+
+    /// The identity chain one probe run observed: what the V2 admission
+    /// REGISTERED (read back from the workspace it mutated), and what the state
+    /// owner serves under the fixture's true identity.
+    struct IdentityChain {
+        /// The fixture both probe sides describe.
+        fixture: crate::planning::aerodrome_volatile_fixture::AerodromeVolatileFixture,
+        /// The `(address, token0, token1)` the admitted entry carries.
+        registered_pair: (Address, Address, Address),
+        /// The registered `(variant, factory, stable_swap)`.
+        registered: (DexVariant, Address, bool),
+        /// Whether the registered entry carries an `AerodromeV2PoolIdentity`.
+        has_aerodrome_identity: bool,
+        /// The tracked storage slot the admitted address is served at.
+        slot: Option<TrackedSlotKind>,
+        /// That slot's packed engine word (the reserve-pair word).
+        word: Option<B256>,
+        /// The tracked storage slot the SAME state owner serves the address at
+        /// once it carries the pinned true identity.
+        pinned_slot: Option<TrackedSlotKind>,
+    }
+
+    /// Admit one Aerodrome volatile pair through the V2 lane, then read the
+    /// identity + storage-view layout back from the SAME workspace the
+    /// admission mutated.
+    ///
+    /// Nothing here is reconstructed: `pool_id` is the id the real
+    /// `admit` call returned, and both reads go through the scope's own
+    /// registry (`Workspace::bot_state`), so a regression in
+    /// `register_with_state`'s identity stamp or in the storage-view layout the
+    /// state owner serves for that address fails this probe.
+    async fn observe_identity_chain() -> IdentityChain {
+        let fixture = aerodrome_volatile_fixture::aerodrome_volatile();
+        let ingress = PoolIngress::new(None, None);
+        let mut ws = a_new_workspace();
+        let pool_id = ingress
+            .admit(
+                &mut ws,
+                v2_admission(
+                    fixture.pool,
+                    fixture.reserve0.to::<u128>(),
+                    fixture.reserve1.to::<u128>(),
+                    fixture_fees(&fixture),
+                ),
+                VerifyLevel::default(),
+                fixture.block,
+            )
+            .await
+            .expect("the V2 arm admits the shared Aerodrome volatile fixture");
+        assert_eq!(
+            ws.v2_reserves(pool_id),
+            Some((
+                U256::from(fixture.reserve0),
+                U256::from(fixture.reserve1),
+                fixture.block
+            )),
+            "the admission lands a reserve-pair entry"
+        );
+
+        // The registry the admission wrote through - the observed state, never
+        // a second `BotState` holding params rebuilt from the same inputs.
+        let admitted = ws.bot_state();
+        let identity = admitted
+            .pool_slice::<V2PoolIdentity>(pool_id)
+            .expect("the admitted entry carries a V2 identity");
+        let probe = admitted.probe_tracked_storage_slot(fixture.pool, U256::from(V2_RESERVES_SLOT));
+        let has_aerodrome_identity = admitted
+            .pool_slice::<AerodromeV2PoolIdentity>(pool_id)
+            .is_some();
+        let registered_pair = (identity.address, identity.token0, identity.token1);
+        let registered = (identity.variant, identity.factory, identity.stable_swap);
+
+        // The layout the SAME state owner serves once the address carries the
+        // fixture's own identity: registered through the Aerodrome door with the
+        // fixture's fields, so the truth side is the shared (builder-executed)
+        // fixture rather than a restatement here.
+        let mut truly_registered = BotState::new();
+        truly_registered
+            .register_aerodrome_pool(&RegisterAerodromeV2PoolParams {
+                address: fixture.pool,
+                token0: fixture.token0,
+                token1: fixture.token1,
+                factory: fixture.factory,
+                variant: fixture.variant,
+                stable: fixture.stable,
+                fee: V2Fee::new(fixture.fee_numerator, fixture.fee_denominator)
+                    .expect("the fixture's fee is a legal charged fraction"),
+                token0_decimals: fixture.token0_decimals,
+                token1_decimals: fixture.token1_decimals,
+                reserve0: fixture.reserve0,
+                reserve1: fixture.reserve1,
+                update_block: fixture.block,
+            })
+            .expect("the Aerodrome door admits the same address");
+
+        IdentityChain {
+            fixture,
+            registered_pair,
+            registered,
+            has_aerodrome_identity,
+            slot: probe.as_ref().map(|probe| probe.kind),
+            word: probe.map(|probe| probe.engine_word),
+            pinned_slot: truly_registered
+                .probe_tracked_storage_slot(fixture.pool, U256::from(V2_RESERVES_SLOT))
+                .map(|probe| probe.kind),
+        }
+    }
+
+    /// The directional fee pair the fixture's `getFee` answer maps onto: the
+    /// charged fraction the factory reports, projected onto the retained
+    /// fractions a V2 admission carries.
+    fn fixture_fees(
+        fixture: &aerodrome_volatile_fixture::AerodromeVolatileFixture,
+    ) -> degenbot_core::fee::V2FeePair {
+        let numerator =
+            i64::try_from(fixture.fee_numerator).expect("the fixture fee fits an i64 column");
+        let denominator =
+            i64::try_from(fixture.fee_denominator).expect("the fixture denominator fits an i64");
+        degenbot_core::fee::V2FeePair::from_discovered(
+            Some(numerator),
+            Some(numerator),
+            Some(denominator),
+        )
+    }
+
+    /// The red-side evidence: the whole identity chain, printed so nextest
+    /// carries it in the failing run's output.
+    #[expect(clippy::print_stdout)] // the measured identity chain is the evidence
+    fn print_identity_chain(chain: &IdentityChain) {
+        let fixture = chain.fixture;
+        println!(
+            "INV 676HC6 identity chain\n  \
+             fixture (both probe sides): pool={:?} token0={:?} token1={:?}\n  \
+             fixture identity (degenbot-bot/tests/aerodrome_v2_identity_truth.rs): variant={:?} factory={:?} stable={}\n  \
+             V2 admission registered pair: address={:?} token0={:?} token1={:?}\n  \
+             V2 admission registered identity: variant={:?} factory={:?} stable_swap={}\n  \
+             V2 admission identity slice: V2PoolIdentity (an Aerodrome identity exists: {})\n  \
+             V2 admission storage-view slot-8 layout: {:?} word={:?}\n  \
+             fixture-identity storage-view slot-8 layout: {:?}",
+            fixture.pool,
+            fixture.token0,
+            fixture.token1,
+            fixture.variant,
+            fixture.factory,
+            fixture.stable,
+            chain.registered_pair.0,
+            chain.registered_pair.1,
+            chain.registered_pair.2,
+            chain.registered.0,
+            chain.registered.1,
+            chain.registered.2,
+            chain.has_aerodrome_identity,
+            chain.slot,
+            chain.word,
+            chain.pinned_slot,
+        );
+    }
+
+    /// The fixture is the SAME pool on both sides of the probe edge, and it is a
+    /// pair the shipped Base factory could deploy: the pool address is the clone
+    /// derivation for its own token pair, not an arbitrary constant.
+    fn assert_fixture_is_the_shipped_clone() {
+        let fixture = aerodrome_volatile_fixture::aerodrome_volatile();
+        assert_eq!(
+            fixture.pool,
+            aerodrome_volatile_fixture::POOL,
+            "the fixture pool is the pinned clone address"
+        );
+        assert_eq!(
+            fixture.token0,
+            aerodrome_volatile_fixture::TOKEN0,
+            "token0 is shared"
+        );
+        assert_eq!(
+            fixture.token1,
+            aerodrome_volatile_fixture::TOKEN1,
+            "token1 is shared"
+        );
+        assert_eq!(
+            fixture.factory,
+            aerodrome_volatile_fixture::FACTORY,
+            "the factory is the shipped Base Aerodrome PoolFactory"
+        );
+        assert_eq!(
+            degenbot_uniswap::deployments::implementation_address(
+                aerodrome_volatile_fixture::CHAIN_ID,
+                fixture.factory
+            ),
+            Some(aerodrome_volatile_fixture::IMPLEMENTATION),
+            "the fixture factory's shipped row names the clone implementation the pool was derived with"
+        );
+        assert_eq!(
+            degenbot_uniswap::create2::compute_aerodrome_v2_address(
+                degenbot_uniswap::deployments::resolve_deployer(
+                    aerodrome_volatile_fixture::CHAIN_ID,
+                    fixture.factory
+                ),
+                fixture.token0,
+                fixture.token1,
+                fixture.stable,
+                aerodrome_volatile_fixture::IMPLEMENTATION,
+            ),
+            fixture.pool,
+            "the fixture pool IS the clone address for its own token pair"
+        );
+    }
+
+    /// CHARACTERIZATION (green): pins the identity the V2 admission REGISTERS
+    /// today for the shared Aerodrome volatile fixture, and the storage-view
+    /// layout that follows from it.
+    #[tokio::test]
+    async fn probe_aerodrome_volatile_v2_admission_identity_current_behavior() {
+        assert_fixture_is_the_shipped_clone();
+        let chain = observe_identity_chain().await;
+        print_identity_chain(&chain);
+        let fixture = chain.fixture;
+
+        assert_eq!(
+            chain.registered_pair,
+            (fixture.pool, fixture.token0, fixture.token1),
+            "the admitted entry names the fixture's own pool and token pair"
+        );
+        assert_eq!(
+            chain.registered.0,
+            DexVariant::UniswapV2,
+            "the silent DexVariant default is what a V2 admission registers"
+        );
+        assert_eq!(
+            chain.registered.1,
+            Address::ZERO,
+            "no factory rides the stamp"
+        );
+        assert!(!chain.registered.2, "stable_swap is always false here");
+        assert!(
+            !chain.has_aerodrome_identity,
+            "the entry is PoolEntry::V2, never PoolEntry::AerodromeV2"
+        );
+        assert_eq!(
+            chain.slot,
+            Some(TrackedSlotKind::V2Reserves),
+            "the admitted address is served the canonical V2 reserves word at slot 8"
+        );
+        assert_eq!(
+            chain.word,
+            Some(pack_v2_reserves_word(fixture.reserve0, fixture.reserve1)),
+            "the served word is the Uniswap V2 reserves packing"
+        );
+
+        assert_eq!(
+            fixture.variant,
+            DexVariant::AerodromeV2Volatile,
+            "the fixture's pair is volatile"
+        );
+        assert!(!fixture.stable, "a volatile pair is not stable");
+        assert_eq!(
+            chain.pinned_slot, None,
+            "under the fixture identity the state owner serves no slot-8 layout"
+        );
+
+        assert_ne!(
+            chain.registered.0, fixture.variant,
+            "the variant divergence this probe documents"
+        );
+        assert_ne!(
+            chain.registered.1, fixture.factory,
+            "the factory divergence this probe documents"
+        );
+    }
+
+    /// INVARIANT (expected RED until the root fix lands): the shared Aerodrome
+    /// volatile fixture admitted through the V2 lane carries the fixture's own
+    /// identity and is not served the Uniswap V2 slot-8 layout.
+    #[tokio::test]
+    #[ignore = "INV 676HC6 invariant probe, expected RED: the V2 admission registers UniswapV2/Address::ZERO instead of the fixture's Aerodrome identity"]
+    async fn probe_aerodrome_volatile_v2_admission_identity_invariant() {
+        assert_fixture_is_the_shipped_clone();
+        let chain = observe_identity_chain().await;
+        print_identity_chain(&chain);
+        let fixture = chain.fixture;
+
+        assert_eq!(
+            chain.registered_pair,
+            (fixture.pool, fixture.token0, fixture.token1),
+            "the registered entry should name the fixture's own pool and token pair"
+        );
+        assert_eq!(
+            chain.registered.0, fixture.variant,
+            "the registered identity should carry the fixture's variant"
+        );
+        assert_eq!(
+            chain.registered.1, fixture.factory,
+            "the registered identity should carry the fixture's factory"
+        );
+        assert!(
+            chain.slot.is_none(),
+            "no canonical V2 slot-8 layout should be served for an Aerodrome pair"
+        );
+    }
+
     /// The explicit V3 door's chain read needs a provider; an RPC-less ingress
     /// declines loudly instead of inventing scalars.
     #[tokio::test]
@@ -1496,11 +1824,14 @@ mod tests {
         reserve1: u128,
         fees: degenbot_core::fee::V2FeePair,
     ) -> PoolAdmission {
+        // The token pair is the shared probe fixture's, so every V2 admission in
+        // this module and the foreign builder target describe one pair.
+        let fixture = aerodrome_volatile_fixture::aerodrome_volatile();
         PoolAdmission::V2 {
             identity: V2Identity {
                 address,
-                token0: Address::new([0x02; 20]),
-                token1: Address::new([0x03; 20]),
+                token0: fixture.token0,
+                token1: fixture.token1,
             },
             state: V2State {
                 reserve0,

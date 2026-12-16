@@ -2024,7 +2024,10 @@ mod tests {
 
         let cause = tokio::select! {
             cause = facts.wait() => cause,
-            report = &mut loop_future => panic!("the silent source must not end: {report:?}"),
+            // A diverging arm is how a mandatory-hold assert is spelled inside
+            // the race: the loop future resolving is the outcome this test rules
+            // out, so the arm fails the test as unreachable-by-contract.
+            report = &mut loop_future => unreachable!("the silent source must not end: {report:?}"),
         };
         assert_eq!(
             cause,
@@ -2170,5 +2173,162 @@ mod tests {
             assert_eq!(report.end, Some(expected));
             assert_eq!(report.end_of_stream, 1);
         }
+    }
+
+    /// The offline transport the repeat-header probe counts through.
+    ///
+    /// `fetch_fee_history` takes the CONCRETE `AlloyProvider`, so the transport
+    /// is the only seam a counting double can ride. It answers `eth_feeHistory`
+    /// with a valid one-block reward window — the sample must be recordable, not
+    /// merely attempted — and refuses every other method like the crate's shared
+    /// fixture does.
+    #[derive(Clone)]
+    struct CountingFeeTransport {
+        fee_calls: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl tower::Service<alloy::rpc::json_rpc::RequestPacket> for CountingFeeTransport {
+        type Response = alloy::rpc::json_rpc::ResponsePacket;
+        type Error = alloy::transports::TransportError;
+        type Future = alloy::transports::TransportFut<'static>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: alloy::rpc::json_rpc::RequestPacket) -> Self::Future {
+            use alloy::rpc::json_rpc::{
+                ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload,
+                SerializedRequest,
+            };
+            use serde_json::value::to_raw_value;
+
+            let fee_calls = Arc::clone(&self.fee_calls);
+            Box::pin(async move {
+                let respond = |req: &SerializedRequest| -> Response {
+                    let payload = if req.method() == "eth_feeHistory" {
+                        fee_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        ResponsePayload::Success(
+                            to_raw_value(&serde_json::json!({
+                                "oldestBlock": "0x63",
+                                "baseFeePerGas": ["0x3b9aca00", "0x3b9aca00"],
+                                "gasUsedRatio": [0.5],
+                                "reward": [["0x1", "0x2"]],
+                            }))
+                            .expect("valid JSON value"),
+                        )
+                    } else {
+                        ResponsePayload::Failure(ErrorPayload {
+                            code: -32601,
+                            message: format!("method not found: {}", req.method()).into(),
+                            data: None,
+                        })
+                    };
+                    Response {
+                        id: req.id().clone(),
+                        payload,
+                    }
+                };
+                Ok(match req {
+                    RequestPacket::Single(single) => ResponsePacket::Single(respond(&single)),
+                    RequestPacket::Batch(batch) => {
+                        ResponsePacket::Batch(batch.iter().map(respond).collect())
+                    }
+                })
+            })
+        }
+    }
+
+    /// The offline provider the probe reads fee history through: every
+    /// `eth_feeHistory` request lands in `fee_calls`.
+    fn counting_fee_provider(fee_calls: Arc<std::sync::atomic::AtomicU64>) -> AlloyProvider {
+        let client = alloy::rpc::client::RpcClient::new(CountingFeeTransport { fee_calls }, true);
+        let root: alloy::providers::RootProvider = alloy::providers::RootProvider::new(client);
+        AlloyProvider::from_provider(
+            Arc::new(root) as Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>
+        )
+    }
+
+    /// INV-T5 invariant: one header advances the session's epoch exactly once.
+    ///
+    /// The acceptance guard is `notification.number < self.current_block`, so an
+    /// EQUAL-number header passes `BlockClock::advance` and `accept_block`
+    /// treats the epoch as new: `ConsumerReport::blocks` counts it again, the
+    /// dispatcher's block time and current block are rewritten, and a second
+    /// advisory `eth_feeHistory` sample is spawned. Nothing in the clock is
+    /// strict-monotone, and the stream publishes one `SessionEvent::Block` arm
+    /// per accepted header, so de-duplication is a producer convention the clock
+    /// never checks.
+    ///
+    /// Probe only — this lane does not fix the defect (the root fix is SP-2
+    /// scope). The case is `#[ignore]`d so the boundary suite stays green while
+    /// the defect stands, and it is the invariant that fix must satisfy. Run it
+    /// with `just test-rust-nextest -p degenbot-batch-executor --run-ignored
+    /// ignored-only`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "INV-T5 probe: red until header acceptance is strict-monotone; run with --run-ignored ignored-only"]
+    async fn probe_a_repeated_header_does_not_recount_the_epoch() {
+        let fee_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(0)));
+        let progress = SessionProgress::new();
+        let mut consumer = SessionConsumer::new(
+            fake_executor(None, Arc::new(tokio::sync::Notify::new())),
+            SessionClock::new(Arc::clone(&dispatcher)).with_fee_history(FeeHistoryPolicy {
+                provider: Arc::new(counting_fee_provider(Arc::clone(&fee_calls))),
+                block_count: 1,
+                percentiles: vec![10.0, 50.0],
+            }),
+            ConsumerPolicy {
+                allow_quiet_end: true,
+                heartbeat: None,
+                progress: progress.clone(),
+            },
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // ONE epoch delivered twice: the same header on two Block arms.
+        tx.send(SessionEvent::Block(block(100, 1_700_000_100)))
+            .unwrap();
+        tx.send(SessionEvent::Block(block(100, 1_700_000_100)))
+            .unwrap();
+        drop(tx);
+
+        let report = consumer.consume(&mut rx).await.expect("no leaf failed");
+        // The samples are fire-and-forget on the shared runtime, so wait for the
+        // request count to settle instead of assuming every spawn already ran.
+        let mut sampled = 0;
+        for _ in 0..200 {
+            sampled = fee_calls.load(std::sync::atomic::Ordering::SeqCst);
+            if sampled >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Every observation rides the message: the red-side evidence is the
+        // whole set, not whichever counter the first assertion reached.
+        let observed = format!(
+            "report.blocks={}, progress.blocks()={}, eth_feeHistory samples={sampled}",
+            report.blocks,
+            progress.blocks()
+        );
+        assert_eq!(report.blocks, 1, "one epoch was accepted twice: {observed}");
+        assert_eq!(
+            progress.blocks(),
+            1,
+            "the distinct-block progress view counted the epoch twice"
+        );
+        assert_eq!(
+            sampled, 1,
+            "the epoch's header spawned {sampled} eth_feeHistory samples"
+        );
+        assert_eq!(
+            dispatcher.lock().unwrap().block_timestamp_for(100),
+            Some(1_700_000_100),
+            "the accepted header's block time is recorded on the dispatcher"
+        );
     }
 }

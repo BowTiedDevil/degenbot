@@ -50,3 +50,9 @@ degenbot::concurrent_soak_args|the_standard_configuration_is_reachable_from_bare
 degenbot::concurrent_soak_args|every_explicit_knob_reaches_the_configuration|offline|ADR-051|Soak-gated argv surface: each flag projects onto its config field.
 degenbot::concurrent_soak_args|the_engine_child_projects_its_own_configuration|offline|ADR-051|Soak-gated argv surface: the SIGKILL child's role, window, marker, and fork parse.
 degenbot::concurrent_soak_args|an_engine_child_without_a_marker_is_a_typed_usage_error|offline|ADR-051|Soak-gated argv surface: the child's missing readiness marker is a typed usage error.
+# The INV-T1 probe from the 2026-12-11 tech-debt audit pins a confirmed defect in
+# bound certification (suffix cache-key vs full-prefix hull); it asserts the correct
+# invariant and is red by design until the owning fix lands, so the offline lane must
+# not run it. The green characterization sibling in the same file stays offline.
+degenbot-pools::profit_envelope_tests|probe_prefix_bound_dominates_true_profit_under_shared_cache|ignored|ADR-108|INV probe: asserted invariant (shared-cache bound dominates the true path output) fails on the confirmed suffix-key/prefix-hull mismatch; red by design until the gate fix lands.
+
