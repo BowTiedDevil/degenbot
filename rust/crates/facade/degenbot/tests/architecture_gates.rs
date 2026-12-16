@@ -473,6 +473,208 @@ fn no_inner_allow_attributes() {
     );
 }
 
+/// Whether `text` (already comment/string-blanked) mentions a tracing or
+/// facade-macro call that is unsafe from a post-TLS exit hook.
+fn forbidden_exit_token(text: &str) -> Option<&'static str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_ident_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if word == "tracing" {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b':') {
+                return Some("tracing::");
+            }
+        }
+        if word.starts_with("op_") {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'!') {
+                return Some("an op_*! macro");
+            }
+        }
+    }
+    None
+}
+
+/// The `{...}` body spans of every function named `name` in masked source.
+fn function_body_spans(masked: &str, name: &str) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + 2 <= bytes.len() {
+        if &bytes[i..i + 2] != b"fn"
+            || (i > 0 && is_ident_byte(bytes[i - 1]))
+            || (i + 2 < bytes.len() && is_ident_byte(bytes[i + 2]))
+        {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let start = j;
+        while j < bytes.len() && is_ident_byte(bytes[j]) {
+            j += 1;
+        }
+        if &masked[start..j] == name {
+            let mut k = j;
+            while k < bytes.len() && bytes[k] != b'{' && bytes[k] != b';' {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'{' {
+                let mut depth = 0_i64;
+                let mut end = k;
+                while end < bytes.len() {
+                    match bytes[end] {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                if end < bytes.len() {
+                    spans.push((k, end));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    spans
+}
+
+/// Finds `register_exit` calls whose hook body — an inline closure or a local
+/// named function — touches `tracing` or an `op_*!` macro.
+///
+/// Clean-stop hooks are intentionally out of scope: they run at normal runtime
+/// and keep structured tracing (ADR-043).
+fn exit_hook_tracing_findings(clean_path: &str, source: &str) -> Vec<String> {
+    let masked = mask_strings_and_comments(source);
+    let bytes = masked.as_bytes();
+    let callee = "register_exit";
+    let mut findings = Vec::new();
+    let mut i = 0;
+    while i + callee.len() <= bytes.len() {
+        if &bytes[i..i + callee.len()] != callee.as_bytes()
+            || (i > 0 && is_ident_byte(bytes[i - 1]))
+            || (i + callee.len() < bytes.len() && is_ident_byte(bytes[i + callee.len()]))
+        {
+            i += 1;
+            continue;
+        }
+        let mut back = i;
+        while back > 0 && bytes[back - 1].is_ascii_whitespace() {
+            back -= 1;
+        }
+        let is_fn_def = back >= 2
+            && &bytes[back - 2..back] == b"fn"
+            && (back == 2 || !is_ident_byte(bytes[back - 3]));
+        let mut open = i + callee.len();
+        while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+            open += 1;
+        }
+        if is_fn_def || bytes.get(open) != Some(&b'(') {
+            i += callee.len();
+            continue;
+        }
+        let Some(close) = matching_paren(bytes, open) else {
+            i += callee.len();
+            continue;
+        };
+        let args = split_top_level(&masked[open + 1..close]);
+        let line = masked[..open].matches('\n').count() + 1;
+        if args.len() >= 2 {
+            let hook = args[1..].join(",");
+            if let Some(token) = forbidden_exit_token(&hook) {
+                findings.push(format!(
+                    "{clean_path}:{line}: register_exit hook uses {token}"
+                ));
+            } else {
+                let hook = hook.trim();
+                if !hook.is_empty()
+                    && hook
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    for (start, end) in function_body_spans(&masked, hook) {
+                        if let Some(token) = forbidden_exit_token(&masked[start..=end]) {
+                            let fn_line = masked[..start].matches('\n').count() + 1;
+                            findings.push(format!(
+                                "{clean_path}:{fn_line}: exit hook fn {hook} uses {token}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        i = close + 1;
+    }
+    findings
+}
+
+/// live-invariant gate (ADR-087 D2): watches every `register_exit` hook in rust/crates for tracing/op_* diagnostics after TLS teardown; not tripwire precedent.
+#[test]
+fn exit_hooks_are_tls_free() {
+    let mut violations = Vec::new();
+    for_each_rust_source(&workspace_root().join("crates"), &mut |path, text| {
+        let clean = path.display().to_string().replace('\\', "/");
+        violations.extend(exit_hook_tracing_findings(&clean, text));
+    });
+    assert!(
+        violations.is_empty(),
+        "exit hooks run after libc TLS destructors; they must not call tracing or op_*! macros: {violations:?}"
+    );
+}
+
+#[test]
+fn exit_hook_tracing_scan_rejects_tracing_and_accepts_tls_free_neighbors() {
+    let closure =
+        "fn x() { register_exit(\"bad\", || { degenbot_core::op_info!(domain = sim, \"no\"); }); }";
+    assert!(
+        !exit_hook_tracing_findings("bad.rs", closure).is_empty(),
+        "an inline closure with op_info! must be rejected"
+    );
+
+    let named = r#"fn hook() { tracing::info!("no"); } fn x() { register_exit("bad", hook); }"#;
+    assert!(
+        !exit_hook_tracing_findings("bad.rs", named).is_empty(),
+        "a local named exit hook using tracing must be rejected"
+    );
+
+    let clean = "fn hook() { degenbot_core::exit_report::write_line(format_args!(\"ok\")); } fn x() { register_exit(\"ok\", || hook()); }";
+    assert!(
+        exit_hook_tracing_findings("ok.rs", clean).is_empty(),
+        "the TLS-free raw-fd neighbour must pass"
+    );
+
+    let clean_stop = "fn x() { register_clean_stop(\"ok\", || { degenbot_core::op_info!(domain = sim, \"allowed\"); }); }";
+    assert!(
+        exit_hook_tracing_findings("ok.rs", clean_stop).is_empty(),
+        "clean-stop hooks run at normal runtime and keep tracing"
+    );
+}
+
 /// The body of the first `header` block in `text` — the lines up to the brace
 /// that closes it, matched by DEPTH so a nested block cannot end it early —
 /// or `None` when the header is absent.

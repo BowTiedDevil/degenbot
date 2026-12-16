@@ -222,7 +222,7 @@ Only *wiring* installs, via `try_init` so a host subscriber always wins. The
 standalone Rust bot wiring defaults to `WARN`; the Python driver defaults to
 `INFO`. Sanctioned exception: process-exit diagnostics after libc's TLS
 destructors use a raw `write(2)` stack-buffer sink
-(`process_exit::exit_diagnostic`), because tracing, thread-local state, and
+(`exit_report::write_line`), because tracing, thread-local state, and
 stdio locking are no longer safe there.
 
 **Exactly one console-emitting writer per process** — `fmt` layer *or*

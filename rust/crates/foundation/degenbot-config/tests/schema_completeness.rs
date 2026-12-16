@@ -67,6 +67,10 @@ const DRIVER_DOMAIN_KEYS: &[&str] = &["DEGENBOT_OPERATOR_SOCKET"];
 /// classifier panic-guard — they change which STATIC inputs a test sees,
 /// never runtime configuration, so they are deliberately NOT schema keys.
 const TEST_HARNESS_KEYS: &[&str] = &[
+    // The exit-chain child harness selector: the parent sets this to pick one
+    // scenario in the ignored child dispatcher; never configures production
+    // boot.
+    "DEGENBOT_TEST_CHILD_SCENARIO",
     // The pathfinding snapshot bench's fixture-path override
     // (`degenbot-db/benches/sweep_snapshot.rs`): selects which static DB the
     // bench opens, the same class as the offline parity-fixture dirs.

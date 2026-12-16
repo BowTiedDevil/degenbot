@@ -175,6 +175,13 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
                 "DEGENBOT_RPC_CHAINID_1",
             ][..],
         );
+        // The exit-chain child harness selector: the parent sets this to pick
+        // one scenario in the ignored child dispatcher; never configures a
+        // production boot.
+        m.insert(
+            "crates/engine/degenbot-simulation/src/sim/evm2/jit.rs",
+            &["DEGENBOT_TEST_CHILD_SCENARIO"][..],
+        );
         m.insert(
             "crates/shells/degenbot-python/src/diagnostics/thread_registry.rs",
             &["DEGENBOT_STATE_LOCK_DIAG"][..], // test stance (feature-gated)

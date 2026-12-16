@@ -19,6 +19,7 @@ pub mod channel_lifecycle;
 pub mod cpu_budget;
 pub mod eip_1559;
 pub mod errors;
+pub mod exit_report;
 pub mod fee;
 pub mod fee_percentiles;
 pub mod hex_utils;

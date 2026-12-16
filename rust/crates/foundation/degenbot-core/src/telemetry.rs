@@ -22,6 +22,9 @@
 //! The core crates emit through these macros; the pure-Rust binary and the
 //! `PyO3` binding install sinks (the facade never installs a subscriber).
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 /// The closed target domain set (ADR-043 §3).
 ///
 /// A diagnostic is a `debug` event under its own domain; the `OTel` spans layer
@@ -202,38 +205,32 @@ fn warn_config_filters_ignored_once() {
     });
 }
 
+/// Whether the facade panic hook has been installed in this process.
+static PANIC_HOOK_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Install the process panic hook (ADR-043 §2).
 ///
 /// At normal runtime this fires exactly one ERROR carrying the panic payload
 /// and the thread/task name, with the active span marked ERROR so the `OTel`
 /// layer exports it as a span exception. It chains the previously installed
 /// hook, so the default backtrace still prints. Both consumers (the pure-Rust
-/// binary and the `PyO3` binding) call this once at startup; the last installer
-/// wins, which is fine because the behavior is identical.
+/// binary and the `PyO3` binding) call this once at startup; repeated calls are
+/// no-ops, so the previous hook is never double-chained.
 ///
-/// Once `process_exit`'s libc handler sets the exit latch, the hook writes one
-/// plain TLS-free raw-fd line (location + payload) and returns without tracing,
-/// thread/span access, or chaining the previous hook. A panic raised before
-/// `on_exit` runs — in a TLS destructor or in an exit handler that libc's LIFO
-/// order runs first — is outside that latch and uses the normal path.
+/// Once the libc exit handler enters the exit phase, the hook delegates to
+/// [`crate::exit_report`] for one plain TLS-free raw-fd line (location +
+/// payload) and returns without tracing, thread/span access, or chaining. The
+/// residual boundary for panics before `on_exit` is documented in
+/// [`crate::process_exit`].
 pub fn install_panic_hook() {
+    if PANIC_HOOK_INSTALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if crate::process_exit::exit_in_progress() {
-            let payload = info
-                .payload()
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("<non-string panic payload>");
-            match info.location() {
-                Some(location) => crate::process_exit::exit_diagnostic(core::format_args!(
-                    "[degenbot exit] panic at {location}: {payload}"
-                )),
-                None => crate::process_exit::exit_diagnostic(core::format_args!(
-                    "[degenbot exit] panic: {payload}"
-                )),
-            }
+        if crate::exit_report::is_exiting() {
+            crate::exit_report::report_panic(info);
             return;
         }
         let thread = std::thread::current();
@@ -427,60 +424,12 @@ pub fn warn_retired_env_names() {
 mod tests {
     use super::domain;
     use std::fmt::Write as _;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use tracing_subscriber::layer::SubscriberExt;
 
+    use crate::telemetry::test_support::Capture;
+
     static PANIC_HOOK_LOCK: Mutex<()> = Mutex::new(());
-
-    #[derive(Clone, Default)]
-    struct Capture {
-        events: Arc<Mutex<Vec<String>>>,
-        records: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() != tracing::Level::ERROR {
-                return;
-            }
-            let mut text = String::new();
-            event.record(&mut Fmt(&mut text));
-            self.events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(text);
-        }
-
-        fn on_record(
-            &self,
-            _span: &tracing::span::Id,
-            values: &tracing::span::Record<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let mut text = String::new();
-            values.record(&mut Fmt(&mut text));
-            self.records
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(text);
-        }
-    }
-
-    struct Fmt<'a>(&'a mut String);
-
-    impl tracing::field::Visit for Fmt<'_> {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            let _ = write!(self.0, "{}={value:?} ", field.name());
-        }
-
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            let _ = write!(self.0, "{}={value} ", field.name());
-        }
-    }
 
     #[test]
     fn domain_set_is_closed_and_complete() {
@@ -520,16 +469,19 @@ mod tests {
             );
             let _entered = span.enter();
             super::install_panic_hook();
+            super::install_panic_hook();
             let _ = std::panic::catch_unwind(|| panic!("boom-facade-123"));
-            // Drop the facade hook; take_hook restores the default hook.
-            let _ = std::panic::take_hook();
         });
+        // Drop the facade hook and re-arm installation for any later test.
+        let _ = std::panic::take_hook();
+        super::PANIC_HOOK_INSTALLED.store(false, std::sync::atomic::Ordering::Release);
 
-        let events = capture
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(events.len(), 1, "exactly one ERROR per panic: {events:?}");
+        let events = capture.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "exactly one ERROR per panic after repeated installs: {events:?}"
+        );
         assert!(
             events[0].contains("boom-facade-123"),
             "payload carried: {events:?}"
@@ -540,10 +492,7 @@ mod tests {
         );
         drop(events);
 
-        let records = capture
-            .records
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let records = capture.records();
         assert!(
             records
                 .iter()
