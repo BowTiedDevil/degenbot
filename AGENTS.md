@@ -32,7 +32,6 @@ Every build and test command goes through the justfile. **Never hand-type `cargo
 
 - `just test` is the default gate: the Rust lint leg first (fail fast), then standalone smoke, the whole cargo workspace suite under nextest, and the full pytest suite, in one command. Run everything, not a slice — both tracks are fast, and scoped runs hide cross-module breakage.
 - Tight red-green loops may narrow through the recipe (`just test-rust-nextest -p <crate>`, `-E 'test(name)'`); re-run `just test` whole before declaring work done.
-- Before declaring Rust work done, also run `just test-rust`. Nextest skips doc-tests, and the default gate omits the release test leg.
 - `just test-python` (and `just test`) depends on `just dev`, the sole editable-extension build path, so the suite can never test a stale `.so`. After a Rust edit that a running bot must reflect, run `just dev`.
 - Every git hook is declared once in `scripts/gates.toml`; `prek.toml`'s hook lines are rendered from it by `just gates-regen` and checked by `just gates-check` (ADR-102, a pre-commit hook). Never hand-edit a hook line — declare the gate, then regenerate.
 - Before pushing: `just pre-push` delegates to the pre-push stage; prek.toml's `stages = ["pre-push"]` entries are the one gate manifest (ADR-074). That stage is the **lint contract over the whole tree plus the tests of the packages the outgoing diff touches** (`just test-rust-affected`); the full matrix — `--workspace` tests, golden replay, maturin, pytest, the no-Python gates — belongs to CI, where its legs run as parallel jobs.
@@ -69,8 +68,7 @@ Use `ergo` for all planning (`ergo --help`, `ergo quickstart`). The `ergo` body 
 
 ## Goal continuity
 
-Establish checkpoints before starting work that may span a compaction.
-
+Establish checkpoints before starting work:
 - Initialize `compact.carry({ items: [...] })` with a stable recall key (`<ticket>/<phase>`), the goal, verified completed work, current and next actions, blockers, and commit IDs. Refresh it at every phase boundary; Fabric renders it in every summary.
 - Include the recall key in each milestone's `fabric_exec` `display.name`, with its acceptance criterion in `display.description`. Verify that `memory.recall` finds the milestone and that `tools.call(hit.follow)` expands its evidence. A phase is checkpointed when carry reflects its verified outcome and memory can retrieve it.
 - Resume from `[Carry Forward]` after compaction. When exact prior evidence is needed, query the carried key directly with `memory.recall({ scope: "session", query: key, queryMatch: "all" })`; use `scope: "project"` for earlier sessions. Pass `follow` and `next` intact and check coverage before treating an empty result as authoritative.
