@@ -171,6 +171,33 @@ struct V4Adapter {
     events: Vec<V4Event>,
 }
 
+impl degenbot_pool_updater::ScanSpoolCodec for V4Event {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = degenbot_pool_updater::SpoolEncoder::new();
+        out.i64(self.subject_id);
+        out.i64(self.delta_pool_id);
+        out.i32(self.tick);
+        out.u64(self.block);
+        out.u64(self.log_index);
+        out.bool(self.creates_pool);
+        out.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut input = degenbot_pool_updater::SpoolDecoder::new(bytes);
+        let decoded = Self {
+            subject_id: input.i64()?,
+            delta_pool_id: input.i64()?,
+            tick: input.i32()?,
+            block: input.u64()?,
+            log_index: input.u64()?,
+            creates_pool: input.bool()?,
+        };
+        input.finish()?;
+        Ok(decoded)
+    }
+}
+
 impl V4Adapter {
     fn new(head: BlockCoordinate, ticks: &[i32]) -> Self {
         Self {

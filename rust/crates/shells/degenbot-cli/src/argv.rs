@@ -352,6 +352,60 @@ pub enum PoolSub {
         #[arg(long)]
         json: bool,
     },
+    /// Adopt a legacy-synced exchange one time (ADR-119 W1-W10), or record the
+    /// local recovery disposition for its unresolved legacy evidence.
+    AdoptLegacy {
+        /// The chain selector: a chain slug (`base`, `ethereum`) or a numeric
+        /// chain id.
+        #[arg(long = "chain", value_name = "CHAIN", required = true)]
+        chain: String,
+        /// The DEX name slug stored in the database.
+        #[arg(long = "name", value_name = "NAME", required = true)]
+        name: String,
+        /// Read-only pre-v24 (schema-21) backup carrying the legacy marker.
+        #[arg(
+            long = "legacy-db",
+            value_name = "PATH",
+            conflicts_with_all = ["anchor_block", "anchor_hash", "resnapshot_unresolved"]
+        )]
+        legacy_db: Option<std::path::PathBuf>,
+        /// Operator-attested marker block (requires --anchor-hash).
+        #[arg(
+            long = "anchor-block",
+            value_name = "BLOCK",
+            requires = "anchor_hash",
+            conflicts_with_all = ["legacy_db", "resnapshot_unresolved"]
+        )]
+        anchor_block: Option<u64>,
+        /// Operator-attested marker hash (requires --anchor-block).
+        #[arg(
+            long = "anchor-hash",
+            value_name = "HASH",
+            requires = "anchor_block",
+            conflicts_with_all = ["legacy_db", "resnapshot_unresolved"]
+        )]
+        anchor_hash: Option<String>,
+        /// Canonical-hash verification endpoint for adoption modes.
+        #[arg(
+            long = "rpc-url",
+            value_name = "URL",
+            required_unless_present = "resnapshot_unresolved"
+        )]
+        rpc_url: Option<String>,
+        /// Local/offline recovery disposition (no RPC required or issued).
+        #[arg(
+            long = "resnapshot-unresolved",
+            action = ArgAction::SetTrue,
+            conflicts_with_all = ["legacy_db", "anchor_block", "anchor_hash"]
+        )]
+        resnapshot_unresolved: bool,
+        /// Compute and report the plan/refusal/resolution counts; write nothing.
+        #[arg(long = "dry-run", action = ArgAction::SetTrue)]
+        dry_run: bool,
+        /// Skip interactive confirmation of an already-valid plan only.
+        #[arg(long = "force", action = ArgAction::SetTrue)]
+        force: bool,
+    },
     /// Verify a pool's committed liquidity map against on-chain truth.
     Verify {
         /// The HTTP RPC endpoint to read on-chain truth from.
@@ -1102,6 +1156,27 @@ fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
             chain: chain.clone(),
             name: name.clone(),
             json: *json,
+        }),
+        PoolSub::AdoptLegacy {
+            chain,
+            name,
+            legacy_db,
+            anchor_block,
+            anchor_hash,
+            rpc_url,
+            resnapshot_unresolved,
+            dry_run,
+            force,
+        } => Ok(PoolCommand::AdoptLegacy {
+            chain: chain.clone(),
+            name: name.clone(),
+            legacy_db: legacy_db.clone(),
+            anchor_block: *anchor_block,
+            anchor_hash: anchor_hash.clone(),
+            rpc_url: rpc_url.clone(),
+            resnapshot_unresolved: *resnapshot_unresolved,
+            dry_run: *dry_run,
+            force: *force,
         }),
         PoolSub::Verify {
             rpc_url,

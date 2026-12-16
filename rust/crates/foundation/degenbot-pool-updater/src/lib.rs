@@ -35,6 +35,7 @@ pub mod fetch;
 pub mod migration;
 pub mod migration_runner;
 pub mod run;
+pub mod scan_spool;
 pub mod spec;
 pub mod v4_batch;
 pub mod v4_events;
@@ -86,6 +87,10 @@ pub use run::{
     apply_chunk_relations, map_pool_creation, ChunkInputs, ChunkProgress, ChunkWriteReport,
     MapError, NoProgress, PlannedLiquidityMap, PoolCreationToWrite, PreVerifiedLiquidity,
     ProgressSink, RunError, RunTerminal, V4PoolIdentity,
+};
+pub use scan_spool::{
+    spool_entry_name, spool_root, ContinuityEnvelope, ScanSpool, ScanSpoolCodec, SpoolDecoder,
+    SpoolEncoder, SpoolRecord, SpoolSubjectKey, WindowStream,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};

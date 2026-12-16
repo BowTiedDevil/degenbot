@@ -191,7 +191,10 @@ fn v23_upgrade_lands_the_selected_shape() {
     let guard = MaintenanceGuard::acquire(&path).unwrap();
     assert_eq!(
         upgrade_database(&guard).unwrap(),
-        UpgradeOutcome::Migrated { from: 23, to: 24 }
+        UpgradeOutcome::Migrated {
+            from: 23,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        }
     );
     drop(guard);
     let conn = Connection::open(&path).unwrap();
@@ -211,5 +214,5 @@ fn v23_upgrade_lands_the_selected_shape() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stamp, 24);
+    assert_eq!(stamp, i64::from(degenbot_db::schema::RUST_SCHEMA_VERSION));
 }

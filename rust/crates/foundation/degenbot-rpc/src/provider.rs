@@ -222,7 +222,7 @@ mod transport;
 pub use access_list::BlockAccessListResponse;
 pub use accounts::AccountRead;
 pub use blocks::EthBlock;
-pub use logs::{LogFetcher, LogFilter};
+pub use logs::{LogChunk, LogChunkBlockLink, LogFetcher, LogFilter};
 pub use method_absence::{classify_method_absence, is_unsupported_method, MethodAbsence};
 pub use retry::{SIM_CALL_TIMEOUT, SIM_MAX_ATTEMPTS};
 pub use round_trip::rpc_round_trips;

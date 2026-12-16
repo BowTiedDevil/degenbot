@@ -295,6 +295,19 @@ fn migrate_pool_sync(
     // `unit_supplied` is what the apply arm asks about below.
     let unit_supplied = resnapshot_unit.is_some();
     let resnapshot_unit = resnapshot_unit.unwrap_or(RESNAPSHOT_UNIT_BLOCKS);
+    let runner = MigrationRunner::new(&database, exchange, target, resnapshot_unit);
+    if let Err(error) = runner.refuse_legacy_adoption() {
+        return Err(match error {
+            degenbot_pool_updater::migration::MigrationError::LegacyAdoptionState {
+                exchange,
+                reason,
+            } => CliError::LegacyAdoptionRefusal { exchange, reason },
+            other => CliError::MigratePoolSync {
+                exchange,
+                reason: migration_message(&other),
+            },
+        });
+    }
     // Dry run takes no fence: it writes nothing. The apply arm fences BEFORE
     // classification, so the plan cannot be derived from state the fence does not hold.
     // The confirmation sits before the fence, so a declined prompt never takes one.
@@ -332,7 +345,6 @@ fn migrate_pool_sync(
         )
     };
 
-    let runner = MigrationRunner::new(&database, exchange, target, resnapshot_unit);
     // The plan is read-only: `--dry-run` stops before any fence exists.
     let plan = runner
         .dry_run()
@@ -451,6 +463,7 @@ fn migration_message(error: &degenbot_pool_updater::migration::MigrationError) -
         } => format!(
             "the target {target} is below evidence already held at {evidence} for {subject:?}; refusing to mix heights"
         ),
+        MigrationError::LegacyAdoptionState { reason, .. } => reason.clone(),
         MigrationError::Ambiguous { subjects } => {
             let mut text = format!(
                 "{} legacy rows cannot be interpreted (an operator must inspect them):",

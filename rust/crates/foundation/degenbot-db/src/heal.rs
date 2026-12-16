@@ -306,6 +306,10 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
             cleanup_temp(&tmp_path);
             return Err(e);
         }
+        if let Err(e) = derive_legacy_evidence(&new_conn) {
+            cleanup_temp(&tmp_path);
+            return Err(e);
+        }
         let discovery_count: i64 = match new_conn.query_row(
             "SELECT COUNT(*) FROM main.\"exchange_discovery_state\"",
             [],
@@ -327,6 +331,27 @@ pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbErr
             }
         };
         rows_copied.insert("exchange_discovery_state".to_string(), discovery_count);
+        let evidence_count: i64 = match new_conn.query_row(
+            "SELECT COUNT(*) FROM main.\"legacy_exchange_sync_evidence\"",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(count) => count,
+            Err(e) => {
+                cleanup_temp(&tmp_path);
+                return Err(DbError::Sqlite(e));
+            }
+        };
+        let evidence_count = match u64::try_from(evidence_count) {
+            Ok(count) => count,
+            Err(_) => {
+                cleanup_temp(&tmp_path);
+                return Err(DbError::Decode(format!(
+                    "legacy_exchange_sync_evidence row count out of range: {evidence_count}"
+                )));
+            }
+        };
+        rows_copied.insert("legacy_exchange_sync_evidence".to_string(), evidence_count);
 
         rows_copied
     };
@@ -674,6 +699,8 @@ fn verify_row_counts(old_path: &Path, tmp_path: &Path) -> Result<(), DbError> {
         // count.
         let old_n: i64 = if table == "exchange_discovery_state" {
             expected_discovery_count(&old)?
+        } else if table == "legacy_exchange_sync_evidence" {
+            expected_evidence_count(&old)?
         } else if old_tables.contains(table) {
             old.query_row(
                 &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
@@ -745,6 +772,349 @@ fn expected_discovery_count(old: &Connection) -> Result<i64, DbError> {
         }
     }
     Ok(base + derived_new)
+}
+
+/// One exchange's legacy evidence staged by heal (marker, discovery
+/// claim/frontier, and old cursor provenance). Never a baseline.
+struct LegacyEvidenceRow {
+    exchange_id: i64,
+    marker_block: Option<i64>,
+    marker_hash: Option<String>,
+    cursor_origin: Option<String>,
+    claim: Option<i64>,
+    scanned_block: Option<i64>,
+    scanned_hash: Option<String>,
+    scanned_origin: Option<String>,
+    cursor_provenance: Option<String>,
+}
+
+fn table_exists_in(conn: &Connection, schema: &str, table: &str) -> Result<bool, rusqlite::Error> {
+    let count: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM {schema}.sqlite_master WHERE type = 'table' AND name = ?1"),
+        rusqlite::params![table],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn columns_in(
+    conn: &Connection,
+    schema: &str,
+    table: &str,
+) -> Result<Vec<String>, rusqlite::Error> {
+    if !table_exists_in(conn, schema, table)? {
+        return Ok(Vec::new());
+    }
+    Ok(pragma_table_info_in(conn, schema, table)?
+        .into_iter()
+        .map(|column| column.name)
+        .collect())
+}
+
+/// Derive the v25 legacy preservation staging rows for every exchange that
+/// carries legacy marker, claim, frontier, cursor provenance, migration
+/// checkpoint, or surviving family stamp/map evidence. Idempotent
+/// (INSERT OR IGNORE) and never writes a baseline or a cursor.
+fn derive_legacy_evidence(conn: &Connection) -> Result<(), DbError> {
+    let rows = collect_legacy_evidence(conn, "old")?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let now_ms: i64 = conn.query_row(
+        "SELECT CAST(strftime('%s', 'now') AS INTEGER) * 1000",
+        [],
+        |row| row.get(0),
+    )?;
+    for row in rows {
+        conn.execute(
+            "INSERT INTO main.legacy_exchange_sync_evidence \
+             (exchange_id, marker_block, marker_hash, cursor_origin, \
+              discovered_from_genesis, scanned_block, scanned_hash, scanned_origin, \
+              cursor_provenance, captured_at_ms, source, resolution_state) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'v25_staging', 'unresolved') \
+             ON CONFLICT(exchange_id) DO NOTHING",
+            rusqlite::params![
+                row.exchange_id,
+                row.marker_block,
+                row.marker_hash,
+                row.cursor_origin,
+                row.claim,
+                row.scanned_block,
+                row.scanned_hash,
+                row.scanned_origin,
+                row.cursor_provenance,
+                now_ms
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// The exchanges the old database carries legacy evidence for, in id order.
+fn collect_legacy_evidence(
+    conn: &Connection,
+    schema: &str,
+) -> Result<Vec<LegacyEvidenceRow>, rusqlite::Error> {
+    let exchange_columns = columns_in(conn, schema, "exchanges")?;
+    if exchange_columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has = |name: &str| exchange_columns.iter().any(|column| column == name);
+    let select = format!(
+        "SELECT id, {}, {}, {}, {} FROM {schema}.exchanges ORDER BY id",
+        if has("last_update_block") {
+            "last_update_block"
+        } else {
+            "NULL"
+        },
+        if has("last_update_block_hash") {
+            "last_update_block_hash"
+        } else {
+            "NULL"
+        },
+        if has("cursor_origin") {
+            "cursor_origin"
+        } else {
+            "NULL"
+        },
+        if has("discovered_from_genesis") {
+            "discovered_from_genesis"
+        } else {
+            "NULL"
+        }
+    );
+    let base_rows: Vec<(
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    )> = conn
+        .prepare(&select)?
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let frontier_cols = columns_in(conn, schema, "exchange_scan_frontiers")?;
+    let mut frontiers: HashMap<i64, (Option<i64>, Option<String>, Option<String>)> = HashMap::new();
+    if frontier_cols
+        .iter()
+        .any(|name| name == "last_scanned_block")
+        && frontier_cols.iter().any(|name| name == "last_scanned_hash")
+        && frontier_cols.iter().any(|name| name == "origin")
+    {
+        let mut statement = conn.prepare(&format!(
+            "SELECT exchange_id, last_scanned_block, last_scanned_hash, origin \
+             FROM {schema}.exchange_scan_frontiers"
+        ))?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        for row in rows {
+            let (id, block, hash, origin) = row?;
+            frontiers.insert(id, (block, hash, origin));
+        }
+    }
+
+    let cursor_cols = columns_in(conn, schema, "pool_sync_cursors")?;
+    let mut cursor_states: HashMap<i64, Vec<String>> = HashMap::new();
+    if cursor_cols.iter().any(|name| name == "exchange_id")
+        && cursor_cols.iter().any(|name| name == "state")
+    {
+        let mut statement = conn.prepare(&format!(
+            "SELECT exchange_id, state FROM {schema}.pool_sync_cursors"
+        ))?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, state) = row?;
+            cursor_states.entry(id).or_default().push(state);
+        }
+    }
+
+    let has_checkpoints = columns_in(conn, schema, "pool_sync_migration_checkpoints")?
+        .iter()
+        .any(|name| name == "exchange_id");
+    let mut checkpoints: HashSet<i64> = HashSet::new();
+    if has_checkpoints {
+        let mut statement = conn.prepare(&format!(
+            "SELECT exchange_id FROM {schema}.pool_sync_migration_checkpoints"
+        ))?;
+        for id in statement.query_map([], |row| row.get::<_, i64>(0))? {
+            checkpoints.insert(id?);
+        }
+    }
+
+    let family_ids = legacy_family_evidence_ids(conn, schema)?;
+
+    let mut rows = Vec::new();
+    for (id, marker_block, marker_hash, cursor_origin, claim) in base_rows {
+        let frontier = frontiers.get(&id).cloned();
+        let states = cursor_states.get(&id).cloned().unwrap_or_default();
+        let cursor_provenance = if states.is_empty() {
+            None
+        } else {
+            let mut sorted: Vec<String> = states;
+            sorted.sort();
+            sorted.dedup();
+            let count: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM {schema}.pool_sync_cursors WHERE exchange_id = ?1"),
+                rusqlite::params![id],
+                |row| row.get(0),
+            )?;
+            Some(format!("count={count};states={}", sorted.join(",")))
+        };
+        let eligible = marker_block.is_some()
+            || marker_hash.is_some()
+            || cursor_origin.is_some()
+            || claim == Some(1)
+            || frontier.is_some()
+            || checkpoints.contains(&id)
+            || family_ids.contains(&id);
+        if !eligible {
+            continue;
+        }
+        let (scanned_block, scanned_hash, scanned_origin) = frontier
+            .map(|(b, h, o)| (b, h, o))
+            .unwrap_or((None, None, None));
+        rows.push(LegacyEvidenceRow {
+            exchange_id: id,
+            marker_block,
+            marker_hash,
+            cursor_origin,
+            claim,
+            scanned_block,
+            scanned_hash,
+            scanned_origin,
+            cursor_provenance,
+        });
+    }
+    Ok(rows)
+}
+
+fn legacy_family_evidence_ids(
+    conn: &Connection,
+    schema: &str,
+) -> Result<HashSet<i64>, rusqlite::Error> {
+    let mut clauses: Vec<String> = Vec::new();
+    let pools_have_exchange = columns_in(conn, schema, "pools")?
+        .iter()
+        .any(|name| name == "exchange_id");
+    let managers_have_exchange = columns_in(conn, schema, "pool_managers")?
+        .iter()
+        .any(|name| name == "exchange_id");
+    let mut push_v3 = |table: &str| -> Result<(), rusqlite::Error> {
+        let cols = columns_in(conn, schema, table)?;
+        if pools_have_exchange
+            && cols.iter().any(|name| name == "pool_id")
+            && cols.iter().any(|name| name == "liquidity_update_block")
+        {
+            clauses.push(format!(
+                "EXISTS (SELECT 1 FROM {schema}.pools p JOIN {schema}.{table} t ON t.pool_id = p.id \
+                 WHERE p.exchange_id = e.id AND (t.liquidity_update_block IS NOT NULL \
+                 OR ({cond})))",
+                cond = if cols.iter().any(|name| name == "liquidity_update_log_index") {
+                    "t.liquidity_update_log_index IS NOT NULL"
+                } else {
+                    "0"
+                }
+            ));
+        }
+        Ok(())
+    };
+    for table in [
+        "uniswap_v3_pools",
+        "sushiswap_v3_pools",
+        "pancakeswap_v3_pools",
+        "aerodrome_v3_pools",
+    ] {
+        push_v3(table)?;
+    }
+    let v4_cols = columns_in(conn, schema, "uniswap_v4_pools")?;
+    if managers_have_exchange
+        && v4_cols.iter().any(|name| name == "managed_pool_id")
+        && v4_cols.iter().any(|name| name == "liquidity_update_block")
+    {
+        let cond = if v4_cols
+            .iter()
+            .any(|name| name == "liquidity_update_log_index")
+        {
+            "v.liquidity_update_log_index IS NOT NULL"
+        } else {
+            "0"
+        };
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM {schema}.managed_pools mp \
+             JOIN {schema}.pool_managers pm ON pm.id = mp.manager_id \
+             JOIN {schema}.uniswap_v4_pools v ON v.managed_pool_id = mp.id \
+             WHERE pm.exchange_id = e.id AND (v.liquidity_update_block IS NOT NULL OR {cond}))"
+        ));
+    }
+    if pools_have_exchange && !columns_in(conn, schema, "liquidity_positions")?.is_empty() {
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM {schema}.liquidity_positions lp \
+             JOIN {schema}.pools p ON p.id = lp.pool_id WHERE p.exchange_id = e.id)"
+        ));
+    }
+    if managers_have_exchange
+        && !columns_in(conn, schema, "managed_pool_liquidity_positions")?.is_empty()
+    {
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM {schema}.managed_pool_liquidity_positions ml \
+             JOIN {schema}.managed_pools mp ON mp.id = ml.managed_pool_id \
+             JOIN {schema}.pool_managers pm ON pm.id = mp.manager_id WHERE pm.exchange_id = e.id)"
+        ));
+    }
+    if columns_in(conn, schema, "pool_sync_migration_checkpoints")?
+        .iter()
+        .any(|name| name == "exchange_id")
+    {
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM {schema}.pool_sync_migration_checkpoints ck \
+             WHERE ck.exchange_id = e.id)"
+        ));
+    }
+    if clauses.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "SELECT e.id FROM {schema}.exchanges e WHERE {}",
+        clauses.join(" OR ")
+    );
+    let mut ids = HashSet::new();
+    for id in conn
+        .prepare(&sql)?
+        .query_map([], |row| row.get::<_, i64>(0))?
+    {
+        ids.insert(id?);
+    }
+    Ok(ids)
+}
+
+/// The expected number of legacy_exchange_sync_evidence rows after heal:
+/// any rows already present in an old staging table plus every exchange with
+/// derived legacy evidence not already staged.
+fn expected_evidence_count(old: &Connection) -> Result<i64, DbError> {
+    let mut existing: HashSet<i64> = HashSet::new();
+    if table_exists_in(old, "main", "legacy_exchange_sync_evidence")? {
+        let mut statement = old.prepare("SELECT exchange_id FROM legacy_exchange_sync_evidence")?;
+        for id in statement.query_map([], |row| row.get::<_, i64>(0))? {
+            existing.insert(id?);
+        }
+    }
+    let rows = collect_legacy_evidence(old, "main")?;
+    for row in rows {
+        existing.insert(row.exchange_id);
+    }
+    Ok(crate::integer_column::integer_column(existing.len())?)
 }
 
 struct ColumnInfo {

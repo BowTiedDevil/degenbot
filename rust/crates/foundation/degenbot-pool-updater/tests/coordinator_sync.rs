@@ -6,22 +6,32 @@
 //! every recorded read pin is an explicit coordinate the coordinator
 //! selected (D2/D10).
 
-#![expect(clippy::expect_used)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::assert_is_empty,
+    clippy::result_large_err,
+    clippy::panic
+)]
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use alloy::primitives::B256;
+use degenbot_db::discovery_coverage::{
+    CanonicalVerification, LegacyAdoptionState, LegacyBaseline, LegacyBaselineSource,
+};
 use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
 use degenbot_db::sync::{
     BlockCoordinate, EventPosition, PoolSubject, PoolSyncError, PoolSyncState, ReceiptVerdict,
     RECEIPT_RETENTION_BLOCKS,
 };
 use degenbot_pool_updater::{
-    AbortReason, AdapterError, CoordinatorError, CoordinatorTrace, CoverageAdvance, FamilyWrite,
-    PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent, PoolSyncStore, ResnapshotReason,
-    ScanReceipt, SnapshotRead, StepOutcome, StoredCursor, SyncReportView,
+    drive_assembled, AbortReason, AdapterError, CoordinatorError, CoordinatorTrace,
+    CoverageAdvance, FamilyWrite, PoolSyncAdapter, PoolSyncCoordinator, PoolSyncEvent,
+    PoolSyncStore, ResnapshotReason, RunContext, RunStop, ScanReceipt, SnapshotRead, StepOutcome,
+    StoredCursor, SyncReportView,
 };
 
 const EXCHANGE: i64 = 7;
@@ -115,6 +125,8 @@ struct FakeStore {
     /// requires (B4-C3). The store only READS this set; every row in it
     /// comes from an adapter family write (B5-C2).
     rows: FamilyRows,
+    legacy: LegacyAdoptionState,
+    invalidate_calls: usize,
 }
 
 impl FakeStore {
@@ -130,7 +142,25 @@ impl FakeStore {
             frontier: None,
             genesis_claimed: false,
             receipt_probe: ReceiptProbe::default(),
+            legacy: LegacyAdoptionState::none(),
+            invalidate_calls: 0,
         }
+    }
+
+    fn with_verified_baseline(mut self, block: u64, hash: B256) -> Self {
+        self.legacy = LegacyAdoptionState {
+            baseline: Some(LegacyBaseline::new(
+                block,
+                hash,
+                LegacyBaselineSource::V25Staging,
+                CanonicalVerification::Verified,
+                false,
+            )),
+            adoption_required: false,
+            staged_evidence: false,
+            resolved_by_resnapshot: false,
+        };
+        self
     }
 
     /// The family rows the fake's writer doors actually created, ordered.
@@ -522,6 +552,24 @@ impl PoolSyncStore for FakeStore {
         Ok(self.frontier)
     }
 
+    fn legacy_adoption(&self) -> Result<LegacyAdoptionState, PoolSyncError> {
+        Ok(self.legacy.clone())
+    }
+
+    fn invalidate_legacy_baseline(&mut self) -> Result<(), PoolSyncError> {
+        self.invalidate_calls += 1;
+        if let Some(baseline) = self.legacy.baseline.clone() {
+            self.legacy.baseline = Some(LegacyBaseline::new(
+                baseline.block(),
+                baseline.hash(),
+                baseline.source(),
+                CanonicalVerification::Mismatch,
+                true,
+            ));
+        }
+        Ok(())
+    }
+
     fn discovery_covered_from_genesis(&self) -> Result<bool, PoolSyncError> {
         Ok(self.genesis_claimed)
     }
@@ -699,6 +747,9 @@ struct FakeAdapter {
     read_pins: Vec<BlockCoordinate>,
     applied: Vec<(PoolSubject, u64, u64, u64)>,
     persisted: Vec<(PoolSubject, BlockCoordinate, u64)>,
+    canonical_unavailable_at: Option<u64>,
+    wrong_chain_at: Option<u64>,
+    endpoint_chain_id: Option<u64>,
 }
 
 impl FakeAdapter {
@@ -721,6 +772,9 @@ impl FakeAdapter {
             read_pins: Vec::new(),
             applied: Vec::new(),
             persisted: Vec::new(),
+            canonical_unavailable_at: None,
+            wrong_chain_at: None,
+            endpoint_chain_id: None,
         }
     }
 
@@ -748,8 +802,18 @@ impl PoolSyncAdapter for FakeAdapter {
         Ok(self.last_head)
     }
 
+    fn endpoint_chain_id(&mut self) -> Result<Option<u64>, AdapterError> {
+        Ok(self.endpoint_chain_id)
+    }
+
     fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError> {
         self.hash_queries.push(block_number);
+        if self.canonical_unavailable_at == Some(block_number) {
+            return Err(AdapterError::CanonicalUnavailable);
+        }
+        if self.wrong_chain_at == Some(block_number) {
+            return Err(AdapterError::WrongChain);
+        }
         if self.faults.hash_read_at == Some(block_number) {
             self.faults.hash_read_at = None;
             return Err(AdapterError::Other(format!(
@@ -2894,4 +2958,335 @@ fn live_cursor_with_windowed_frontier_without_claim_discovers_unscanned_initiali
         "the old Initialize below the live cursor/frontier is discovered: {:?}",
         coordinator.trace()
     );
+}
+
+#[test]
+fn verified_baseline_anchors_at_baseline_minus_lookback_without_genesis_claim() {
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[10_400]);
+    adapter.lookback_blocks = 5_000;
+    let store = FakeStore::seeded(vec![snapshotted(subject, 10_000)])
+        .with_verified_baseline(10_000, hash_for(10_000));
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+
+    let outcome = coordinator.step().expect("step");
+
+    assert_eq!(
+        outcome,
+        StepOutcome::CaughtUpOnly {
+            head: coord(10_400)
+        }
+    );
+    let scan_afters = &coordinator.adapter().scan_afters;
+    assert!(
+        scan_afters.iter().all(|after| *after != 0),
+        "baseline-anchored scan must never request genesis state logs: {scan_afters:?}"
+    );
+    assert_eq!(
+        scan_afters.first().copied(),
+        Some(5_000),
+        "live cursors at B select after_block = B - lookback"
+    );
+    let frontier = coordinator
+        .store()
+        .scan_frontier()
+        .unwrap()
+        .expect("frontier written");
+    assert_eq!(frontier.coordinate(), coord(10_400));
+    assert_eq!(frontier.origin(), ScanFrontierOrigin::Windowed);
+    assert!(!coordinator.store().genesis_claimed);
+    assert_eq!(coordinator.verified_scanned_from(), Some(5_000));
+    assert!(coordinator
+        .baseline_covered(Some(coord(10_400)), coord(10_400))
+        .unwrap());
+    let cursor = coordinator.store().cursor(subject);
+    assert_eq!(cursor.state(), PoolSyncState::Ready);
+    assert_eq!(cursor.synced_through(), Some(coord(10_400)));
+    assert_eq!(cursor.snapshot(), Some(coord(10_000)));
+}
+
+#[test]
+fn baseline_completed_run_reports_forward_completeness_without_genesis_claim() {
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[10_400]);
+    adapter.lookback_blocks = 5_000;
+    let store = FakeStore::seeded(vec![snapshotted(subject, 10_000)])
+        .with_verified_baseline(10_000, hash_for(10_000));
+    let coordinator = coordinator(adapter, store, 16, &[subject]);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let scan_flags = Rc::new(RefCell::new(Vec::new()));
+    let flags = Rc::clone(&scan_flags);
+    let context = RunContext {
+        target: Some(coord(10_400)),
+        reported: 1,
+        cancel: &cancel,
+        candidates: Vec::new(),
+        recheck: Box::new(|_| Ok(Vec::new())),
+        durable_coverage: Box::new(move |scan_from_genesis| {
+            flags.borrow_mut().push(scan_from_genesis);
+            Ok(false)
+        }),
+    };
+
+    let report = drive_assembled(coordinator, context).expect("run");
+
+    assert_eq!(report.stop, RunStop::Complete);
+    assert!(report.baseline_covered);
+    assert!(!report.discovery_from_genesis);
+    assert_eq!(report.legacy_baseline_block, Some(10_000));
+    assert_eq!(
+        report.legacy_baseline_hash.as_deref(),
+        Some(hash_for(10_000).to_string().as_str())
+    );
+    assert_eq!(
+        report.legacy_baseline_source.as_deref(),
+        Some("v25_staging")
+    );
+    assert_eq!(
+        report.legacy_baseline_verification.as_deref(),
+        Some("verified")
+    );
+    assert_eq!(
+        report.discovery_text(),
+        "forward-complete from legacy baseline at block 10000 (not genesis coverage)"
+    );
+    assert!(
+        scan_flags.borrow().iter().all(|flag| !*flag),
+        "baseline-anchored run never records a genesis claim: {:?}",
+        scan_flags.borrow()
+    );
+}
+
+#[test]
+fn baseline_refusals_and_verification_outcomes_never_anchor_unverified_evidence() {
+    let subject = pool(1);
+    {
+        let mut adapter = FakeAdapter::new(&[10_400]);
+        adapter.lookback_blocks = 5_000;
+        adapter.hash_overrides.insert(10_000, hash_for(10_001));
+        let store = FakeStore::seeded(vec![snapshotted(subject, 10_000)])
+            .with_verified_baseline(10_000, hash_for(10_000));
+        let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+        let err = coordinator.step().expect_err("mismatch refuses");
+        assert!(matches!(
+            err,
+            CoordinatorError::LegacyBaselineInvalidated {
+                exchange_id: EXCHANGE,
+                block: 10_000
+            }
+        ));
+        assert_eq!(coordinator.store().invalidate_calls, 1);
+        let baseline = coordinator.store().legacy.baseline.clone().unwrap();
+        assert!(baseline.invalidated());
+        assert_eq!(baseline.verification(), CanonicalVerification::Mismatch);
+        assert!(coordinator.adapter().scan_afters.is_empty());
+        assert!(coordinator.store().frontier.is_none());
+        assert!(!coordinator.store().genesis_claimed);
+        let cursor = coordinator.store().cursor(subject);
+        assert_eq!(cursor.state(), PoolSyncState::CatchingUp);
+        assert_eq!(cursor.synced_through(), Some(coord(10_000)));
+    }
+    for (label, outcome) in [
+        ("unavailable", "unavailable"),
+        ("wrong_chain", "wrong_chain"),
+    ] {
+        let mut adapter = FakeAdapter::new(&[10_400]);
+        adapter.lookback_blocks = 5_000;
+        if label == "unavailable" {
+            adapter.canonical_unavailable_at = Some(10_000);
+        } else {
+            adapter.endpoint_chain_id = Some(999);
+        }
+        let store = FakeStore::seeded(vec![snapshotted(subject, 10_000)])
+            .with_verified_baseline(10_000, hash_for(10_000));
+        let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+        let err = coordinator.step().expect_err("unverified refuses");
+        match err {
+            CoordinatorError::LegacyBaselineUnverified {
+                exchange_id,
+                block,
+                outcome: reported,
+                ..
+            } => {
+                assert_eq!(exchange_id, EXCHANGE);
+                assert_eq!(block, 10_000);
+                assert_eq!(reported, outcome);
+            }
+            other => panic!("unexpected refusal: {other:?}"),
+        }
+        assert_eq!(
+            coordinator.store().invalidate_calls,
+            0,
+            "{label} never invalidates"
+        );
+        let baseline = coordinator.store().legacy.baseline.clone().unwrap();
+        assert!(!baseline.invalidated(), "{label} leaves baseline unchanged");
+        assert_eq!(baseline.verification(), CanonicalVerification::Verified);
+        assert!(coordinator.adapter().scan_afters.is_empty());
+        assert!(coordinator.store().frontier.is_none());
+        assert!(!coordinator.store().genesis_claimed);
+        let cursor = coordinator.store().cursor(subject);
+        assert_eq!(cursor.state(), PoolSyncState::CatchingUp);
+    }
+}
+
+#[test]
+fn staged_unadopted_and_invalidated_baselines_refuse_zero_scan() {
+    let subject = pool(1);
+    {
+        let adapter = FakeAdapter::new(&[10_400]);
+        let mut store = FakeStore::seeded(vec![snapshotted(subject, 10_000)]);
+        store.legacy.adoption_required = true;
+        store.legacy.staged_evidence = true;
+        let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+        let err = coordinator.step().expect_err("staged evidence refuses");
+        assert!(matches!(
+            err,
+            CoordinatorError::LegacyAdoptionRequired {
+                exchange_id: EXCHANGE
+            }
+        ));
+        assert!(coordinator.adapter().scan_afters.is_empty());
+        assert!(coordinator.adapter().hash_queries.is_empty());
+        assert!(coordinator.store().frontier.is_none());
+        assert!(!coordinator.store().genesis_claimed);
+    }
+    {
+        let adapter = FakeAdapter::new(&[10_400]);
+        let mut store = FakeStore::seeded(vec![snapshotted(subject, 10_000)]);
+        store.legacy.baseline = Some(LegacyBaseline::new(
+            10_000,
+            hash_for(10_000),
+            LegacyBaselineSource::V25Staging,
+            CanonicalVerification::Mismatch,
+            true,
+        ));
+        let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+        let err = coordinator
+            .step()
+            .expect_err("invalidated baseline refuses");
+        assert!(matches!(
+            err,
+            CoordinatorError::LegacyBaselineInvalidated {
+                exchange_id: EXCHANGE,
+                block: 10_000
+            }
+        ));
+        assert_eq!(coordinator.store().invalidate_calls, 0);
+        assert!(coordinator.adapter().scan_afters.is_empty());
+        assert!(coordinator.store().frontier.is_none());
+    }
+}
+
+#[test]
+fn small_baseline_at_or_below_lookback_refuses_anchor_within_lookback() {
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[10_400]);
+    adapter.lookback_blocks = 5_000;
+    let store = FakeStore::seeded(vec![snapshotted(subject, 5_000)])
+        .with_verified_baseline(5_000, hash_for(5_000));
+    let mut coordinator = coordinator(adapter, store, 16, &[subject]);
+    let err = coordinator.step().expect_err("within-lookback refuses");
+    assert!(matches!(
+        err,
+        CoordinatorError::AnchorWithinLookback {
+            baseline_block: 5_000,
+            lookback: 5_000
+        }
+    ));
+    assert!(coordinator.adapter().scan_afters.is_empty());
+    assert_eq!(
+        coordinator.adapter().hash_queries,
+        vec![5_000],
+        "canonical verification runs before the lookback refusal (ADR-119 W4 ordering)"
+    );
+    assert!(coordinator.store().frontier.is_none());
+    assert!(!coordinator.store().genesis_claimed);
+}
+
+#[test]
+fn live_cursors_below_baseline_or_floor_are_excluded_and_never_lower_scan_to_zero() {
+    let admissible = pool(1);
+    let below_baseline = pool(2);
+    let at_lookback = pool(3);
+    let mut adapter = FakeAdapter::new(&[10_400]);
+    adapter.lookback_blocks = 5_000;
+    adapter.events = vec![FakeAdapter::event(admissible, 10_200, 0, 1)];
+    let store = FakeStore::seeded(vec![
+        snapshotted(admissible, 10_000),
+        snapshotted(below_baseline, 7_000),
+        snapshotted(at_lookback, 4_000),
+    ])
+    .with_verified_baseline(10_000, hash_for(10_000));
+    let mut coordinator = coordinator(
+        adapter,
+        store,
+        16,
+        &[admissible, below_baseline, at_lookback],
+    );
+
+    coordinator.step().expect("step");
+
+    let scan_afters = &coordinator.adapter().scan_afters;
+    assert!(
+        scan_afters.iter().all(|after| *after != 0),
+        "excluded cursors never lower the scan to block 0: {scan_afters:?}"
+    );
+    assert_eq!(scan_afters.first().copied(), Some(5_000));
+    let excluded: Vec<PoolSubject> = coordinator
+        .trace()
+        .iter()
+        .find_map(|entry| match entry {
+            CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects,
+                reason: ResnapshotReason::BaselineFloorExcluded,
+            } => Some(subjects.clone()),
+            _ => None,
+        })
+        .expect("baseline-floor exclusions traced");
+    assert_eq!(excluded, vec![below_baseline, at_lookback]);
+    let cursor = coordinator.store().cursor(admissible);
+    assert_eq!(cursor.state(), PoolSyncState::Ready);
+    assert_eq!(cursor.synced_through(), Some(coord(10_400)));
+    assert_eq!(coordinator.adapter().applied.len(), 1);
+    assert!(coordinator
+        .baseline_covered(Some(coord(10_400)), coord(10_400))
+        .unwrap());
+}
+
+#[test]
+fn refused_scan_makes_baseline_covered_report_incomplete() {
+    let subject = pool(1);
+    let mut adapter = FakeAdapter::new(&[10_400]);
+    adapter.lookback_blocks = 5_000;
+    adapter.faults.scan_error = Some(AdapterError::EventRangeUnavailable);
+    let store = FakeStore::seeded(vec![snapshotted(subject, 10_000)])
+        .with_verified_baseline(10_000, hash_for(10_000));
+    let coordinator = coordinator(adapter, store, 16, &[subject]);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let context = RunContext {
+        target: Some(coord(10_400)),
+        reported: 1,
+        cancel: &cancel,
+        candidates: Vec::new(),
+        recheck: Box::new(|_| Ok(Vec::new())),
+        durable_coverage: Box::new(|_| Ok(false)),
+    };
+
+    let report = drive_assembled(coordinator, context).expect("run reports");
+
+    assert!(
+        matches!(
+            report.stop,
+            RunStop::DiscoveryIncomplete {
+                range_unavailable: true,
+                ..
+            }
+        ),
+        "a refused scan reports DiscoveryIncomplete, never false Complete: {:?}",
+        report.stop
+    );
+    assert!(!report.baseline_covered);
+    assert!(!report.is_complete());
+    assert!(!report.discovery_text().starts_with("forward-complete"));
 }

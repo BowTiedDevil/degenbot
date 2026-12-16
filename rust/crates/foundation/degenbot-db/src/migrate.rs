@@ -351,6 +351,8 @@ pub(crate) enum RustOwnedShape {
 const TARGET_CORE_TABLES: &[&str] = &[
     "exchanges",
     "exchange_discovery_state",
+    "legacy_exchange_sync_evidence",
+    "legacy_baseline_subjects",
     "pool_sync_cursors",
     "pools",
     "pool_managers",
@@ -397,6 +399,39 @@ const TARGET_DISCOVERY_COLUMNS: &[&str] = &[
     "scanned_block",
     "scanned_hash",
     "scanned_origin",
+    "legacy_adopted_block",
+    "legacy_adopted_hash",
+    "legacy_adopted_source",
+    "legacy_baseline_verification",
+    "legacy_baseline_invalidated",
+    "resolved_by_resnapshot",
+];
+
+/// Target legacy preservation staging columns.
+const LEGACY_EVIDENCE_COLUMNS: &[&str] = &[
+    "exchange_id",
+    "marker_block",
+    "marker_hash",
+    "cursor_origin",
+    "discovered_from_genesis",
+    "scanned_block",
+    "scanned_hash",
+    "scanned_origin",
+    "cursor_provenance",
+    "captured_at_ms",
+    "source",
+    "resolution_state",
+    "adopted_block",
+    "adopted_hash",
+];
+
+/// Target legacy baseline adoption provenance membership columns.
+const LEGACY_BASELINE_SUBJECT_COLUMNS: &[&str] = &[
+    "subject_kind",
+    "subject_id",
+    "exchange_id",
+    "adopted_block",
+    "adopted_hash",
 ];
 
 /// Target/legacy per-pool cursor columns.
@@ -580,6 +615,9 @@ pub(crate) fn validate_target_shape(conn: &Connection) -> Result<(), String> {
         "default 0",
         "covered_from_genesis in (0, 1)",
         "scanned_origin in ('genesis', 'windowed')",
+        "legacy_adopted_source in ('v25_staging', 'legacy_backup', 'operator_attestation')",
+        "legacy_baseline_verification in ('verified', 'mismatch', 'unavailable', 'missing_hash', 'malformed_hash', 'wrong_chain')",
+        "resolved_by_resnapshot",
         "references exchanges",
     ] {
         if !discovery_ddl.contains(fragment) {
@@ -588,6 +626,16 @@ pub(crate) fn validate_target_shape(conn: &Connection) -> Result<(), String> {
             ));
         }
     }
+    require_exact_columns(
+        conn,
+        "legacy_exchange_sync_evidence",
+        LEGACY_EVIDENCE_COLUMNS,
+    )?;
+    require_exact_columns(
+        conn,
+        "legacy_baseline_subjects",
+        LEGACY_BASELINE_SUBJECT_COLUMNS,
+    )?;
 
     require_exact_columns(conn, "pool_sync_cursors", POOL_CURSOR_COLUMNS)?;
     let cursor_ddl = object_sql_on(conn, "table", "pool_sync_cursors")
@@ -619,8 +667,11 @@ pub(crate) fn validate_target_shape(conn: &Connection) -> Result<(), String> {
     let view_ddl = normalized_ddl(&view_sql);
     for fragment in [
         "exchange_discovery_state",
+        "legacy_exchange_sync_evidence",
         "pool_sync_cursors",
         "updater_run_registry",
+        "legacy_baseline_block",
+        "legacy_adoption_required",
     ] {
         if !view_ddl.contains(fragment) {
             return Err(format!(
@@ -670,7 +721,17 @@ pub(crate) fn validate_legacy_shape(conn: &Connection) -> Result<(), String> {
     let has_discovery =
         table_exists(conn, "exchange_discovery_state").map_err(|error| error.to_string())?;
     if has_discovery {
-        require_exact_columns(conn, "exchange_discovery_state", TARGET_DISCOVERY_COLUMNS)?;
+        require_columns(
+            conn,
+            "exchange_discovery_state",
+            &[
+                "exchange_id",
+                "covered_from_genesis",
+                "scanned_block",
+                "scanned_hash",
+                "scanned_origin",
+            ],
+        )?;
     }
     Ok(())
 }
@@ -895,6 +956,7 @@ pub(crate) fn in_place_target_transform(
         let before = preserved_table_counts(&tx)?;
         let before_violations = foreign_key_violations(&tx)?;
         crate::migrations::apply_v24_cutover(&tx)?;
+        crate::migrations::apply_v25_legacy_adoption(&tx)?;
         // Ensure every target relation/index the v24 cutover body does not
         // itself create exists on a legacy source (the idempotent target head
         // only adds missing objects; it never rewrites existing rows).

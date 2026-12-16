@@ -1190,6 +1190,11 @@ pub(crate) fn commit_snapshot_on(
              WHERE subject_kind = ?1 AND subject_id = ?2",
             params![subject_kind(*subject), subject.id()],
         )?;
+        crate::discovery_coverage::retire_baseline_provenance_on_conn(
+            conn,
+            subject_kind(*subject),
+            subject.id(),
+        )?;
     }
     Ok(committed)
 }

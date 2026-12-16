@@ -23,6 +23,19 @@ use crate::updater_status::read_updater_status;
 /// The discovery completeness category of one configured exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiscoveryState {
+    /// Baseline present and durably invalidated (precedence 1).
+    LegacyBaselineInvalidated,
+    /// Unadopted staged evidence / unresolved disposition (precedence 2).
+    LegacyAdoptionRequired,
+    /// Verified legacy baseline plus non-null scanned triple (precedence 3).
+    BaselineScanned,
+    /// Verified legacy baseline with NULL frontier and genesis claim = 1
+    /// (precedence 4).
+    ClaimBaseline,
+    /// Verified legacy baseline only, genesis claim = 0 (precedence 5).
+    BaselineOnly,
+    /// Durable resnapshot resolution recorded (precedence 6).
+    ResolvedByResnapshot,
     /// The scanned triple is present: discovery has an exact frontier.
     Scanned,
     /// A claim row exists with `covered_from_genesis=1` and no scanned triple
@@ -35,8 +48,14 @@ pub enum DiscoveryState {
 }
 
 impl DiscoveryState {
-    /// Every classification, in the plan's order.
+    /// Every classification, in the ADR-119 W11 precedence order.
     pub const ALL: &'static [Self] = &[
+        Self::LegacyBaselineInvalidated,
+        Self::LegacyAdoptionRequired,
+        Self::BaselineScanned,
+        Self::ClaimBaseline,
+        Self::BaselineOnly,
+        Self::ResolvedByResnapshot,
         Self::Scanned,
         Self::ClaimOnly,
         Self::FrontierUnavailable,
@@ -47,6 +66,12 @@ impl DiscoveryState {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::LegacyBaselineInvalidated => "legacy_baseline_invalidated",
+            Self::LegacyAdoptionRequired => "legacy_adoption_required",
+            Self::BaselineScanned => "baseline_scanned",
+            Self::ClaimBaseline => "claim_baseline",
+            Self::BaselineOnly => "baseline_only",
+            Self::ResolvedByResnapshot => "resolved_by_resnapshot",
             Self::Scanned => "scanned",
             Self::ClaimOnly => "claim_only",
             Self::FrontierUnavailable => "frontier_unavailable",
@@ -78,6 +103,22 @@ pub struct DiscoveryStatus {
     pub scanned_hash: Option<String>,
     /// The scanned frontier origin (`genesis` or `windowed`), when scanned.
     pub origin: Option<String>,
+    /// The stored legacy baseline block, when a baseline exists.
+    pub legacy_baseline_block: Option<i64>,
+    /// The stored legacy baseline hash, when a baseline exists.
+    pub legacy_baseline_hash: Option<String>,
+    /// The stored legacy baseline provenance source enum spelling.
+    pub legacy_baseline_source: Option<String>,
+    /// The stored six-value canonical verification result.
+    pub legacy_baseline_verification: Option<String>,
+    /// Whether the baseline is durably invalidated.
+    pub legacy_baseline_invalidated: bool,
+    /// Whether unadopted staged legacy evidence requires adoption/resolution.
+    pub legacy_adoption_required: bool,
+    /// Whether a durable resnapshot resolution was recorded.
+    pub resolved_by_resnapshot: bool,
+    /// The stored ADR-120 forward-completeness predicate (read-only surface).
+    pub baseline_covered: bool,
 }
 
 impl DiscoveryStatus {
@@ -85,6 +126,31 @@ impl DiscoveryStatus {
     #[must_use]
     pub fn text(&self) -> String {
         match self.state {
+            DiscoveryState::LegacyBaselineInvalidated => format!(
+                "legacy_baseline_invalidated (legacy baseline at block {} invalidated; run degenbot pool adopt-legacy --resnapshot-unresolved)",
+                self.legacy_baseline_block.unwrap_or_default()
+            ),
+            DiscoveryState::LegacyAdoptionRequired => {
+                "legacy_adoption_required (legacy evidence staged; run degenbot pool adopt-legacy or --resnapshot-unresolved)".to_string()
+            }
+            DiscoveryState::BaselineScanned => format!(
+                "legacy baseline at block {}; scanned through {} ({}, from genesis: {})",
+                self.legacy_baseline_block.unwrap_or_default(),
+                self.scanned_block.unwrap_or_default(),
+                self.origin.as_deref().unwrap_or("unknown"),
+                if self.from_genesis { "yes" } else { "no" }
+            ),
+            DiscoveryState::ClaimBaseline => format!(
+                "legacy baseline at block {}; from genesis: yes; scan frontier unavailable (claim retained)",
+                self.legacy_baseline_block.unwrap_or_default()
+            ),
+            DiscoveryState::BaselineOnly => format!(
+                "legacy baseline at block {}; from genesis: no; scan frontier unavailable (baseline retained)",
+                self.legacy_baseline_block.unwrap_or_default()
+            ),
+            DiscoveryState::ResolvedByResnapshot => {
+                "resolved_by_resnapshot (forward scan may proceed; not genesis coverage)".to_string()
+            }
             DiscoveryState::Scanned => format!(
                 "scanned through {} ({}, from genesis: {})",
                 self.scanned_block.unwrap_or_default(),
@@ -286,7 +352,16 @@ pub(crate) fn exchange_status_on(
     connection: &Connection,
 ) -> Result<BTreeMap<i64, ExchangeSyncStatus>, ReadError> {
     let mut statement = connection.prepare(
-        "SELECT exchange_id, chain_id, name, active,                 discovery_state_present, discovery_scanned_block, discovery_scanned_hash,                 discovery_origin, discovery_from_genesis, discovery_scanned,                 total_pools, pending_pools, missing_cursor_pools, snapshotting_pools,                 catching_up_pools, ready_pools, resnapshot_required_pools, incomplete_pools,                 liquidity_coverage_floor, snapshot_floor          FROM exchange_sync_status ORDER BY exchange_id",
+        "SELECT exchange_id, chain_id, name, active, \
+                discovery_state_present, discovery_scanned_block, discovery_scanned_hash, \
+                discovery_origin, discovery_from_genesis, discovery_scanned, \
+                legacy_baseline_block, legacy_baseline_hash, legacy_baseline_source, \
+                legacy_baseline_verification, legacy_baseline_invalidated, \
+                legacy_adoption_required, resolved_by_resnapshot, \
+                total_pools, pending_pools, missing_cursor_pools, snapshotting_pools, \
+                catching_up_pools, ready_pools, resnapshot_required_pools, incomplete_pools, \
+                liquidity_coverage_floor, snapshot_floor \
+         FROM exchange_sync_status ORDER BY exchange_id",
     )?;
     let mut rows = statement.query([])?;
     let mut statuses = BTreeMap::new();
@@ -303,7 +378,37 @@ pub(crate) fn exchange_status_on(
         let view_scanned = row.get::<_, i64>(9)? != 0;
         let scanned =
             view_scanned && scanned_block.is_some() && scanned_hash.is_some() && origin.is_some();
-        let state = if scanned {
+        let legacy_baseline_block: Option<i64> = row.get(10)?;
+        let legacy_baseline_hash: Option<String> = row.get(11)?;
+        let legacy_baseline_source: Option<String> = row.get(12)?;
+        let legacy_baseline_verification: Option<String> = row.get(13)?;
+        let legacy_baseline_invalidated_flag = row.get::<_, i64>(14)? != 0;
+        let legacy_adoption_required_flag = row.get::<_, i64>(15)? != 0;
+        let resolved_flag = row.get::<_, i64>(16)? != 0;
+        let baseline_present = legacy_baseline_block.is_some() && legacy_baseline_hash.is_some();
+        let legacy_baseline_invalidated = baseline_present
+            && (legacy_baseline_invalidated_flag
+                || legacy_baseline_verification.as_deref() == Some("mismatch"));
+        let legacy_adoption_required = legacy_adoption_required_flag && !baseline_present;
+        let valid_stored_baseline = baseline_present
+            && !legacy_baseline_invalidated
+            && legacy_baseline_verification.as_deref() == Some("verified");
+        let resolved_by_resnapshot = resolved_flag;
+        let state = if legacy_baseline_invalidated {
+            DiscoveryState::LegacyBaselineInvalidated
+        } else if legacy_adoption_required {
+            DiscoveryState::LegacyAdoptionRequired
+        } else if valid_stored_baseline {
+            if scanned {
+                DiscoveryState::BaselineScanned
+            } else if from_genesis {
+                DiscoveryState::ClaimBaseline
+            } else {
+                DiscoveryState::BaselineOnly
+            }
+        } else if resolved_by_resnapshot && !baseline_present {
+            DiscoveryState::ResolvedByResnapshot
+        } else if scanned {
             DiscoveryState::Scanned
         } else if state_present && from_genesis {
             DiscoveryState::ClaimOnly
@@ -312,6 +417,18 @@ pub(crate) fn exchange_status_on(
         } else {
             DiscoveryState::NeverScanned
         };
+        let lookback = crate::integer_column::integer_column(
+            crate::discovery_coverage::family_discovery_lookback_blocks(&name),
+        )
+        .map_err(|error| ReadError::Db(DbError::IntegerColumn(error)))?;
+        let baseline_covered = valid_stored_baseline
+            && !legacy_adoption_required
+            && !legacy_baseline_invalidated
+            && legacy_baseline_block.is_some_and(|block| block > lookback)
+            && scanned
+            && legacy_baseline_block
+                .zip(scanned_block)
+                .is_some_and(|(block, scanned_through)| scanned_through >= block - lookback);
         let count = |index: usize, column: &str| -> Result<u64, ReadError> {
             let value: i64 = row.get(index)?;
             u64::try_from(value).map_err(|_| {
@@ -321,16 +438,16 @@ pub(crate) fn exchange_status_on(
             })
         };
         let liquidity = LiquidityStatus {
-            total_pools: count(10, "total_pools")?,
-            pending_pools: count(11, "pending_pools")?,
-            missing_cursor_pools: count(12, "missing_cursor_pools")?,
-            snapshotting_pools: count(13, "snapshotting_pools")?,
-            catching_up_pools: count(14, "catching_up_pools")?,
-            ready_pools: count(15, "ready_pools")?,
-            resnapshot_required_pools: count(16, "resnapshot_required_pools")?,
-            incomplete_pools: count(17, "incomplete_pools")?,
-            liquidity_coverage_floor: row.get(18)?,
-            snapshot_floor: row.get(19)?,
+            total_pools: count(17, "total_pools")?,
+            pending_pools: count(18, "pending_pools")?,
+            missing_cursor_pools: count(19, "missing_cursor_pools")?,
+            snapshotting_pools: count(20, "snapshotting_pools")?,
+            catching_up_pools: count(21, "catching_up_pools")?,
+            ready_pools: count(22, "ready_pools")?,
+            resnapshot_required_pools: count(23, "resnapshot_required_pools")?,
+            incomplete_pools: count(24, "incomplete_pools")?,
+            liquidity_coverage_floor: row.get(25)?,
+            snapshot_floor: row.get(26)?,
         };
         statuses.insert(
             exchange_id,
@@ -347,6 +464,14 @@ pub(crate) fn exchange_status_on(
                     scanned_block: if scanned { scanned_block } else { None },
                     scanned_hash: if scanned { scanned_hash } else { None },
                     origin: if scanned { origin } else { None },
+                    legacy_baseline_block,
+                    legacy_baseline_hash,
+                    legacy_baseline_source,
+                    legacy_baseline_verification,
+                    legacy_baseline_invalidated,
+                    legacy_adoption_required,
+                    resolved_by_resnapshot,
+                    baseline_covered,
                 },
                 liquidity,
             },

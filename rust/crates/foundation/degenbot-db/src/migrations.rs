@@ -142,6 +142,13 @@ pub enum MigrationBody {
     /// `discovered` to `pending`, contract `exchanges` to configuration-only,
     /// drop the legacy frontier table, and create the target view/indexes.
     V24Cutover,
+    /// The v25 legacy adoption surface: create the preservation staging and
+    /// provenance relations for pre-existing v24 files, rebuild
+    /// exchange_discovery_state to the v25 baseline/invalidation/resolution
+    /// shape, recreate the status view, and record the unresolved
+    /// legacy_adoption_required disposition for eligible pre-existing
+    /// exchanges with no cursor seeding or baseline fabrication.
+    V25LegacyAdoption,
 }
 
 impl MigrationBody {
@@ -174,6 +181,7 @@ impl MigrationBody {
                 apply_historical_discovery_coverage_step(conn)
             }
             Self::V24Cutover => apply_v24_cutover(conn),
+            Self::V25LegacyAdoption => apply_v25_legacy_adoption(conn),
         }
     }
 }
@@ -216,6 +224,15 @@ fn sqlite_table_exists(conn: &Connection, table_name: &str) -> Result<bool, rusq
         |row| row.get(0),
     )?;
     Ok(exists > 0)
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
+    if !sqlite_table_exists(conn, table)? {
+        return Ok(false);
+    }
+    Ok(table_columns(conn, table)?
+        .iter()
+        .any(|name| name == column))
 }
 
 /// The frozen v21/v22 discovery-coverage body: add the checked
@@ -310,6 +327,336 @@ const V24_POOL_SYNC_INDEX_DDL: &str = "\
 CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_state ON pool_sync_cursors (exchange_id, state, subject_kind, subject_id);
 CREATE INDEX IF NOT EXISTS ix_pool_sync_cursors_exchange_summary ON pool_sync_cursors (exchange_id, state, snapshot_block, synced_through_block) WHERE state IN ('catching_up', 'ready');";
 
+const V25_LEGACY_EVIDENCE_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS legacy_exchange_sync_evidence (
+	exchange_id INTEGER NOT NULL,
+	marker_block INTEGER,
+	marker_hash VARCHAR(66),
+	cursor_origin TEXT,
+	discovered_from_genesis INTEGER CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis IN (0, 1)),
+	scanned_block INTEGER,
+	scanned_hash VARCHAR(66),
+	scanned_origin TEXT,
+	cursor_provenance TEXT,
+	captured_at_ms INTEGER NOT NULL CHECK (captured_at_ms >= 0),
+	source TEXT NOT NULL CHECK (source IN ('v25_staging', 'legacy_backup', 'operator_attestation')),
+	resolution_state TEXT NOT NULL DEFAULT 'unresolved' CHECK (resolution_state IN ('unresolved', 'adopted', 'resolved_by_resnapshot')),
+	adopted_block INTEGER,
+	adopted_hash VARCHAR(66),
+	PRIMARY KEY (exchange_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK (marker_block IS NULL OR marker_block >= 0),
+	CHECK (scanned_block IS NULL OR scanned_block >= 0),
+	CHECK ((adopted_block IS NULL) = (adopted_hash IS NULL)),
+	CHECK (adopted_block IS NULL OR adopted_block >= 0),
+	CHECK (adopted_hash IS NULL OR (substr(adopted_hash, 1, 2) = '0x' AND length(adopted_hash) = 66))
+);";
+
+const V25_BASELINE_SUBJECTS_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS legacy_baseline_subjects (
+	subject_kind TEXT NOT NULL CHECK (subject_kind IN ('pool', 'managed_pool')),
+	subject_id INTEGER NOT NULL,
+	exchange_id INTEGER NOT NULL,
+	adopted_block INTEGER NOT NULL CHECK (adopted_block >= 0),
+	adopted_hash VARCHAR(66) NOT NULL CHECK (substr(adopted_hash, 1, 2) = '0x' AND length(adopted_hash) = 66),
+	PRIMARY KEY (subject_kind, subject_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id)
+);
+CREATE INDEX IF NOT EXISTS ix_legacy_baseline_subjects_exchange ON legacy_baseline_subjects (exchange_id);";
+
+/// The staged v25 discovery-state table DDL (renamed onto the target name).
+/// Token-identical to schema_v25.sql modulo the staging table name.
+const V25_DISCOVERY_STATE_TABLE_DDL: &str = "\
+CREATE TABLE exchange_discovery_state__v25 (
+	exchange_id INTEGER NOT NULL,
+	covered_from_genesis INTEGER NOT NULL DEFAULT 0 CHECK (covered_from_genesis IN (0, 1)),
+	scanned_block INTEGER,
+	scanned_hash TEXT,
+	scanned_origin TEXT CHECK (scanned_origin IN ('genesis', 'windowed')),
+	legacy_adopted_block INTEGER,
+	legacy_adopted_hash VARCHAR(66),
+	legacy_adopted_source TEXT CHECK (legacy_adopted_source IS NULL OR legacy_adopted_source IN ('v25_staging', 'legacy_backup', 'operator_attestation')),
+	legacy_baseline_verification TEXT CHECK (legacy_baseline_verification IS NULL OR legacy_baseline_verification IN ('verified', 'mismatch', 'unavailable', 'missing_hash', 'malformed_hash', 'wrong_chain')),
+	legacy_baseline_invalidated INTEGER NOT NULL DEFAULT 0 CHECK (legacy_baseline_invalidated IN (0, 1)),
+	resolved_by_resnapshot INTEGER NOT NULL DEFAULT 0 CHECK (resolved_by_resnapshot IN (0, 1)),
+	PRIMARY KEY (exchange_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK ((scanned_block IS NULL) = (scanned_hash IS NULL)),
+	CHECK ((scanned_block IS NULL) = (scanned_origin IS NULL)),
+	CHECK (scanned_block IS NULL OR scanned_block >= 0),
+	CHECK (scanned_hash IS NULL OR (substr(scanned_hash, 1, 2) = '0x' AND length(scanned_hash) = 66)),
+	CHECK ((legacy_adopted_block IS NULL) = (legacy_adopted_hash IS NULL)),
+	CHECK ((legacy_adopted_block IS NULL) = (legacy_adopted_source IS NULL)),
+	CHECK ((legacy_adopted_block IS NULL) = (legacy_baseline_verification IS NULL)),
+	CHECK (legacy_adopted_block IS NULL OR legacy_adopted_block >= 0),
+	CHECK (legacy_adopted_hash IS NULL OR (substr(legacy_adopted_hash, 1, 2) = '0x' AND length(legacy_adopted_hash) = 66)),
+	CHECK (legacy_baseline_invalidated = 0 OR legacy_adopted_block IS NOT NULL)
+);";
+
+/// The v25 legacy adoption surface step: idempotently creates the staging and
+/// provenance relations for a pre-existing v24 file, rebuilds
+/// exchange_discovery_state to the v25 shape, recreates the status view, and
+/// records the unresolved legacy_adoption_required disposition for eligible
+/// pre-existing exchanges. Never seeds cursors or fabricates a baseline.
+pub(crate) fn apply_v25_legacy_adoption(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(V25_LEGACY_EVIDENCE_DDL)?;
+    conn.execute_batch(V25_BASELINE_SUBJECTS_DDL)?;
+    conn.execute_batch("DROP VIEW IF EXISTS exchange_sync_status;")?;
+    if sqlite_table_exists(conn, "exchange_discovery_state")? {
+        let columns = table_columns(conn, "exchange_discovery_state")?;
+        if !columns.iter().any(|name| name == "legacy_adopted_block") {
+            conn.execute_batch(V25_DISCOVERY_STATE_TABLE_DDL)?;
+            conn.execute_batch(
+                "INSERT INTO exchange_discovery_state__v25 \
+                 (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin) \
+                 SELECT exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin \
+                 FROM exchange_discovery_state;",
+            )?;
+            conn.execute_batch(
+                "DROP TABLE exchange_discovery_state; \
+                 ALTER TABLE exchange_discovery_state__v25 RENAME TO exchange_discovery_state;",
+            )?;
+        }
+    }
+    conn.execute_batch(include_str!("schema_v25.sql"))?;
+    record_v25_unresolved_dispositions(conn)?;
+    Ok(())
+}
+
+fn record_v25_unresolved_dispositions(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut subject_clauses: Vec<String> = Vec::new();
+    if table_has_column(conn, "pools", "exchange_id")? {
+        subject_clauses
+            .push("EXISTS (SELECT 1 FROM pools p WHERE p.exchange_id = e.id)".to_string());
+    }
+    if sqlite_table_exists(conn, "managed_pools")?
+        && table_has_column(conn, "pool_managers", "exchange_id")?
+    {
+        subject_clauses.push(
+            "EXISTS (SELECT 1 FROM managed_pools mp JOIN pool_managers pm ON pm.id = mp.manager_id WHERE pm.exchange_id = e.id)"
+                .to_string(),
+        );
+    }
+    if subject_clauses.is_empty() {
+        return Ok(());
+    }
+    let mut family_clauses: Vec<String> = Vec::new();
+    if table_has_column(conn, "pools", "exchange_id")? {
+        for table in [
+            "uniswap_v3_pools",
+            "sushiswap_v3_pools",
+            "pancakeswap_v3_pools",
+            "aerodrome_v3_pools",
+        ] {
+            if sqlite_table_exists(conn, table)? {
+                family_clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM pools p JOIN {table} t ON t.pool_id = p.id \
+                     WHERE p.exchange_id = e.id AND (t.liquidity_update_block IS NOT NULL \
+                     OR t.liquidity_update_log_index IS NOT NULL))"
+                ));
+            }
+        }
+        if sqlite_table_exists(conn, "liquidity_positions")? {
+            family_clauses.push(
+                "EXISTS (SELECT 1 FROM liquidity_positions lp JOIN pools p ON p.id = lp.pool_id WHERE p.exchange_id = e.id)"
+                    .to_string(),
+            );
+        }
+    }
+    if sqlite_table_exists(conn, "uniswap_v4_pools")?
+        && sqlite_table_exists(conn, "managed_pools")?
+        && table_has_column(conn, "pool_managers", "exchange_id")?
+    {
+        family_clauses.push(
+            "EXISTS (SELECT 1 FROM managed_pools mp JOIN pool_managers pm ON pm.id = mp.manager_id JOIN uniswap_v4_pools v ON v.managed_pool_id = mp.id WHERE pm.exchange_id = e.id AND (v.liquidity_update_block IS NOT NULL OR v.liquidity_update_log_index IS NOT NULL))"
+                .to_string(),
+        );
+        if sqlite_table_exists(conn, "managed_pool_liquidity_positions")? {
+            family_clauses.push(
+                "EXISTS (SELECT 1 FROM managed_pool_liquidity_positions ml JOIN managed_pools mp ON mp.id = ml.managed_pool_id JOIN pool_managers pm ON pm.id = mp.manager_id WHERE pm.exchange_id = e.id)"
+                    .to_string(),
+            );
+        }
+    }
+    if sqlite_table_exists(conn, "pool_sync_migration_checkpoints")? {
+        family_clauses.push(
+            "EXISTS (SELECT 1 FROM pool_sync_migration_checkpoints ck WHERE ck.exchange_id = e.id)"
+                .to_string(),
+        );
+    }
+    if family_clauses.is_empty() {
+        return Ok(());
+    }
+    let cursor_guard = if sqlite_table_exists(conn, "pool_sync_cursors")? {
+        " AND NOT EXISTS (SELECT 1 FROM pool_sync_cursors c WHERE c.exchange_id = e.id \
+           AND c.state IN ('catching_up', 'ready', 'snapshotting'))"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "INSERT INTO legacy_exchange_sync_evidence \
+         (exchange_id, captured_at_ms, source, resolution_state) \
+         SELECT e.id, CAST(strftime('%s', 'now') AS INTEGER) * 1000, 'v25_staging', 'unresolved' \
+         FROM exchanges e \
+         WHERE e.active = 1 \
+           AND NOT EXISTS (SELECT 1 FROM legacy_exchange_sync_evidence ev WHERE ev.exchange_id = e.id) \
+           AND ({}) \
+           AND NOT EXISTS (SELECT 1 FROM exchange_discovery_state d WHERE d.exchange_id = e.id \
+                AND (d.covered_from_genesis = 1 OR d.scanned_block IS NOT NULL)) \
+           {cursor_guard} \
+           AND ({})",
+        subject_clauses.join(" OR "),
+        family_clauses.join(" OR ")
+    );
+    conn.execute_batch(&sql)
+}
+
+/// Populate the v24 preservation staging relation from the legacy exchange
+/// marker, discovery claim/frontier, and old cursor provenance BEFORE the
+/// exchanges rebuild and frontier drop. Never seeds cursors or writes a
+/// baseline. Existing staged rows are preserved.
+fn populate_v24_legacy_evidence(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let exchange_columns = table_columns(conn, "exchanges")?;
+    let has_marker = exchange_columns
+        .iter()
+        .any(|name| name == "last_update_block");
+    let has_marker_hash = exchange_columns
+        .iter()
+        .any(|name| name == "last_update_block_hash");
+    let has_origin = exchange_columns.iter().any(|name| name == "cursor_origin");
+    let has_claim = exchange_columns
+        .iter()
+        .any(|name| name == "discovered_from_genesis");
+    let has_frontier = sqlite_table_exists(conn, "exchange_scan_frontiers")?;
+    let has_cursors = sqlite_table_exists(conn, "pool_sync_cursors")?;
+    let has_checkpoints = sqlite_table_exists(conn, "pool_sync_migration_checkpoints")?;
+    let marker_block = if has_marker {
+        "e.last_update_block"
+    } else {
+        "NULL"
+    };
+    let marker_hash = if has_marker_hash {
+        "e.last_update_block_hash"
+    } else {
+        "NULL"
+    };
+    let cursor_origin = if has_origin {
+        "e.cursor_origin"
+    } else {
+        "NULL"
+    };
+    let claim = if has_claim {
+        "CASE WHEN e.discovered_from_genesis = 1 THEN 1 ELSE 0 END"
+    } else {
+        "(SELECT d.covered_from_genesis FROM exchange_discovery_state d WHERE d.exchange_id = e.id)"
+    };
+    let frontier_join = if has_frontier {
+        "LEFT JOIN exchange_scan_frontiers f ON f.exchange_id = e.id"
+    } else {
+        ""
+    };
+    let scanned_block = if has_frontier {
+        "f.last_scanned_block"
+    } else {
+        "NULL"
+    };
+    let scanned_hash = if has_frontier {
+        "f.last_scanned_hash"
+    } else {
+        "NULL"
+    };
+    let scanned_origin = if has_frontier { "f.origin" } else { "NULL" };
+    let cursor_provenance = if has_cursors {
+        "CASE WHEN EXISTS (SELECT 1 FROM pool_sync_cursors c WHERE c.exchange_id = e.id) THEN \
+         (SELECT 'count=' || COUNT(*) || ';states=' || COALESCE(group_concat(state, ','), '') \
+          FROM (SELECT DISTINCT state FROM pool_sync_cursors c WHERE c.exchange_id = e.id ORDER BY state)) \
+         ELSE NULL END"
+    } else {
+        "NULL"
+    };
+    let mut evidence_conditions = vec![
+        format!("{marker_block} IS NOT NULL"),
+        format!("{marker_hash} IS NOT NULL"),
+        format!("{cursor_origin} IS NOT NULL"),
+        format!("{claim} = 1"),
+    ];
+    if has_frontier {
+        evidence_conditions.push("f.exchange_id IS NOT NULL".to_string());
+    }
+    // Placeholder cursor rows alone are not surviving legacy/fixed-pin
+    // evidence: a brand-new never-scanned all-pending v23 exchange keeps its
+    // cursors (rewritten to pending) and first-syncs normally.
+    if has_checkpoints {
+        evidence_conditions.push(
+            "EXISTS (SELECT 1 FROM pool_sync_migration_checkpoints ck WHERE ck.exchange_id = e.id)"
+                .to_string(),
+        );
+    }
+    let has_table =
+        |name: &str| -> Result<bool, rusqlite::Error> { sqlite_table_exists(conn, name) };
+    let mut family_clauses: Vec<String> = Vec::new();
+    if table_has_column(conn, "pools", "exchange_id")? {
+        for table in [
+            "uniswap_v3_pools",
+            "sushiswap_v3_pools",
+            "pancakeswap_v3_pools",
+            "aerodrome_v3_pools",
+        ] {
+            if has_table(table)? {
+                family_clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM pools p JOIN {table} t ON t.pool_id = p.id \
+                     WHERE p.exchange_id = e.id AND (t.liquidity_update_block IS NOT NULL \
+                     OR t.liquidity_update_log_index IS NOT NULL))"
+                ));
+            }
+        }
+        if has_table("liquidity_positions")? {
+            family_clauses.push(
+                "EXISTS (SELECT 1 FROM liquidity_positions lp JOIN pools p ON p.id = lp.pool_id WHERE p.exchange_id = e.id)"
+                    .to_string(),
+            );
+        }
+    }
+    if has_table("uniswap_v4_pools")?
+        && has_table("managed_pools")?
+        && table_has_column(conn, "pool_managers", "exchange_id")?
+    {
+        family_clauses.push(
+            "EXISTS (SELECT 1 FROM managed_pools mp JOIN pool_managers pm ON pm.id = mp.manager_id JOIN uniswap_v4_pools v ON v.managed_pool_id = mp.id WHERE pm.exchange_id = e.id AND (v.liquidity_update_block IS NOT NULL OR v.liquidity_update_log_index IS NOT NULL))"
+                .to_string(),
+        );
+        if has_table("managed_pool_liquidity_positions")? {
+            family_clauses.push(
+                "EXISTS (SELECT 1 FROM managed_pool_liquidity_positions ml JOIN managed_pools mp ON mp.id = ml.managed_pool_id JOIN pool_managers pm ON pm.id = mp.manager_id WHERE pm.exchange_id = e.id)"
+                    .to_string(),
+            );
+        }
+    }
+    if has_checkpoints {
+        family_clauses.push(
+            "EXISTS (SELECT 1 FROM pool_sync_migration_checkpoints ck WHERE ck.exchange_id = e.id)"
+                .to_string(),
+        );
+    }
+    if !family_clauses.is_empty() {
+        evidence_conditions.push(format!("({})", family_clauses.join(" OR ")));
+    }
+    let sql = format!(
+        "INSERT INTO legacy_exchange_sync_evidence \
+         (exchange_id, marker_block, marker_hash, cursor_origin, discovered_from_genesis, \
+          scanned_block, scanned_hash, scanned_origin, cursor_provenance, captured_at_ms, \
+          source, resolution_state) \
+         SELECT e.id, {marker_block}, {marker_hash}, {cursor_origin}, {claim}, \
+                {scanned_block}, {scanned_hash}, {scanned_origin}, {cursor_provenance}, \
+                CAST(strftime('%s', 'now') AS INTEGER) * 1000, 'v25_staging', 'unresolved' \
+         FROM exchanges e {frontier_join} \
+         WHERE {}
+         ON CONFLICT(exchange_id) DO NOTHING",
+        evidence_conditions.join(" OR ")
+    );
+    conn.execute_batch(&sql)
+}
+
 /// The versioned v23-to-v24 migration body, referenced only by step 24 (and
 /// any full-target heal path that needs the same cutover); never by
 /// `SCHEMA_HEAD`. Runs inside the step's maintenance-fenced transaction.
@@ -335,6 +682,8 @@ pub(crate) fn apply_v24_cutover(conn: &Connection) -> Result<(), rusqlite::Error
             "INSERT OR IGNORE INTO exchange_discovery_state              (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin)              SELECT e.id, 0, f.last_scanned_block, f.last_scanned_hash, f.origin              FROM exchanges e              JOIN exchange_scan_frontiers f ON f.exchange_id = e.id;",
         )?;
     }
+
+    populate_v24_legacy_evidence(conn)?;
 
     let pool_sql: Option<String> = conn
         .query_row(
@@ -533,6 +882,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 24,
         name: "v24_exchange_sync_cutover",
         body: MigrationBody::V24Cutover,
+    },
+    MigrationStep {
+        version: 25,
+        name: "v25_legacy_adoption",
+        body: MigrationBody::V25LegacyAdoption,
     },
 ];
 
@@ -2010,13 +2364,12 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
 
         for source in [
             include_str!("schema_head.sql"),
-            include_str!("schema_v24.sql"),
+            include_str!("schema_v25.sql"),
         ] {
             for forbidden in [
                 "ALTER TABLE",
                 "DROP TABLE",
                 "DROP COLUMN",
-                "discovered_from_genesis",
                 "exchange_scan_frontiers",
                 "'discovered'",
                 "INSERT INTO",
@@ -2026,6 +2379,22 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
                     "fresh head DDL must not contain {forbidden}"
                 );
             }
+        }
+        let v25 = include_str!("schema_v25.sql");
+        for required in [
+            "legacy_adopted_block",
+            "legacy_adopted_hash",
+            "legacy_adopted_source",
+            "legacy_baseline_verification",
+            "legacy_baseline_invalidated",
+            "resolved_by_resnapshot",
+            "legacy_exchange_sync_evidence",
+            "legacy_baseline_subjects",
+        ] {
+            assert!(
+                v25.contains(required),
+                "fresh v25 head DDL must define {required}"
+            );
         }
 
         assert_eq!(

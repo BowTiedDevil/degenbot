@@ -12,13 +12,16 @@
 /// the `alembic_version` marker table is never touched by this — see
 /// [`crate::migrate::ensure_schema`].
 ///
-/// The v24 `exchange_sync_status` view in `schema_v24.sql` is the target read
-/// model over the subject union, using the benchmark-selected covering
+/// The v25 target carries the v24 exchange-sync read model (the
+/// `exchange_sync_status` view in `schema_v25.sql` over the subject union,
+/// using the benchmark-selected covering
 /// `ix_pool_sync_cursors_exchange_summary (exchange_id, state, snapshot_block,
 /// synced_through_block)` index (replacing the redundant coverage index) and
 /// the subject-table exchange attribution indexes `pools.exchange_id` /
-/// `pool_managers.exchange_id` (managed pools keep `managed_pools.manager_id`).
-/// The selection is recorded against the immutable `v24-mandatory` arm in
+/// `pool_managers.exchange_id`, with managed pools keeping
+/// `managed_pools.manager_id`) plus the v25 legacy adoption
+/// baseline/provenance/resolution surface. The selection is recorded against
+/// the immutable `v24-mandatory` arm in
 /// `benches/v24_sync_status_benchmark.json`.
 ///
 /// The continuous-evidence relations live in their own DDL file so the head and
@@ -26,7 +29,7 @@
 /// and an upgraded v11 file cannot state different tables.
 pub const SCHEMA_HEAD: &str = concat!(
     include_str!("schema_head.sql"),
-    include_str!("schema_v24.sql"),
+    include_str!("schema_v25.sql"),
     include_str!("continuous_evidence.sql")
 );
 
@@ -53,7 +56,7 @@ pub const SCHEMA_HEAD: &str = concat!(
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 24;
+pub const RUST_SCHEMA_VERSION: u32 = 25;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -164,6 +167,13 @@ pub mod table {
     /// one exchange. Telemetry only — resume is derived from the cursor rows, so a
     /// marker that outran its writes cannot skip a pool (card B8-SC1).
     pub const POOL_SYNC_MIGRATION_CHECKPOINTS: &str = "pool_sync_migration_checkpoints";
+
+    /// The durable legacy sync preservation staging relation (schema v25,
+    /// amended into the v24 target contract empty on fresh v24 files).
+    pub const LEGACY_EXCHANGE_SYNC_EVIDENCE: &str = "legacy_exchange_sync_evidence";
+
+    /// The per-subject legacy baseline adoption provenance membership.
+    pub const LEGACY_BASELINE_SUBJECTS: &str = "legacy_baseline_subjects";
 
     /// The family-neutral managed-pool sync cursors: one snapshot +
     /// synced-through coordinate pair and sync state per managed pool

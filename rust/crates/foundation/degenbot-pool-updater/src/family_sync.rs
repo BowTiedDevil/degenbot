@@ -11,22 +11,23 @@
 //!   its ordering state machine ([`LiquidityMap::apply_canonical`]), the coverage
 //!   floor encoding ([`crate::v4_events::end_of_block`]), the three scan refusals
 //!   (a removed log refuses the range; a matching log without a position or with
-//!   an undecodable body refuses the chunk), and the marker fence that catches a
-//!   concurrent family write between the scan and the apply.
+//!   an undecodable body refuses the chunk), and the transaction-connection
+//!   marker fence re-read before each fold write (ADR-119 W7).
 //! - **Family-specific, behind the adapter.** V3 reads its tick map through the
 //!   RPC tick-map reader and persists it with the family map door. V2 reads
 //!   reserves and persists NO per-pool state, because the schema stores no V2
 //!   state columns: a V2 pool's committed record is its row plus its sync cursor,
 //!   and its reserves are read-only evidence at the pin.
 //! - **Discovery.** Both families discover through their factory's creation event
-//!   (`PoolCreated` for V3, `PairCreated` for V2), applied under the D6 carve-out:
-//!   the row, the `Pending` cursor and the receipt commit in one transaction.
-//!   The id the row will take is read from the database's own allocation and
-//!   VERIFIED by reading the row back inside the transaction, so a cursor can
-//!   never certify a row its own creation did not write.
+//!   (`PoolCreated` for V3, `PairCreated` for V2), spooled as family-identity
+//!   candidates during the scan (no scan-time main-DB naming). At the commit
+//!   boundary the single writer-fenced transaction allocates the id through the
+//!   public on-connection creation door and writes the base row, detail row,
+//!   `Pending` cursor and receipt atomically (ADR-119 W8).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use alloy::primitives::{Address, B256, U256};
@@ -34,7 +35,9 @@ use alloy::rpc::types::Log;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::discovery::{V2PoolRowInput, V3PoolRowInput};
-use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncError, PoolSyncState};
+use degenbot_db::sync::{
+    BlockCoordinate, PoolSubject, PoolSyncError, PoolSyncState, PoolSyncTransaction,
+};
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_math::concentrated_liquidity::liquidity_map::{
     ChainPosition, Feeder, LiquidityDelta, LiquidityMap,
@@ -46,9 +49,12 @@ use degenbot_rpc::tick_map_bootstrap::fetch_tick_maps;
 use degenbot_rpc::v2_state::V2PairFamily;
 use hashbrown::HashMap;
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 
 use crate::coordinator::{AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanReceipt, SnapshotRead};
+use crate::scan_spool::{
+    decode_liquidity_delta, encode_liquidity_delta, ScanSpool, ScanSpoolCodec, SpoolDecoder,
+    SpoolEncoder, SpoolRecord, SpoolSubjectKey, WindowStream,
+};
 use crate::v4_events::end_of_block;
 use crate::v4_read::PinnedLane;
 
@@ -126,122 +132,6 @@ fn require_position(kind: &str, log: &Log) -> Result<(u64, u64), AdapterError> {
     }
 }
 
-/// The `pools.id` the next creation write will allocate.
-fn name_pool_row(
-    db: &PoolUpdaterDb<'_>,
-    exchange_id: i64,
-    chain_id: i64,
-    kind: &str,
-    address: Address,
-    token0: Address,
-    token1: Address,
-) -> Result<(i64, bool), AdapterError> {
-    let address = address.to_checksum(None);
-    let token0 = token0.to_checksum(None);
-    let token1 = token1.to_checksum(None);
-    let (pool_id, created) = db
-        .pool_sync_transaction::<(i64, bool), PoolSyncError>(exchange_id, |tx| {
-            let named = degenbot_db::sync::pool_sync_family::find_or_create_pool(
-                tx.connection(),
-                chain_id,
-                kind,
-                exchange_id,
-                &address,
-                &token0,
-                &token1,
-            )?;
-            Ok(named)
-        })
-        .map_err(|error| AdapterError::Other(format!("naming the pool row failed: {error}")))?;
-    Ok((pool_id, created))
-}
-
-/// The `pools.id` a creation row holds, read back through the transaction.
-/// The family scan's provider failure, classified.
-/// The answer fragments a node states when a STATE read is past its pruning
-/// window, classified into the typed D9 refusal.
-const PRUNED_STATE_MARKERS: [&str; 4] = [
-    "missing trie node",
-    "historical state",
-    "state is not available",
-    "state has been pruned",
-];
-
-/// Classify a snapshot read failure: pruned state is the typed D9 refusal
-/// every family adapter shares.
-fn classify_state_read(error: &ProviderError) -> AdapterError {
-    let text = error.to_string().to_ascii_lowercase();
-    if PRUNED_STATE_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-    {
-        return AdapterError::PrunedState;
-    }
-    AdapterError::Other(format!("the family snapshot read failed: {error}"))
-}
-
-fn classify_scan(error: &ProviderError) -> AdapterError {
-    if matches!(error, ProviderError::InvalidBlockRange { .. }) {
-        return AdapterError::EventRangeUnavailable;
-    }
-    // Only a JSON-RPC answer can state a historical-range refusal. Transport,
-    // timeout, rate-limit, and retry-budget failures keep their own vocabulary
-    // even when their text quotes a historical phrase.
-    let ProviderError::RpcError { message, .. } = error else {
-        return AdapterError::Other(format!("the pool event scan failed: {error}"));
-    };
-    let text = message.to_ascii_lowercase();
-    if UNAVAILABLE_RANGE_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
-    {
-        return AdapterError::EventRangeUnavailable;
-    }
-    AdapterError::Other(format!("the pool event scan failed: {error}"))
-}
-
-/// One fetch of a family's logs over a range: the optional emitter filter and
-/// the family's topic group.
-fn fetch_family_logs(
-    fetcher: &LogFetcher,
-    from_block: u64,
-    to_block: u64,
-    emitters: Option<&[Address]>,
-    topics: &[B256],
-) -> Result<Vec<Log>, AdapterError> {
-    let addresses = emitters.map(|emitters| {
-        emitters
-            .iter()
-            .map(|address| address.to_checksum(None))
-            .collect()
-    });
-    let logs = bridged_block_on(fetcher.fetch_logs_chunked(
-        from_block,
-        to_block,
-        addresses,
-        Some(vec![topics.iter().map(B256::to_string).collect()]),
-    ))
-    .map_err(|error| classify_scan(&error))?;
-    // A node must honor the topic filter; keep that invariant local too so a
-    // split discovery/event fetch cannot re-process a log another query sent.
-    Ok(logs
-        .into_iter()
-        .filter(|log| {
-            log.topics()
-                .first()
-                .is_some_and(|topic| topics.contains(topic))
-        })
-        .collect())
-}
-
-/// Combine the creation-log and pool-event fetches into one deterministic
-/// log order, the same order a single combined request returned.
-fn merge_family_logs(mut creation: Vec<Log>, mut pool_events: Vec<Log>) -> Vec<Log> {
-    creation.append(&mut pool_events);
-    creation.sort_by_key(|log| (log.block_number.unwrap_or(0), log.log_index.unwrap_or(0)));
-    creation
-}
-
 /// The committed cursors' fold floors and whether any pool is live
 /// (`CatchingUp` / `Ready`). A pending-only exchange performs discovery only:
 /// pending pools get a fresh snapshot, which already includes their history.
@@ -273,6 +163,13 @@ fn exchange_cursor_state(
         }
     }
     Ok(ExchangeCursorState { floors, has_live })
+}
+
+/// The chain id the endpoint serves, for legacy-baseline verification.
+fn endpoint_chain(provider: &AlloyProvider) -> Result<Option<u64>, AdapterError> {
+    bridged_block_on(provider.get_chain_id())
+        .map(Some)
+        .map_err(|_| AdapterError::CanonicalUnavailable)
 }
 
 /// The canonical head as one coordinate, refusing another chain's block.
@@ -321,85 +218,6 @@ fn validate_bounds(spacing: i32, tick_lower: i32, tick_upper: i32) -> Result<(),
     if tick_lower.rem_euclid(spacing) != 0 || tick_upper.rem_euclid(spacing) != 0 {
         return Err(AdapterError::Other(format!(
             "the movement names ticks [{tick_lower}, {tick_upper}) off a {spacing}-tick grid",
-        )));
-    }
-    Ok(())
-}
-/// The commit-time fence: the family marker the scan read must still be the one
-/// the transaction holds, so a concurrent family write aborts the chunk instead
-/// of being overwritten and certified as covered.
-/// The subclass table a family liquidity marker lives in, resolved from the
-/// adapter kind through the schema own kind projection.
-fn marker_table(kind: &str) -> Result<&'static str, AdapterError> {
-    degenbot_db::schema::table::v2_v3_subclass_table(kind)
-        .ok_or_else(|| AdapterError::Other(format!("{kind} is not a V2/V3 family kind")))
-}
-
-/// The commit-time fence: the family marker the scan read must still be the one
-/// the transaction holds, so a concurrent family write aborts the chunk instead
-/// of being overwritten and certified as covered.
-///
-/// The marker lives on the pool's OWN subclass table, so the table is resolved
-/// the same way the database's reader resolves it: from the pool's committed
-/// `pools.kind` for THIS pool id, projected through
-/// `v2_v3_subclass_table`. The fence cannot use the read door itself — its
-/// handle form takes the mutex the coordinator transaction already holds, and
-/// the `_on_conn` form is crate-private — so it issues the same anchored reads
-/// the door does, on the caller's connection.
-fn fence_marker(
-    connection: &Connection,
-    chain_id: i64,
-    pool_id: i64,
-    fenced: Option<BlockLog>,
-) -> Result<(), AdapterError> {
-    let kind: String = connection
-        .query_row(
-            "SELECT kind FROM pools WHERE chain = ?1 AND id = ?2",
-            rusqlite::params![chain_id, pool_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| {
-            AdapterError::Other(format!(
-                "reading pool {pool_id}'s committed kind failed: {error}"
-            ))
-        })?
-        .ok_or_else(|| {
-            AdapterError::Other(format!(
-                "pool {pool_id} has no committed row, so its marker cannot be fenced"
-            ))
-        })?;
-    let table = marker_table(&kind)?;
-    let stored: Option<(Option<i64>, Option<i64>)> = connection
-        .query_row(
-            &format!(
-                "SELECT liquidity_update_block, liquidity_update_log_index FROM {table} WHERE pool_id = ?1"
-            ),
-            [pool_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|error| {
-            AdapterError::Other(format!(
-                "reading pool {pool_id}'s committed marker from {table} failed: {error}"
-            ))
-        })?;
-    let stored = match stored {
-        Some((Some(block), Some(log_index))) => Some(BlockLog {
-            block: u64::try_from(block).map_err(|_| {
-                AdapterError::Other(format!("pool {pool_id}'s stored marker block is negative"))
-            })?,
-            log_index: u64::try_from(log_index).map_err(|_| {
-                AdapterError::Other(format!(
-                    "pool {pool_id}'s stored marker log index is negative"
-                ))
-            })?,
-        }),
-        _ => None,
-    };
-    if stored != fenced {
-        return Err(AdapterError::Other(format!(
-            "pool {pool_id}'s family rows moved under the scan: the scan read marker {fenced:?}, the transaction holds {stored:?}; refusing to overwrite a concurrent write"
         )));
     }
     Ok(())
@@ -574,7 +392,6 @@ pub struct V3PoolAdapter<'db> {
     kind: String,
     fee_denominator: i64,
     pools: BTreeMap<i64, V3PoolRef>,
-    maps: BTreeMap<i64, LiquidityMap>,
     /// The lowest block a scan has started at: the fact coverage is judged on.
     scanned_from: Option<u64>,
 }
@@ -677,7 +494,6 @@ impl<'db> V3PoolAdapter<'db> {
             kind,
             fee_denominator,
             pools,
-            maps: BTreeMap::new(),
             scanned_from: None,
         })
     }
@@ -737,44 +553,6 @@ impl<'db> V3PoolAdapter<'db> {
         Ok(())
     }
 
-    /// One actor's pool id, from its address.
-    fn subject_of(&self, address: Address) -> Option<i64> {
-        self.pools
-            .iter()
-            .find(|(_, pool)| pool.address == address)
-            .map(|(pool_id, _)| *pool_id)
-    }
-
-    /// Load the tick map a chunk folds onto: the pool's committed rows at its own
-    /// coverage coordinate, stamped at the end of that block.
-    fn load_map(&mut self, pool_id: i64, floor_block: u64) -> Result<(), AdapterError> {
-        if self.maps.contains_key(&pool_id) {
-            return Ok(());
-        }
-        let Some(pool) = self.pools.get(&pool_id).copied() else {
-            return Err(AdapterError::Other(format!(
-                "pool {pool_id} has no committed V3 identity in this adapter"
-            )));
-        };
-        let tick_data = self
-            .db
-            .v3_liquidity_map(pool_id, floor_block)
-            .map_err(|error| {
-                AdapterError::Other(format!(
-                    "reading pool {pool_id}'s committed V3 map failed: {error}"
-                ))
-            })?;
-        self.maps.insert(
-            pool_id,
-            LiquidityMap::restored(
-                pool.tick_spacing,
-                tick_data,
-                Some(end_of_block(floor_block)),
-            ),
-        );
-        Ok(())
-    }
-
     /// The family write one applied movement certifies.
     fn write_set(map: &LiquidityMap, pool_id: i64, delta: &LiquidityDelta) -> LiquidityWriteSet {
         let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
@@ -805,12 +583,567 @@ impl<'db> V3PoolAdapter<'db> {
     }
 }
 
+/// The answer fragments a node states when a STATE read is past its pruning
+/// window, classified into the typed D9 refusal.
+const PRUNED_STATE_MARKERS: [&str; 4] = [
+    "missing trie node",
+    "historical state",
+    "state is not available",
+    "state has been pruned",
+];
+
+/// Classify a snapshot read failure: pruned state is the typed D9 refusal
+/// every family adapter shares.
+fn classify_state_read(error: &ProviderError) -> AdapterError {
+    let text = error.to_string().to_ascii_lowercase();
+    if PRUNED_STATE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return AdapterError::PrunedState;
+    }
+    AdapterError::Other(format!("the family snapshot read failed: {error}"))
+}
+
+/// Classify a streaming-provider failure. A positionless log refused by the
+/// streaming boundary validator keeps the adapter's established refusal
+/// vocabulary naming the missing position.
+fn classify_stream_error(error: &ProviderError) -> AdapterError {
+    if let ProviderError::InvalidResponse { message } = error {
+        if message.contains("carries no block number") || message.contains("carries no log index") {
+            return AdapterError::Other(format!(
+                "a matching V2/V3 log states no complete position (blockNumber/logIndex missing): {message}"
+            ));
+        }
+    }
+    classify_scan(error)
+}
+
+fn classify_scan(error: &ProviderError) -> AdapterError {
+    if matches!(error, ProviderError::InvalidBlockRange { .. }) {
+        return AdapterError::EventRangeUnavailable;
+    }
+    // Only a JSON-RPC answer can state a historical-range refusal. Transport,
+    // timeout, rate-limit, and retry-budget failures keep their own vocabulary
+    // even when their text quotes a historical phrase.
+    let ProviderError::RpcError { message, .. } = error else {
+        return AdapterError::Other(format!("the pool event scan failed: {error}"));
+    };
+    let text = message.to_ascii_lowercase();
+    if UNAVAILABLE_RANGE_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return AdapterError::EventRangeUnavailable;
+    }
+    AdapterError::Other(format!("the pool event scan failed: {error}"))
+}
+
+fn materialize_spool_events<E: ScanSpoolCodec>(
+    spool: &mut ScanSpool<E>,
+    scanned_from: u64,
+) -> Result<ScanReceipt<E>, AdapterError> {
+    let mut events = Vec::new();
+    for key in spool.subjects_ordered() {
+        let Some(subject) = key.known_subject() else {
+            return Err(AdapterError::Other(format!(
+                "the scan deferred discovery candidate {key:?}; the coordinator fold names it inside the commit transaction"
+            )));
+        };
+        for record in spool
+            .take_subject_records(&key)
+            .map_err(AdapterError::Other)?
+        {
+            let mut event = PoolSyncEvent::new(
+                subject,
+                record.block_number,
+                record.log_index,
+                record.payload,
+            );
+            if record.is_discovery {
+                event = event.with_discovery(subject);
+            }
+            events.push(event);
+        }
+    }
+    events.sort_by_key(|event| (event.block_number(), event.log_index()));
+    Ok(ScanReceipt::new(events, Some(scanned_from)))
+}
+
+fn find_v3_pool(pools: &BTreeMap<i64, V3PoolRef>, address: Address) -> Option<(i64, V3PoolRef)> {
+    pools
+        .iter()
+        .find(|(_, pool)| pool.address == address)
+        .map(|(id, pool)| (*id, *pool))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one streamed V3 log decoder names the adapter context and the spool it appends to"
+)]
+fn decode_v3_log_to_spool(
+    log: &Log,
+    stream_topics: &[B256],
+    factory: Address,
+    kind: &str,
+    fee_denominator: i64,
+    exchange_id: i64,
+    chain_id: i64,
+    db: &PoolUpdaterDb<'_>,
+    pools: &mut BTreeMap<i64, V3PoolRef>,
+    candidate_keys: &mut BTreeMap<Address, SpoolSubjectKey>,
+    candidate_spacings: &mut BTreeMap<Address, i32>,
+    floors: &BTreeMap<i64, u64>,
+    spool: &mut ScanSpool<V3EventPayload>,
+) -> Result<(), AdapterError> {
+    let emitter = log.address();
+    let known = find_v3_pool(pools, emitter);
+    let candidate = candidate_keys.get(&emitter).cloned();
+    if emitter != factory && known.is_none() && candidate.is_none() {
+        return Ok(());
+    }
+    if log.removed {
+        return Err(refuse_removed(emitter, log));
+    }
+    let Some(topic0) = log.topics().first().copied() else {
+        return Ok(());
+    };
+    if !stream_topics.contains(&topic0) {
+        return Ok(());
+    }
+    let event_kind = if topic0 == degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC {
+        "PoolCreated"
+    } else if topic0 == degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC {
+        "Mint"
+    } else if topic0 == degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC {
+        "Burn"
+    } else if topic0 == degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC {
+        "Swap"
+    } else {
+        return Ok(());
+    };
+    let position = require_position(event_kind, log)?;
+    let (block_number, log_index) = position;
+    if event_kind == "PoolCreated" {
+        if emitter != factory {
+            return Ok(());
+        }
+        let decoded = degenbot_decoders::pool_created_decoder::decode_v3_pool_created_log(log)
+            .ok_or_else(|| decode_failure(event_kind, position))?;
+        let address = decoded.pool_address;
+        let (subject, tick_spacing, row_exists) = if let Some((pool_id, pool)) =
+            find_v3_pool(pools, address)
+        {
+            (
+                SpoolSubjectKey::Pool { id: pool_id },
+                pool.tick_spacing,
+                true,
+            )
+        } else if let Some(candidate_key) = candidate_keys.get(&address) {
+            (
+                candidate_key.clone(),
+                candidate_spacings
+                    .get(&address)
+                    .copied()
+                    .unwrap_or(decoded.tick_spacing),
+                false,
+            )
+        } else if let Some(row) = db.pool_by_address(address, chain_id).map_err(|error| {
+            AdapterError::Other(format!("reading pool {address} row failed: {error}"))
+        })? {
+            if row.exchange_id != exchange_id || row.kind != kind {
+                return Err(AdapterError::Other(format!(
+                    "pool {address} exists on exchange {} / kind {} instead of exchange {exchange_id} / kind {kind}",
+                    row.exchange_id, row.kind
+                )));
+            }
+            (
+                SpoolSubjectKey::Pool { id: row.id },
+                decoded.tick_spacing,
+                true,
+            )
+        } else {
+            let key = SpoolSubjectKey::V2V3Candidate {
+                identity: address.to_checksum(None),
+            };
+            candidate_keys.insert(address, key.clone());
+            candidate_spacings.insert(address, decoded.tick_spacing);
+            (key, decoded.tick_spacing, false)
+        };
+        let record = SpoolRecord {
+            subject,
+            block_number,
+            log_index,
+            is_discovery: true,
+            payload: V3EventPayload::Creation(Box::new(V3Creation {
+                kind: kind.to_owned(),
+                fee_denominator,
+                row: V3PoolRowInput {
+                    address,
+                    token0_address: decoded.token0,
+                    token1_address: decoded.token1,
+                    fee: i64::from(decoded.fee),
+                    tick_spacing: i64::from(decoded.tick_spacing),
+                },
+                row_exists,
+                tick_spacing,
+            })),
+        };
+        return spool
+            .push(record)
+            .map_err(|error| AdapterError::Other(error));
+    }
+    let (subject, pool_id, tick_spacing) = if let Some((pool_id, pool)) = known {
+        (
+            SpoolSubjectKey::Pool { id: pool_id },
+            pool_id,
+            pool.tick_spacing,
+        )
+    } else if let Some(candidate_key) = candidate {
+        (
+            candidate_key,
+            0,
+            candidate_spacings.get(&emitter).copied().unwrap_or(0),
+        )
+    } else {
+        return Ok(());
+    };
+    let payload = if event_kind == "Swap" {
+        degenbot_decoders::v3_swap_decoder::decode_v3_swap_log(log)
+            .ok_or_else(|| decode_failure(event_kind, position))?;
+        V3EventPayload::Observed(V3Observed {
+            pool_id,
+            block_number,
+            log_index,
+        })
+    } else {
+        let (tick_lower, tick_upper, amount) = if event_kind == "Mint" {
+            let mint = degenbot_decoders::v3_mint_burn_decoder::decode_v3_mint_log(log)
+                .ok_or_else(|| decode_failure(event_kind, position))?;
+            (mint.tick_lower, mint.tick_upper, mint.amount)
+        } else {
+            let burn = degenbot_decoders::v3_mint_burn_decoder::decode_v3_burn_log(log)
+                .ok_or_else(|| decode_failure(event_kind, position))?;
+            (burn.tick_lower, burn.tick_upper, burn.amount)
+        };
+        validate_bounds(tick_spacing, tick_lower, tick_upper)?;
+        match (tick_lower < tick_upper, amount) {
+            (true, 0) => V3EventPayload::Observed(V3Observed {
+                pool_id,
+                block_number,
+                log_index,
+            }),
+            (true, amount) if pool_id != 0 && floors.contains_key(&pool_id) => {
+                let signed = alloy::primitives::I256::try_from(amount).map_err(|_| {
+                    AdapterError::Other(format!(
+                        "the {event_kind} at ({block_number}, {log_index}) states a liquidity amount wider than the wire delta"
+                    ))
+                })?;
+                let chain_position = ChainPosition::at_log(block_number, log_index);
+                V3EventPayload::Liquidity(V3LiquidityMovement {
+                    pool_id,
+                    delta: if event_kind == "Mint" {
+                        LiquidityDelta::mint(chain_position, tick_lower, tick_upper, signed)
+                    } else {
+                        LiquidityDelta::burn(chain_position, tick_lower, tick_upper, signed)
+                    },
+                })
+            }
+            (true, _) => V3EventPayload::Observed(V3Observed {
+                pool_id,
+                block_number,
+                log_index,
+            }),
+            (false, _) => {
+                return Err(AdapterError::Other(format!(
+                    "the {event_kind} at ({block_number}, {log_index}) names ticks [{tick_lower}, {tick_upper}): a position's lower tick must be below its upper tick"
+                )));
+            }
+        }
+    };
+    spool
+        .push(SpoolRecord {
+            subject,
+            block_number,
+            log_index,
+            is_discovery: false,
+            payload,
+        })
+        .map_err(|error| AdapterError::Other(error))
+}
+
+impl<'db> V3PoolAdapter<'db> {
+    /// Use a custom per-request block span (tests lower it to force multiple
+    /// bounded RPC subchunks inside one commit window).
+    #[must_use]
+    pub fn with_max_blocks_per_request(mut self, max_blocks_per_request: u64) -> Self {
+        self.fetcher = LogFetcher::new(Arc::clone(&self.provider), max_blocks_per_request);
+        self
+    }
+
+    fn scan_window_impl(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<V3EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.learn_rows()?;
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
+        let through_block = through.block_number();
+        if from_block > through_block {
+            record_scanned_from(&mut self.scanned_from, after_block);
+            return Ok(Some(after_block));
+        }
+        let exchange_id = self.exchange_id;
+        let chain_id = self.chain_id;
+        let factory = self.factory;
+        let kind = self.kind.clone();
+        let fee_denominator = self.fee_denominator;
+        let ExchangeCursorState { floors, has_live } = exchange_cursor_state(self.db, exchange_id)?;
+        let creation_topics = [degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC];
+        let pool_topics = [
+            degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
+            degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
+            degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC,
+        ];
+        let factory_addresses = Some(vec![factory.to_checksum(None)]);
+        let streams: Vec<(Option<Vec<String>>, Vec<B256>)> = if has_live {
+            vec![
+                (factory_addresses, creation_topics.to_vec()),
+                (None, pool_topics.to_vec()),
+            ]
+        } else {
+            let discovery_topics = vec![
+                creation_topics[0],
+                pool_topics[0],
+                pool_topics[1],
+                pool_topics[2],
+            ];
+            vec![(factory_addresses, discovery_topics)]
+        };
+        let mut candidate_keys: BTreeMap<Address, SpoolSubjectKey> = BTreeMap::new();
+        let mut candidate_spacings: BTreeMap<Address, i32> = BTreeMap::new();
+        for (addresses, stream_topics) in streams {
+            let topic_strings: Vec<String> = stream_topics.iter().map(B256::to_string).collect();
+            let mut window = WindowStream::new(from_block, through, previous_boundary);
+            let mut callback_error: Option<AdapterError> = None;
+            let fetcher = &self.fetcher;
+            let db = self.db;
+            let pools = &mut self.pools;
+            let stream_result = bridged_block_on(fetcher.stream_logs(
+                from_block,
+                through_block,
+                addresses,
+                Some(vec![topic_strings]),
+                |chunk| {
+                    let envelope = match window.accept_chunk(&chunk) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            callback_error = Some(error);
+                            return ControlFlow::Break(());
+                        }
+                    };
+                    spool.push_continuity(envelope, chunk.logs().len());
+                    for log in chunk.logs() {
+                        if let Err(error) = decode_v3_log_to_spool(
+                            log,
+                            &stream_topics,
+                            factory,
+                            &kind,
+                            fee_denominator,
+                            exchange_id,
+                            chain_id,
+                            db,
+                            pools,
+                            &mut candidate_keys,
+                            &mut candidate_spacings,
+                            &floors,
+                            spool,
+                        ) {
+                            callback_error = Some(error);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            ));
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            stream_result.map_err(|error| classify_stream_error(&error))?;
+            window.finish()?;
+        }
+        record_scanned_from(&mut self.scanned_from, after_block);
+        Ok(Some(after_block))
+    }
+
+    fn fold_discovery_impl(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &V3EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        let SpoolSubjectKey::V2V3Candidate { identity } = candidate else {
+            return Err(AdapterError::Other(format!(
+                "V3 discovery fold received a non-family candidate {candidate:?}"
+            )));
+        };
+        let V3EventPayload::Creation(creation) = payload else {
+            return Err(AdapterError::Other(String::from(
+                "V3 discovery fold received a non-creation payload",
+            )));
+        };
+        let token0 = creation.row.token0_address.to_checksum(None);
+        let token1 = creation.row.token1_address.to_checksum(None);
+        let (pool_id, _created) = degenbot_db::sync::pool_sync_family::find_or_create_pool(
+            tx.connection(),
+            self.chain_id,
+            &creation.kind,
+            self.exchange_id,
+            identity,
+            &token0,
+            &token1,
+        )
+        .map_err(|error| AdapterError::Other(format!("naming the pool row failed: {error}")))?;
+        self.pools.insert(
+            pool_id,
+            V3PoolRef {
+                address: creation.row.address,
+                tick_spacing: creation.tick_spacing,
+                marker: None,
+            },
+        );
+        Ok(PoolSubject::Pool { id: pool_id })
+    }
+
+    fn fold_subject_events_impl(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<V3EventPayload>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        let PoolSubject::Pool { id: pool_id } = subject else {
+            return Err(AdapterError::Other(format!(
+                "a V3 fold serves pools; {subject:?} is not one"
+            )));
+        };
+        let mut map_state: Option<(LiquidityMap, Option<BlockLog>)> = None;
+        for event in events {
+            match event.payload() {
+                V3EventPayload::Creation(creation) => {
+                    degenbot_db::sync::pool_sync_family::write_v3_pool_detail(
+                        tx.connection(),
+                        pool_id,
+                        &creation.kind,
+                        creation.row.fee,
+                        creation.row.fee,
+                        creation.fee_denominator,
+                        creation.row.tick_spacing,
+                    )
+                    .map_err(|error| {
+                        AdapterError::Other(format!(
+                            "the V3 creation detail write refused: {error}"
+                        ))
+                    })?;
+                    self.pools.insert(
+                        pool_id,
+                        V3PoolRef {
+                            address: creation.row.address,
+                            tick_spacing: creation.tick_spacing,
+                            marker: None,
+                        },
+                    );
+                }
+                V3EventPayload::Liquidity(movement) => {
+                    if movement.pool_id != pool_id {
+                        return Err(AdapterError::Other(format!(
+                            "pool {pool_id}'s fold received a movement for {}",
+                            movement.pool_id
+                        )));
+                    }
+                    if map_state.is_none() {
+                        let Some(pool) = self.pools.get(&pool_id).copied() else {
+                            return Err(AdapterError::Other(format!(
+                                "pool {pool_id} has no committed V3 identity to fold against"
+                            )));
+                        };
+                        let floor = floor_block.unwrap_or(0);
+                        let marker = tx.v3_liquidity_marker(pool_id).map_err(|error| {
+                            AdapterError::Other(format!(
+                                "reading pool {pool_id}'s committed V3 marker failed: {error}"
+                            ))
+                        })?;
+                        let tick_data = tx.v3_liquidity_map(pool_id, floor).map_err(|error| {
+                            AdapterError::Other(format!(
+                                "reading pool {pool_id}'s committed V3 map failed: {error}"
+                            ))
+                        })?;
+                        map_state = Some((
+                            LiquidityMap::restored(
+                                pool.tick_spacing,
+                                tick_data,
+                                Some(end_of_block(floor)),
+                            ),
+                            marker,
+                        ));
+                    }
+                    let Some((map, expected_marker)) = map_state.as_mut() else {
+                        unreachable!("map state was just loaded");
+                    };
+                    let stored = tx.v3_liquidity_marker(pool_id).map_err(|error| {
+                        AdapterError::Other(format!(
+                            "re-reading pool {pool_id}'s V3 marker failed: {error}"
+                        ))
+                    })?;
+                    if stored != *expected_marker {
+                        return Err(AdapterError::Other(format!(
+                            "pool {pool_id}'s family rows moved under the scan: expected marker {expected_marker:?}, transaction holds {stored:?}"
+                        )));
+                    }
+                    map.apply_canonical(&movement.delta, Feeder::Historical)
+                        .map_err(|refusal| {
+                            AdapterError::Other(format!(
+                                "the V3 tick map of pool {pool_id} refused the movement at ({}, {}): {refusal}",
+                                event.block_number(),
+                                event.log_index()
+                            ))
+                        })?;
+                    let write = V3PoolAdapter::write_set(map, pool_id, &movement.delta);
+                    degenbot_db::sync::pool_sync_family::apply_v3_liquidity_delta(
+                        tx.connection(),
+                        &write,
+                    )
+                    .map_err(|error| {
+                        AdapterError::Other(format!("the V3 delta write refused: {error}"))
+                    })?;
+                    *expected_marker = write.last_event;
+                    if let Some(pool) = self.pools.get_mut(&pool_id) {
+                        pool.marker = write.last_event;
+                    }
+                }
+                V3EventPayload::Observed(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PoolSyncAdapter for V3PoolAdapter<'_> {
     type EventPayload = V3EventPayload;
     type SnapshotPayload = V3SnapshotWrite;
 
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         head_coordinate(&self.provider, self.chain_id.cast_unsigned())
+    }
+
+    fn endpoint_chain_id(&mut self) -> Result<Option<u64>, AdapterError> {
+        endpoint_chain(&self.provider)
     }
 
     fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError> {
@@ -827,232 +1160,46 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
         self.scanned_from
     }
 
+    fn scan_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<Self::EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.scan_window_impl(after_block, through, previous_boundary, spool)
+    }
+
+    fn fold_discovery(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &Self::EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        self.fold_discovery_impl(candidate, payload, tx)
+    }
+
+    fn fold_subject_events(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<Self::EventPayload>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        self.fold_subject_events_impl(subject, events, floor_block, tx)
+    }
+
     fn scan_events(
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
-        self.maps.clear();
-        self.learn_rows()?;
-        // Genesis is INSIDE the interval when the scan starts at the chain start:
-        // `after_block == 0` means the window reaches block 0, and skipping it would
-        // silently omit a creation at genesis:
-        // `a_genesis_creation_is_discovered_for_every_family` pins it.
-        let from_block = if after_block == 0 {
-            0
-        } else {
-            after_block.saturating_add(1)
+        let mut spool = ScanSpool::acquire(self.exchange_id);
+        let Some(scanned_from) = self.scan_window_impl(after_block, through, None, &mut spool)?
+        else {
+            unreachable!("the production V3 scan always writes its window spool");
         };
-        let through_block = through.block_number();
-        if from_block > through_block {
-            record_scanned_from(&mut self.scanned_from, after_block);
-            return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
-        }
-        let ExchangeCursorState { floors, has_live } =
-            exchange_cursor_state(self.db, self.exchange_id)?;
-        let creation_topics = [degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC];
-        let pool_topics = [
-            degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
-            degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
-            degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC,
-        ];
-        let factory = [self.factory];
-        let logs = if has_live {
-            let creation = fetch_family_logs(
-                &self.fetcher,
-                from_block,
-                through_block,
-                Some(&factory),
-                &creation_topics,
-            )?;
-            let pool_events =
-                fetch_family_logs(&self.fetcher, from_block, through_block, None, &pool_topics)?;
-            merge_family_logs(creation, pool_events)
-        } else {
-            let discovery_topics = [
-                degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC,
-                degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
-                degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
-                degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC,
-            ];
-            fetch_family_logs(
-                &self.fetcher,
-                from_block,
-                through_block,
-                Some(&factory),
-                &discovery_topics,
-            )?
-        };
-        let mut events = Vec::with_capacity(logs.len());
-        for log in logs {
-            let emitter = log.address();
-            let from_our_pool = self.subject_of(emitter).is_some();
-            if emitter != self.factory && !from_our_pool {
-                // Not this family's emitter: the node over-delivered.
-                continue;
-            }
-            if log.removed {
-                return Err(refuse_removed(emitter, &log));
-            }
-            let Some(topic0) = log.topics().first().copied() else {
-                continue;
-            };
-            let kind = if topic0 == degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC {
-                "PoolCreated"
-            } else if topic0 == degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC {
-                "Mint"
-            } else if topic0 == degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC {
-                "Burn"
-            } else if topic0 == degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC {
-                "Swap"
-            } else {
-                continue;
-            };
-            let position = require_position(kind, &log)?;
-            let (block_number, log_index) = position;
-            if kind == "PoolCreated" {
-                if emitter != self.factory {
-                    continue;
-                }
-                let decoded =
-                    degenbot_decoders::pool_created_decoder::decode_v3_pool_created_log(&log)
-                        .ok_or_else(|| decode_failure(kind, position))?;
-                let address = decoded.pool_address;
-                let existing = self.subject_of(address);
-                let (pool_id, row_exists) = if let Some(pool_id) = existing {
-                    (pool_id, true)
-                } else {
-                    let (pool_id, created) = name_pool_row(
-                        self.db,
-                        self.exchange_id,
-                        self.chain_id,
-                        &self.kind,
-                        address,
-                        decoded.token0,
-                        decoded.token1,
-                    )?;
-                    self.pools.insert(
-                        pool_id,
-                        V3PoolRef {
-                            address,
-                            tick_spacing: decoded.tick_spacing,
-                            marker: None,
-                        },
-                    );
-                    (pool_id, !created)
-                };
-                let subject = PoolSubject::Pool { id: pool_id };
-                events.push(
-                    PoolSyncEvent::new(
-                        subject,
-                        block_number,
-                        log_index,
-                        V3EventPayload::Creation(Box::new(V3Creation {
-                            kind: self.kind.clone(),
-                            fee_denominator: self.fee_denominator,
-                            row: V3PoolRowInput {
-                                address,
-                                token0_address: decoded.token0,
-                                token1_address: decoded.token1,
-                                fee: i64::from(decoded.fee),
-                                tick_spacing: i64::from(decoded.tick_spacing),
-                            },
-                            row_exists,
-                            tick_spacing: decoded.tick_spacing,
-                        })),
-                    )
-                    .with_discovery(subject),
-                );
-                continue;
-            }
-            if !from_our_pool {
-                continue;
-            }
-            let Some(pool_id) = self.subject_of(emitter) else {
-                continue;
-            };
-            let subject = PoolSubject::Pool { id: pool_id };
-            if kind == "Swap" {
-                degenbot_decoders::v3_swap_decoder::decode_v3_swap_log(&log)
-                    .ok_or_else(|| decode_failure(kind, position))?;
-                events.push(PoolSyncEvent::new(
-                    subject,
-                    block_number,
-                    log_index,
-                    V3EventPayload::Observed(V3Observed {
-                        pool_id,
-                        block_number,
-                        log_index,
-                    }),
-                ));
-                continue;
-            }
-            let (tick_lower, tick_upper, amount) = if kind == "Mint" {
-                let mint = degenbot_decoders::v3_mint_burn_decoder::decode_v3_mint_log(&log)
-                    .ok_or_else(|| decode_failure(kind, position))?;
-                (mint.tick_lower, mint.tick_upper, mint.amount)
-            } else {
-                let burn = degenbot_decoders::v3_mint_burn_decoder::decode_v3_burn_log(&log)
-                    .ok_or_else(|| decode_failure(kind, position))?;
-                (burn.tick_lower, burn.tick_upper, burn.amount)
-            };
-            let Some(spacing) = self.pools.get(&pool_id).map(|pool| pool.tick_spacing) else {
-                return Err(AdapterError::Other(format!(
-                    "pool {pool_id} has no committed V3 identity in this adapter"
-                )));
-            };
-            validate_bounds(spacing, tick_lower, tick_upper)?;
-            let payload = match (tick_lower < tick_upper, amount) {
-                (true, 0) => V3EventPayload::Observed(V3Observed {
-                    pool_id,
-                    block_number,
-                    log_index,
-                }),
-                (true, amount) => {
-                    let Some(floor_block) = floors.get(&pool_id).copied() else {
-                        events.push(PoolSyncEvent::new(
-                            subject,
-                            block_number,
-                            log_index,
-                            V3EventPayload::Observed(V3Observed {
-                                pool_id,
-                                block_number,
-                                log_index,
-                            }),
-                        ));
-                        continue;
-                    };
-                    self.load_map(pool_id, floor_block)?;
-                    let signed = alloy::primitives::I256::try_from(amount).map_err(|_| {
-                        AdapterError::Other(format!(
-                            "the {kind} at ({block_number}, {log_index}) states a liquidity amount wider than the wire delta"
-                        ))
-                    })?;
-                    let position = ChainPosition::at_log(block_number, log_index);
-                    V3EventPayload::Liquidity(V3LiquidityMovement {
-                        pool_id,
-                        delta: if kind == "Mint" {
-                            LiquidityDelta::mint(position, tick_lower, tick_upper, signed)
-                        } else {
-                            LiquidityDelta::burn(position, tick_lower, tick_upper, signed)
-                        },
-                    })
-                }
-                (false, _) => {
-                    return Err(AdapterError::Other(format!(
-                        "the {kind} at ({block_number}, {log_index}) names ticks [{tick_lower}, {tick_upper}): a position's lower tick must be below its upper tick"
-                    )));
-                }
-            };
-            events.push(PoolSyncEvent::new(
-                subject,
-                block_number,
-                log_index,
-                payload,
-            ));
-        }
-        record_scanned_from(&mut self.scanned_from, after_block);
-        Ok(ScanReceipt::new(events, Some(after_block)))
+        materialize_spool_events(&mut spool, scanned_from)
     }
 
     fn read_snapshot(
@@ -1168,10 +1315,9 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                             "a V3 creation needs the coordinator transaction's connection; this store has none",
                         ))
                     })?;
-                    // Detail ONLY: the base row and its identity were named by
-                    // the creation door at scan time, so this write can
-                    // never mint a second base row and the id the cursor names is
-                    // the door's own answer.
+                    // Detail ONLY: the base row was named by the commit fold's
+                    // creation door, so this write can never mint a second base
+                    // row and the id the cursor names is the door's own answer.
                     degenbot_db::sync::pool_sync_family::write_v3_pool_detail(
                         connection,
                         subject.id(),
@@ -1198,38 +1344,10 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
                 Ok(())
             }
             V3EventPayload::Liquidity(movement) => {
-                let pool_id = movement.pool_id;
-                let connection = family.ok_or_else(|| {
-                    AdapterError::Other(String::from(
-                        "a V3 movement needs the coordinator transaction's connection; this store has none",
-                    ))
-                })?;
-                let fenced = self.pools.get(&pool_id).and_then(|pool| pool.marker);
-                fence_marker(connection, self.chain_id, pool_id, fenced)?;
-                let Some(map) = self.maps.get_mut(&pool_id) else {
-                    return Err(AdapterError::Other(format!(
-                        "pool {pool_id} has no V3 tick map read at its cursor for the applied movement at ({}, {})",
-                        event.block_number(),
-                        event.log_index()
-                    )));
-                };
-                map.apply_canonical(&movement.delta, Feeder::Historical)
-                    .map_err(|refusal| {
-                        AdapterError::Other(format!(
-                            "the V3 tick map of pool {pool_id} refused the movement at ({}, {}): {refusal}",
-                            event.block_number(),
-                            event.log_index()
-                        ))
-                    })?;
-                let write = Self::write_set(map, pool_id, &movement.delta);
-                degenbot_db::sync::pool_sync_family::apply_v3_liquidity_delta(connection, &write)
-                    .map_err(|error| {
-                    AdapterError::Other(format!("the V3 delta write refused: {error}"))
-                })?;
-                if let Some(pool) = self.pools.get_mut(&pool_id) {
-                    pool.marker = write.last_event;
-                }
-                Ok(())
+                let _ = movement;
+                Err(AdapterError::Other(String::from(
+                    "a V3 movement folds on the coordinator transaction connection through fold_subject_events",
+                )))
             }
             V3EventPayload::Observed(_) => Ok(()),
         }
@@ -1545,12 +1663,351 @@ impl<'db> V2PoolAdapter<'db> {
         }
         Ok(())
     }
+}
 
-    fn subject_of(&self, address: Address) -> Option<i64> {
-        self.pools
-            .iter()
-            .find(|(_, pool)| pool.address == address)
-            .map(|(pool_id, _)| *pool_id)
+fn find_v2_pool(pools: &BTreeMap<i64, V2PoolRef>, address: Address) -> Option<i64> {
+    pools
+        .iter()
+        .find(|(_, pool)| pool.address == address)
+        .map(|(id, _)| *id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one streamed V2 log decoder names the adapter context and the spool it appends to"
+)]
+fn decode_v2_log_to_spool(
+    log: &Log,
+    stream_topics: &[B256],
+    factory: Address,
+    kind: &str,
+    fee_denominator: i64,
+    fee_token: i64,
+    exchange_id: i64,
+    chain_id: i64,
+    stable_family: bool,
+    db: &PoolUpdaterDb<'_>,
+    pools: &mut BTreeMap<i64, V2PoolRef>,
+    candidate_keys: &mut BTreeMap<Address, SpoolSubjectKey>,
+    spool: &mut ScanSpool<V2EventPayload>,
+) -> Result<(), AdapterError> {
+    let emitter = log.address();
+    let known = find_v2_pool(pools, emitter);
+    let candidate = candidate_keys.get(&emitter).cloned();
+    if emitter != factory && known.is_none() && candidate.is_none() {
+        return Ok(());
+    }
+    if log.removed {
+        return Err(refuse_removed(emitter, log));
+    }
+    let Some(topic0) = log.topics().first().copied() else {
+        return Ok(());
+    };
+    if !stream_topics.contains(&topic0) {
+        return Ok(());
+    }
+    let event_kind = if topic0 == degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC {
+        "PairCreated"
+    } else if topic0 == degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC {
+        "AerodromePoolCreated"
+    } else if topic0 == degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC {
+        "Sync"
+    } else if topic0 == degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC {
+        "Swap"
+    } else {
+        return Ok(());
+    };
+    let position = require_position(event_kind, log)?;
+    let (block_number, log_index) = position;
+    if event_kind == "PairCreated" || event_kind == "AerodromePoolCreated" {
+        if emitter != factory {
+            return Ok(());
+        }
+        if event_kind == "AerodromePoolCreated" && !stable_family {
+            return Ok(());
+        }
+        let (address, token0, token1, stable) = if event_kind == "PairCreated" {
+            let decoded = degenbot_decoders::pool_created_decoder::decode_v2_pair_created_log(log)
+                .ok_or_else(|| decode_failure(event_kind, position))?;
+            (decoded.pool_address, decoded.token0, decoded.token1, None)
+        } else {
+            let decoded =
+                degenbot_decoders::pool_created_decoder::decode_aerodrome_v2_pool_created_log(log)
+                    .ok_or_else(|| decode_failure(event_kind, position))?;
+            (
+                decoded.pool_address,
+                decoded.token0,
+                decoded.token1,
+                Some(decoded.stable),
+            )
+        };
+        let (subject, row_exists) = if let Some(pool_id) = find_v2_pool(pools, address) {
+            (SpoolSubjectKey::Pool { id: pool_id }, true)
+        } else if let Some(candidate_key) = candidate_keys.get(&address) {
+            (candidate_key.clone(), false)
+        } else if let Some(row) = db.pool_by_address(address, chain_id).map_err(|error| {
+            AdapterError::Other(format!("reading pair {address} row failed: {error}"))
+        })? {
+            if row.exchange_id != exchange_id || row.kind != kind {
+                return Err(AdapterError::Other(format!(
+                    "pair {address} exists on exchange {} / kind {} instead of exchange {exchange_id} / kind {kind}",
+                    row.exchange_id, row.kind
+                )));
+            }
+            (SpoolSubjectKey::Pool { id: row.id }, true)
+        } else {
+            let key = SpoolSubjectKey::V2V3Candidate {
+                identity: address.to_checksum(None),
+            };
+            candidate_keys.insert(address, key.clone());
+            (key, false)
+        };
+        spool
+            .push(SpoolRecord {
+                subject,
+                block_number,
+                log_index,
+                is_discovery: true,
+                payload: V2EventPayload::Creation(Box::new(V2Creation {
+                    kind: kind.to_owned(),
+                    fee_denominator,
+                    row: V2PoolRowInput {
+                        address,
+                        token0_address: token0,
+                        token1_address: token1,
+                        fee_token0: fee_token,
+                        fee_token1: fee_token,
+                        stable,
+                    },
+                    row_exists,
+                })),
+            })
+            .map_err(|error| AdapterError::Other(error))?;
+        return Ok(());
+    }
+    let (subject, pool_id) = if let Some(pool_id) = known {
+        (SpoolSubjectKey::Pool { id: pool_id }, pool_id)
+    } else if let Some(candidate_key) = candidate {
+        (candidate_key, 0)
+    } else {
+        return Ok(());
+    };
+    let observed = if event_kind == "Sync" {
+        degenbot_decoders::v2_sync_decoder::decode_sync_log(log)
+            .ok_or_else(|| decode_failure(event_kind, position))?;
+        V2ObservedKind::Sync
+    } else {
+        degenbot_decoders::v2_swap_decoder::decode_v2_swap_log(log)
+            .ok_or_else(|| decode_failure(event_kind, position))?;
+        V2ObservedKind::Swap
+    };
+    spool
+        .push(SpoolRecord {
+            subject,
+            block_number,
+            log_index,
+            is_discovery: false,
+            payload: V2EventPayload::Observed(V2Observed {
+                pool_id,
+                block_number,
+                log_index,
+                kind: observed,
+            }),
+        })
+        .map_err(|error| AdapterError::Other(error))
+}
+
+impl V2PoolAdapter<'_> {
+    /// Use a custom per-request block span (tests lower it to force multiple
+    /// bounded RPC subchunks inside one commit window).
+    #[must_use]
+    pub fn with_max_blocks_per_request(mut self, max_blocks_per_request: u64) -> Self {
+        self.fetcher = LogFetcher::new(Arc::clone(&self.provider), max_blocks_per_request);
+        self
+    }
+
+    fn scan_window_impl(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<V2EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.learn_rows()?;
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
+        let through_block = through.block_number();
+        if from_block > through_block {
+            record_scanned_from(&mut self.scanned_from, after_block);
+            return Ok(Some(after_block));
+        }
+        let ExchangeCursorState { has_live, .. } =
+            exchange_cursor_state(self.db, self.spec.exchange_id)?;
+        let creation_topics = [
+            degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
+            degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC,
+        ];
+        let pool_topics = [
+            degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC,
+            degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC,
+        ];
+        let factory_addresses = Some(vec![self.spec.factory.to_checksum(None)]);
+        let streams: Vec<(Option<Vec<String>>, Vec<B256>)> = if has_live {
+            vec![
+                (factory_addresses, creation_topics.to_vec()),
+                (None, pool_topics.to_vec()),
+            ]
+        } else {
+            let discovery_topics = vec![
+                creation_topics[0],
+                creation_topics[1],
+                pool_topics[0],
+                pool_topics[1],
+            ];
+            vec![(factory_addresses, discovery_topics)]
+        };
+        let factory = self.spec.factory;
+        let kind = self.spec.kind.clone();
+        let fee_denominator = self.spec.fee_denominator;
+        let fee_token = self.spec.fee_token;
+        let exchange_id = self.spec.exchange_id;
+        let chain_id = self.spec.chain_id;
+        let stable_family = self.spec.is_stable_family();
+        let mut candidate_keys: BTreeMap<Address, SpoolSubjectKey> = BTreeMap::new();
+        for (addresses, stream_topics) in streams {
+            let topic_strings: Vec<String> = stream_topics.iter().map(B256::to_string).collect();
+            let mut window = WindowStream::new(from_block, through, previous_boundary);
+            let mut callback_error: Option<AdapterError> = None;
+            let fetcher = &self.fetcher;
+            let db = self.db;
+            let pools = &mut self.pools;
+            let stream_result = bridged_block_on(fetcher.stream_logs(
+                from_block,
+                through_block,
+                addresses,
+                Some(vec![topic_strings]),
+                |chunk| {
+                    let envelope = match window.accept_chunk(&chunk) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            callback_error = Some(error);
+                            return ControlFlow::Break(());
+                        }
+                    };
+                    spool.push_continuity(envelope, chunk.logs().len());
+                    for log in chunk.logs() {
+                        if let Err(error) = decode_v2_log_to_spool(
+                            log,
+                            &stream_topics,
+                            factory,
+                            &kind,
+                            fee_denominator,
+                            fee_token,
+                            exchange_id,
+                            chain_id,
+                            stable_family,
+                            db,
+                            pools,
+                            &mut candidate_keys,
+                            spool,
+                        ) {
+                            callback_error = Some(error);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            ));
+            if let Some(error) = callback_error {
+                return Err(error);
+            }
+            stream_result.map_err(|error| classify_stream_error(&error))?;
+            window.finish()?;
+        }
+        record_scanned_from(&mut self.scanned_from, after_block);
+        Ok(Some(after_block))
+    }
+
+    fn fold_discovery_impl(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &V2EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        let SpoolSubjectKey::V2V3Candidate { identity } = candidate else {
+            return Err(AdapterError::Other(format!(
+                "V2 discovery fold received a non-family candidate {candidate:?}"
+            )));
+        };
+        let V2EventPayload::Creation(creation) = payload else {
+            return Err(AdapterError::Other(String::from(
+                "V2 discovery fold received a non-creation payload",
+            )));
+        };
+        let token0 = creation.row.token0_address.to_checksum(None);
+        let token1 = creation.row.token1_address.to_checksum(None);
+        let (pool_id, _created) = degenbot_db::sync::pool_sync_family::find_or_create_pool(
+            tx.connection(),
+            self.spec.chain_id,
+            &creation.kind,
+            self.spec.exchange_id,
+            identity,
+            &token0,
+            &token1,
+        )
+        .map_err(|error| AdapterError::Other(format!("naming the pair row failed: {error}")))?;
+        self.pools.insert(
+            pool_id,
+            V2PoolRef {
+                address: creation.row.address,
+            },
+        );
+        Ok(PoolSubject::Pool { id: pool_id })
+    }
+
+    fn fold_subject_events_impl(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<V2EventPayload>],
+        _floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        let PoolSubject::Pool { id: pool_id } = subject else {
+            return Err(AdapterError::Other(format!(
+                "a V2 fold serves pools; {subject:?} is not one"
+            )));
+        };
+        for event in events {
+            match event.payload() {
+                V2EventPayload::Creation(creation) => {
+                    degenbot_db::sync::pool_sync_family::write_v2_pool_detail(
+                        tx.connection(),
+                        pool_id,
+                        &creation.kind,
+                        creation.row.fee_token0,
+                        creation.row.fee_token1,
+                        creation.fee_denominator,
+                        creation.row.stable,
+                    )
+                    .map_err(|error| {
+                        AdapterError::Other(format!(
+                            "the V2 creation detail write refused: {error}"
+                        ))
+                    })?;
+                    self.pools.insert(
+                        pool_id,
+                        V2PoolRef {
+                            address: creation.row.address,
+                        },
+                    );
+                }
+                V2EventPayload::Observed(_) => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1560,6 +2017,10 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
 
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         head_coordinate(&self.provider, self.spec.chain_id.cast_unsigned())
+    }
+
+    fn endpoint_chain_id(&mut self) -> Result<Option<u64>, AdapterError> {
+        endpoint_chain(&self.provider)
     }
 
     fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError> {
@@ -1576,181 +2037,46 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
         self.scanned_from
     }
 
+    fn scan_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<Self::EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.scan_window_impl(after_block, through, previous_boundary, spool)
+    }
+
+    fn fold_discovery(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &Self::EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        self.fold_discovery_impl(candidate, payload, tx)
+    }
+
+    fn fold_subject_events(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<Self::EventPayload>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        self.fold_subject_events_impl(subject, events, floor_block, tx)
+    }
+
     fn scan_events(
         &mut self,
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
-        self.learn_rows()?;
-        // Genesis is INSIDE the interval when the scan starts at the chain start:
-        // `after_block == 0` means the window reaches block 0, and skipping it would
-        // silently omit a creation at genesis:
-        // `a_genesis_creation_is_discovered_for_every_family` pins it.
-        let from_block = if after_block == 0 {
-            0
-        } else {
-            after_block.saturating_add(1)
+        let mut spool = ScanSpool::acquire(self.spec.exchange_id);
+        let Some(scanned_from) = self.scan_window_impl(after_block, through, None, &mut spool)?
+        else {
+            unreachable!("the production V2 scan always writes its window spool");
         };
-        let through_block = through.block_number();
-        if from_block > through_block {
-            record_scanned_from(&mut self.scanned_from, after_block);
-            return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
-        }
-        let ExchangeCursorState { has_live, .. } =
-            exchange_cursor_state(self.db, self.spec.exchange_id)?;
-        let creation_topics = [
-            degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
-            degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC,
-        ];
-        let pool_topics = [
-            degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC,
-            degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC,
-        ];
-        let factory = [self.spec.factory];
-        let logs = if has_live {
-            let creation = fetch_family_logs(
-                &self.fetcher,
-                from_block,
-                through_block,
-                Some(&factory),
-                &creation_topics,
-            )?;
-            let pool_events =
-                fetch_family_logs(&self.fetcher, from_block, through_block, None, &pool_topics)?;
-            merge_family_logs(creation, pool_events)
-        } else {
-            let discovery_topics = [
-                degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC,
-                degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC,
-                degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC,
-                degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC,
-            ];
-            fetch_family_logs(
-                &self.fetcher,
-                from_block,
-                through_block,
-                Some(&factory),
-                &discovery_topics,
-            )?
-        };
-        let mut events = Vec::with_capacity(logs.len());
-        for log in logs {
-            let emitter = log.address();
-            let from_our_pool = self.subject_of(emitter).is_some();
-            if emitter != self.spec.factory && !from_our_pool {
-                continue;
-            }
-            if log.removed {
-                return Err(refuse_removed(emitter, &log));
-            }
-            let Some(topic0) = log.topics().first().copied() else {
-                continue;
-            };
-            let kind = if topic0 == degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC {
-                "PairCreated"
-            } else if topic0
-                == degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC
-            {
-                "AerodromePoolCreated"
-            } else if topic0 == degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC {
-                "Sync"
-            } else if topic0 == degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC {
-                "Swap"
-            } else {
-                continue;
-            };
-            let position = require_position(kind, &log)?;
-            let (block_number, log_index) = position;
-            if kind == "PairCreated" || kind == "AerodromePoolCreated" {
-                if emitter != self.spec.factory {
-                    continue;
-                }
-                if kind == "AerodromePoolCreated" && !self.spec.is_stable_family() {
-                    continue;
-                }
-                let (address, token0, token1, stable) = if kind == "PairCreated" {
-                    let decoded =
-                        degenbot_decoders::pool_created_decoder::decode_v2_pair_created_log(&log)
-                            .ok_or_else(|| decode_failure(kind, position))?;
-                    (decoded.pool_address, decoded.token0, decoded.token1, None)
-                } else {
-                    let decoded = degenbot_decoders::pool_created_decoder::decode_aerodrome_v2_pool_created_log(&log)
-                        .ok_or_else(|| decode_failure(kind, position))?;
-                    (
-                        decoded.pool_address,
-                        decoded.token0,
-                        decoded.token1,
-                        Some(decoded.stable),
-                    )
-                };
-                let (pool_id, row_exists) = if let Some(pool_id) = self.subject_of(address) {
-                    (pool_id, true)
-                } else {
-                    let (pool_id, created) = name_pool_row(
-                        self.db,
-                        self.spec.exchange_id,
-                        self.spec.chain_id,
-                        &self.spec.kind,
-                        address,
-                        token0,
-                        token1,
-                    )?;
-                    self.pools.insert(pool_id, V2PoolRef { address });
-                    (pool_id, !created)
-                };
-                let subject = PoolSubject::Pool { id: pool_id };
-                events.push(
-                    PoolSyncEvent::new(
-                        subject,
-                        block_number,
-                        log_index,
-                        V2EventPayload::Creation(Box::new(V2Creation {
-                            kind: self.spec.kind.clone(),
-                            fee_denominator: self.spec.fee_denominator,
-                            row: V2PoolRowInput {
-                                address,
-                                token0_address: token0,
-                                token1_address: token1,
-                                fee_token0: self.spec.fee_token,
-                                fee_token1: self.spec.fee_token,
-                                stable,
-                            },
-                            row_exists,
-                        })),
-                    )
-                    .with_discovery(subject),
-                );
-                continue;
-            }
-            if !from_our_pool {
-                continue;
-            }
-            let Some(pool_id) = self.subject_of(emitter) else {
-                continue;
-            };
-            let observed = if kind == "Sync" {
-                degenbot_decoders::v2_sync_decoder::decode_sync_log(&log)
-                    .ok_or_else(|| decode_failure(kind, position))?;
-                V2ObservedKind::Sync
-            } else {
-                degenbot_decoders::v2_swap_decoder::decode_v2_swap_log(&log)
-                    .ok_or_else(|| decode_failure(kind, position))?;
-                V2ObservedKind::Swap
-            };
-            events.push(PoolSyncEvent::new(
-                PoolSubject::Pool { id: pool_id },
-                block_number,
-                log_index,
-                V2EventPayload::Observed(V2Observed {
-                    pool_id,
-                    block_number,
-                    log_index,
-                    kind: observed,
-                }),
-            ));
-        }
-        record_scanned_from(&mut self.scanned_from, after_block);
-        Ok(ScanReceipt::new(events, Some(after_block)))
+        materialize_spool_events(&mut spool, scanned_from)
     }
 
     fn read_snapshot(
@@ -1883,6 +2209,176 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
             }
             V2EventPayload::Observed(_) => Ok(()),
         }
+    }
+}
+
+impl ScanSpoolCodec for V3EventPayload {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = SpoolEncoder::new();
+        match self {
+            Self::Creation(creation) => {
+                out.u8(0);
+                out.str(&creation.kind);
+                out.i64(creation.fee_denominator);
+                out.address(creation.row.address);
+                out.address(creation.row.token0_address);
+                out.address(creation.row.token1_address);
+                out.i64(creation.row.fee);
+                out.i64(creation.row.tick_spacing);
+                out.bool(creation.row_exists);
+                out.i32(creation.tick_spacing);
+            }
+            Self::Liquidity(movement) => {
+                out.u8(1);
+                out.i64(movement.pool_id);
+                encode_liquidity_delta(&mut out, &movement.delta);
+            }
+            Self::Observed(observed) => {
+                out.u8(2);
+                out.i64(observed.pool_id);
+                out.u64(observed.block_number);
+                out.u64(observed.log_index);
+            }
+        }
+        out.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut input = SpoolDecoder::new(bytes);
+        let payload = match input.u8()? {
+            0 => {
+                let kind = input.str()?;
+                let fee_denominator = input.i64()?;
+                let address = input.address()?;
+                let token0_address = input.address()?;
+                let token1_address = input.address()?;
+                let fee = input.i64()?;
+                let tick_spacing = input.i64()?;
+                let row_exists = input.bool()?;
+                let creation_tick_spacing = input.i32()?;
+                Self::Creation(Box::new(V3Creation {
+                    kind,
+                    fee_denominator,
+                    row: V3PoolRowInput {
+                        address,
+                        token0_address,
+                        token1_address,
+                        fee,
+                        tick_spacing,
+                    },
+                    row_exists,
+                    tick_spacing: creation_tick_spacing,
+                }))
+            }
+            1 => {
+                let pool_id = input.i64()?;
+                let delta = decode_liquidity_delta(&mut input)?;
+                Self::Liquidity(V3LiquidityMovement { pool_id, delta })
+            }
+            2 => {
+                let pool_id = input.i64()?;
+                let block_number = input.u64()?;
+                let log_index = input.u64()?;
+                Self::Observed(V3Observed {
+                    pool_id,
+                    block_number,
+                    log_index,
+                })
+            }
+            other => return Err(format!("unknown V3 event payload tag {other}")),
+        };
+        input.finish()?;
+        Ok(payload)
+    }
+}
+
+impl ScanSpoolCodec for V2EventPayload {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = SpoolEncoder::new();
+        match self {
+            Self::Creation(creation) => {
+                out.u8(0);
+                out.str(&creation.kind);
+                out.i64(creation.fee_denominator);
+                out.address(creation.row.address);
+                out.address(creation.row.token0_address);
+                out.address(creation.row.token1_address);
+                out.i64(creation.row.fee_token0);
+                out.i64(creation.row.fee_token1);
+                match creation.row.stable {
+                    Some(stable) => {
+                        out.bool(true);
+                        out.bool(stable);
+                    }
+                    None => out.bool(false),
+                }
+                out.bool(creation.row_exists);
+            }
+            Self::Observed(observed) => {
+                out.u8(1);
+                out.i64(observed.pool_id);
+                out.u64(observed.block_number);
+                out.u64(observed.log_index);
+                out.u8(match observed.kind {
+                    V2ObservedKind::Sync => 0,
+                    V2ObservedKind::Swap => 1,
+                });
+            }
+        }
+        out.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut input = SpoolDecoder::new(bytes);
+        let payload = match input.u8()? {
+            0 => {
+                let kind = input.str()?;
+                let fee_denominator = input.i64()?;
+                let address = input.address()?;
+                let token0_address = input.address()?;
+                let token1_address = input.address()?;
+                let fee_token0 = input.i64()?;
+                let fee_token1 = input.i64()?;
+                let stable = if input.bool()? {
+                    Some(input.bool()?)
+                } else {
+                    None
+                };
+                let row_exists = input.bool()?;
+                Self::Creation(Box::new(V2Creation {
+                    kind,
+                    fee_denominator,
+                    row: V2PoolRowInput {
+                        address,
+                        token0_address,
+                        token1_address,
+                        fee_token0,
+                        fee_token1,
+                        stable,
+                    },
+                    row_exists,
+                }))
+            }
+            1 => {
+                let pool_id = input.i64()?;
+                let block_number = input.u64()?;
+                let log_index = input.u64()?;
+                let kind = match input.u8()? {
+                    0 => V2ObservedKind::Sync,
+                    1 => V2ObservedKind::Swap,
+                    other => return Err(format!("unknown V2 observed kind {other}")),
+                };
+                Self::Observed(V2Observed {
+                    pool_id,
+                    block_number,
+                    log_index,
+                    kind,
+                })
+            }
+            other => return Err(format!("unknown V2 event payload tag {other}")),
+        };
+        input.finish()?;
+        Ok(payload)
     }
 }
 

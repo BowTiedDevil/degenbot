@@ -14,16 +14,31 @@
 //!   GREEN / the named divergence list.
 
 use std::future::Future;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
+use degenbot_db::discovery_coverage::{CanonicalVerification, LegacyBaselineSource};
 use degenbot_db::read_session::{PoolChainScope, ReadError};
+use degenbot_db::sync::pool_sync::PoolSyncError;
+use degenbot_db::sync::pool_sync_migration::{
+    apply_adoption_on_conn, apply_resnapshot_resolution_on_conn, load_adoption_snapshot_on_conn,
+    preview_resnapshot_resolution_on_conn, read_exchange_by_id_on_conn,
+    read_exchange_by_name_on_conn,
+};
+use degenbot_db::sync::{ProjectionId, ProjectionWriterGuard};
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
+};
+use degenbot_pool_updater::migration::adoption::{
+    canonical_refusal, decide_admission, lookback_refusal, marker_from_backup,
+    marker_from_operator, marker_from_staged, read_legacy_backup, resolution_no_evidence_report,
+    resolution_report, validate_marker, verify_marker_canonical, whole_run_report, AdoptionReport,
+    Refusal, ResolutionReportCounts,
 };
 use degenbot_pool_updater::{verify_liquidity_map_on_chain, RunError, DEFAULT_FOLLOW_POLL_MS};
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
@@ -33,7 +48,10 @@ use crate::cancel::CancelHandle;
 use crate::context::CliContext;
 use crate::error::{CliError, PoolUpdateFailure};
 use crate::prompt::{PromptPlan, Prompter};
-use crate::report::{PoolReinit, PoolReport};
+use crate::report::{
+    AdoptionBaselineReport, AdoptionRefusalReport, AdoptionResolutionReport, PoolAdoptLegacyReport,
+    PoolReinit, PoolReport,
+};
 
 /// The RPC retry budget the verify arm's spot reads use.
 const RPC_MAX_RETRIES: u32 = 5;
@@ -92,6 +110,18 @@ pub enum PoolCommand {
         /// Render the status as one deterministic JSON object.
         json: bool,
     },
+    /// Adoption/recovery of a legacy-synced exchange (ADR-119 W1-W10).
+    AdoptLegacy {
+        chain: String,
+        name: String,
+        legacy_db: Option<std::path::PathBuf>,
+        anchor_block: Option<u64>,
+        anchor_hash: Option<String>,
+        rpc_url: Option<String>,
+        resnapshot_unresolved: bool,
+        dry_run: bool,
+        force: bool,
+    },
     /// Verify a committed pool's liquidity map against on-chain truth.
     Verify {
         rpc_url: String,
@@ -109,7 +139,10 @@ pub enum PoolCommand {
 impl PoolCommand {
     #[must_use]
     pub const fn prompt_plan(&self, _ctx: &CliContext<'_>) -> PromptPlan {
-        PromptPlan::None
+        match self {
+            Self::AdoptLegacy { .. } => PromptPlan::UnlessForce,
+            _ => PromptPlan::None,
+        }
     }
 }
 
@@ -124,7 +157,7 @@ impl PoolCommand {
 pub(crate) fn execute(
     command: &PoolCommand,
     ctx: &CliContext<'_>,
-    _prompter: &dyn Prompter,
+    prompter: &dyn Prompter,
     cancel: &CancelHandle,
 ) -> Result<PoolReport, CliError> {
     match command {
@@ -137,6 +170,29 @@ pub(crate) fn execute(
             dry_run,
         } => reset(ctx, chain, name, *dry_run),
         PoolCommand::Status { chain, name, json } => status(ctx, chain, name.as_deref(), *json),
+        PoolCommand::AdoptLegacy {
+            chain,
+            name,
+            legacy_db,
+            anchor_block,
+            anchor_hash,
+            rpc_url,
+            resnapshot_unresolved,
+            dry_run,
+            force,
+        } => adopt_legacy(
+            ctx,
+            prompter,
+            chain,
+            name,
+            legacy_db.as_deref(),
+            *anchor_block,
+            anchor_hash.as_deref(),
+            rpc_url.as_deref(),
+            *resnapshot_unresolved,
+            *dry_run,
+            *force,
+        ),
         PoolCommand::Verify {
             rpc_url,
             chain_id,
@@ -154,6 +210,506 @@ pub(crate) fn execute(
             pool_manager.as_deref(),
         ),
     }
+}
+
+fn adoption_pool_error(error: PoolSyncError) -> CliError {
+    match error {
+        PoolSyncError::Db(error) => CliError::from(error),
+        PoolSyncError::Sqlite(error) => CliError::from(degenbot_db::DbError::Sqlite(error)),
+        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
+    }
+}
+
+fn map_adoption_report(report: AdoptionReport) -> PoolAdoptLegacyReport {
+    let refusals = report
+        .refusals
+        .into_iter()
+        .map(|refusal| AdoptionRefusalReport {
+            subject: refusal.subject,
+            class: refusal.class,
+            reason: refusal.reason,
+            scope: refusal.scope,
+        })
+        .collect();
+    let baseline = report.baseline.map(|baseline| AdoptionBaselineReport {
+        block: baseline.block,
+        hash: baseline.hash.to_string(),
+        source: baseline.source.as_str(),
+        already_present: baseline.already_present,
+    });
+    let resolution = report
+        .resolution
+        .map(|resolution| AdoptionResolutionReport {
+            preserved_count: resolution.preserved_count,
+            reset_count: resolution.reset_count,
+            cleared_staged_evidence: resolution.cleared_staged_evidence,
+            cleared_baseline: resolution.cleared_baseline,
+        });
+    PoolAdoptLegacyReport {
+        mode: report.mode,
+        dry_run: report.dry_run,
+        chain_id: report.chain_id,
+        exchange_id: report.exchange_id,
+        name: report.name,
+        evidence_source: report.evidence_source.map(LegacyBaselineSource::as_str),
+        marker_block: report.marker_block,
+        marker_hash: report.marker_hash,
+        canonical_verification: report
+            .canonical_verification
+            .map(CanonicalVerification::as_str),
+        adoptable_count: report.adoptable_count,
+        pending_count: report.pending_count,
+        resnapshot_required_count: report.resnapshot_required_count,
+        refusals,
+        baseline,
+        resolution,
+    }
+}
+
+fn adoption_prompt(path: &Path, name: &str, block: u64, hash: &str, adoptable: u64) -> String {
+    format!(
+        "Adopt legacy baseline at block {block} ({hash}) for exchange {name:?} in {}? This seeds {adoptable} subject cursor(s) and records the baseline atomically.",
+        path.display()
+    )
+}
+
+fn adoption_resolution_prompt(path: &Path, exchange_id: i64, name: &str) -> String {
+    format!(
+        "Record resolved_by_resnapshot for exchange {exchange_id} ({name:?}) in {}? Unresolved legacy evidence or the legacy baseline is cleared while independent cursors and discovery are preserved.",
+        path.display()
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per adopt-legacy flag keeps the arm's argv mapping explicit"
+)]
+fn adopt_legacy(
+    ctx: &CliContext<'_>,
+    prompter: &dyn Prompter,
+    chain_selector: &str,
+    name: &str,
+    legacy_db: Option<&Path>,
+    anchor_block: Option<u64>,
+    anchor_hash: Option<&str>,
+    rpc_url: Option<&str>,
+    resnapshot_unresolved: bool,
+    dry_run: bool,
+    force: bool,
+) -> Result<PoolReport, CliError> {
+    if resnapshot_unresolved {
+        if legacy_db.is_some() || anchor_block.is_some() || anchor_hash.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--resnapshot-unresolved is mutually exclusive with --legacy-db and --anchor-*"
+                    .to_string(),
+            ));
+        }
+    } else {
+        if legacy_db.is_some() && (anchor_block.is_some() || anchor_hash.is_some()) {
+            return Err(CliError::InvalidArgument(
+                "--legacy-db and --anchor-* are mutually exclusive".to_string(),
+            ));
+        }
+        if anchor_block.is_some() != anchor_hash.is_some() {
+            return Err(CliError::InvalidArgument(
+                "--anchor-block and --anchor-hash must be supplied together".to_string(),
+            ));
+        }
+        if rpc_url.is_none() {
+            return Err(CliError::InvalidArgument(
+                "--rpc-url is required for pool adopt-legacy adoption modes".to_string(),
+            ));
+        }
+    }
+    let resolved = crate::block::resolve_chain_selector(chain_selector)?;
+    let chain_id = i64::try_from(resolved)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {resolved} is out of range")))?;
+    let database_path = ctx.database_path()?.value;
+    if resnapshot_unresolved {
+        return adopt_legacy_resolution(&database_path, chain_id, name, dry_run, force, prompter);
+    }
+    let source = if legacy_db.is_some() {
+        LegacyBaselineSource::LegacyBackup
+    } else if anchor_block.is_some() {
+        LegacyBaselineSource::OperatorAttestation
+    } else {
+        LegacyBaselineSource::V25Staging
+    };
+    let rpc_url_scalar = rpc_url.unwrap_or_default();
+    let (db_ro, _state) = PoolUpdaterDb::open_read_only(&database_path)?;
+    let exchange = db_ro
+        .pool_sync_transaction(
+            0,
+            |tx| -> Result<
+                Option<degenbot_db::sync::pool_sync_migration::AdoptionExchange>,
+                PoolSyncError,
+            > {
+                read_exchange_by_name_on_conn(tx.connection(), chain_id, name)
+                    .map_err(PoolSyncError::from)
+            },
+        )
+        .map_err(adoption_pool_error)?;
+    let Some(exchange) = exchange else {
+        let refusal = Refusal::whole_run(
+            "exchange_evidence_conflict",
+            format!("no exchange named {name:?} on chain {chain_id}"),
+        );
+        let report = whole_run_report(
+            None, dry_run, chain_id, name, source, None, None, None, refusal,
+        );
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    };
+    let snapshot = db_ro
+        .pool_sync_transaction(
+            exchange.id,
+            |tx| -> Result<
+                Option<degenbot_db::sync::pool_sync_migration::AdoptionSnapshot>,
+                PoolSyncError,
+            > {
+                load_adoption_snapshot_on_conn(tx.connection(), chain_id, exchange.id)
+                    .map_err(PoolSyncError::from)
+            },
+        )
+        .map_err(adoption_pool_error)?;
+    let Some(snapshot) = snapshot else {
+        let refusal = Refusal::whole_run(
+            "exchange_evidence_conflict",
+            format!(
+                "exchange named {name:?} on chain {chain_id} could not be read back for adoption"
+            ),
+        );
+        let report = whole_run_report(
+            None, dry_run, chain_id, name, source, None, None, None, refusal,
+        );
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    };
+    let pre_evidence = if let Some(path) = legacy_db {
+        marker_from_backup(&exchange, &read_legacy_backup(path, chain_id, name))
+    } else if let Some(block) = anchor_block {
+        marker_from_operator(block, anchor_hash.unwrap_or_default())
+    } else {
+        marker_from_staged(&exchange, snapshot.staged_evidence.as_ref())
+    };
+    let validation = validate_marker(pre_evidence.clone());
+    if let Some(refusal) = validation.refusal {
+        let report = whole_run_report(
+            Some(&snapshot),
+            dry_run,
+            chain_id,
+            &exchange.name,
+            source,
+            validation.marker_block,
+            validation.marker_hash,
+            validation.canonical_verification,
+            refusal,
+        );
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    }
+    let Some((marker_block, marker_hash)) = validation.verified else {
+        return Err(CliError::InvalidArgument(
+            "the marker evidence carried no verified coordinate".to_string(),
+        ));
+    };
+    let marker_hash_text = validation
+        .marker_hash
+        .unwrap_or_else(|| marker_hash.to_string());
+    let (canonical_verification, detail) = shared_runtime_block_on(async {
+        match degenbot_rpc::provider::AlloyProvider::new(rpc_url_scalar, RPC_MAX_RETRIES).await {
+            Ok(provider) => {
+                verify_marker_canonical(&provider, chain_id, marker_block, marker_hash).await
+            }
+            Err(error) => (
+                CanonicalVerification::Unavailable,
+                format!("RPC transport could not be built: {error}"),
+            ),
+        }
+    })?;
+    if canonical_verification != CanonicalVerification::Verified {
+        let refusal = canonical_refusal(canonical_verification, &detail)
+            .unwrap_or_else(|| Refusal::whole_run("canonical_unavailable", detail.clone()));
+        let report = whole_run_report(
+            Some(&snapshot),
+            dry_run,
+            chain_id,
+            &exchange.name,
+            source,
+            Some(marker_block),
+            Some(marker_hash_text),
+            Some(canonical_verification),
+            refusal,
+        );
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    }
+    if let Some(refusal) = lookback_refusal(&exchange.name, marker_block) {
+        let report = whole_run_report(
+            Some(&snapshot),
+            dry_run,
+            chain_id,
+            &exchange.name,
+            source,
+            Some(marker_block),
+            Some(marker_hash_text),
+            Some(CanonicalVerification::Verified),
+            refusal,
+        );
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    }
+    let pre_decision = decide_admission(
+        &snapshot,
+        dry_run,
+        marker_block,
+        marker_hash,
+        marker_hash_text.clone(),
+        source,
+        CanonicalVerification::Verified,
+    );
+    if dry_run || pre_decision.plan.is_none() {
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(
+            pre_decision.report,
+        )));
+    }
+    drop(db_ro);
+    if !force
+        && !prompter.confirm(
+            &adoption_prompt(
+                &database_path,
+                &exchange.name,
+                marker_block,
+                &marker_hash_text,
+                pre_decision.report.adoptable_count,
+            ),
+            false,
+        )
+    {
+        return Err(CliError::Aborted);
+    }
+    let projection = ProjectionId::pool_exchange(&database_path, chain_id, exchange.id)
+        .map_err(CliError::from)?;
+    let guard = ProjectionWriterGuard::acquire(&database_path, std::slice::from_ref(&projection))
+        .map_err(CliError::from)?;
+    let (db_write, _write_state) = PoolUpdaterDb::open(&database_path)?;
+    let final_report = db_write
+        .pool_sync_transaction(exchange.id, |tx| -> Result<degenbot_pool_updater::migration::adoption::AdoptionReport, PoolSyncError> {
+            let connection = tx.connection();
+            let live_exchange = read_exchange_by_id_on_conn(connection, chain_id, exchange.id)?;
+            let Some(live_exchange) = live_exchange else {
+                return Ok(whole_run_report(
+                    None,
+                    dry_run,
+                    chain_id,
+                    &exchange.name,
+                    source,
+                    Some(marker_block),
+                    Some(marker_hash_text.clone()),
+                    Some(CanonicalVerification::Verified),
+                    Refusal::whole_run(
+                        "exchange_evidence_conflict",
+                        format!(
+                            "exchange {} disappeared between the pre-read and the fenced transaction",
+                            exchange.id
+                        ),
+                    ),
+                ));
+            };
+            if live_exchange.name != exchange.name || live_exchange.chain_id != chain_id {
+                return Ok(whole_run_report(
+                    None,
+                    dry_run,
+                    chain_id,
+                    &exchange.name,
+                    source,
+                    Some(marker_block),
+                    Some(marker_hash_text.clone()),
+                    Some(CanonicalVerification::Verified),
+                    Refusal::whole_run(
+                        "exchange_evidence_conflict",
+                        "exchange identity diverged between the pre-read and the fenced transaction"
+                            .to_string(),
+                    ),
+                ));
+            }
+            let live_snapshot = load_adoption_snapshot_on_conn(connection, chain_id, exchange.id)?;
+            let Some(live_snapshot) = live_snapshot else {
+                return Ok(whole_run_report(
+                    None,
+                    dry_run,
+                    chain_id,
+                    &exchange.name,
+                    source,
+                    Some(marker_block),
+                    Some(marker_hash_text.clone()),
+                    Some(CanonicalVerification::Verified),
+                    Refusal::whole_run(
+                        "exchange_evidence_conflict",
+                        "exchange snapshot disappeared inside the fenced transaction".to_string(),
+                    ),
+                ));
+            };
+            let live_evidence = if let Some(path) = legacy_db {
+                marker_from_backup(&live_exchange, &read_legacy_backup(path, chain_id, name))
+            } else if let Some(block) = anchor_block {
+                marker_from_operator(block, anchor_hash.unwrap_or_default())
+            } else {
+                marker_from_staged(&live_exchange, live_snapshot.staged_evidence.as_ref())
+            };
+            if live_evidence != pre_evidence {
+                return Ok(whole_run_report(
+                    Some(&live_snapshot),
+                    dry_run,
+                    chain_id,
+                    &live_exchange.name,
+                    source,
+                    Some(marker_block),
+                    Some(marker_hash_text.clone()),
+                    Some(CanonicalVerification::Verified),
+                    Refusal::whole_run(
+                        "exchange_evidence_conflict",
+                        "marker evidence diverged from the pre-RPC read inside the fenced transaction"
+                            .to_string(),
+                    ),
+                ));
+            }
+            let decision = decide_admission(
+                &live_snapshot,
+                dry_run,
+                marker_block,
+                marker_hash,
+                marker_hash_text.clone(),
+                source,
+                CanonicalVerification::Verified,
+            );
+            let Some(plan) = decision.plan.as_ref() else {
+                return Ok(decision.report);
+            };
+            apply_adoption_on_conn(
+                connection,
+                chain_id,
+                exchange.id,
+                plan.baseline_block,
+                plan.baseline_hash,
+                plan.source,
+                plan.already_present,
+                &plan.new_membership,
+                &plan.insert_cursors,
+                &plan.reseed_cursors,
+                &plan.evidence_behind_live,
+            )
+            .map_err(PoolSyncError::from)?;
+            Ok(decision.report)
+        })
+        .map_err(adoption_pool_error)?;
+    drop(guard);
+    Ok(PoolReport::AdoptLegacy(map_adoption_report(final_report)))
+}
+
+fn adopt_legacy_resolution(
+    database_path: &Path,
+    chain_id: i64,
+    name: &str,
+    dry_run: bool,
+    force: bool,
+    prompter: &dyn Prompter,
+) -> Result<PoolReport, CliError> {
+    let (db_ro, _state) = PoolUpdaterDb::open_read_only(database_path)?;
+    let exchange = db_ro
+        .pool_sync_transaction(0, |tx| -> Result<_, PoolSyncError> {
+            read_exchange_by_name_on_conn(tx.connection(), chain_id, name)
+                .map_err(PoolSyncError::from)
+        })
+        .map_err(adoption_pool_error)?;
+    let Some(exchange) = exchange else {
+        return Err(CliError::from(degenbot_db::DbError::MissingRow(format!(
+            "exchanges chain={chain_id} name={name:?} (legacy adoption resolution)"
+        ))));
+    };
+    let preview = db_ro
+        .pool_sync_transaction(
+            exchange.id,
+            |tx| -> Result<
+                degenbot_db::sync::pool_sync_migration::ResolutionPreview,
+                PoolSyncError,
+            > {
+                preview_resnapshot_resolution_on_conn(tx.connection(), chain_id, exchange.id)
+                    .map_err(PoolSyncError::from)
+            },
+        )
+        .map_err(adoption_pool_error)?;
+    drop(db_ro);
+    if !preview.has_legacy_state {
+        let report = resolution_no_evidence_report(
+            dry_run,
+            chain_id,
+            exchange.id,
+            exchange.name.clone(),
+            preview.pending_count,
+            preview.resnapshot_required_count,
+            format!(
+                "exchange {} ({:?}) has no legacy adoption evidence or baseline to resolve; nothing to clear",
+                exchange.id, exchange.name
+            ),
+        );
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    }
+    if dry_run || preview.already_resolved {
+        let counts = ResolutionReportCounts::from(preview);
+        let report = resolution_report(dry_run, chain_id, exchange.id, exchange.name, counts);
+        return Ok(PoolReport::AdoptLegacy(map_adoption_report(report)));
+    }
+    if !force
+        && !prompter.confirm(
+            &adoption_resolution_prompt(database_path, exchange.id, &exchange.name),
+            false,
+        )
+    {
+        return Err(CliError::Aborted);
+    }
+    let projection = ProjectionId::pool_exchange(database_path, chain_id, exchange.id)
+        .map_err(CliError::from)?;
+    let guard = ProjectionWriterGuard::acquire(database_path, std::slice::from_ref(&projection))
+        .map_err(CliError::from)?;
+    let (db_write, _write_state) = PoolUpdaterDb::open(database_path)?;
+    let (counts, pending, resnapshot) = db_write
+        .pool_sync_transaction(
+            exchange.id,
+            |tx| -> Result<
+                (
+                    degenbot_db::discovery_coverage::LegacyResolutionCounts,
+                    u64,
+                    u64,
+                ),
+                PoolSyncError,
+            > {
+                let connection = tx.connection();
+                let live = read_exchange_by_id_on_conn(connection, chain_id, exchange.id)?;
+                let Some(live) = live else {
+                    return Err(PoolSyncError::Db(degenbot_db::DbError::MissingRow(
+                        format!(
+                            "exchange {} disappeared before the resolution transaction",
+                            exchange.id
+                        ),
+                    )));
+                };
+                if live.name != exchange.name {
+                    return Err(PoolSyncError::Db(degenbot_db::DbError::Decode(
+                        "exchange identity diverged before the resolution transaction".to_string(),
+                    )));
+                }
+                apply_resnapshot_resolution_on_conn(connection, chain_id, exchange.id)
+                    .map_err(PoolSyncError::from)
+            },
+        )
+        .map_err(adoption_pool_error)?;
+    drop(guard);
+    let counts = ResolutionReportCounts {
+        preserved_count: counts.preserved_count,
+        reset_count: counts.reset_count,
+        cleared_staged_evidence: counts.cleared_staged_evidence,
+        cleared_baseline: counts.cleared_baseline,
+        pending_count: pending,
+        resnapshot_required_count: resnapshot,
+    };
+    let report = resolution_report(false, chain_id, exchange.id, exchange.name, counts);
+    Ok(PoolReport::AdoptLegacy(map_adoption_report(report)))
 }
 
 /// `pool update`.

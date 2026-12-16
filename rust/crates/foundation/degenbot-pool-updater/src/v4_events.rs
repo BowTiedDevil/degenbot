@@ -30,24 +30,23 @@
 //!   resnapshot; a log whose signature matches but whose body does not decode
 //!   refuses the chunk with its position and kind. Neither silently skips a
 //!   movement coverage would then certify as covered.
-//! - **The fold's base is fenced.** The map a chunk folds onto is read before
-//!   the commit, so every write is checked against the family marker that base
-//!   was read with: a concurrent writer that moved the rows makes the chunk
-//!   abort (nothing written, coverage unadvanced, the position redelivered)
-//!   rather than lose its work under a cursor that claims the position was
-//!   applied.
-//! - **The registry is rebuilt from committed rows on every scan**, never
-//!   extended speculatively from inside the commit, so a rolled-back creation
-//!   leaves the instance exactly as the database is and the retry writes the
-//!   row instead of skipping it.
-//!
-//! The base tick map a fold starts from is READ BEFORE the commit, at the pool's
-//! own committed cursor: [`crate::v4_batch`] documents why a family write must not
-//! re-enter the store handle inside the coordinator's transaction, and the same
-//! rule holds for reads. The scan is the one adapter call the coordinator makes
-//! outside that transaction, so it loads every map a chunk's applies will need.
+//! - **The fold's base is read inside the commit transaction (ADR-119 W7).** A
+//!   scan streams bounded RPC chunks into the ephemeral spool without loading a
+//!   tick map. The commit fold reads ONE touched pool's map through the typed
+//!   transaction-connection doors, re-reads the family marker as the fence
+//!   immediately before writing, applies the pool's event run, stamps the
+//!   marker, and drops the map before the next pool. The writer fence plus the
+//!   single SQLite transaction exclude intervening writers; no store handle is
+//!   re-entered during the fold (no nested lock, no pre-transaction map cache).
+//! - **Discovery naming is deferred to the commit fold (ADR-119 W8).** A scan
+//!   spools `Initialize` candidates keyed by pool hash and writes no main-DB
+//!   rows. The fold allocates the managed-pool id through the public
+//!   on-connection door, writes base/detail rows, registers the cursor and the
+//!   receipt in one transaction. A rolled-back fold promotes no speculative
+//!   identity, so the retry targets the same fresh id.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
@@ -55,20 +54,21 @@ use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::bridged_block_on;
 use degenbot_db::discovery::V4PoolRowInput;
 use degenbot_db::pool_updater::V4PoolBootstrapState;
-use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncError};
+use degenbot_db::sync::{BlockCoordinate, PoolSubject, PoolSyncTransaction};
 use degenbot_db::{BlockLog, LiquidityWriteSet, PoolUpdaterDb};
 use degenbot_math::concentrated_liquidity::liquidity_map::{
     ChainPosition, Feeder, LiquidityDelta, LiquidityMap,
 };
-use degenbot_pools::{v4_pool_id, V4PoolKey};
+use degenbot_pools::V4PoolKey;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use hashbrown::HashMap;
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 
 use crate::coordinator::{AdapterError, PoolSyncEvent, ScanReceipt};
-use crate::fetch::fetch_v4_state_change_logs;
-use crate::v4_batch::apply_v4_delta;
+use crate::scan_spool::{
+    decode_liquidity_delta, encode_liquidity_delta, ScanSpool, ScanSpoolCodec, SpoolDecoder,
+    SpoolEncoder, SpoolRecord, SpoolSubjectKey, WindowStream,
+};
 use crate::v4_read::{V4EventHalf, V4ReadIdentity};
 
 /// Explicit historical log-range refusals a node states on the wire. Transport
@@ -187,41 +187,6 @@ fn decode_failure(kind: &str, position: (u64, u64)) -> AdapterError {
         "the V4 {kind} log at ({}, {}) matches its signature but does not decode as a canonical event; refusing the chunk instead of advancing coverage over a dropped movement",
         position.0, position.1
     ))
-}
-
-/// The committed family marker a pool's row holds, read through the coordinator's
-/// own transaction connection so the fence and the write share one snapshot.
-fn stored_marker(
-    connection: &Connection,
-    managed_pool_id: i64,
-) -> Result<Option<BlockLog>, AdapterError> {
-    let row: Option<(Option<i64>, Option<i64>)> = connection
-        .query_row(
-            "SELECT liquidity_update_block, liquidity_update_log_index FROM uniswap_v4_pools WHERE managed_pool_id = ?1",
-            [managed_pool_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|error| {
-            AdapterError::Other(format!(
-                "reading managed pool {managed_pool_id}'s committed marker failed: {error}"
-            ))
-        })?;
-    let Some((Some(block), Some(log_index))) = row else {
-        return Ok(None);
-    };
-    Ok(Some(BlockLog {
-        block: u64::try_from(block).map_err(|_| {
-            AdapterError::Other(format!(
-                "managed pool {managed_pool_id}'s stored marker block {block} is negative"
-            ))
-        })?,
-        log_index: u64::try_from(log_index).map_err(|_| {
-            AdapterError::Other(format!(
-                "managed pool {managed_pool_id}'s stored marker log index {log_index} is negative"
-            ))
-        })?,
-    }))
 }
 
 /// One `Initialize` that creates its pool's family row (ADR-119 D6).
@@ -343,24 +308,6 @@ pub enum V4EventPayload {
     Observed(V4Observed),
 }
 
-/// One decoded `Initialize`: either its identity is already known, or naming
-/// is deferred to the scan's single batch transaction.
-enum DecodedCreation {
-    Event(PoolSyncEvent<V4EventPayload>),
-    Deferred { pool_id: B256, key: V4PoolKey },
-}
-
-/// One scanned log, with a new creation deferred until the scan's single
-/// naming transaction assigns its managed-pool id.
-enum ScanItem {
-    Event(PoolSyncEvent<V4EventPayload>),
-    DeferredCreation {
-        pool_id: B256,
-        key: V4PoolKey,
-        position: (u64, u64),
-    },
-}
-
 /// The V4 event half over one exchange's `PoolManager`.
 ///
 /// Construct it with the store handle the coordinator's cursors live in and a
@@ -382,15 +329,10 @@ pub struct V4PoolEvents<'db> {
     /// A rolled-back creation stays only here and never becomes committed
     /// evidence until a single-row DB check finds its detail row.
     candidates: HashMap<B256, V4ReadIdentity>,
-    /// The committed family marker each movement pool's row held when its tick
-    /// map was loaded this scan: the fence a fold's write is checked against at
-    /// apply time (B3-C5).
-    markers: BTreeMap<i64, Option<BlockLog>>,
-    /// The fold cache of ONE scan: the tick map each chunk folds onto, cleared
-    /// and re-read at every scan. A rolled-back chunk therefore cannot leave a
-    /// map advanced past the rows it failed to commit — the next scan rebuilds
-    /// both from the committed rows.
-    maps: BTreeMap<i64, LiquidityMap>,
+    /// Identities allocated during the current uncommitted fold transaction.
+    /// They are promoted into `identities` only by `fold_committed` after the
+    /// transaction commits, so a rolled-back fold leaves no speculative entry.
+    pending_identities: BTreeMap<B256, V4ReadIdentity>,
     /// The lowest block a scan has started at: the fact coverage is judged on.
     scanned_from: Option<u64>,
 }
@@ -470,8 +412,7 @@ impl<'db> V4PoolEvents<'db> {
             fee_denominator,
             identities,
             candidates: HashMap::new(),
-            markers: BTreeMap::new(),
-            maps: BTreeMap::new(),
+            pending_identities: BTreeMap::new(),
             scanned_from: None,
         })
     }
@@ -487,12 +428,6 @@ impl<'db> V4PoolEvents<'db> {
     #[must_use]
     pub fn known_pools(&self) -> usize {
         self.identities.len()
-    }
-
-    /// The fold's tick map for one pool, when the current scan loaded it.
-    #[must_use]
-    pub fn map_for(&self, managed_pool_id: i64) -> Option<&LiquidityMap> {
-        self.maps.get(&managed_pool_id)
     }
 
     /// Verify each creation candidate against the database by its indexed
@@ -550,47 +485,6 @@ impl<'db> V4PoolEvents<'db> {
         Ok(())
     }
 
-    /// The committed identity of `pool_id`, when this scan's verified map has
-    /// one. A miss means the pool has no committed family row: only a creation
-    /// may name it.
-    fn resolve(&self, pool_id: B256) -> Option<V4ReadIdentity> {
-        self.identities.get(&pool_id).cloned()
-    }
-
-    /// The id the family NAMES for a creating event, and whether the door
-    /// created it.
-    ///
-    /// The door resolves on the pool identity record, so the id is stated
-    /// truthfully BEFORE the detail row exists and a duplicate `Initialize`
-    /// answers the same id with `created == false` (ADR-119 D6).
-    /// Name every new creation of one scan inside ONE transaction: the
-    /// per-Initialize door remains idempotent and commits the base row before
-    /// any detail write (IN5VQV/B3-C2), but its transaction overhead is paid
-    /// once per scan rather than once per discovered pool.
-    fn name_creation_rows(&self, pool_hashes: &[String]) -> Result<Vec<(i64, bool)>, AdapterError> {
-        if pool_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let manager = self.manager.to_checksum(None);
-        self.db
-            .pool_sync_transaction::<Vec<(i64, bool)>, PoolSyncError>(self.exchange_id, |tx| {
-                let mut named = Vec::with_capacity(pool_hashes.len());
-                for pool_hash in pool_hashes {
-                    named.push(
-                        degenbot_db::sync::pool_sync_family::find_or_create_v4_managed_pool(
-                            tx.connection(),
-                            self.chain_id,
-                            &manager,
-                            pool_hash,
-                        )?,
-                    );
-                }
-                Ok(named)
-            })
-            .map_err(|error| {
-                AdapterError::Other(format!("naming the creation row failed: {error}"))
-            })
-    }
     /// Every managed pool's committed coverage block, for the fold's floor.
     fn coverage_floors(&self) -> Result<BTreeMap<i64, u64>, AdapterError> {
         let cursors = self
@@ -608,58 +502,6 @@ impl<'db> V4PoolEvents<'db> {
                 PoolSubject::Pool { .. } => None,
             })
             .collect())
-    }
-
-    /// Load the tick map a chunk's fold starts from: the pool's committed rows at
-    /// its own coverage coordinate, stamped at the end of that block.
-    ///
-    /// The committed marker is refreshed for this touched pool at the same time
-    /// (one indexed single-row read), so the marker fence is evidence about the
-    /// map this scan actually loaded — never a whole-table snapshot reused
-    /// across scans or surviving a rolled-back chunk.
-    ///
-    /// A map restored with a stamp is at the head, and [`LiquidityMap`] admits
-    /// both feeders there, so the fold's ordering refusal is the coverage floor:
-    /// a movement that does not strictly postdate the coverage it is applied at
-    /// is refused rather than counted twice.
-    fn load_map(
-        &mut self,
-        identity: &V4ReadIdentity,
-        floor_block: u64,
-    ) -> Result<(), AdapterError> {
-        let managed_pool_id = identity.managed_pool_id();
-        if self.maps.contains_key(&managed_pool_id) {
-            return Ok(());
-        }
-        let committed = self
-            .db
-            .v4_pool_bootstrap_state_for_managed_pool(self.chain_id, self.manager, managed_pool_id)
-            .map_err(|error| {
-                AdapterError::Other(format!(
-                    "reading managed pool {managed_pool_id}'s committed marker failed: {error}"
-                ))
-            })?;
-        self.markers.insert(
-            managed_pool_id,
-            committed.and_then(|state| state.state.last_update),
-        );
-        let tick_data = self
-            .db
-            .v4_liquidity_map(managed_pool_id, floor_block)
-            .map_err(|error| {
-                AdapterError::Other(format!(
-                    "reading managed pool {managed_pool_id}'s committed V4 map failed: {error}"
-                ))
-            })?;
-        self.maps.insert(
-            managed_pool_id,
-            LiquidityMap::restored(
-                identity.key().tick_spacing,
-                tick_data,
-                Some(end_of_block(floor_block)),
-            ),
-        );
-        Ok(())
     }
 
     /// Refuse a movement whose boundary ticks cannot come from a canonical pool:
@@ -714,167 +556,6 @@ impl<'db> V4PoolEvents<'db> {
         }
     }
 
-    /// The shared scan (ADR-119 D5 step 2's read half): every state-change log of
-    /// this manager in `(after_block, through]`, decoded into sequenced events.
-    ///
-    /// The scan is manager-wide and the registry is the exchange's scope, so a
-    /// pool this exchange does not manage is skipped rather than applied. Every
-    /// pool with a movement and a committed cursor has its fold map loaded here,
-    /// before the coordinator's commit begins, together with the marker the fold
-    /// will be fenced against.
-    ///
-    /// Three refusals are stated here rather than absorbed:
-    ///
-    /// - A log the node marks `removed` came from a branch the node has
-    ///   abandoned. Its positions are no longer canonical evidence, so the range
-    ///   is refused as [`AdapterError::EventRangeUnavailable`] — the typed D9
-    ///   verdict, which resnapshots exactly the pools the range served and
-    ///   advances no coverage. Dropping the log would let coverage certify a
-    ///   movement this half refused to apply, and folding it would commit an
-    ///   orphaned transition as canonical, which is the failure ADR-119 exists to
-    ///   prevent.
-    /// - A log whose signature matches but whose body does not decode is refused
-    ///   with its position and kind: coverage must never advance over a movement
-    ///   skipped as "not an event" (B3-C4).
-    /// - A pool id this exchange does not manage is skipped: it belongs to
-    ///   another exchange's registry, or to another manager entirely.
-    #[expect(clippy::too_many_lines)]
-    fn scan(
-        &mut self,
-        after_block: u64,
-        through: BlockCoordinate,
-    ) -> Result<ScanReceipt<V4EventPayload>, AdapterError> {
-        self.maps.clear();
-        self.markers.clear();
-        self.reconcile_candidates()?;
-        // Genesis is INSIDE the interval when the scan starts at the chain start:
-        // `after_block == 0` means the window reaches block 0, and skipping it would
-        // silently omit a creation at genesis.
-        let from_block = if after_block == 0 {
-            0
-        } else {
-            after_block.saturating_add(1)
-        };
-        let through_block = through.block_number();
-        if from_block > through_block {
-            self.record_scanned_from(after_block);
-            return Ok(ScanReceipt::new(Vec::new(), Some(after_block)));
-        }
-        let logs = bridged_block_on(fetch_v4_state_change_logs(
-            &self.fetcher,
-            from_block,
-            through_block,
-            self.manager,
-        ))
-        .map_err(|error| classify_scan(&error))?;
-        let floors = self.coverage_floors()?;
-        let mut items: Vec<ScanItem> = Vec::with_capacity(logs.len());
-        let mut pending_creations: BTreeMap<B256, V4ReadIdentity> = BTreeMap::new();
-        let mut unnamed_seen: BTreeSet<B256> = BTreeSet::new();
-        let mut unnamed_order: Vec<(B256, V4PoolKey)> = Vec::new();
-        for log in logs {
-            if log.address() != self.manager {
-                continue;
-            }
-            // Checked before the position is read: a removed log's position is
-            // evidence about a branch the node has abandoned.
-            if log.removed {
-                tracing::warn!(
-                    manager = %self.manager,
-                    block_number = log.block_number,
-                    log_index = log.log_index,
-                    "a V4 log was reported removed by a reorg; refusing the scanned range"
-                );
-                return Err(AdapterError::EventRangeUnavailable);
-            }
-            let Some(topic0) = log.topics().first().copied() else {
-                // No signature at all: not this family's evidence.
-                continue;
-            };
-            // The signature decides whether the log is evidence BEFORE its
-            // position is trusted: an unrelated topic (a `Donate`, another
-            // exchange's event) makes no claim this family certifies coverage
-            // for, so a positionless one may be skipped. A log that matches one
-            // of the scanned kinds is evidence, and a positionless one is
-            // refused — dropping it would advance coverage over a log whose
-            // movement was never sequenced (B3-C7).
-            let Some(kind) = V4ScannedKind::of(topic0) else {
-                continue;
-            };
-            let Some(position) = log_position(&log) else {
-                return Err(missing_position(kind, &log));
-            };
-            match kind {
-                V4ScannedKind::Initialize => {
-                    if let Some(creation) = self.decode_creation(
-                        &log,
-                        position,
-                        &mut pending_creations,
-                        &mut unnamed_seen,
-                        &mut unnamed_order,
-                    )? {
-                        match creation {
-                            DecodedCreation::Event(event) => items.push(ScanItem::Event(event)),
-                            DecodedCreation::Deferred { pool_id, key } => {
-                                items.push(ScanItem::DeferredCreation {
-                                    pool_id,
-                                    key,
-                                    position,
-                                });
-                            }
-                        }
-                    }
-                }
-                V4ScannedKind::ModifyLiquidity => {
-                    if let Some(event) = self.decode_movement(&log, position, &floors)? {
-                        items.push(ScanItem::Event(event));
-                    }
-                }
-                V4ScannedKind::Swap => {
-                    if let Some(event) = self.decode_swap(&log, position)? {
-                        items.push(ScanItem::Event(event));
-                    }
-                }
-            }
-        }
-        let mut named_by_pool: BTreeMap<B256, V4ReadIdentity> = BTreeMap::new();
-        if !unnamed_order.is_empty() {
-            let hashes: Vec<String> = unnamed_order
-                .iter()
-                .map(|(pool_id, _)| pool_hash_text(*pool_id))
-                .collect();
-            let named = self.name_creation_rows(&hashes)?;
-            for ((pool_id, key), (managed_pool_id, _created)) in unnamed_order.iter().zip(named) {
-                let identity =
-                    V4ReadIdentity::new(managed_pool_id, self.manager, key.clone(), *pool_id);
-                self.candidates.insert(*pool_id, identity.clone());
-                pending_creations.insert(*pool_id, identity.clone());
-                named_by_pool.insert(*pool_id, identity);
-            }
-        }
-        let mut events = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                ScanItem::Event(event) => events.push(event),
-                ScanItem::DeferredCreation {
-                    pool_id,
-                    key,
-                    position,
-                } => {
-                    let identity = named_by_pool.get(&pool_id).cloned().ok_or_else(|| {
-                        AdapterError::Other(format!(
-                            "the deferred creation {} lost its named identity",
-                            pool_hash_text(pool_id)
-                        ))
-                    })?;
-                    events.push(self.creation_event(identity, key, pool_id, false, position));
-                }
-            }
-        }
-        self.record_scanned_from(after_block);
-        Ok(ScanReceipt::new(events, Some(after_block)))
-    }
-
     /// Record the cumulative lower bound of a scan that completed its fetch
     /// and decode, preserving the minimum across successful scans. The
     /// per-scan actual bound travels on the returned [`ScanReceipt`].
@@ -883,198 +564,6 @@ impl<'db> V4PoolEvents<'db> {
             self.scanned_from
                 .map_or(after_block, |lowest| lowest.min(after_block)),
         );
-    }
-
-    /// The creation carve-out's event (D6): its subject is the managed pool id
-    /// its own apply will write, resolved from the committed row when one exists
-    /// and from the database's next allocation otherwise.
-    fn decode_creation(
-        &mut self,
-        log: &alloy::rpc::types::Log,
-        position: (u64, u64),
-        pending: &mut BTreeMap<B256, V4ReadIdentity>,
-        unnamed_seen: &mut BTreeSet<B256>,
-        unnamed_order: &mut Vec<(B256, V4PoolKey)>,
-    ) -> Result<Option<DecodedCreation>, AdapterError> {
-        let (block_number, log_index) = position;
-        let Some(decoded) = degenbot_decoders::pool_created_decoder::decode_v4_initialize_log(log)
-        else {
-            return Err(decode_failure("Initialize", position));
-        };
-        let key = V4PoolKey {
-            currency0: decoded.currency0,
-            currency1: decoded.currency1,
-            fee: decoded.fee,
-            tick_spacing: decoded.tick_spacing,
-            hooks: decoded.hooks,
-        };
-        let pool_id = B256::from(decoded.pool_id);
-        let derived = v4_pool_id(&key);
-        if derived != pool_id {
-            return Err(AdapterError::Other(format!(
-                "V4 Initialize at ({block_number}, {log_index}) states pool id {pool_id} but its key hashes to {derived}"
-            )));
-        }
-        if let Some(pending) = pending.get(&pool_id) {
-            let identity = pending.clone();
-            let event = self.creation_event(
-                identity,
-                key,
-                pool_id,
-                self.identities.contains_key(&pool_id),
-                position,
-            );
-            return Ok(Some(DecodedCreation::Event(event)));
-        }
-        if let Some(committed) = self.resolve(pool_id) {
-            let event = self.creation_event(
-                committed,
-                key,
-                pool_id,
-                self.identities.contains_key(&pool_id),
-                position,
-            );
-            return Ok(Some(DecodedCreation::Event(event)));
-        }
-        if let Some(candidate) = self.candidates.get(&pool_id) {
-            let identity = candidate.clone();
-            let event = self.creation_event(
-                identity,
-                key,
-                pool_id,
-                self.identities.contains_key(&pool_id),
-                position,
-            );
-            return Ok(Some(DecodedCreation::Event(event)));
-        }
-        if unnamed_seen.insert(pool_id) {
-            unnamed_order.push((pool_id, key.clone()));
-        }
-        Ok(Some(DecodedCreation::Deferred { pool_id, key }))
-    }
-
-    fn creation_event(
-        &self,
-        identity: V4ReadIdentity,
-        key: V4PoolKey,
-        pool_id: B256,
-        row_exists: bool,
-        position: (u64, u64),
-    ) -> PoolSyncEvent<V4EventPayload> {
-        let subject = PoolSubject::ManagedPool {
-            id: identity.managed_pool_id(),
-        };
-        let row = V4PoolRowInput {
-            pool_hash: pool_hash_text(pool_id),
-            hooks: key.hooks,
-            currency0_address: key.currency0,
-            currency1_address: key.currency1,
-            fee: i64::from(key.fee),
-            tick_spacing: i64::from(key.tick_spacing),
-        };
-        PoolSyncEvent::new(
-            subject,
-            position.0,
-            position.1,
-            V4EventPayload::Creation(Box::new(V4Creation {
-                manager: self.manager,
-                row,
-                fee_denominator: self.fee_denominator,
-                row_exists,
-                identity,
-            })),
-        )
-        .with_discovery(subject)
-    }
-
-    /// One decoded `ModifyLiquidity`: the fold's movement when the pool is live,
-    /// and coverage evidence alone when it is pending (D6).
-    fn decode_movement(
-        &mut self,
-        log: &alloy::rpc::types::Log,
-        position: (u64, u64),
-        floors: &BTreeMap<i64, u64>,
-    ) -> Result<Option<PoolSyncEvent<V4EventPayload>>, AdapterError> {
-        let (block_number, log_index) = position;
-        let Some(decoded) =
-            degenbot_decoders::v4_modify_liquidity_decoder::decode_v4_modify_liquidity_log(log)
-        else {
-            return Err(decode_failure("ModifyLiquidity", position));
-        };
-        let Some(identity) = self.resolve(B256::from(decoded.pool_id)) else {
-            return Ok(None);
-        };
-        let managed_pool_id = identity.managed_pool_id();
-        let payload = if let Some(floor_block) = floors.get(&managed_pool_id) {
-            Self::validate_bounds(
-                identity.key().tick_spacing,
-                decoded.tick_lower,
-                decoded.tick_upper,
-            )?;
-            self.load_map(&identity, *floor_block)?;
-            if decoded.liquidity_delta.is_zero() {
-                V4EventPayload::Observed(V4Observed {
-                    managed_pool_id,
-                    kind: V4ObservedKind::EmptyMovement,
-                    block_number,
-                    log_index,
-                })
-            } else {
-                V4EventPayload::Liquidity(V4LiquidityMovement {
-                    managed_pool_id,
-                    delta: LiquidityDelta::range(
-                        ChainPosition::at_log(block_number, log_index),
-                        decoded.tick_lower,
-                        decoded.tick_upper,
-                        decoded.liquidity_delta,
-                    ),
-                })
-            }
-        } else {
-            V4EventPayload::Observed(V4Observed {
-                managed_pool_id,
-                kind: V4ObservedKind::PendingPoolMovement,
-                block_number,
-                log_index,
-            })
-        };
-        Ok(Some(PoolSyncEvent::new(
-            PoolSubject::ManagedPool {
-                id: managed_pool_id,
-            },
-            block_number,
-            log_index,
-            payload,
-        )))
-    }
-
-    /// One decoded `Swap`: sequenced so coverage proves it was seen, with no
-    /// family effect — a swap never moves a tick row's gross or net.
-    fn decode_swap(
-        &mut self,
-        log: &alloy::rpc::types::Log,
-        position: (u64, u64),
-    ) -> Result<Option<PoolSyncEvent<V4EventPayload>>, AdapterError> {
-        let (block_number, log_index) = position;
-        let Some(decoded) = degenbot_decoders::v4_swap_decoder::decode_v4_swap_log(log) else {
-            return Err(decode_failure("Swap", position));
-        };
-        let Some(identity) = self.resolve(B256::from(decoded.pool_id)) else {
-            return Ok(None);
-        };
-        Ok(Some(PoolSyncEvent::new(
-            PoolSubject::ManagedPool {
-                id: identity.managed_pool_id(),
-            },
-            block_number,
-            log_index,
-            V4EventPayload::Observed(V4Observed {
-                managed_pool_id: identity.managed_pool_id(),
-                kind: V4ObservedKind::Swap,
-                block_number,
-                log_index,
-            }),
-        )))
     }
 
     /// Apply one sequenced event's family effect through the coordinator's
@@ -1092,12 +581,11 @@ impl<'db> V4PoolEvents<'db> {
                         "a V4 creation needs the coordinator transaction's connection; this store has none",
                     ))
                 })?;
-                // Detail ONLY: the base row and its identity record were named
-                // by the creation door at scan time, so this write can never
-                // mint a second base row, and the id the cursor names is the
-                // door's own answer. The write is idempotent
-                // (ON CONFLICT DO UPDATE), which is also what a retry after a
-                // rolled-back chunk needs.
+                // Detail ONLY: the base row was named by the commit fold's
+                // creation door, so this write can never mint a second base
+                // row, and the id the cursor names is the door's own answer.
+                // The write is idempotent (ON CONFLICT DO UPDATE), which is
+                // also what a retry after a rolled-back chunk needs.
                 degenbot_db::sync::pool_sync_family::upsert_v4_pool_detail(
                     connection,
                     subject.id(),
@@ -1116,54 +604,436 @@ impl<'db> V4PoolEvents<'db> {
                 Ok(())
             }
             V4EventPayload::Liquidity(movement) => {
-                let managed_pool_id = movement.managed_pool_id;
-                let connection = family.ok_or_else(|| {
-                    AdapterError::Other(String::from(
-                        "a V4 movement needs the coordinator transaction's connection; this store has none",
-                    ))
-                })?;
-                // The fold's base was read OUTSIDE this transaction, so the
-                // write is fenced against the marker that base was read with:
-                // a family writer that moved the rows between the scan and now
-                // makes the chunk abort (nothing written, coverage unadvanced,
-                // the position redelivered) instead of overwriting its work
-                // and certifying cover for a movement that is no longer in the
-                // map (B3-C5).
-                let fenced = self.markers.get(&managed_pool_id).copied().flatten();
-                let stored = stored_marker(connection, managed_pool_id)?;
-                if stored != fenced {
-                    return Err(AdapterError::Other(format!(
-                        "managed pool {managed_pool_id}'s family rows moved under the scan: the scan read marker {fenced:?}, the transaction holds {stored:?}; refusing to overwrite a concurrent write"
-                    )));
-                }
-                let Some(map) = self.maps.get_mut(&managed_pool_id) else {
-                    return Err(AdapterError::Other(format!(
-                        "managed pool {managed_pool_id} has no V4 tick map read at its cursor for the applied movement at ({}, {})",
-                        event.block_number(),
-                        event.log_index()
-                    )));
-                };
-                map.apply_canonical(&movement.delta, Feeder::Historical)
-                    .map_err(|refusal| {
-                        AdapterError::Other(format!(
-                            "the V4 tick map of managed pool {managed_pool_id} refused the movement at ({}, {}): {refusal}",
-                            event.block_number(),
-                            event.log_index()
-                        ))
-                    })?;
-                let write = Self::write_set(map, managed_pool_id, &movement.delta);
-                apply_v4_delta(&write, family)?;
-                self.markers.insert(
-                    managed_pool_id,
-                    Some(BlockLog {
-                        block: movement.delta.position.block(),
-                        log_index: movement.delta.position.log_index().unwrap_or(0),
-                    }),
-                );
-                Ok(())
+                let _ = movement;
+                Err(AdapterError::Other(String::from(
+                    "a V4 movement folds on the coordinator transaction connection through fold_subject_events",
+                )))
             }
             V4EventPayload::Observed(_) => Ok(()),
         }
+    }
+}
+
+impl V4PoolEvents<'_> {
+    fn has_live_cursors(&self) -> Result<bool, AdapterError> {
+        let cursors = self
+            .db
+            .pool_sync_cursors(self.exchange_id)
+            .map_err(|error| {
+                AdapterError::Other(format!("reading pool sync cursors failed: {error}"))
+            })?;
+        Ok(cursors.into_iter().any(|cursor| {
+            matches!(
+                cursor.state(),
+                degenbot_db::sync::PoolSyncState::CatchingUp
+                    | degenbot_db::sync::PoolSyncState::Ready
+            )
+        }))
+    }
+
+    fn scan_window_impl(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<V4EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.pending_identities.clear();
+        self.reconcile_candidates()?;
+        let from_block = if after_block == 0 {
+            0
+        } else {
+            after_block.saturating_add(1)
+        };
+        let through_block = through.block_number();
+        if from_block > through_block {
+            self.record_scanned_from(after_block);
+            return Ok(Some(after_block));
+        }
+        let has_live = self.has_live_cursors()?;
+        let floors = self.coverage_floors()?;
+        let topics: Vec<B256> = if has_live {
+            vec![
+                degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
+                degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+                degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+            ]
+        } else {
+            vec![degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC]
+        };
+        let topic_strings: Vec<String> = topics.iter().map(B256::to_string).collect();
+        let addresses = vec![self.manager.to_checksum(None)];
+        let manager = self.manager;
+        let fee_denominator = self.fee_denominator;
+        let identities = &self.identities;
+        let fetcher = &self.fetcher;
+        let mut window = WindowStream::new(from_block, through, previous_boundary);
+        let mut callback_error: Option<AdapterError> = None;
+        let mut spool_error: Option<String> = None;
+        let stream_result = bridged_block_on(fetcher.stream_logs(
+            from_block,
+            through_block,
+            Some(addresses),
+            Some(vec![topic_strings]),
+            |chunk| {
+                let envelope = match window.accept_chunk(&chunk) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        callback_error = Some(error);
+                        return ControlFlow::Break(());
+                    }
+                };
+                spool.push_continuity(envelope, chunk.logs().len());
+                for log in chunk.logs() {
+                    if log.address() != manager {
+                        continue;
+                    }
+                    if log.removed {
+                        tracing::warn!(
+                            manager = %manager,
+                            block_number = log.block_number,
+                            log_index = log.log_index,
+                            "a V4 log was reported removed by a reorg; refusing the scanned window"
+                        );
+                        callback_error = Some(AdapterError::EventRangeUnavailable);
+                        return ControlFlow::Break(());
+                    }
+                    let Some(topic0) = log.topics().first().copied() else {
+                        continue;
+                    };
+                    let Some(kind) = V4ScannedKind::of(topic0) else {
+                        continue;
+                    };
+                    if !has_live && !matches!(kind, V4ScannedKind::Initialize) {
+                        continue;
+                    }
+                    let Some(position) = log_position(log) else {
+                        callback_error = Some(missing_position(kind, log));
+                        return ControlFlow::Break(());
+                    };
+                    let (block_number, log_index) = position;
+                    match kind {
+                        V4ScannedKind::Initialize => {
+                            let Some(decoded) =
+                                degenbot_decoders::pool_created_decoder::decode_v4_initialize_log(log)
+                            else {
+                                callback_error = Some(decode_failure("Initialize", position));
+                                return ControlFlow::Break(());
+                            };
+                            let key = V4PoolKey {
+                                currency0: decoded.currency0,
+                                currency1: decoded.currency1,
+                                fee: decoded.fee,
+                                tick_spacing: decoded.tick_spacing,
+                                hooks: decoded.hooks,
+                            };
+                            let pool_id = B256::from(decoded.pool_id);
+                            let derived = degenbot_pools::v4_pool_id(&key);
+                            if derived != pool_id {
+                                callback_error = Some(AdapterError::Other(format!(
+                                    "V4 Initialize at ({block_number}, {log_index}) states pool id {pool_id} but its key hashes to {derived}"
+                                )));
+                                return ControlFlow::Break(());
+                            }
+                            let row = V4PoolRowInput {
+                                pool_hash: pool_hash_text(pool_id),
+                                hooks: key.hooks,
+                                currency0_address: key.currency0,
+                                currency1_address: key.currency1,
+                                fee: i64::from(key.fee),
+                                tick_spacing: i64::from(key.tick_spacing),
+                            };
+                            let (subject, identity, row_exists) =
+                                if let Some(identity) = identities.get(&pool_id) {
+                                    (
+                                        SpoolSubjectKey::ManagedPool {
+                                            id: identity.managed_pool_id(),
+                                        },
+                                        identity.clone(),
+                                        true,
+                                    )
+                                } else {
+                                    (
+                                        SpoolSubjectKey::V4Candidate {
+                                            pool_hash: pool_hash_text(pool_id),
+                                        },
+                                        V4ReadIdentity::new(0, manager, key.clone(), pool_id),
+                                        false,
+                                    )
+                                };
+                            let record = SpoolRecord {
+                                subject,
+                                block_number,
+                                log_index,
+                                is_discovery: true,
+                                payload: V4EventPayload::Creation(Box::new(V4Creation {
+                                    manager,
+                                    row,
+                                    fee_denominator,
+                                    row_exists,
+                                    identity,
+                                })),
+                            };
+                            if let Err(error) = spool.push(record) {
+                                spool_error = Some(error);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                        V4ScannedKind::ModifyLiquidity => {
+                            let Some(decoded) = degenbot_decoders::v4_modify_liquidity_decoder::decode_v4_modify_liquidity_log(log) else {
+                                callback_error = Some(decode_failure("ModifyLiquidity", position));
+                                return ControlFlow::Break(());
+                            };
+                            let Some(identity) = identities.get(&B256::from(decoded.pool_id)) else {
+                                continue;
+                            };
+                            let managed_pool_id = identity.managed_pool_id();
+                            let payload = if floors.contains_key(&managed_pool_id) {
+                                if let Err(error) = V4PoolEvents::validate_bounds(
+                                    identity.key().tick_spacing,
+                                    decoded.tick_lower,
+                                    decoded.tick_upper,
+                                ) {
+                                    callback_error = Some(error);
+                                    return ControlFlow::Break(());
+                                }
+                                if decoded.liquidity_delta.is_zero() {
+                                    V4EventPayload::Observed(V4Observed {
+                                        managed_pool_id,
+                                        kind: V4ObservedKind::EmptyMovement,
+                                        block_number,
+                                        log_index,
+                                    })
+                                } else {
+                                    V4EventPayload::Liquidity(V4LiquidityMovement {
+                                        managed_pool_id,
+                                        delta: LiquidityDelta::range(
+                                            ChainPosition::at_log(block_number, log_index),
+                                            decoded.tick_lower,
+                                            decoded.tick_upper,
+                                            decoded.liquidity_delta,
+                                        ),
+                                    })
+                                }
+                            } else {
+                                V4EventPayload::Observed(V4Observed {
+                                    managed_pool_id,
+                                    kind: V4ObservedKind::PendingPoolMovement,
+                                    block_number,
+                                    log_index,
+                                })
+                            };
+                            let record = SpoolRecord {
+                                subject: SpoolSubjectKey::ManagedPool { id: managed_pool_id },
+                                block_number,
+                                log_index,
+                                is_discovery: false,
+                                payload,
+                            };
+                            if let Err(error) = spool.push(record) {
+                                spool_error = Some(error);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                        V4ScannedKind::Swap => {
+                            let Some(decoded) = degenbot_decoders::v4_swap_decoder::decode_v4_swap_log(log) else {
+                                callback_error = Some(decode_failure("Swap", position));
+                                return ControlFlow::Break(());
+                            };
+                            let Some(identity) = identities.get(&B256::from(decoded.pool_id)) else {
+                                continue;
+                            };
+                            let record = SpoolRecord {
+                                subject: SpoolSubjectKey::ManagedPool {
+                                    id: identity.managed_pool_id(),
+                                },
+                                block_number,
+                                log_index,
+                                is_discovery: false,
+                                payload: V4EventPayload::Observed(V4Observed {
+                                    managed_pool_id: identity.managed_pool_id(),
+                                    kind: V4ObservedKind::Swap,
+                                    block_number,
+                                    log_index,
+                                }),
+                            };
+                            if let Err(error) = spool.push(record) {
+                                spool_error = Some(error);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        ));
+        if let Some(error) = spool_error {
+            return Err(AdapterError::Other(error));
+        }
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        stream_result.map_err(|error| {
+            if let ProviderError::InvalidResponse { message } = &error {
+                if message.contains("carries no block number")
+                    || message.contains("carries no log index")
+                {
+                    return AdapterError::Other(format!(
+                        "a matching V4 log (Initialize/ModifyLiquidity/Swap) states no complete position (blockNumber/logIndex missing): {message}"
+                    ));
+                }
+            }
+            classify_scan(&error)
+        })?;
+        window.finish()?;
+        self.record_scanned_from(after_block);
+        Ok(Some(after_block))
+    }
+
+    fn fold_discovery_impl(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &V4EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        let SpoolSubjectKey::V4Candidate { pool_hash } = candidate else {
+            return Err(AdapterError::Other(format!(
+                "V4 discovery fold received a non-V4 candidate {candidate:?}"
+            )));
+        };
+        let V4EventPayload::Creation(creation) = payload else {
+            return Err(AdapterError::Other(String::from(
+                "V4 discovery fold received a non-creation payload",
+            )));
+        };
+        let manager = self.manager.to_checksum(None);
+        let (managed_pool_id, _created) =
+            degenbot_db::sync::pool_sync_family::find_or_create_v4_managed_pool(
+                tx.connection(),
+                self.chain_id,
+                &manager,
+                pool_hash,
+            )
+            .map_err(|error| {
+                AdapterError::Other(format!("naming the V4 managed pool failed: {error}"))
+            })?;
+        if let (Some(key), Ok(pool_id)) = (key_from_row(&creation.row), pool_hash.parse::<B256>()) {
+            self.pending_identities.insert(
+                pool_id,
+                V4ReadIdentity::new(managed_pool_id, self.manager, key, pool_id),
+            );
+        }
+        Ok(PoolSubject::ManagedPool {
+            id: managed_pool_id,
+        })
+    }
+
+    fn fold_subject_events_impl(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<V4EventPayload>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        let PoolSubject::ManagedPool {
+            id: managed_pool_id,
+        } = subject
+        else {
+            return Err(AdapterError::Other(format!(
+                "a V4 fold serves managed pools; {subject:?} is not one"
+            )));
+        };
+        let mut map_state: Option<(LiquidityMap, Option<BlockLog>)> = None;
+        for event in events {
+            match event.payload() {
+                V4EventPayload::Creation(creation) => {
+                    degenbot_db::sync::pool_sync_family::upsert_v4_pool_detail(
+                        tx.connection(),
+                        managed_pool_id,
+                        self.chain_id,
+                        creation.fee_denominator,
+                        &creation.row,
+                    )
+                    .map_err(|error| {
+                        AdapterError::Other(format!(
+                            "the V4 creation detail write refused: {error}"
+                        ))
+                    })?;
+                }
+                V4EventPayload::Liquidity(movement) => {
+                    if movement.managed_pool_id != managed_pool_id {
+                        return Err(AdapterError::Other(format!(
+                            "managed pool {managed_pool_id}'s fold received a movement for {}",
+                            movement.managed_pool_id
+                        )));
+                    }
+                    if map_state.is_none() {
+                        let Some(identity) = self
+                            .identities
+                            .values()
+                            .find(|identity| identity.managed_pool_id() == managed_pool_id)
+                            .cloned()
+                        else {
+                            return Err(AdapterError::Other(format!(
+                                "managed pool {managed_pool_id} has no V4 identity to fold against"
+                            )));
+                        };
+                        let floor = floor_block.unwrap_or(0);
+                        let marker = tx.v4_liquidity_marker(managed_pool_id).map_err(|error| {
+                            AdapterError::Other(format!(
+                                "reading managed pool {managed_pool_id}'s committed marker failed: {error}"
+                            ))
+                        })?;
+                        let tick_data =
+                            tx.v4_liquidity_map(managed_pool_id, floor).map_err(|error| {
+                                AdapterError::Other(format!(
+                                    "reading managed pool {managed_pool_id}'s committed V4 map failed: {error}"
+                                ))
+                            })?;
+                        map_state = Some((
+                            LiquidityMap::restored(
+                                identity.key().tick_spacing,
+                                tick_data,
+                                Some(end_of_block(floor)),
+                            ),
+                            marker,
+                        ));
+                    }
+                    let Some((map, expected_marker)) = map_state.as_mut() else {
+                        unreachable!("map state was just loaded");
+                    };
+                    let stored = tx.v4_liquidity_marker(managed_pool_id).map_err(|error| {
+                        AdapterError::Other(format!(
+                            "re-reading managed pool {managed_pool_id}'s marker failed: {error}"
+                        ))
+                    })?;
+                    if stored != *expected_marker {
+                        return Err(AdapterError::Other(format!(
+                            "managed pool {managed_pool_id}'s family rows moved under the scan: expected marker {expected_marker:?}, transaction holds {stored:?}"
+                        )));
+                    }
+                    map.apply_canonical(&movement.delta, Feeder::Historical)
+                        .map_err(|refusal| {
+                            AdapterError::Other(format!(
+                                "the V4 tick map of managed pool {managed_pool_id} refused the movement at ({}, {}): {refusal}",
+                                event.block_number(),
+                                event.log_index()
+                            ))
+                        })?;
+                    let write = V4PoolEvents::write_set(map, managed_pool_id, &movement.delta);
+                    degenbot_db::sync::pool_sync_family::apply_v4_liquidity_delta(
+                        tx.connection(),
+                        &write,
+                    )
+                    .map_err(|error| {
+                        AdapterError::Other(format!("the V4 delta write refused: {error}"))
+                    })?;
+                    *expected_marker = write.last_event;
+                }
+                V4EventPayload::Observed(_) => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1179,7 +1049,36 @@ impl V4EventHalf for V4PoolEvents<'_> {
         after_block: u64,
         through: BlockCoordinate,
     ) -> Result<ScanReceipt<Self::Event>, AdapterError> {
-        self.scan(after_block, through)
+        let mut spool = ScanSpool::acquire(self.exchange_id);
+        let Some(scanned_from) = self.scan_window_impl(after_block, through, None, &mut spool)?
+        else {
+            unreachable!("the production V4 scan always writes its window spool");
+        };
+        let mut events = Vec::new();
+        for key in spool.subjects_ordered() {
+            let Some(subject) = key.known_subject() else {
+                return Err(AdapterError::Other(format!(
+                    "the V4 scan deferred discovery candidate {key:?}; the coordinator fold names it inside the commit transaction"
+                )));
+            };
+            for record in spool
+                .take_subject_records(&key)
+                .map_err(AdapterError::Other)?
+            {
+                let mut event = PoolSyncEvent::new(
+                    subject,
+                    record.block_number,
+                    record.log_index,
+                    record.payload,
+                );
+                if record.is_discovery {
+                    event = event.with_discovery(subject);
+                }
+                events.push(event);
+            }
+        }
+        events.sort_by_key(|event| (event.block_number(), event.log_index()));
+        Ok(ScanReceipt::new(events, Some(scanned_from)))
     }
 
     fn apply_event(
@@ -1207,6 +1106,44 @@ impl V4EventHalf for V4PoolEvents<'_> {
             pool_id,
         ))
     }
+
+    fn scan_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<Self::Event>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.scan_window_impl(after_block, through, previous_boundary, spool)
+    }
+
+    fn fold_discovery(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &Self::Event,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        self.fold_discovery_impl(candidate, payload, tx)
+    }
+
+    fn fold_subject_events(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<Self::Event>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        self.fold_subject_events_impl(subject, events, floor_block, tx)
+    }
+
+    fn fold_committed(&mut self) {
+        let pending = std::mem::take(&mut self.pending_identities);
+        self.identities.extend(pending);
+    }
+
+    fn fold_aborted(&mut self) {
+        self.pending_identities.clear();
+    }
 }
 
 /// Classify a scan's provider failure: a range the node no longer serves is the
@@ -1232,6 +1169,140 @@ fn classify_scan(error: &ProviderError) -> AdapterError {
         return AdapterError::EventRangeUnavailable;
     }
     AdapterError::Other(format!("the V4 event scan failed: {error}"))
+}
+
+fn encode_identity(out: &mut SpoolEncoder, identity: &V4ReadIdentity) {
+    out.i64(identity.managed_pool_id());
+    out.address(identity.manager());
+    let key = identity.key();
+    out.address(key.currency0);
+    out.address(key.currency1);
+    out.u64(u64::from(key.fee));
+    out.i32(key.tick_spacing);
+    out.address(key.hooks);
+    out.b256(identity.pool_id());
+}
+
+fn decode_identity(input: &mut SpoolDecoder<'_>) -> Result<V4ReadIdentity, String> {
+    let managed_pool_id = input.i64()?;
+    let manager = input.address()?;
+    let currency0 = input.address()?;
+    let currency1 = input.address()?;
+    let fee =
+        u32::try_from(input.u64()?).map_err(|_| String::from("V4 spool fee does not fit u32"))?;
+    let tick_spacing = input.i32()?;
+    let hooks = input.address()?;
+    let pool_id = input.b256()?;
+    Ok(V4ReadIdentity::new(
+        managed_pool_id,
+        manager,
+        V4PoolKey {
+            currency0,
+            currency1,
+            fee,
+            tick_spacing,
+            hooks,
+        },
+        pool_id,
+    ))
+}
+
+impl ScanSpoolCodec for V4EventPayload {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = SpoolEncoder::new();
+        match self {
+            Self::Creation(creation) => {
+                out.u8(0);
+                out.address(creation.manager);
+                out.str(&creation.row.pool_hash);
+                out.address(creation.row.hooks);
+                out.address(creation.row.currency0_address);
+                out.address(creation.row.currency1_address);
+                out.i64(creation.row.fee);
+                out.i64(creation.row.tick_spacing);
+                out.i64(creation.fee_denominator);
+                out.bool(creation.row_exists);
+                encode_identity(&mut out, &creation.identity);
+            }
+            Self::Liquidity(movement) => {
+                out.u8(1);
+                out.i64(movement.managed_pool_id);
+                encode_liquidity_delta(&mut out, &movement.delta);
+            }
+            Self::Observed(observed) => {
+                out.u8(2);
+                out.i64(observed.managed_pool_id);
+                out.u8(match observed.kind {
+                    V4ObservedKind::Swap => 0,
+                    V4ObservedKind::PendingPoolMovement => 1,
+                    V4ObservedKind::EmptyMovement => 2,
+                });
+                out.u64(observed.block_number);
+                out.u64(observed.log_index);
+            }
+        }
+        out.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut input = SpoolDecoder::new(bytes);
+        let payload = match input.u8()? {
+            0 => {
+                let manager = input.address()?;
+                let pool_hash = input.str()?;
+                let hooks = input.address()?;
+                let currency0_address = input.address()?;
+                let currency1_address = input.address()?;
+                let fee = input.i64()?;
+                let tick_spacing = input.i64()?;
+                let fee_denominator = input.i64()?;
+                let row_exists = input.bool()?;
+                let identity = decode_identity(&mut input)?;
+                Self::Creation(Box::new(V4Creation {
+                    manager,
+                    row: V4PoolRowInput {
+                        pool_hash,
+                        hooks,
+                        currency0_address,
+                        currency1_address,
+                        fee,
+                        tick_spacing,
+                    },
+                    fee_denominator,
+                    row_exists,
+                    identity,
+                }))
+            }
+            1 => {
+                let managed_pool_id = input.i64()?;
+                let delta = decode_liquidity_delta(&mut input)?;
+                Self::Liquidity(V4LiquidityMovement {
+                    managed_pool_id,
+                    delta,
+                })
+            }
+            2 => {
+                let managed_pool_id = input.i64()?;
+                let kind = match input.u8()? {
+                    0 => V4ObservedKind::Swap,
+                    1 => V4ObservedKind::PendingPoolMovement,
+                    2 => V4ObservedKind::EmptyMovement,
+                    other => return Err(format!("unknown V4 observed kind {other}")),
+                };
+                let block_number = input.u64()?;
+                let log_index = input.u64()?;
+                Self::Observed(V4Observed {
+                    managed_pool_id,
+                    kind,
+                    block_number,
+                    log_index,
+                })
+            }
+            other => return Err(format!("unknown V4 event payload tag {other}")),
+        };
+        input.finish()?;
+        Ok(payload)
+    }
 }
 
 #[cfg(test)]

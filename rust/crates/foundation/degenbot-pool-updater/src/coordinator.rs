@@ -36,12 +36,15 @@ use std::rc::Rc;
 use alloy::primitives::B256;
 use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
 use degenbot_db::sync::{
-    BlockCoordinate, EventPosition, PoolCoordinatorRun, PoolSubject, PoolSyncError, PoolSyncReport,
-    PoolSyncState, ReceiptVerdict, SyncError, RECEIPT_RETENTION_BLOCKS,
+    receipt_retention_floor, BlockCoordinate, EventPosition, PoolCoordinatorRun, PoolSubject,
+    PoolSyncError, PoolSyncReport, PoolSyncState, PoolSyncTransaction, ReceiptVerdict, SyncError,
+    RECEIPT_RETENTION_BLOCKS,
 };
 use degenbot_db::{DbError, PoolUpdaterDb};
 use rusqlite::Connection;
 use thiserror::Error;
+
+use crate::scan_spool::{ScanSpool, ScanSpoolCodec, SpoolSubjectKey, DEFAULT_SPOOL_MEMORY_BUDGET};
 
 /// A family's write surface inside the coordinator's transaction: an
 /// adapter issues its family SQL through the connection the store hands
@@ -69,13 +72,39 @@ pub const RECEIPT_RETENTION_WINDOW_BLOCKS: u64 = RECEIPT_RETENTION_BLOCKS;
 /// coverage would never name it. An adapter opts into this explicit lookback
 /// through [`PoolSyncAdapter::discovery_lookback_blocks`]; a fresh exchange
 /// (no live cursor) still scans from genesis.
-pub const DISCOVERY_LOOKBACK_BLOCKS: u64 = 5_000;
+pub const DISCOVERY_LOOKBACK_BLOCKS: u64 =
+    degenbot_db::discovery_coverage::V4_DISCOVERY_LOOKBACK_BLOCKS;
 
 /// How many blocks one live catch-up scan/commit chunk spans. A ~6.4M-block
 /// live range commits in ~65 bounded chunks (plus snapshot batches, still well
 /// under the run's 256-step budget), so progress and receipts become durable
 /// within a bounded chunk instead of after the whole range scans.
 pub const CATCH_UP_SCAN_CHUNK_BLOCKS: u64 = 100_000;
+
+/// One production scan window: the spooled compact events/discoveries plus the
+/// continuity evidence the adapter validated while streaming bounded RPC
+/// chunks into it.
+pub struct WindowScan<E> {
+    /// The per-scan ephemeral spool.
+    pub spool: ScanSpool<E>,
+    /// The actual lower bound of the scan that filled the spool.
+    pub scanned_from: Option<u64>,
+}
+
+/// The result of one writer-fence fold transaction.
+pub struct FoldOutcome {
+    /// Sequencing traces produced by the fold, committed only with the
+    /// transaction.
+    pub traces: Vec<CoordinatorTrace>,
+    /// Newly registered subjects.
+    pub discoveries: Vec<PoolSubject>,
+    /// Live subjects whose coverage advanced to the window through.
+    pub advancing: Vec<PoolSubject>,
+    /// Subjects marked `ResnapshotRequired` for a late arrival.
+    pub late: Vec<PoolSubject>,
+    /// Number of applied events.
+    pub applied: usize,
+}
 
 /// The coverage a catch-up chunk commits beside its family effects and
 /// receipts (B2-S1): every listed subject's synced-through coordinate
@@ -304,6 +333,13 @@ pub enum AdapterError {
     /// the snapshotted pools it served go to `ResnapshotRequired`.
     #[error("event range unavailable for catch-up")]
     EventRangeUnavailable,
+    /// Canonical block/hash acquisition failed (transport, timeout, or no
+    /// canonical block response).
+    #[error("canonical block information unavailable")]
+    CanonicalUnavailable,
+    /// The RPC endpoint's chain id differs from the exchange's chain.
+    #[error("RPC endpoint chain id differs from the exchange chain")]
+    WrongChain,
     /// Any other adapter failure, carrying its message.
     #[error("adapter failure: {0}")]
     Other(String),
@@ -365,6 +401,42 @@ pub enum CoordinatorError {
     /// Snapshot reads named a subject set other than the batch.
     #[error("snapshot reads do not name exactly the batch subjects")]
     SnapshotSubjectsMismatch,
+    /// The exchange carries unadopted legacy evidence and must refuse to scan.
+    #[error("legacy_adoption_required: exchange {exchange_id} has unadopted legacy evidence; run `degenbot pool adopt-legacy` or `degenbot pool adopt-legacy --resnapshot-unresolved`")]
+    LegacyAdoptionRequired {
+        /// The `exchanges.id`.
+        exchange_id: i64,
+    },
+    /// The stored adopted legacy baseline is durably invalidated.
+    #[error("legacy_baseline_invalidated: exchange {exchange_id} legacy baseline at block {block} is invalidated; run `degenbot pool adopt-legacy --resnapshot-unresolved`")]
+    LegacyBaselineInvalidated {
+        /// The `exchanges.id`.
+        exchange_id: i64,
+        /// The invalidated baseline block.
+        block: u64,
+    },
+    /// The legacy baseline block is at or below the family discovery lookback,
+    /// so anchoring would force a block-0 scan/genesis claim.
+    #[error("anchor_within_lookback: legacy baseline block {baseline_block} is at or below family discovery lookback {lookback}")]
+    AnchorWithinLookback {
+        /// The baseline block.
+        baseline_block: u64,
+        /// The family discovery lookback.
+        lookback: u64,
+    },
+    /// Live canonical verification of the legacy baseline was unavailable or
+    /// the endpoint was the wrong chain: typed refusal/abort with zero writes.
+    #[error("legacy baseline verification {outcome} at block {block} for exchange {exchange_id}: {reason}")]
+    LegacyBaselineUnverified {
+        /// The `exchanges.id`.
+        exchange_id: i64,
+        /// The baseline block.
+        block: u64,
+        /// The six-value verification outcome spelling.
+        outcome: &'static str,
+        /// The underlying refusal detail.
+        reason: String,
+    },
     /// `run_until_complete` spent its step budget without derived
     /// completeness.
     #[error("pool sync did not complete within {max_steps} steps; report {report:?}")]
@@ -395,6 +467,9 @@ pub enum ResnapshotReason {
     OrphanedAboveHead,
     /// A crashed predecessor left the pool in `Snapshotting`.
     StaleSnapshotting,
+    /// A live cursor's snapshot/synced coordinate is below the adopted legacy
+    /// baseline or at/below the family lookback: excluded defensively.
+    BaselineFloorExcluded,
     /// The pool's snapshot batch aborted (see [`AbortReason`]).
     BatchAborted(AbortReason),
 }
@@ -930,6 +1005,29 @@ pub trait PoolSyncStore {
     /// [`PoolSyncError`] on a decode or underlying failure.
     fn scan_frontier(&self) -> Result<Option<ScanFrontier>, PoolSyncError>;
 
+    /// The durable legacy adoption/resolution state of this exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or underlying failure.
+    fn legacy_adoption(
+        &self,
+    ) -> Result<degenbot_db::discovery_coverage::LegacyAdoptionState, PoolSyncError> {
+        Ok(degenbot_db::discovery_coverage::LegacyAdoptionState::none())
+    }
+
+    /// Durably mark this exchange's adopted legacy baseline invalidated after a
+    /// canonical mismatch.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] when the store refuses the write.
+    fn invalidate_legacy_baseline(&mut self) -> Result<(), PoolSyncError> {
+        Err(PoolSyncError::Db(DbError::Decode(String::from(
+            "this store cannot durably invalidate a legacy baseline",
+        ))))
+    }
+
     /// Classify `position` against `subject`'s durable receipts at its
     /// `synced_through` coordinate: the restart-surviving duplicate
     /// evidence (ADR-119 D4), narrowed to the bounded retention window.
@@ -998,6 +1096,32 @@ pub trait PoolSyncStore {
         discoveries: &[PoolSubject],
         frontier: Option<&ScanFrontierAdvance>,
     ) -> Result<u64, CoordinatorError>;
+
+    /// The chain id of the exchange this store serves (production fold path).
+    ///
+    /// # Errors
+    ///
+    /// The store's own failure.
+    fn sync_chain_id(&self) -> Result<i64, PoolSyncError> {
+        Ok(1)
+    }
+
+    /// Run one spooled scan window's commit fold inside a single
+    /// writer-fenced transaction (ADR-119 W7/W8). The closure owns the
+    /// transaction's work; the store owns opening, fencing, and committing it.
+    ///
+    /// # Errors
+    ///
+    /// The store's or adapter's refusal; the transaction rolls back.
+    fn fold_atomically(
+        &mut self,
+        work: &mut dyn FnMut(&PoolSyncTransaction<'_>) -> Result<FoldOutcome, AdapterError>,
+    ) -> Result<FoldOutcome, CoordinatorError> {
+        let _ = work;
+        Err(CoordinatorError::Adapter(AdapterError::Other(
+            String::from("this store has no transaction connection to fold a scan window"),
+        )))
+    }
 }
 
 /// [`PoolSyncStore`] over [`PoolUpdaterDb`]'s cursor doors (the db
@@ -1266,6 +1390,34 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
             })
     }
 
+    fn legacy_adoption(
+        &self,
+    ) -> Result<degenbot_db::discovery_coverage::LegacyAdoptionState, PoolSyncError> {
+        let chain_id = self.chain_id()?;
+        self.db
+            .exchange_legacy_adoption_state(chain_id, self.exchange_id)
+            .map_err(PoolSyncError::Db)
+    }
+
+    fn invalidate_legacy_baseline(&mut self) -> Result<(), PoolSyncError> {
+        let chain_id = self.chain_id()?;
+        let fence = self.fence.as_ref();
+        let exchange_id = self.exchange_id;
+        self.db
+            .pool_sync_transaction::<(), PoolSyncError>(self.exchange_id, |tx| {
+                reconcile_store_fence(fence)?;
+                degenbot_db::discovery_coverage::mark_legacy_baseline_invalidated_on_conn(
+                    tx.connection(),
+                    chain_id,
+                    exchange_id,
+                )
+                .map_err(PoolSyncError::Db)?;
+                run_fence_fault_hook();
+                reconcile_store_fence(fence)?;
+                Ok(())
+            })
+    }
+
     fn receipt_verdict(
         &self,
         subject: PoolSubject,
@@ -1391,6 +1543,33 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
             Ok(recorded)
         })
     }
+
+    fn sync_chain_id(&self) -> Result<i64, PoolSyncError> {
+        self.chain_id()
+    }
+
+    fn fold_atomically(
+        &mut self,
+        work: &mut dyn FnMut(&PoolSyncTransaction<'_>) -> Result<FoldOutcome, AdapterError>,
+    ) -> Result<FoldOutcome, CoordinatorError> {
+        self.invalidate_receipt_cache();
+        let fence = self.fence.as_ref();
+        let outcome = self
+            .db
+            .pool_sync_transaction::<FoldOutcome, CoordinatorError>(self.exchange_id, |tx| {
+                if let Some(fence) = fence {
+                    fence.borrow().reconcile_guard()?;
+                }
+                let outcome = work(tx)?;
+                run_fence_fault_hook();
+                if let Some(fence) = fence {
+                    fence.borrow().reconcile_guard()?;
+                }
+                Ok(outcome)
+            })?;
+        self.invalidate_receipt_cache();
+        Ok(outcome)
+    }
 }
 
 /// A family's chain surface under the coordinator: fresh canonical
@@ -1402,7 +1581,7 @@ impl PoolSyncStore for DbPoolSyncStore<'_> {
 /// block tag.
 pub trait PoolSyncAdapter {
     /// The decoded event payload this family applies.
-    type EventPayload;
+    type EventPayload: ScanSpoolCodec;
     /// The snapshot payload this family reads and persists.
     type SnapshotPayload;
 
@@ -1420,6 +1599,19 @@ pub trait PoolSyncAdapter {
     ///
     /// [`AdapterError`] when the node cannot state the block.
     fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError>;
+
+    /// The chain id the endpoint serves, when the adapter can state it. Used
+    /// by legacy-baseline verification to distinguish `wrong_chain` from an
+    /// unavailable canonical lookup (ADR-119 W2). The default keeps contract
+    /// fakes simple.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError::WrongChain`] or [`AdapterError::CanonicalUnavailable`]
+    /// when the endpoint cannot state its chain id.
+    fn endpoint_chain_id(&mut self) -> Result<Option<u64>, AdapterError> {
+        Ok(None)
+    }
 
     /// One shared scan of events up to `through`, in canonical order
     /// (the coordinator re-sorts defensively). Over-delivery is safe:
@@ -1440,6 +1632,81 @@ pub trait PoolSyncAdapter {
     /// completion uses each scan's actual bound from the returned
     /// [`ScanReceipt`], promoted only after head verification and apply.
     fn scanned_from(&self) -> Option<u64>;
+
+    /// Stream one explicit scan window into the ephemeral spool (ADR-119
+    /// W7/W8). Returning `Some` selects the production streaming fold: no
+    /// main-DB naming happens at scan time and the spool is folded one pool at
+    /// a time inside the commit transaction. The default `None` keeps the
+    /// legacy in-memory adapter path for contract fakes.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] for the stream's refusals, including a broken subchunk
+    /// continuity envelope.
+    fn scan_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<Self::EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        let _ = (after_block, through, previous_boundary, spool);
+        Ok(None)
+    }
+
+    /// Resolve a spooled discovery candidate to its database subject inside the
+    /// commit transaction, writing the family base row through the public
+    /// on-connection door (ADR-119 W8).
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the candidate identity is unknown or the door
+    /// refuses.
+    fn fold_discovery(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &Self::EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        let _ = (candidate, payload, tx);
+        Err(AdapterError::Other(String::from(
+            "this adapter has no deferred discovery naming",
+        )))
+    }
+
+    /// Fold one touched pool's applied event run on the transaction connection
+    /// (ADR-119 W7). Production adapters load the base map through the typed
+    /// on-connection map door, re-read the family marker as the fence, apply
+    /// the run, and drop the map before the next pool.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the family write or fence refuses.
+    fn fold_subject_events(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<Self::EventPayload>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        let _ = floor_block;
+        for event in events {
+            if event.subject() != subject {
+                return Err(AdapterError::Other(format!(
+                    "a fold run for {subject:?} carried an event for {:?}",
+                    event.subject()
+                )));
+            }
+            self.apply_event(event, Some(tx.connection()))?;
+        }
+        Ok(())
+    }
+
+    /// Promote adapter caches allocated inside a committed fold transaction.
+    fn fold_committed(&mut self) {}
+
+    /// Discard adapter caches allocated inside an aborted fold transaction.
+    fn fold_aborted(&mut self) {}
 
     /// How far below the live coverage floor a catch-up scan rescans for
     /// creation events, or 0 when discovery is backed by enumeration.
@@ -1510,12 +1777,45 @@ pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
     store: S,
     exchange_id: i64,
     batch_limit: usize,
+    scan_chunk_blocks: u64,
+    spool_memory_budget: usize,
     discarded_through: BTreeMap<PoolSubject, u64>,
     trace: Vec<CoordinatorTrace>,
     last_head: Option<BlockCoordinate>,
     /// Lower bound of scans whose head canonical-hash verification passed. An
     /// adapter's scan record stays provisional until promoted here.
     verified_scanned_from: Option<u64>,
+    /// The legacy baseline verified canonical by this coordinator's latest
+    /// catch-up pass (never reused across a pass without re-verification).
+    verified_baseline_anchor: Option<VerifiedBaselineAnchor>,
+    /// The scan floor the latest baseline-anchored catch-up pass used.
+    baseline_scan_floor: Option<u64>,
+    /// Whether the stored frontier was canonical-verified by the latest
+    /// catch-up pass.
+    last_frontier_canonical: bool,
+}
+
+/// The baseline a coordinator pass verified as canonical and anchored on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedBaselineAnchor {
+    block: u64,
+    hash: B256,
+    source: degenbot_db::discovery_coverage::LegacyBaselineSource,
+    lookback: u64,
+}
+
+/// A live cursor is defensively excluded when either its snapshot or
+/// synced-through coordinate lies below the adopted baseline block or at/below
+/// the family discovery lookback: the baseline anchor must never lower the
+/// scan to block 0 or skip its (C, baseline] range.
+fn baseline_excludes_cursor(cursor: &StoredCursor, anchor: VerifiedBaselineAnchor) -> bool {
+    [cursor.snapshot(), cursor.synced_through()]
+        .into_iter()
+        .flatten()
+        .any(|coordinate| {
+            let block = coordinate.block_number();
+            block < anchor.block || block <= anchor.lookback
+        })
 }
 
 impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
@@ -1545,10 +1845,15 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             store,
             exchange_id,
             batch_limit,
+            scan_chunk_blocks: CATCH_UP_SCAN_CHUNK_BLOCKS,
+            spool_memory_budget: DEFAULT_SPOOL_MEMORY_BUDGET,
             discarded_through: BTreeMap::new(),
             trace: Vec::new(),
             last_head: None,
             verified_scanned_from: None,
+            verified_baseline_anchor: None,
+            baseline_scan_floor: None,
+            last_frontier_canonical: false,
         })
     }
 
@@ -1573,6 +1878,35 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// The adapter, mutably (test scripting and family state).
     pub fn adapter_mut(&mut self) -> &mut A {
         &mut self.adapter
+    }
+
+    /// Configure the coverage-advance commit window width (tests lower it to
+    /// exercise multiple bounded windows; production uses
+    /// [`CATCH_UP_SCAN_CHUNK_BLOCKS`]).
+    #[must_use]
+    pub const fn with_catch_up_chunk_blocks(mut self, blocks: u64) -> Self {
+        self.scan_chunk_blocks = if blocks == 0 { 1 } else { blocks };
+        self
+    }
+
+    /// The current coverage-advance commit window width.
+    #[must_use]
+    pub const fn catch_up_chunk_blocks(&self) -> u64 {
+        self.scan_chunk_blocks
+    }
+
+    /// Configure the per-scan spool's fixed in-memory record budget (tests
+    /// lower it to force temporary-storage overflow).
+    #[must_use]
+    pub const fn with_spool_memory_budget(mut self, records: usize) -> Self {
+        self.spool_memory_budget = records;
+        self
+    }
+
+    /// The configured per-scan spool in-memory record budget.
+    #[must_use]
+    pub const fn spool_memory_budget(&self) -> usize {
+        self.spool_memory_budget
     }
 
     /// The store.
@@ -1620,6 +1954,67 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     #[must_use]
     pub const fn verified_scanned_from(&self) -> Option<u64> {
         self.verified_scanned_from
+    }
+
+    /// The durable legacy adoption/resolution state of this exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or store failure.
+    pub fn legacy_baseline_state(
+        &self,
+    ) -> Result<degenbot_db::discovery_coverage::LegacyAdoptionState, PoolSyncError> {
+        self.store.legacy_adoption()
+    }
+
+    /// Whether this coordinator pass verified and anchored a canonical legacy
+    /// baseline, making forward discovery complete without a genesis claim.
+    /// Evaluates the ADR-120 R3 four-condition predicate against this pass's
+    /// live canonical verification result, the stored frontier, and the
+    /// resolved target/head.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolSyncError`] on a decode or store failure.
+    pub fn baseline_covered(
+        &self,
+        target: Option<BlockCoordinate>,
+        head: BlockCoordinate,
+    ) -> Result<bool, PoolSyncError> {
+        let state = self.store.legacy_adoption()?;
+        let Some(baseline) = state.baseline.as_ref() else {
+            return Ok(false);
+        };
+        if !baseline.is_valid_stored() || state.adoption_required {
+            return Ok(false);
+        }
+        let Some(anchor) = self.verified_baseline_anchor else {
+            return Ok(false);
+        };
+        if anchor.block != baseline.block()
+            || anchor.hash != baseline.hash()
+            || anchor.source != baseline.source()
+        {
+            return Ok(false);
+        }
+        if baseline.block() <= anchor.lookback {
+            return Ok(false);
+        }
+        let floor = anchor.block.saturating_sub(anchor.lookback);
+        if self.baseline_scan_floor.is_none_or(|used| used < floor) {
+            return Ok(false);
+        }
+        if !self.last_frontier_canonical {
+            return Ok(false);
+        }
+        let Some(frontier) = self.store.scan_frontier()? else {
+            return Ok(false);
+        };
+        if frontier.coordinate().block_number() < floor {
+            return Ok(false);
+        }
+        let required = target.map_or(head.block_number(), |coordinate| coordinate.block_number());
+        Ok(frontier.coordinate().block_number() >= required)
     }
 
     fn commit_verified_scan_from(&mut self, scanned_from: Option<u64>) {
@@ -1875,6 +2270,377 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         Ok(live)
     }
 
+    /// Run one production streaming scan window into its ephemeral spool and
+    /// fold it inside one writer-fenced transaction. Returns `Ok(None)` when
+    /// the adapter does not implement the spooled path (legacy contract fakes).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one serialized spooled window names its explicit range, live cohort, frontier and verification coordinate"
+    )]
+    fn run_spooled_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        target: BlockCoordinate,
+        verify: BlockCoordinate,
+        head: BlockCoordinate,
+        complete_on_success: bool,
+        live_cursors: &BTreeMap<PoolSubject, StoredCursor>,
+        live_for_refusal: &[PoolSubject],
+        stored_frontier: Option<ScanFrontier>,
+        frontier_stale: bool,
+        baseline_anchored: bool,
+    ) -> Result<Option<CatchUpPass>, CoordinatorError> {
+        let mut spool = ScanSpool::acquire_with_budget(self.exchange_id, self.spool_memory_budget);
+        let previous_boundary = stored_frontier
+            .filter(|_| !frontier_stale)
+            .map(|frontier| frontier.coordinate());
+        let scanned_from =
+            match self
+                .adapter
+                .scan_window(after_block, through, previous_boundary, &mut spool)
+            {
+                Ok(Some(scanned_from)) => scanned_from,
+                Ok(None) => return Ok(None),
+                Err(AdapterError::EventRangeUnavailable) => {
+                    if !live_for_refusal.is_empty() {
+                        self.store.mark_resnapshot_required(live_for_refusal)?;
+                        self.trace
+                            .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                                subjects: live_for_refusal.to_vec(),
+                                reason: ResnapshotReason::EventRangeUnavailable,
+                            });
+                    }
+                    self.trace
+                        .push(CoordinatorTrace::DiscoveryRangeUnavailable { head });
+                    return Ok(Some(CatchUpPass {
+                        head,
+                        complete: true,
+                    }));
+                }
+                Err(error) => return Err(error.into()),
+            };
+        if !self.verify_catch_up_coordinate(verify)? {
+            return Ok(Some(CatchUpPass {
+                head,
+                complete: complete_on_success,
+            }));
+        }
+        // Cross-window reorg continuity: before committing window N>1 (or any
+        // window after a committed boundary), re-verify the previous boundary
+        // is still canonical and chain-linked to this window's first chunk.
+        if let Some(previous) = previous_boundary {
+            match self.adapter.canonical_hash_at(previous.block_number()) {
+                Ok(hash) if hash == previous.block_hash() => {}
+                Ok(_) => {
+                    return Ok(Some(CatchUpPass {
+                        head,
+                        complete: false,
+                    }));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(first) = spool.continuity().first() {
+                if first.from_block == previous.block_number().saturating_add(1)
+                    && first.first_parent_hash != previous.block_hash()
+                {
+                    return Ok(Some(CatchUpPass {
+                        head,
+                        complete: false,
+                    }));
+                }
+            }
+        }
+        let frontier = Self::scan_frontier_advance(
+            stored_frontier,
+            frontier_stale,
+            through,
+            Some(scanned_from),
+            baseline_anchored,
+        );
+        let chain_id = self
+            .store
+            .sync_chain_id()
+            .map_err(CoordinatorError::Store)?;
+        let exchange_id = self.exchange_id;
+        let adapter = &mut self.adapter;
+        let store = &mut self.store;
+        let discarded_through = &mut self.discarded_through;
+        let mut work = |tx: &PoolSyncTransaction<'_>| {
+            Self::fold_spooled_window(
+                exchange_id,
+                adapter,
+                tx,
+                &mut spool,
+                live_cursors,
+                through,
+                target,
+                &frontier,
+                chain_id,
+                discarded_through,
+            )
+        };
+        let outcome = match store.fold_atomically(&mut work) {
+            Ok(outcome) => {
+                adapter.fold_committed();
+                outcome
+            }
+            Err(error) => {
+                adapter.fold_aborted();
+                return Err(error);
+            }
+        };
+        self.trace.extend(outcome.traces);
+        self.commit_verified_scan_from(Some(scanned_from));
+        self.last_frontier_canonical = true;
+        let _ = (
+            outcome.discoveries,
+            outcome.advancing,
+            outcome.late,
+            outcome.applied,
+        );
+        Ok(Some(CatchUpPass {
+            head,
+            complete: complete_on_success,
+        }))
+    }
+
+    /// The one-transaction spool fold: classify compact spooled records per
+    /// touched pool, apply that pool's event run through the adapter on the
+    /// transaction connection, write its receipts/cursor, and drop the run
+    /// before the next pool (ADR-119 W7/W8).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the atomic fold names every durable effect it lands together"
+    )]
+    fn fold_spooled_window(
+        _exchange_id: i64,
+        adapter: &mut A,
+        tx: &PoolSyncTransaction<'_>,
+        spool: &mut ScanSpool<A::EventPayload>,
+        live_cursors: &BTreeMap<PoolSubject, StoredCursor>,
+        through: BlockCoordinate,
+        target: BlockCoordinate,
+        frontier: &ScanFrontierAdvance,
+        chain_id: i64,
+        discarded_through: &mut BTreeMap<PoolSubject, u64>,
+    ) -> Result<FoldOutcome, AdapterError> {
+        let mut traces: Vec<CoordinatorTrace> = Vec::new();
+        let mut discoveries: Vec<PoolSubject> = Vec::new();
+        let mut late_subjects: Vec<PoolSubject> = Vec::new();
+        let mut late_set: BTreeSet<PoolSubject> = BTreeSet::new();
+        let mut sequenced: BTreeSet<(PoolSubject, u64, u64)> = BTreeSet::new();
+        let mut applied = 0usize;
+        let max_coordinate = BlockCoordinate::new(i64::MAX.cast_unsigned(), B256::ZERO);
+
+        for key in spool.subjects_ordered() {
+            let records = spool
+                .take_subject_records(&key)
+                .map_err(AdapterError::Other)?;
+            if records.is_empty() {
+                continue;
+            }
+            let mut resolved: Option<PoolSubject> = key.known_subject();
+            let first_discovery = records
+                .iter()
+                .find(|record| record.is_discovery)
+                .map(|record| &record.payload);
+            if resolved.is_none() {
+                let Some(payload) = first_discovery else {
+                    return Err(AdapterError::Other(format!(
+                        "a spooled candidate {key:?} carries no creation payload"
+                    )));
+                };
+                resolved = Some(adapter.fold_discovery(&key, payload, tx)?);
+            }
+            let subject = resolved.ok_or_else(|| {
+                AdapterError::Other(format!("spooled subject {key:?} did not resolve"))
+            })?;
+            let live_cursor = live_cursors.get(&subject).cloned();
+            let registered = tx
+                .cursor(subject)
+                .map_err(|error| AdapterError::Other(format!("cursor read failed: {error}")))?
+                .is_some();
+            let receipt_positions: BTreeSet<(u64, u64)> = tx
+                .receipts(subject, max_coordinate)
+                .map_err(|error| AdapterError::Other(format!("receipt read failed: {error}")))?
+                .into_iter()
+                .map(|position| (position.block_number(), position.log_index()))
+                .collect();
+            let mut to_apply: Vec<PoolSyncEvent<A::EventPayload>> = Vec::new();
+            let mut receipt_list: Vec<EventPosition> = Vec::new();
+            let mut needs_register = false;
+            for record in records {
+                let position = EventPosition::new(record.block_number, record.log_index);
+                let pair = (record.block_number, record.log_index);
+                let Some(cursor) = live_cursor.as_ref() else {
+                    let creates =
+                        record.is_discovery && !registered && !discoveries.contains(&subject);
+                    if creates {
+                        if sequenced.insert((subject, pair.0, pair.1)) {
+                            to_apply.push(PoolSyncEvent::new(
+                                subject,
+                                record.block_number,
+                                record.log_index,
+                                record.payload,
+                            ));
+                            receipt_list.push(position);
+                            applied += 1;
+                            needs_register = true;
+                            traces.push(CoordinatorTrace::EventApplied {
+                                subject,
+                                block_number: record.block_number,
+                                log_index: record.log_index,
+                            });
+                        } else {
+                            traces.push(CoordinatorTrace::EventDuplicateSkipped {
+                                subject,
+                                block_number: record.block_number,
+                                log_index: record.log_index,
+                            });
+                        }
+                    } else {
+                        let guard = discarded_through.entry(subject).or_insert(0);
+                        *guard = (*guard).max(record.block_number);
+                        traces.push(CoordinatorTrace::EventDiscardedForPending {
+                            subject,
+                            block_number: record.block_number,
+                            log_index: record.log_index,
+                        });
+                    }
+                    continue;
+                };
+                if late_set.contains(&subject) {
+                    continue;
+                }
+                let snapshot_block = cursor.snapshot().map_or(0, BlockCoordinate::block_number);
+                let synced_block = cursor
+                    .synced_through()
+                    .map_or(0, BlockCoordinate::block_number);
+                if record.block_number <= snapshot_block {
+                    traces.push(CoordinatorTrace::EventAlreadyReflected {
+                        subject,
+                        block_number: record.block_number,
+                        log_index: record.log_index,
+                    });
+                    continue;
+                }
+                let received = receipt_positions.contains(&pair);
+                if record.block_number <= synced_block {
+                    if received {
+                        traces.push(CoordinatorTrace::EventDuplicateSkipped {
+                            subject,
+                            block_number: record.block_number,
+                            log_index: record.log_index,
+                        });
+                    } else if record.block_number < receipt_retention_floor(synced_block) {
+                        traces.push(CoordinatorTrace::EventUnverifiableSkipped {
+                            subject,
+                            block_number: record.block_number,
+                            log_index: record.log_index,
+                        });
+                    } else {
+                        late_set.insert(subject);
+                        late_subjects.push(subject);
+                        traces.push(CoordinatorTrace::EventLateArrivalResnapshotRequired {
+                            subject,
+                            block_number: record.block_number,
+                            log_index: record.log_index,
+                        });
+                    }
+                } else if received {
+                    traces.push(CoordinatorTrace::EventDuplicateSkipped {
+                        subject,
+                        block_number: record.block_number,
+                        log_index: record.log_index,
+                    });
+                } else if !sequenced.insert((subject, pair.0, pair.1)) {
+                    traces.push(CoordinatorTrace::EventDuplicateSkipped {
+                        subject,
+                        block_number: record.block_number,
+                        log_index: record.log_index,
+                    });
+                } else {
+                    to_apply.push(PoolSyncEvent::new(
+                        subject,
+                        record.block_number,
+                        record.log_index,
+                        record.payload,
+                    ));
+                    receipt_list.push(position);
+                    applied += 1;
+                    traces.push(CoordinatorTrace::EventApplied {
+                        subject,
+                        block_number: record.block_number,
+                        log_index: record.log_index,
+                    });
+                }
+            }
+            if !to_apply.is_empty() {
+                let floor_block = live_cursor
+                    .as_ref()
+                    .and_then(StoredCursor::synced_through)
+                    .map(BlockCoordinate::block_number);
+                adapter.fold_subject_events(subject, &to_apply, floor_block, tx)?;
+            }
+            if needs_register {
+                tx.register(&[subject])
+                    .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+                discoveries.push(subject);
+                traces.push(CoordinatorTrace::PoolDiscovered { subject });
+            }
+            if !receipt_list.is_empty() {
+                tx.record_receipts(subject, &receipt_list)
+                    .map_err(|error| {
+                        AdapterError::Other(format!("recording receipts failed: {error}"))
+                    })?;
+            }
+        }
+        if !late_subjects.is_empty() {
+            tx.mark_resnapshot_required(&late_subjects)
+                .map_err(|error| {
+                    AdapterError::Other(format!("marking late subjects failed: {error}"))
+                })?;
+            traces.push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                subjects: late_subjects.clone(),
+                reason: ResnapshotReason::LateEventArrival,
+            });
+        }
+        let advancing: Vec<PoolSubject> = live_cursors
+            .iter()
+            .filter(|(subject, cursor)| {
+                !late_set.contains(subject)
+                    && cursor.synced_through().is_some_and(|coordinate| {
+                        coordinate.block_number() <= through.block_number()
+                    })
+            })
+            .map(|(subject, _)| *subject)
+            .collect();
+        if !advancing.is_empty() {
+            tx.advance_coverage(&advancing, through, target)
+                .map_err(|error| {
+                    AdapterError::Other(format!("coverage advance failed: {error}"))
+                })?;
+        }
+        tx.advance_scan_frontier(chain_id, frontier)
+            .map_err(|error| {
+                AdapterError::Other(format!("scan frontier update failed: {error}"))
+            })?;
+        if applied > 0 || !discoveries.is_empty() || !advancing.is_empty() {
+            traces.push(CoordinatorTrace::CoverageAdvanced {
+                through,
+                subjects: advancing.clone(),
+            });
+        }
+        Ok(FoldOutcome {
+            traces,
+            discoveries,
+            advancing,
+            late: late_subjects,
+            applied,
+        })
+    }
+
     /// ADR-119 D5 step 2: one shared scan to a fresh head, bounded to one
     /// catch-up chunk of live coverage. Returns the selected fresh head and
     /// whether this pass reached it (a bounded chunk leaves `complete` false
@@ -1888,6 +2654,100 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         self.last_head = Some(head);
         self.trace
             .push(CoordinatorTrace::CatchUpHeadSelected { head });
+        self.verified_baseline_anchor = None;
+        self.baseline_scan_floor = None;
+        self.last_frontier_canonical = false;
+        let adoption = self.store.legacy_adoption()?;
+        if adoption.baseline_invalidated() {
+            let block = adoption.baseline.map_or(0, |baseline| baseline.block());
+            return Err(CoordinatorError::LegacyBaselineInvalidated {
+                exchange_id: self.exchange_id,
+                block,
+            });
+        }
+        if adoption.blocks_as_adoption_required() {
+            return Err(CoordinatorError::LegacyAdoptionRequired {
+                exchange_id: self.exchange_id,
+            });
+        }
+        if let Some(baseline) = adoption.baseline.as_ref() {
+            let expected_chain = self.store.sync_chain_id()?.cast_unsigned();
+            match self.adapter.endpoint_chain_id() {
+                Ok(Some(actual)) if actual != expected_chain => {
+                    return Err(CoordinatorError::LegacyBaselineUnverified {
+                        exchange_id: self.exchange_id,
+                        block: baseline.block(),
+                        outcome: "wrong_chain",
+                        reason: format!(
+                            "RPC endpoint serves chain {actual}, exchange expects chain {expected_chain}"
+                        ),
+                    });
+                }
+                Ok(_) => {}
+                Err(AdapterError::WrongChain) => {
+                    return Err(CoordinatorError::LegacyBaselineUnverified {
+                        exchange_id: self.exchange_id,
+                        block: baseline.block(),
+                        outcome: "wrong_chain",
+                        reason: String::from(
+                            "RPC endpoint chain id differs from the exchange chain",
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(CoordinatorError::LegacyBaselineUnverified {
+                        exchange_id: self.exchange_id,
+                        block: baseline.block(),
+                        outcome: "unavailable",
+                        reason: error.to_string(),
+                    });
+                }
+            }
+            let canonical = match self.adapter.canonical_hash_at(baseline.block()) {
+                Ok(hash) => hash,
+                Err(AdapterError::WrongChain) => {
+                    return Err(CoordinatorError::LegacyBaselineUnverified {
+                        exchange_id: self.exchange_id,
+                        block: baseline.block(),
+                        outcome: "wrong_chain",
+                        reason: String::from(
+                            "RPC endpoint chain id differs from the exchange chain",
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(CoordinatorError::LegacyBaselineUnverified {
+                        exchange_id: self.exchange_id,
+                        block: baseline.block(),
+                        outcome: "unavailable",
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            if canonical != baseline.hash() {
+                self.store.invalidate_legacy_baseline()?;
+                return Err(CoordinatorError::LegacyBaselineInvalidated {
+                    exchange_id: self.exchange_id,
+                    block: baseline.block(),
+                });
+            }
+            let lookback = self.adapter.discovery_lookback_blocks();
+            if baseline.block() <= lookback {
+                return Err(CoordinatorError::AnchorWithinLookback {
+                    baseline_block: baseline.block(),
+                    lookback,
+                });
+            }
+            self.verified_baseline_anchor = Some(VerifiedBaselineAnchor {
+                block: baseline.block(),
+                hash: baseline.hash(),
+                source: baseline.source(),
+                lookback,
+            });
+        }
+        let baseline_floor = self
+            .verified_baseline_anchor
+            .map(|anchor| anchor.block.saturating_sub(anchor.lookback));
         let stored_frontier = self.store.scan_frontier()?;
         let frontier_stale = match stored_frontier {
             None => false,
@@ -1925,6 +2785,24 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             })
             .collect();
         let live = self.live_cursors_after_reorg_scan(cursors, head)?;
+        let live = if let Some(anchor) = self.verified_baseline_anchor {
+            let (excluded, admissible): (Vec<StoredCursor>, Vec<StoredCursor>) = live
+                .into_iter()
+                .partition(|cursor| baseline_excludes_cursor(cursor, anchor));
+            let excluded_subjects: Vec<PoolSubject> =
+                excluded.iter().map(StoredCursor::subject).collect();
+            if !excluded_subjects.is_empty() {
+                self.store.mark_resnapshot_required(&excluded_subjects)?;
+                self.trace
+                    .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
+                        subjects: excluded_subjects,
+                        reason: ResnapshotReason::BaselineFloorExcluded,
+                    });
+            }
+            admissible
+        } else {
+            live
+        };
         if live.is_empty() {
             // An empty live set is NOT "nothing to do". A fresh
             // exchange has no snapshotted pool, and the creation events that
@@ -1947,9 +2825,30 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             // scan above genesis instead of rescanning the whole history on every
             // fresh coordinator or pending-only step.
             let lookback = self.adapter.discovery_lookback_blocks();
-            let after_block = frontier_anchor.map_or(0, |coordinate| {
+            let mut after_block = frontier_anchor.map_or(0, |coordinate| {
                 coordinate.block_number().saturating_sub(lookback)
             });
+            if let Some(floor) = baseline_floor {
+                after_block = after_block.max(floor);
+                self.baseline_scan_floor = Some(after_block);
+            }
+            let baseline_anchored = self.verified_baseline_anchor.is_some();
+            let empty_live: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
+            if let Some(pass) = self.run_spooled_window(
+                after_block,
+                head,
+                head,
+                head,
+                head,
+                true,
+                &empty_live,
+                &[],
+                stored_frontier,
+                frontier_stale,
+                baseline_anchored,
+            )? {
+                return Ok(pass);
+            }
             let receipt = match self.adapter.scan_events(after_block, head) {
                 Ok(receipt) => receipt,
                 // A range the node no longer serves cannot discover anything.
@@ -1973,11 +2872,17 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                 });
             }
             let (events, scanned_from) = receipt.into_parts();
-            let frontier =
-                Self::scan_frontier_advance(stored_frontier, frontier_stale, head, scanned_from);
+            let frontier = Self::scan_frontier_advance(
+                stored_frontier,
+                frontier_stale,
+                head,
+                scanned_from,
+                baseline_anchored,
+            );
             let empty: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
             self.apply_scan(&empty, events, head, head, &frontier)?;
             self.commit_verified_scan_from(scanned_from);
+            self.last_frontier_canonical = true;
             return Ok(CatchUpPass {
                 head,
                 complete: true,
@@ -1989,16 +2894,19 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             .map(BlockCoordinate::block_number)
             .min()
             .unwrap_or(head.block_number());
-        let default_after = if durable_discovery_covered {
+        let mut default_after = if durable_discovery_covered {
             coverage_floor.saturating_sub(self.adapter.discovery_lookback_blocks())
         } else {
             0
         };
+        if let Some(floor) = baseline_floor {
+            default_after = default_after.max(floor);
+        }
         // Enumeration-backed families (lookback 0) may anchor a caught-up
         // cohort at the durable frontier instead of over their coverage; a
         // family with a discovery lookback (V4) must keep rescanning that
         // lookback window because a creation log can arrive below coverage.
-        let after_block = match frontier_anchor {
+        let mut after_block = match frontier_anchor {
             Some(frontier)
                 if self.adapter.discovery_lookback_blocks() == 0
                     && coverage_floor >= frontier.block_number() =>
@@ -2007,7 +2915,12 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             }
             _ => default_after,
         };
-        let chunk_end = coverage_floor.saturating_add(CATCH_UP_SCAN_CHUNK_BLOCKS);
+        if let Some(floor) = baseline_floor {
+            after_block = after_block.max(floor);
+            self.baseline_scan_floor = Some(after_block);
+        }
+        let baseline_anchored = self.verified_baseline_anchor.is_some();
+        let chunk_end = coverage_floor.saturating_add(self.scan_chunk_blocks);
         let catch_up_complete = chunk_end >= head.block_number();
         let through = if catch_up_complete {
             head
@@ -2024,6 +2937,27 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             };
             BlockCoordinate::new(through_block, through_hash)
         };
+        let by_subject: BTreeMap<PoolSubject, StoredCursor> = live
+            .iter()
+            .cloned()
+            .map(|cursor| (cursor.subject(), cursor))
+            .collect();
+        let live_subjects: Vec<PoolSubject> = live.iter().map(StoredCursor::subject).collect();
+        if let Some(pass) = self.run_spooled_window(
+            after_block,
+            through,
+            head,
+            through,
+            head,
+            catch_up_complete,
+            &by_subject,
+            &live_subjects,
+            stored_frontier,
+            frontier_stale,
+            baseline_anchored,
+        )? {
+            return Ok(pass);
+        }
         let receipt = match self.adapter.scan_events(after_block, through) {
             Ok(receipt) => receipt,
             Err(AdapterError::EventRangeUnavailable) => {
@@ -2046,11 +2980,6 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             }
             Err(error) => return Err(error.into()),
         };
-        let by_subject: BTreeMap<PoolSubject, StoredCursor> = live
-            .iter()
-            .cloned()
-            .map(|cursor| (cursor.subject(), cursor))
-            .collect();
         // D7: the head must still be canonical BEFORE anything commits on
         // its evidence. Failing to verify the NEW head is an uncommitted
         // chunk abort: no family row, receipt, coverage or cursor state is
@@ -2068,10 +2997,16 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             });
         }
         let (events, scanned_from) = receipt.into_parts();
-        let frontier =
-            Self::scan_frontier_advance(stored_frontier, frontier_stale, through, scanned_from);
+        let frontier = Self::scan_frontier_advance(
+            stored_frontier,
+            frontier_stale,
+            through,
+            scanned_from,
+            baseline_anchored,
+        );
         self.apply_scan(&by_subject, events, through, head, &frontier)?;
         self.commit_verified_scan_from(scanned_from);
+        self.last_frontier_canonical = true;
         Ok(CatchUpPass {
             head,
             complete: catch_up_complete,
@@ -2088,8 +3023,9 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         frontier_stale: bool,
         through: BlockCoordinate,
         scanned_from: Option<u64>,
+        baseline_anchored: bool,
     ) -> ScanFrontierAdvance {
-        let origin = if scanned_from == Some(0) {
+        let origin = if scanned_from == Some(0) && !baseline_anchored {
             ScanFrontierOrigin::Genesis
         } else {
             ScanFrontierOrigin::Windowed

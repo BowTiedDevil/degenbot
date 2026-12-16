@@ -148,6 +148,29 @@ struct ScriptedDelta {
     log_index: u64,
 }
 
+impl degenbot_pool_updater::ScanSpoolCodec for ScriptedDelta {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = degenbot_pool_updater::SpoolEncoder::new();
+        out.i64(self.pool_id);
+        out.i32(self.tick);
+        out.u64(self.block);
+        out.u64(self.log_index);
+        out.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut input = degenbot_pool_updater::SpoolDecoder::new(bytes);
+        let decoded = Self {
+            pool_id: input.i64()?,
+            tick: input.i32()?,
+            block: input.u64()?,
+            log_index: input.u64()?,
+        };
+        input.finish()?;
+        Ok(decoded)
+    }
+}
+
 impl V4EventHalf for ScriptedEvents {
     type Event = ScriptedDelta;
 

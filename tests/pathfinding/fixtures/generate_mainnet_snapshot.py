@@ -52,20 +52,33 @@ from __future__ import annotations
 import hashlib
 import json
 import operator
+import os
 import sqlite3
+import sys
 from collections import defaultdict
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
 from degenbot.db import db_upgrade_database
+from degenbot.erc20 import NativeToken
 from degenbot.pathfinding import PathfindingRequest, PoolKind, find_paths
 from degenbot.runner.identity import WETH_ADDRESS
 from degenbot.types.chain import ChainId
+from tests.helpers.seam import Bot as EngineBot
 
 FIXTURE_DIR = Path(__file__).resolve().parent
 SNAPSHOT_PATH = FIXTURE_DIR / "mainnet_snapshot.db"
 EXPECTED_PATH = FIXTURE_DIR / "mainnet_snapshot_expected.json"
 
-LIVE_DB_PATH = Path("~/.local/state/degenbot/db/degenbot.db").expanduser()
+# Reproducing a frozen live snapshot (rather than the current live DB) uses
+# this override; the default is the operator database.
+LIVE_DB_PATH = Path(
+    os.environ.get(
+        "DEGENBOT_MAINNET_SNAPSHOT_LIVE_DB",
+        "~/.local/state/degenbot/db/degenbot.db",
+    )
+).expanduser()
 
 CHAIN_ID = ChainId.ETH
 NATIVE_ADDRESS = "0x0000000000000000000000000000000000000000"
@@ -397,13 +410,14 @@ def _capture_baselines(snapshot_path: Path) -> dict[str, dict[str, object]]:
     (pool address, or V4 pool hash), the same convention
     ``tests/pathfinding/test_pathfinding.py::path_step_identifiers`` uses.
     """
+    native = NativeToken.from_handle(EngineBot(chain_id=1).native_token(1))
     out: dict[str, dict[str, object]] = {}
     for name, depth, pool_types, per_depth in BASELINE_VARIANTS:
         request = PathfindingRequest(
             database_path=snapshot_path,
             chain_id=CHAIN_ID,
-            start_tokens=[WETH_ADDRESS, NATIVE_ADDRESS],
-            end_tokens=[WETH_ADDRESS, NATIVE_ADDRESS],
+            start_tokens=[WETH_ADDRESS, native],
+            end_tokens=[WETH_ADDRESS, native],
             max_depth=depth,
             pool_types=pool_types,
             pool_type_per_depth=per_depth,

@@ -408,6 +408,9 @@ pub enum CliError {
     OperatorHygiene(String),
     /// Migrating one exchange's fixed-pin rows to per-pool sync cursors failed.
     MigratePoolSync { exchange: i64, reason: String },
+    /// `database migrate-pool-sync` refused an exchange carrying legacy
+    /// adoption staging/baseline/provenance/invalidation/resolution state.
+    LegacyAdoptionRefusal { exchange: i64, reason: String },
 }
 
 impl CliError {
@@ -499,6 +502,9 @@ impl CliError {
             Self::Sync(err) => err.to_string(),
             Self::MigratePoolSync { exchange, reason } => {
                 format!("migrating exchange {exchange}'s per-pool sync rows failed: {reason}")
+            }
+            Self::LegacyAdoptionRefusal { exchange, reason } => {
+                format!("migrating exchange {exchange}'s per-pool sync rows refused: {reason}")
             }
             Self::RuntimeNested => "the command arms own their tokio runtime; do not run them \
                  from inside an existing runtime"
@@ -641,7 +647,9 @@ impl CliError {
             Self::FinalizedObservationFailed(_) | Self::AaveMarketMidUpdate { .. } => {
                 Some(TerminalDisposition::Retryable)
             }
-            Self::OperatorActionPending { .. } => Some(TerminalDisposition::OperatorActionRequired),
+            Self::OperatorActionPending { .. } | Self::LegacyAdoptionRefusal { .. } => {
+                Some(TerminalDisposition::OperatorActionRequired)
+            }
             Self::Sync(err) => sync_disposition(err),
             Self::PoolUpdate(_) => None,
             Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),

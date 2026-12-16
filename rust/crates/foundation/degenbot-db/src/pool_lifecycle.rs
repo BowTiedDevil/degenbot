@@ -95,7 +95,9 @@ const EXCHANGE_RESET_FACTS: &str = "SELECT e.active, \
     COALESCE((SELECT d.covered_from_genesis FROM exchange_discovery_state d \
               WHERE d.exchange_id = e.id), 0), \
     (SELECT COUNT(*) FROM pool_sync_cursors c WHERE c.exchange_id = e.id), \
-    (SELECT COUNT(*) FROM pool_sync_event_receipts r WHERE r.exchange_id = e.id) \
+    (SELECT COUNT(*) FROM pool_sync_event_receipts r WHERE r.exchange_id = e.id), \
+    (SELECT COUNT(*) FROM legacy_exchange_sync_evidence le WHERE le.exchange_id = e.id), \
+    (SELECT COUNT(*) FROM legacy_baseline_subjects ls WHERE ls.exchange_id = e.id) \
     FROM exchanges e WHERE e.id = ?1";
 
 /// The facts a pool reset verifies by reading the transaction it just wrote.
@@ -115,6 +117,10 @@ pub struct PoolExchangeResetFacts {
     pub pool_cursors_remaining: i64,
     /// The `pool_sync_event_receipts` rows that remain for the exchange.
     pub receipts_remaining: i64,
+    /// The `legacy_exchange_sync_evidence` rows that remain for the exchange.
+    pub legacy_evidence_remaining: i64,
+    /// The `legacy_baseline_subjects` rows that remain for the exchange.
+    pub legacy_subjects_remaining: i64,
 }
 
 /// The record clear a pool reset states for the exchange it rewinds.
@@ -523,7 +529,7 @@ fn read_reset_facts(
     conn: &Connection,
     exchange_id: i64,
 ) -> Result<PoolExchangeResetFacts, DbError> {
-    let stored: Option<(bool, i64, i64, i64, i64, i64)> = conn
+    let stored: Option<(bool, i64, i64, i64, i64, i64, i64, i64)> = conn
         .query_row(EXCHANGE_RESET_FACTS, params![exchange_id], |row| {
             Ok((
                 row.get(0)?,
@@ -532,6 +538,8 @@ fn read_reset_facts(
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
             ))
         })
         .optional()?;
@@ -542,6 +550,8 @@ fn read_reset_facts(
         discovery_covered_from_genesis,
         pool_cursors_remaining,
         receipts_remaining,
+        legacy_evidence_remaining,
+        legacy_subjects_remaining,
     ) = stored.ok_or_else(|| {
         DbError::MissingRow(format!("exchanges id={exchange_id} (reset verification)"))
     })?;
@@ -551,6 +561,8 @@ fn read_reset_facts(
         discovery_covered_from_genesis,
         pool_cursors_remaining,
         receipts_remaining,
+        legacy_evidence_remaining,
+        legacy_subjects_remaining,
     ] {
         if value < 0 {
             return Err(DbError::Decode(format!(
@@ -566,6 +578,8 @@ fn read_reset_facts(
         discovery_covered_from_genesis: discovery_covered_from_genesis != 0,
         pool_cursors_remaining,
         receipts_remaining,
+        legacy_evidence_remaining,
+        legacy_subjects_remaining,
     })
 }
 
@@ -1115,6 +1129,8 @@ mod tests {
                 discovery_covered_from_genesis: false,
                 pool_cursors_remaining: 0,
                 receipts_remaining: 0,
+                legacy_evidence_remaining: 0,
+                legacy_subjects_remaining: 0,
             },
             "the facts are read back from the transaction the reset wrote"
         );
@@ -1322,6 +1338,8 @@ mod tests {
                 discovery_covered_from_genesis: false,
                 pool_cursors_remaining: 0,
                 receipts_remaining: 0,
+                legacy_evidence_remaining: 0,
+                legacy_subjects_remaining: 0,
             },
             "the V4 manager that anchors the cold boot survives the purge"
         );

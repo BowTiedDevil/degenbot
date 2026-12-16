@@ -352,6 +352,206 @@ fn pool_reset_names_exactly_one_exchange() {
 }
 
 #[test]
+fn pool_adopt_legacy_round_trips_and_refuses_invalid_source_combinations() {
+    let anchor_hash = "0xcf0db8f1b2c7a8825007f16b39ba001040268d2c941ed8d5f39e2c6c281b1dcb";
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--anchor-block",
+            "10000",
+            "--anchor-hash",
+            anchor_hash,
+            "--rpc-url",
+            "http://127.0.0.1:8545",
+            "--dry-run"
+        ]),
+        Command::Pool(PoolCommand::AdoptLegacy {
+            chain: "1".to_string(),
+            name: "uniswap_v4".to_string(),
+            legacy_db: None,
+            anchor_block: Some(10_000),
+            anchor_hash: Some(anchor_hash.to_string()),
+            rpc_url: Some("http://127.0.0.1:8545".to_string()),
+            resnapshot_unresolved: false,
+            dry_run: true,
+            force: false,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "ethereum",
+            "--name",
+            "uniswap_v4",
+            "--legacy-db",
+            "/tmp/backup.db",
+            "--rpc-url",
+            "http://x",
+            "--force"
+        ]),
+        Command::Pool(PoolCommand::AdoptLegacy {
+            chain: "ethereum".to_string(),
+            name: "uniswap_v4".to_string(),
+            legacy_db: Some(std::path::PathBuf::from("/tmp/backup.db")),
+            anchor_block: None,
+            anchor_hash: None,
+            rpc_url: Some("http://x".to_string()),
+            resnapshot_unresolved: false,
+            dry_run: false,
+            force: true,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--resnapshot-unresolved",
+            "--dry-run"
+        ]),
+        Command::Pool(PoolCommand::AdoptLegacy {
+            chain: "1".to_string(),
+            name: "uniswap_v4".to_string(),
+            legacy_db: None,
+            anchor_block: None,
+            anchor_hash: None,
+            rpc_url: None,
+            resnapshot_unresolved: true,
+            dry_run: true,
+            force: false,
+        })
+    );
+    for args in [
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--legacy-db",
+            "/tmp/backup.db",
+            "--anchor-block",
+            "1",
+            "--anchor-hash",
+            anchor_hash,
+            "--rpc-url",
+            "http://x",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--anchor-block",
+            "1",
+            "--rpc-url",
+            "http://x",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--anchor-hash",
+            anchor_hash,
+            "--rpc-url",
+            "http://x",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--anchor-block",
+            "1",
+            "--anchor-hash",
+            anchor_hash,
+            "--rpc-url",
+            "http://x",
+            "--resnapshot-unresolved",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--dry-run",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--name",
+            "uniswap_v4",
+            "--rpc-url",
+            "http://x",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--rpc-url",
+            "http://x",
+        ],
+        vec![
+            "degenbot",
+            "pool",
+            "adopt-legacy",
+            "--chain",
+            "1",
+            "--name",
+            "uniswap_v4",
+            "--legacy-db",
+            "/tmp/backup.db",
+            "--rpc-url",
+            "http://x",
+            "--resnapshot-unresolved",
+        ],
+    ] {
+        let refused = Cli::try_parse_from(args.clone());
+        assert!(
+            refused.is_err(),
+            "invalid adopt-legacy argv must be refused: {args:?}"
+        );
+        let Err(error) = refused else { return };
+        assert_eq!(
+            error.exit_code(),
+            2,
+            "argv usage refusal must exit 2 for {args:?}"
+        );
+    }
+}
+
+#[test]
 #[expect(
     clippy::expect_used,
     reason = "test fixture: the refusal must fail the test loudly"

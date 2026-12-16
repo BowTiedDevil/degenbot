@@ -22,6 +22,8 @@
 
 use alloy::primitives::B256;
 
+pub mod adoption;
+
 /// The legacy state words the cursor store accepts. Any other word is refused
 /// rather than stored: a word the store cannot read is a fact the operator needs
 /// to see, not a detail to drop.
@@ -237,6 +239,9 @@ pub enum MigrationError {
     },
     /// The sink refused a write.
     Sink(String),
+    /// The exchange carries legacy adoption state that migrate-pool-sync must
+    /// refuse (ADR-119 W5).
+    LegacyAdoptionState { exchange: i64, reason: String },
 }
 
 /// Classify every row without writing anything.

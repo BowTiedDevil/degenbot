@@ -329,10 +329,11 @@ fn duplicate_and_reordered_events_leave_the_reference_state_exact() {
     );
 
     let (_dir2, path, exchange_id) = seeded();
-    // The node over-delivers and reverses: every log arrives twice, newest first.
+    // The node reverses and duplicates every in-range log: each log arrives
+    // twice, newest first. The streaming boundary contract refuses logs a node
+    // serves from outside the requested range, so the fault stays in range.
     let faulted = settle(&path, exchange_id, |_| {
         let mut state = reference_state();
-        state.over_deliver_logs = true;
         state.logs.reverse();
         let duplicate = state.logs.clone();
         state.logs.extend(duplicate.clone());

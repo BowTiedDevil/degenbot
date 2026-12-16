@@ -1,12 +1,18 @@
-//! Log reads: the pre-resolved `LogFilter`, the retry-aware `get_logs`, and
-//! `LogFetcher`'s concurrent chunked range fetch.
+//! Log reads: the pre-resolved `LogFilter`, the retry-aware `get_logs`,
+//! `LogFetcher`'s concurrent chunked range fetch, and its ordered bounded-chunk
+//! streaming API.
 
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use alloy::eips::BlockNumberOrTag;
 use alloy::primitives::{Address, B256};
 use alloy::rpc::types::{Filter, Log};
 
+use degenbot_core::canonical_head::AnchorLinkError;
 use degenbot_core::errors::{ProviderError, ProviderResult};
 
 use super::AlloyProvider;
@@ -41,6 +47,13 @@ const RESULT_CAP_MARKERS: [&str; 13] = [
 /// fetcher chunks it proactively (Reth's default cap is 1000).
 const DEFAULT_MAX_ADDRESSES_PER_FILTER: usize = 1000;
 
+/// Default cap on leaf response branches held in one streaming merge step.
+const DEFAULT_MAX_MERGE_BRANCHES: usize = 16;
+
+/// Default cap on logs carried by one streamed `LogChunk`; a wider block range
+/// is split before it is yielded.
+const DEFAULT_MAX_MERGED_LOGS: usize = 10_000;
+
 /// Node errors that mean the filter carried too many addresses; the address
 /// set is split and retried instead of failing the scan.
 const ADDRESS_CAP_MARKERS: [&str; 6] = [
@@ -51,6 +64,16 @@ const ADDRESS_CAP_MARKERS: [&str; 6] = [
     "address count limit",
     "maximum number of addresses",
 ];
+
+/// Canonical `(block_number, log_index)` key for log ordering.
+fn canonical_log_key(log: &Log) -> (u64, u64) {
+    (log.block_number.unwrap_or(0), log.log_index.unwrap_or(0))
+}
+
+/// Sort logs in the canonical `(block_number, log_index)` order.
+fn sort_logs_canonically(logs: &mut [Log]) {
+    logs.sort_by_key(canonical_log_key);
+}
 
 /// Whether `error` is a node result-cap/response-size refusal that a narrower
 /// block range can satisfy.
@@ -119,6 +142,7 @@ async fn fetch_chunk_with_split(
             Err(error) => return Err(error),
         }
     }
+    sort_logs_canonically(&mut logs);
     Ok(logs)
 }
 /// Filter criteria for log fetching with pre-resolved typed values.
@@ -296,11 +320,430 @@ impl AlloyProvider {
     }
 }
 
+/// Canonical identity and parent linkage of one block at a [`LogChunk`] boundary.
+///
+/// Mirrors `ChainAnchor`'s identity fields but permits the genesis block's zero
+/// parent hash, so a stream that starts at block 0 still carries boundary
+/// evidence. Every other height requires a non-zero block hash and parent hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogChunkBlockLink {
+    chain_id: u64,
+    block_number: u64,
+    block_hash: B256,
+    parent_hash: B256,
+}
+
+impl LogChunkBlockLink {
+    fn from_parts(
+        chain_id: u64,
+        block_number: u64,
+        block_hash: B256,
+        parent_hash: B256,
+    ) -> ProviderResult<Self> {
+        if chain_id == 0 {
+            return Err(ProviderError::InvalidResponse {
+                message: "block header names chain id 0".to_string(),
+            });
+        }
+        if block_hash.is_zero() {
+            return Err(ProviderError::InvalidResponse {
+                message: format!("block header at block {block_number} has no hash"),
+            });
+        }
+        if block_number != 0 && parent_hash.is_zero() {
+            return Err(ProviderError::InvalidResponse {
+                message: format!("block header at block {block_number} has no parent hash"),
+            });
+        }
+        Ok(Self {
+            chain_id,
+            block_number,
+            block_hash,
+            parent_hash,
+        })
+    }
+
+    /// The chain this boundary block belongs to.
+    #[must_use]
+    pub const fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    /// The boundary block's height.
+    #[must_use]
+    pub const fn block_number(&self) -> u64 {
+        self.block_number
+    }
+
+    /// The boundary block's canonical hash.
+    #[must_use]
+    pub const fn block_hash(&self) -> B256 {
+        self.block_hash
+    }
+
+    /// The hash of the block this boundary block builds on.
+    #[must_use]
+    pub const fn parent_hash(&self) -> B256 {
+        self.parent_hash
+    }
+
+    /// Verify this block immediately follows `parent` on the same chain and
+    /// names `parent`'s own hash as its parent.
+    ///
+    /// # Errors
+    ///
+    /// The same refusal vocabulary as `ChainAnchor::links_from`: chain
+    /// mismatch, non-consecutive height, or parent-hash mismatch.
+    pub fn links_from(&self, parent: &Self) -> Result<(), AnchorLinkError> {
+        if self.chain_id != parent.chain_id {
+            return Err(AnchorLinkError::ChainMismatch {
+                head: self.chain_id,
+                parent: parent.chain_id,
+            });
+        }
+        if parent.block_number.checked_add(1) != Some(self.block_number) {
+            return Err(AnchorLinkError::NotConsecutive {
+                head: self.block_number,
+                parent: parent.block_number,
+            });
+        }
+        if self.parent_hash != parent.block_hash {
+            return Err(AnchorLinkError::ParentHashMismatch {
+                expected: parent.block_hash,
+                actual: self.parent_hash,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One canonical merged log unit covering `from_block..=to_block`.
+///
+/// All address-cap and result-cap splits for the block range are merged in
+/// `(block_number, log_index)` order before the unit is yielded. The envelope
+/// also carries the canonical first and last block identities and their parent
+/// links, so contiguous chunks prove one ancestry and empty-log chunks still
+/// carry the blocks they covered.
+#[derive(Debug, Clone)]
+pub struct LogChunk {
+    from_block: u64,
+    to_block: u64,
+    logs: Vec<Log>,
+    first_block: LogChunkBlockLink,
+    last_block: LogChunkBlockLink,
+}
+
+impl LogChunk {
+    /// The first block height this chunk covers.
+    #[must_use]
+    pub const fn from_block(&self) -> u64 {
+        self.from_block
+    }
+
+    /// The last block height this chunk covers.
+    #[must_use]
+    pub const fn to_block(&self) -> u64 {
+        self.to_block
+    }
+
+    /// The chunk's logs in canonical order.
+    #[must_use]
+    pub fn logs(&self) -> &[Log] {
+        &self.logs
+    }
+
+    /// Consume the chunk and return its logs in canonical order.
+    #[must_use]
+    pub fn into_logs(self) -> Vec<Log> {
+        self.logs
+    }
+
+    /// The canonical identity and parent link of the chunk's first block.
+    #[must_use]
+    pub const fn first_block(&self) -> &LogChunkBlockLink {
+        &self.first_block
+    }
+
+    /// The canonical identity and parent link of the chunk's last block.
+    #[must_use]
+    pub const fn last_block(&self) -> &LogChunkBlockLink {
+        &self.last_block
+    }
+
+    /// Verify this chunk immediately follows `previous`: its first block is
+    /// the next height and names `previous`'s last block hash as its parent.
+    ///
+    /// # Errors
+    ///
+    /// [`AnchorLinkError`] when the boundary is not one canonical ancestry: a
+    /// chain mismatch, a gap/rewind, or a changed parent hash.
+    pub fn continues_from(&self, previous: &Self) -> Result<(), AnchorLinkError> {
+        self.first_block.links_from(&previous.last_block)
+    }
+}
+
+/// K-way merge of sorted log runs by `(block_number, log_index)`.
+fn merge_log_runs(mut runs: Vec<Vec<Log>>) -> Vec<Log> {
+    if runs.len() <= 1 {
+        return runs.into_iter().next().unwrap_or_default();
+    }
+    let total: usize = runs.iter().map(Vec::len).sum();
+    for run in &mut runs {
+        run.reverse();
+    }
+    let mut heap: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
+    for (run_index, run) in runs.iter().enumerate() {
+        if let Some(log) = run.last() {
+            let (block, index) = canonical_log_key(log);
+            heap.push(Reverse((block, index, run_index)));
+        }
+    }
+    let mut merged = Vec::with_capacity(total);
+    while let Some(Reverse((_, _, run_index))) = heap.pop() {
+        if let Some(log) = runs[run_index].pop() {
+            merged.push(log);
+            if let Some(next) = runs[run_index].last() {
+                let (next_block, next_index) = canonical_log_key(next);
+                heap.push(Reverse((next_block, next_index, run_index)));
+            }
+        }
+    }
+    merged
+}
+
+fn flush_log_wave(merged: &mut Vec<Log>, wave: &mut Vec<Vec<Log>>) {
+    if wave.is_empty() {
+        return;
+    }
+    let mut runs = Vec::with_capacity(wave.len() + usize::from(!merged.is_empty()));
+    if !merged.is_empty() {
+        runs.push(std::mem::take(merged));
+    }
+    runs.append(wave);
+    *merged = merge_log_runs(runs);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamMergeBudget {
+    max_branches: usize,
+    max_logs: usize,
+}
+
+/// Fetch one block range's logs within the streaming merge budget.
+///
+/// `Ok(None)` means the range's leaf fan-out or buffered response volume
+/// exceeds the budget and the range is splittable; the caller replaces it with
+/// its two halves instead of buffering the oversized unit. A single-block range
+/// is irreducible and is returned whole.
+async fn fetch_range_bounded(
+    provider: &AlloyProvider,
+    base_filter: &LogFilter,
+    address_chunks: &[Arc<[Address]>],
+    start_block: u64,
+    end_block: u64,
+    budget: StreamMergeBudget,
+    splittable: bool,
+) -> ProviderResult<Option<Vec<Log>>> {
+    let mut pending: Vec<(u64, u64, Arc<[Address]>)> = address_chunks
+        .iter()
+        .rev()
+        .map(|addresses| (start_block, end_block, Arc::clone(addresses)))
+        .collect();
+    if splittable && pending.len() > budget.max_branches {
+        return Ok(None);
+    }
+    let mut merged: Vec<Log> = Vec::new();
+    let mut wave: Vec<Vec<Log>> = Vec::new();
+    let mut buffered_logs = 0usize;
+    while let Some((from_block, to_block, addresses)) = pending.pop() {
+        let chunk_filter = LogFilter {
+            from_block: Some(from_block),
+            to_block: Some(to_block),
+            addresses: Arc::clone(&addresses),
+            topics: Arc::clone(&base_filter.topics),
+        };
+        match provider.get_logs(&chunk_filter).await {
+            Ok(mut chunk_logs) => {
+                if splittable && merged.len() + buffered_logs + chunk_logs.len() > budget.max_logs {
+                    return Ok(None);
+                }
+                sort_logs_canonically(&mut chunk_logs);
+                buffered_logs += chunk_logs.len();
+                wave.push(chunk_logs);
+                if wave.len() >= budget.max_branches {
+                    flush_log_wave(&mut merged, &mut wave);
+                    buffered_logs = 0;
+                }
+            }
+            Err(error) if is_log_address_cap_error(&error) && addresses.len() > 1 => {
+                if splittable && pending.len() + 2 > budget.max_branches {
+                    return Ok(None);
+                }
+                let midpoint = addresses.len() / 2;
+                let left: Arc<[Address]> = Arc::from(&addresses[..midpoint]);
+                let right: Arc<[Address]> = Arc::from(&addresses[midpoint..]);
+                pending.push((from_block, to_block, right));
+                pending.push((from_block, to_block, left));
+            }
+            Err(error) if is_log_result_cap_error(&error) && from_block < to_block => {
+                if splittable && pending.len() + 2 > budget.max_branches {
+                    return Ok(None);
+                }
+                let midpoint = from_block + (to_block - from_block) / 2;
+                pending.push((midpoint + 1, to_block, Arc::clone(&addresses)));
+                pending.push((from_block, midpoint, addresses));
+            }
+            Err(error) if is_log_result_cap_error(&error) && addresses.len() > 1 => {
+                if splittable && pending.len() + 2 > budget.max_branches {
+                    return Ok(None);
+                }
+                let midpoint = addresses.len() / 2;
+                let left: Arc<[Address]> = Arc::from(&addresses[..midpoint]);
+                let right: Arc<[Address]> = Arc::from(&addresses[midpoint..]);
+                pending.push((from_block, to_block, right));
+                pending.push((from_block, to_block, left));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    flush_log_wave(&mut merged, &mut wave);
+    Ok(Some(merged))
+}
+
+/// The three header fields the genesis boundary decode needs.
+#[derive(Debug, serde::Deserialize)]
+struct HeaderLineage {
+    number: Option<serde_json::Value>,
+    hash: Option<B256>,
+    #[serde(rename = "parentHash")]
+    parent_hash: Option<B256>,
+}
+
+/// A header's height in every quantity form a node or recorded cassette states.
+fn stated_number(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::String(text) => text.strip_prefix("0x").map_or_else(
+            || text.parse().ok(),
+            |hex| u64::from_str_radix(hex, 16).ok(),
+        ),
+        serde_json::Value::Number(number) => number.as_u64(),
+        _ => None,
+    }
+}
+
+/// The canonical header identity at a chunk boundary.
+///
+/// Non-genesis heights use `AlloyProvider::get_block_lineage_at` (the shared
+/// canonical header read). Genesis's zero parent hash is a real ancestry
+/// terminator, so block 0 is read with the same header decode and retry policy
+/// without `ChainAnchor`'s zero-parent refusal.
+async fn boundary_link(
+    provider: &AlloyProvider,
+    chain_id: u64,
+    block_number: u64,
+) -> ProviderResult<LogChunkBlockLink> {
+    if block_number != 0 {
+        let Some(anchor) = provider.get_block_lineage_at(block_number).await? else {
+            return Err(ProviderError::InvalidResponse {
+                message: format!("no canonical block lineage at block {block_number}"),
+            });
+        };
+        return LogChunkBlockLink::from_parts(
+            chain_id,
+            block_number,
+            anchor.hash(),
+            anchor.parent_hash(),
+        );
+    }
+
+    let header: Option<HeaderLineage> = provider
+        .retry_with_backoff(|| async {
+            provider
+                .inner
+                .client()
+                .request("eth_getBlockByNumber", (BlockNumberOrTag::Number(0), false))
+                .await
+                .map_err(|error| error.into_provider_error("Failed to get block lineage"))
+        })
+        .await?;
+    let Some(header) = header else {
+        return Err(ProviderError::InvalidResponse {
+            message: "no canonical block lineage at block 0".to_string(),
+        });
+    };
+    match (
+        header.number.as_ref().and_then(stated_number),
+        header.hash,
+        header.parent_hash,
+    ) {
+        (Some(0), Some(hash), Some(parent_hash)) => {
+            LogChunkBlockLink::from_parts(chain_id, 0, hash, parent_hash)
+        }
+        _ => Err(ProviderError::InvalidResponse {
+            message: "incomplete canonical block lineage at block 0".to_string(),
+        }),
+    }
+}
+
+fn validate_boundary_logs(
+    logs: &[Log],
+    start_block: u64,
+    end_block: u64,
+    first: &LogChunkBlockLink,
+    last: &LogChunkBlockLink,
+) -> ProviderResult<()> {
+    for log in logs {
+        let Some(number) = log.block_number else {
+            return Err(ProviderError::InvalidResponse {
+                message: "streamed log carries no block number".to_string(),
+            });
+        };
+        if number < start_block || number > end_block {
+            return Err(ProviderError::InvalidResponse {
+                message: format!(
+                    "streamed log at block {number} is outside chunk {start_block}..={end_block}"
+                ),
+            });
+        }
+        if log.log_index.is_none() {
+            return Err(ProviderError::InvalidResponse {
+                message: format!("streamed log at block {number} carries no log index"),
+            });
+        }
+        if let Some(hash) = log.block_hash {
+            if number == start_block && hash != first.block_hash() {
+                return Err(ProviderError::InvalidResponse {
+                    message: format!(
+                        "streamed log at block {number} carries hash {hash}, but the boundary header hashes to {}",
+                        first.block_hash()
+                    ),
+                });
+            }
+            if number == end_block && hash != last.block_hash() {
+                return Err(ProviderError::InvalidResponse {
+                    message: format!(
+                        "streamed log at block {number} carries hash {hash}, but the boundary header hashes to {}",
+                        last.block_hash()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn drain_join_set<T: 'static>(join_set: &mut tokio::task::JoinSet<T>) {
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
+}
+
 /// Log fetcher with fixed chunk sizing.
 pub struct LogFetcher {
     provider: Arc<AlloyProvider>,
     max_blocks_per_request: u64,
     max_concurrent_requests: usize,
+    max_merge_branches: usize,
+    max_merged_logs: usize,
 }
 
 impl LogFetcher {
@@ -311,6 +754,8 @@ impl LogFetcher {
             provider,
             max_blocks_per_request,
             max_concurrent_requests: 4, // Default concurrency limit
+            max_merge_branches: DEFAULT_MAX_MERGE_BRANCHES,
+            max_merged_logs: DEFAULT_MAX_MERGED_LOGS,
         }
     }
 
@@ -321,6 +766,22 @@ impl LogFetcher {
     #[must_use]
     pub fn with_concurrency(mut self, max_concurrent: usize) -> Self {
         self.max_concurrent_requests = max_concurrent.min(MAX_CONCURRENT_REQUESTS_CAP);
+        self
+    }
+
+    /// Configure the streaming merge budget.
+    ///
+    /// `max_merge_branches` caps how many leaf responses one merge wave holds
+    /// (and how many planned leaf branches a splittable block range may fan out
+    /// before being split); `max_merged_logs` caps the logs one splittable
+    /// `LogChunk` carries. A splittable range whose buffers would exceed either
+    /// budget is replaced by its two halves rather than yielded whole. A
+    /// single-block range is irreducible and is yielded whole even when its
+    /// node response set exceeds either budget.
+    #[must_use]
+    pub fn with_merge_budget(mut self, max_merge_branches: usize, max_merged_logs: usize) -> Self {
+        self.max_merge_branches = max_merge_branches;
+        self.max_merged_logs = max_merged_logs;
         self
     }
 
@@ -417,16 +878,226 @@ impl LogFetcher {
             all_logs.extend(logs);
         }
 
-        // Sort by (block_number, log_index) for deterministic ordering
-        all_logs.sort_by(|a, b| {
-            let a_block = a.block_number.unwrap_or(0);
-            let b_block = b.block_number.unwrap_or(0);
-            a_block
-                .cmp(&b_block)
-                .then_with(|| a.log_index.unwrap_or(0).cmp(&b.log_index.unwrap_or(0)))
-        });
+        sort_logs_canonically(&mut all_logs);
 
         Ok(all_logs)
+    }
+
+    /// Stream logs across a block range as ordered canonical [`LogChunk`]s.
+    ///
+    /// Each chunk is a merged canonical unit covering one contiguous block
+    /// range; all address-cap and result-cap splits inside it are k-way merged
+    /// by `(block_number, log_index)` before the callback sees it. Chunks are
+    /// yielded strictly in ascending block order even when the bounded in-flight
+    /// requests finish out of order.
+    ///
+    /// Memory is bounded by the configured request window
+    /// (`with_concurrency`), which caps `in_flight + ready` chunk slots: a slow
+    /// leading chunk keeps at most the window's completed out-of-order chunks in
+    /// the ready buffer because a completed chunk does not free its slot for a
+    /// new range until it is emitted. The per-merge branch/log budget
+    /// (`with_merge_budget`) bounds each splittable chunk to `max_merged_logs`
+    /// logs and each merge wave to `max_merge_branches` leaf responses. A block
+    /// range that would exceed the merge budget is split in half and re-fetched;
+    /// a single-block range is irreducible and is yielded whole, so it may carry
+    /// more than `max_merged_logs` (or more leaf branches than
+    /// `max_merge_branches`) when the node's own response set does.
+    ///
+    /// The callback returns [`ControlFlow::Break`] to stop the stream early. On
+    /// early stop or a provider/header error every in-flight task is aborted and
+    /// drained before returning, so no spawned request task outlives the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProviderError::InvalidBlockRange` if `from_block > to_block`,
+    /// `ProviderError::InvalidParams` for a zero block/budget/concurrency
+    /// setting, malformed filter inputs, any provider failure from a leaf or
+    /// boundary read, and `ProviderError::InvalidResponse` when a boundary
+    /// header is missing/malformed or a log disagrees with its chunk boundary.
+    #[expect(clippy::too_many_lines)]
+    pub async fn stream_logs<F>(
+        &self,
+        from_block: u64,
+        to_block: u64,
+        addresses: Option<Vec<String>>,
+        topics: Option<Vec<Vec<String>>>,
+        mut on_chunk: F,
+    ) -> ProviderResult<()>
+    where
+        F: FnMut(LogChunk) -> ControlFlow<()>,
+    {
+        if from_block > to_block {
+            return Err(ProviderError::InvalidBlockRange {
+                from: from_block,
+                to: to_block,
+            });
+        }
+        if self.max_blocks_per_request == 0 {
+            return Err(ProviderError::InvalidParams {
+                message: "max_blocks_per_request must be greater than 0".to_string(),
+            });
+        }
+        if self.max_concurrent_requests == 0 {
+            return Err(ProviderError::InvalidParams {
+                message: "max_concurrent_requests must be greater than 0".to_string(),
+            });
+        }
+        if self.max_merge_branches == 0 {
+            return Err(ProviderError::InvalidParams {
+                message: "max_merge_branches must be greater than 0".to_string(),
+            });
+        }
+        if self.max_merged_logs == 0 {
+            return Err(ProviderError::InvalidParams {
+                message: "max_merged_logs must be greater than 0".to_string(),
+            });
+        }
+
+        let base_filter = Arc::new(LogFilter::new(from_block, to_block, addresses, topics)?);
+        let address_chunks: Arc<Vec<Arc<[Address]>>> = Arc::new(
+            if base_filter.addresses.len() <= DEFAULT_MAX_ADDRESSES_PER_FILTER {
+                vec![Arc::clone(&base_filter.addresses)]
+            } else {
+                base_filter
+                    .addresses
+                    .chunks(DEFAULT_MAX_ADDRESSES_PER_FILTER)
+                    .map(Arc::from)
+                    .collect()
+            },
+        );
+
+        let chain_id = self.provider.get_chain_id().await?;
+        self.provider.bind_to_chain(chain_id).await?;
+
+        let mut pending: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut next_unscheduled: Option<u64> = Some(from_block);
+        let mut next_emit: Option<u64> = Some(from_block);
+        let mut ready: BTreeMap<u64, LogChunk> = BTreeMap::new();
+        let mut in_flight: tokio::task::JoinSet<(u64, u64, ProviderResult<Option<LogChunk>>)> =
+            tokio::task::JoinSet::new();
+
+        loop {
+            let mut stopped = false;
+            while let Some(expected) = next_emit {
+                let Some(chunk) = ready.remove(&expected) else {
+                    break;
+                };
+                let end = chunk.to_block();
+                let flow = on_chunk(chunk);
+                next_emit = end.checked_add(1);
+                if flow.is_break() {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                drain_join_set(&mut in_flight).await;
+                return Ok(());
+            }
+
+            while in_flight.len() + ready.len() < self.max_concurrent_requests {
+                if pending.is_empty() {
+                    let Some(start) = next_unscheduled else {
+                        break;
+                    };
+                    if start > to_block {
+                        next_unscheduled = None;
+                        break;
+                    }
+                    let end = start
+                        .saturating_add(self.max_blocks_per_request - 1)
+                        .min(to_block);
+                    pending.insert(start, end);
+                    next_unscheduled = end.checked_add(1);
+                }
+                let Some((start, end)) = pending.pop_first() else {
+                    break;
+                };
+                let provider = Arc::clone(&self.provider);
+                let base_filter = Arc::clone(&base_filter);
+                let address_chunks = Arc::clone(&address_chunks);
+                let budget = StreamMergeBudget {
+                    max_branches: self.max_merge_branches,
+                    max_logs: self.max_merged_logs,
+                };
+                in_flight.spawn(async move {
+                    let result: ProviderResult<Option<LogChunk>> = async {
+                        let Some(logs) = fetch_range_bounded(
+                            &provider,
+                            &base_filter,
+                            &address_chunks,
+                            start,
+                            end,
+                            budget,
+                            start < end,
+                        )
+                        .await?
+                        else {
+                            return Ok(None);
+                        };
+                        let first = boundary_link(&provider, chain_id, start).await?;
+                        let last = if end == start {
+                            first
+                        } else {
+                            boundary_link(&provider, chain_id, end).await?
+                        };
+                        validate_boundary_logs(&logs, start, end, &first, &last)?;
+                        Ok(Some(LogChunk {
+                            from_block: start,
+                            to_block: end,
+                            logs,
+                            first_block: first,
+                            last_block: last,
+                        }))
+                    }
+                    .await;
+                    (start, end, result)
+                });
+            }
+
+            if in_flight.is_empty() {
+                if pending.is_empty() && next_unscheduled.is_none() && ready.is_empty() {
+                    break;
+                }
+                return Err(ProviderError::Other {
+                    message: "log stream stalled with buffered chunks ahead of the next range"
+                        .to_string(),
+                });
+            }
+            let Some(joined) = in_flight.join_next().await else {
+                break;
+            };
+            match joined {
+                Err(error) => {
+                    drain_join_set(&mut in_flight).await;
+                    return Err(ProviderError::Other {
+                        message: format!("Task join error: {error}"),
+                    });
+                }
+                Ok((_, _, Err(error))) => {
+                    drain_join_set(&mut in_flight).await;
+                    return Err(error);
+                }
+                Ok((start, end, Ok(None))) => {
+                    if start < end {
+                        let midpoint = start + (end - start) / 2;
+                        pending.insert(start, midpoint);
+                        pending.insert(midpoint + 1, end);
+                    } else {
+                        drain_join_set(&mut in_flight).await;
+                        return Err(ProviderError::Other {
+                            message: format!(
+                                "merge budget rejected irreducible block range {start}..={end}"
+                            ),
+                        });
+                    }
+                }
+                Ok((start, _, Ok(Some(chunk)))) => {
+                    ready.insert(start, chunk);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1176,6 +1847,782 @@ mod tests {
             recorded,
             vec![(100, 100, 1)],
             "the singleton request is tried exactly once"
+        );
+    }
+
+    // ── Streaming API test support ─────────────────────────────────────
+
+    use std::ops::ControlFlow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    type StreamLogsScript = dyn Fn(u64, u64, usize) -> StreamLogsReply + Send + Sync;
+    type StreamHeaderScript = dyn Fn(u64) -> Option<(B256, B256)> + Send + Sync;
+
+    #[derive(Clone)]
+    struct StreamLogsReply {
+        result: Result<Vec<Log>, (i64, String)>,
+        delay_ms: u64,
+        hang: bool,
+    }
+
+    impl StreamLogsReply {
+        fn logs(logs: Vec<Log>) -> Self {
+            Self {
+                result: Ok(logs),
+                delay_ms: 0,
+                hang: false,
+            }
+        }
+
+        fn error(code: i64, message: &str) -> Self {
+            Self {
+                result: Err((code, message.to_string())),
+                delay_ms: 0,
+                hang: false,
+            }
+        }
+
+        fn delayed(mut self, delay_ms: u64) -> Self {
+            self.delay_ms = delay_ms;
+            self
+        }
+
+        fn hanging() -> Self {
+            Self {
+                result: Ok(Vec::new()),
+                delay_ms: 0,
+                hang: true,
+            }
+        }
+    }
+
+    fn stream_hash(block: u64) -> B256 {
+        let mut bytes = [0_u8; 32];
+        bytes[0] = 0xa5;
+        bytes[24..].copy_from_slice(&block.to_be_bytes());
+        B256::from(bytes)
+    }
+
+    fn stream_parent_hash(block: u64) -> B256 {
+        if block == 0 {
+            B256::ZERO
+        } else {
+            stream_hash(block - 1)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum StreamRequest {
+        Logs(u64, u64, usize),
+        Block(u64),
+        ChainId,
+    }
+
+    struct ActiveGuard {
+        active: Arc<AtomicUsize>,
+    }
+
+    impl ActiveGuard {
+        fn enter(active: Arc<AtomicUsize>, max_active: &AtomicUsize) -> Self {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(now, Ordering::SeqCst);
+            Self { active }
+        }
+    }
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone)]
+    struct StreamingStub {
+        logs_script: Arc<StreamLogsScript>,
+        header_script: Arc<StreamHeaderScript>,
+        requests: Arc<Mutex<Vec<StreamRequest>>>,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+
+    impl StreamingStub {
+        fn provider(
+            logs_script: impl Fn(u64, u64, usize) -> StreamLogsReply + Send + Sync + 'static,
+            header_script: impl Fn(u64) -> Option<(B256, B256)> + Send + Sync + 'static,
+        ) -> (AlloyProvider, Self) {
+            let stub = Self {
+                logs_script: Arc::new(logs_script),
+                header_script: Arc::new(header_script),
+                requests: Arc::new(Mutex::new(Vec::new())),
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+            };
+            let client = ClientBuilder::default().transport(stub.clone(), true);
+            let root: RootProvider = RootProvider::new(client);
+            (AlloyProvider::from_provider(Arc::new(root)), stub)
+        }
+
+        fn with_block_chain(
+            logs_script: impl Fn(u64, u64, usize) -> StreamLogsReply + Send + Sync + 'static,
+        ) -> (AlloyProvider, Self) {
+            Self::provider(logs_script, |number| {
+                Some((stream_hash(number), stream_parent_hash(number)))
+            })
+        }
+
+        fn log_requests(&self) -> Vec<(u64, u64, usize)> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|request| match request {
+                    StreamRequest::Logs(from, to, addresses) => Some((*from, *to, *addresses)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn block_requests(&self) -> Vec<u64> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|request| match request {
+                    StreamRequest::Block(number) => Some(*number),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn max_active(&self) -> usize {
+            self.max_active.load(Ordering::SeqCst)
+        }
+
+        fn active(&self) -> usize {
+            self.active.load(Ordering::SeqCst)
+        }
+    }
+
+    fn stream_request_range(req: &SerializedRequest) -> (u64, u64, usize) {
+        let raw = req.params().expect("eth_getLogs params");
+        let params: Value = serde_json::from_str(raw.get()).expect("params json");
+        let filter = params.get(0).expect("filter object");
+        let parse = |field: &str| -> u64 {
+            let text = filter
+                .get(field)
+                .and_then(Value::as_str)
+                .expect("block quantity string");
+            let digits = text.strip_prefix("0x").expect("0x-prefixed block quantity");
+            u64::from_str_radix(digits, 16).expect("hex block quantity")
+        };
+        let address_count = match filter.get("address") {
+            Some(Value::String(_)) => 1,
+            Some(Value::Array(addresses)) => addresses.len(),
+            _ => 0,
+        };
+        (parse("fromBlock"), parse("toBlock"), address_count)
+    }
+
+    fn stream_request_block(req: &SerializedRequest) -> u64 {
+        let raw = req.params().expect("eth_getBlockByNumber params");
+        let params: Value = serde_json::from_str(raw.get()).expect("params json");
+        let text = params
+            .get(0)
+            .and_then(Value::as_str)
+            .expect("block tag string");
+        let digits = text.strip_prefix("0x").expect("0x-prefixed block tag");
+        u64::from_str_radix(digits, 16).expect("hex block tag")
+    }
+
+    async fn stream_respond(req: SerializedRequest, stub: StreamingStub) -> Response {
+        let method = req.method().to_string();
+        let payload = match method.as_str() {
+            "eth_chainId" => {
+                stub.requests.lock().unwrap().push(StreamRequest::ChainId);
+                ResponsePayload::Success(
+                    serde_json::value::to_raw_value(&serde_json::json!("0x1"))
+                        .expect("chain id encode"),
+                )
+            }
+            "eth_getLogs" => {
+                let (from_block, to_block, address_count) = stream_request_range(&req);
+                stub.requests.lock().unwrap().push(StreamRequest::Logs(
+                    from_block,
+                    to_block,
+                    address_count,
+                ));
+                let reply = (stub.logs_script)(from_block, to_block, address_count);
+                if reply.delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(reply.delay_ms)).await;
+                }
+                if reply.hang {
+                    std::future::pending::<()>().await;
+                }
+                match reply.result {
+                    Ok(logs) => ResponsePayload::Success(
+                        serde_json::value::to_raw_value(&logs).expect("logs encode"),
+                    ),
+                    Err((code, message)) => ResponsePayload::Failure(ErrorPayload {
+                        code,
+                        message: message.into(),
+                        data: None,
+                    }),
+                }
+            }
+            "eth_getBlockByNumber" => {
+                let number = stream_request_block(&req);
+                stub.requests
+                    .lock()
+                    .unwrap()
+                    .push(StreamRequest::Block(number));
+                match (stub.header_script)(number) {
+                    Some((hash, parent)) => ResponsePayload::Success(
+                        serde_json::value::to_raw_value(&serde_json::json!({
+                            "number": format!("0x{number:x}"),
+                            "hash": hash,
+                            "parentHash": parent,
+                        }))
+                        .expect("header encode"),
+                    ),
+                    None => ResponsePayload::Success(
+                        serde_json::value::to_raw_value(&Value::Null).expect("null encode"),
+                    ),
+                }
+            }
+            other => panic!("unexpected streaming stub method: {other}"),
+        };
+        Response {
+            id: req.id().clone(),
+            payload,
+        }
+    }
+
+    impl tower::Service<RequestPacket> for StreamingStub {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: RequestPacket) -> Self::Future {
+            let stub = self.clone();
+            Box::pin(async move {
+                let guard = ActiveGuard::enter(Arc::clone(&stub.active), &stub.max_active);
+                let response = match req {
+                    RequestPacket::Single(one) => {
+                        ResponsePacket::Single(stream_respond(one, stub.clone()).await)
+                    }
+                    RequestPacket::Batch(many) => {
+                        let mut responses = Vec::with_capacity(many.len());
+                        for one in many {
+                            responses.push(stream_respond(one, stub.clone()).await);
+                        }
+                        ResponsePacket::Batch(responses)
+                    }
+                };
+                drop(guard);
+                Ok(response)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_logs_orders_chunks_despite_out_of_order_completion() {
+        let (provider, stub) = StreamingStub::with_block_chain(|from, to, _addresses| {
+            let reply =
+                StreamLogsReply::logs(vec![log_at(to, 1), log_at(from, 0), log_at(from, 2)]);
+            if from == 100 {
+                reply.delayed(30)
+            } else {
+                reply
+            }
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(2);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 119, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the scripted provider answers every chunk");
+
+        assert_eq!(chunks.len(), 2, "two bounded block chunks are yielded");
+        assert_eq!((chunks[0].from_block(), chunks[0].to_block()), (100, 109));
+        assert_eq!((chunks[1].from_block(), chunks[1].to_block()), (110, 119));
+        let first_logs: Vec<(u64, u64)> = chunks[0]
+            .logs()
+            .iter()
+            .map(|log| (log.block_number.unwrap(), log.log_index.unwrap()))
+            .collect();
+        assert_eq!(
+            first_logs,
+            vec![(100, 0), (100, 2), (109, 1)],
+            "the chunk is canonical-sorted even when the provider returned it out of order"
+        );
+        assert_eq!(
+            chunks[0].last_block().block_hash(),
+            stream_hash(109),
+            "the envelope closes at the last block's canonical hash"
+        );
+        assert_eq!(
+            chunks[1].first_block().parent_hash(),
+            stream_hash(109),
+            "the next chunk's first block links to the previous chunk's last block"
+        );
+        assert!(
+            chunks[1].continues_from(&chunks[0]).is_ok(),
+            "contiguous chunks form one canonical ancestry"
+        );
+        let mut requested = stub.log_requests();
+        requested.sort_unstable();
+        assert_eq!(requested, vec![(100, 109, 0), (110, 119, 0)]);
+        assert_eq!(
+            chunks[0].first_block().parent_hash(),
+            stream_hash(99),
+            "the first chunk's first block names its own parent"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_logs_merges_result_cap_split_children_in_canonical_order() {
+        let (provider, stub) = StreamingStub::with_block_chain(|from, to, _addresses| {
+            if from == 100 && to == 109 {
+                return StreamLogsReply::error(
+                    -32_602,
+                    "query exceeds max results 20000, retry with the range 100-104",
+                );
+            }
+            if from == 100 {
+                StreamLogsReply::logs(vec![log_at(104, 2), log_at(100, 4), log_at(100, 1)])
+            } else {
+                StreamLogsReply::logs(vec![log_at(105, 0), log_at(104, 1)])
+            }
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(1);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 109, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the split children supply every log");
+
+        assert_eq!(chunks.len(), 1, "the top-level range stays one envelope");
+        let pairs: Vec<(u64, u64)> = chunks[0]
+            .logs()
+            .iter()
+            .map(|log| (log.block_number.unwrap(), log.log_index.unwrap()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![(100, 1), (100, 4), (104, 1), (104, 2), (105, 0)]
+        );
+        assert_eq!(
+            stub.log_requests(),
+            vec![(100, 109, 0), (100, 104, 0), (105, 109, 0)],
+            "the parent cap error splits into both halves once"
+        );
+        assert_eq!(chunks[0].first_block().block_hash(), stream_hash(100));
+        assert_eq!(chunks[0].last_block().block_hash(), stream_hash(109));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_address_cap_interleaves_over_1000_addresses() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (provider, stub) = StreamingStub::with_block_chain(move |_from, _to, address_count| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            match (call, address_count) {
+                (0, 1_000) => StreamLogsReply::logs(vec![log_at(100, 10)]),
+                (1, 1_000) => StreamLogsReply::logs(vec![log_at(100, 5)]),
+                (2, 1) => StreamLogsReply::logs(vec![]),
+                other => panic!("unexpected address chunk: {other:?}"),
+            }
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(1);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 100, Some(addresses(2_001)), None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the proactive address chunks merge into one chunk");
+
+        assert_eq!(
+            stub.log_requests(),
+            vec![(100, 100, 1_000), (100, 100, 1_000), (100, 100, 1)],
+            "addresses over 1000 are split before the first request"
+        );
+        assert_eq!(chunks.len(), 1);
+        let indices: Vec<u64> = chunks[0]
+            .logs()
+            .iter()
+            .map(|log| log.log_index.unwrap())
+            .collect();
+        assert_eq!(
+            indices,
+            vec![5, 10],
+            "the second address chunk's lower log_index merges before the first chunk's"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_logs_splits_address_cap_children() {
+        let (provider, stub) = StreamingStub::with_block_chain(|_from, _to, address_count| {
+            if address_count > 1 {
+                return StreamLogsReply::error(-32_602, "query exceeds max addresses 1");
+            }
+            StreamLogsReply::logs(vec![log_at(100, address_count as u64)])
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(1);
+
+        let mut logs = Vec::new();
+        fetcher
+            .stream_logs(100, 100, Some(addresses(4)), None, |chunk| {
+                logs.extend(chunk.into_logs());
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the address-cap error splits down to singletons");
+
+        assert_eq!(
+            stub.log_requests(),
+            vec![
+                (100, 100, 4),
+                (100, 100, 2),
+                (100, 100, 1),
+                (100, 100, 1),
+                (100, 100, 2),
+                (100, 100, 1),
+                (100, 100, 1),
+            ],
+            "each address-cap refusal splits the address set in half"
+        );
+        assert_eq!(logs.len(), 4, "every leaf supplies its log");
+    }
+
+    #[tokio::test]
+    async fn stream_logs_splits_block_range_when_branch_fanout_exceeds_budget() {
+        let (provider, _stub) = StreamingStub::with_block_chain(|from, to, _addresses| {
+            if from < to {
+                return StreamLogsReply::error(-32_602, "query exceeds max results 20000");
+            }
+            StreamLogsReply::logs(vec![log_at(from, 0)])
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 4)
+            .with_concurrency(1)
+            .with_merge_budget(2, 100);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 103, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the oversized fan-out range splits into two fitting units");
+
+        let spans: Vec<(u64, u64)> = chunks
+            .iter()
+            .map(|chunk| (chunk.from_block(), chunk.to_block()))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![(100, 101), (102, 103)],
+            "the block range is split proactively when its fan-out exceeds the branch budget"
+        );
+        assert!(chunks[1].continues_from(&chunks[0]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stream_logs_bounds_in_flight_window_and_merged_logs_budget() {
+        let (provider, stub) = StreamingStub::with_block_chain(|from, to, _addresses| {
+            let mut logs = Vec::new();
+            for block in from..=to {
+                for index in 0..3 {
+                    logs.push(log_at(block, index));
+                }
+            }
+            StreamLogsReply::logs(logs).delayed(10)
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 4)
+            .with_concurrency(2)
+            .with_merge_budget(8, 4);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 107, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the budget splits oversized ranges down to single blocks");
+
+        assert_eq!(
+            chunks.len(),
+            8,
+            "every single-block unit fits the log budget"
+        );
+        for (offset, chunk) in chunks.iter().enumerate() {
+            let expected = 100 + offset as u64;
+            assert_eq!((chunk.from_block(), chunk.to_block()), (expected, expected));
+            assert_eq!(chunk.logs().len(), 3);
+            assert!(chunk.logs().len() <= 4, "no chunk exceeds max_merged_logs");
+            if offset > 0 {
+                assert!(chunk.continues_from(&chunks[offset - 1]).is_ok());
+            }
+        }
+        assert_eq!(
+            stub.max_active(),
+            2,
+            "the in-flight window never exceeds the configured concurrency and uses both slots"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_logs_early_stop_aborts_in_flight_work() {
+        let (provider, stub) = StreamingStub::with_block_chain(|from, _to, _addresses| {
+            if from == 100 {
+                StreamLogsReply::logs(vec![log_at(100, 0)])
+            } else {
+                StreamLogsReply::hanging()
+            }
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 1).with_concurrency(2);
+
+        let mut seen = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetcher.stream_logs(100, 102, None, None, |chunk| {
+                seen.push(chunk.from_block());
+                ControlFlow::Break(())
+            }),
+        )
+        .await
+        .expect("early stop returns promptly");
+        result.expect("early stop is an Ok return");
+
+        assert_eq!(seen, vec![100]);
+        assert_eq!(
+            stub.active(),
+            0,
+            "the aborted in-flight request released its slot before return"
+        );
+        assert!(
+            !stub.log_requests().iter().any(|(from, _, _)| *from == 102),
+            "no new range is spawned after the callback stops the stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_logs_propagates_provider_error_and_stops_other_work() {
+        let (provider, stub) = StreamingStub::with_block_chain(|from, _to, _addresses| {
+            if from == 100 {
+                StreamLogsReply::error(-32_601, "method not found")
+            } else {
+                StreamLogsReply::hanging()
+            }
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 1).with_concurrency(2);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetcher.stream_logs(100, 101, None, None, |_chunk| ControlFlow::Continue(())),
+        )
+        .await
+        .expect("the provider error returns promptly")
+        .expect_err("a non-cap provider error propagates");
+
+        match error {
+            ProviderError::RpcError { code, message } => {
+                assert_eq!(code, -32_601);
+                assert!(message.contains("method not found"));
+            }
+            other => panic!("expected the unchanged RpcError, got {other:?}"),
+        }
+        assert_eq!(stub.active(), 0, "the sibling in-flight request is aborted");
+    }
+
+    #[tokio::test]
+    async fn stream_logs_empty_chunks_carry_canonical_lineage_continuity() {
+        let (provider, stub) =
+            StreamingStub::with_block_chain(|_from, _to, _addresses| StreamLogsReply::logs(vec![]));
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(1);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 119, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("empty ranges still produce lineage-bearing envelopes");
+
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|chunk| chunk.logs().is_empty()));
+        assert_eq!(chunks[0].first_block().block_hash(), stream_hash(100));
+        assert_eq!(chunks[0].last_block().block_hash(), stream_hash(109));
+        assert_eq!(chunks[1].first_block().block_hash(), stream_hash(110));
+        assert_eq!(
+            chunks[1].first_block().parent_hash(),
+            stream_hash(109),
+            "the empty second chunk links to the first chunk's last block"
+        );
+        assert!(chunks[1].continues_from(&chunks[0]).is_ok());
+        let mut boundaries = stub.block_requests();
+        boundaries.sort_unstable();
+        assert_eq!(boundaries, vec![100, 109, 110, 119]);
+    }
+
+    #[tokio::test]
+    async fn stream_logs_changed_boundary_is_observable_by_continuity_check() {
+        let (provider, _stub) = StreamingStub::provider(
+            |_from, _to, _addresses| StreamLogsReply::logs(vec![]),
+            |number| {
+                let parent = if number == 110 {
+                    stream_hash(108)
+                } else {
+                    stream_parent_hash(number)
+                };
+                Some((stream_hash(number), parent))
+            },
+        );
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(1);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 119, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the envelopes are emitted with the changed boundary evidence");
+
+        let error = chunks[1]
+            .continues_from(&chunks[0])
+            .expect_err("the changed parent hash breaks the chunk ancestry");
+        assert!(matches!(
+            error,
+            AnchorLinkError::ParentHashMismatch { expected, actual }
+                if expected == stream_hash(109) && actual == stream_hash(108)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_missing_boundary_header_is_an_error() {
+        let (provider, _stub) = StreamingStub::provider(
+            |_from, _to, _addresses| StreamLogsReply::logs(vec![]),
+            |number| {
+                if number == 109 {
+                    None
+                } else {
+                    Some((stream_hash(number), stream_parent_hash(number)))
+                }
+            },
+        );
+        let fetcher = LogFetcher::new(Arc::new(provider), 10).with_concurrency(1);
+
+        let error = fetcher
+            .stream_logs(100, 109, None, None, |_chunk| ControlFlow::Continue(()))
+            .await
+            .expect_err("an unanchored boundary is refused");
+
+        assert!(matches!(
+            error,
+            ProviderError::InvalidResponse { message }
+                if message.contains("block 109")
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_logs_anchors_genesis_block_zero() {
+        let (provider, _stub) =
+            StreamingStub::with_block_chain(|_from, _to, _addresses| StreamLogsReply::logs(vec![]));
+        let fetcher = LogFetcher::new(Arc::new(provider), 1).with_concurrency(1);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(0, 1, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("block 0's zero parent hash is a valid genesis boundary");
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].first_block().block_number(), 0);
+        assert_eq!(chunks[0].first_block().block_hash(), stream_hash(0));
+        assert_eq!(chunks[0].first_block().parent_hash(), B256::ZERO);
+        assert_eq!(chunks[1].first_block().parent_hash(), stream_hash(0));
+        assert!(chunks[1].continues_from(&chunks[0]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn stream_logs_bounds_ready_buffer_while_leading_chunk_is_slow() {
+        let (provider, stub) = StreamingStub::with_block_chain(|from, _to, _addresses| {
+            let reply = StreamLogsReply::logs(vec![log_at(from, 0)]);
+            if from == 100 {
+                reply.delayed(40)
+            } else {
+                reply
+            }
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 1).with_concurrency(2);
+
+        let mut chunks = Vec::new();
+        let mut emitted = 0usize;
+        let mut peak_outstanding = 0usize;
+        fetcher
+            .stream_logs(100, 109, None, None, |chunk| {
+                chunks.push(chunk);
+                emitted += 1;
+                let issued = stub.log_requests().len();
+                peak_outstanding = peak_outstanding.max(issued.saturating_sub(emitted));
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("the slow leading chunk still streams the whole range in order");
+
+        assert_eq!(chunks.len(), 10);
+        let spans: Vec<u64> = chunks.iter().map(LogChunk::from_block).collect();
+        assert_eq!(spans, (100..=109).collect::<Vec<_>>());
+        assert!(
+            peak_outstanding <= 2,
+            "completed-but-unemitted chunks stay within the configured window, peak={peak_outstanding}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_logs_irreducible_single_block_may_exceed_merge_budget() {
+        let (provider, _stub) = StreamingStub::with_block_chain(|_from, _to, _addresses| {
+            StreamLogsReply::logs(vec![log_at(100, 0), log_at(100, 1), log_at(100, 2)])
+        });
+        let fetcher = LogFetcher::new(Arc::new(provider), 10)
+            .with_concurrency(1)
+            .with_merge_budget(16, 1);
+
+        let mut chunks = Vec::new();
+        fetcher
+            .stream_logs(100, 100, None, None, |chunk| {
+                chunks.push(chunk);
+                ControlFlow::Continue(())
+            })
+            .await
+            .expect("an irreducible single-block range is yielded whole");
+
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            chunks[0].logs().len(),
+            3,
+            "the documented single-block exception yields all logs despite max_merged_logs=1"
         );
     }
 }

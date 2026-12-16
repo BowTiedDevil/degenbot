@@ -50,6 +50,7 @@ impl CommandReport {
                 .max(),
             Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
             Self::Pool(PoolReport::Status { snapshot, .. }) => snapshot.disposition(),
+            Self::Pool(PoolReport::AdoptLegacy(report)) => report.exit_disposition(),
             _ => None,
         }
     }
@@ -707,6 +708,8 @@ pub enum PoolReport {
         /// The named divergences (empty = GREEN).
         divergences: Vec<degenbot_pool_updater::LiquidityDivergence>,
     },
+    /// `pool adopt-legacy`: the deterministic adoption/recovery report.
+    AdoptLegacy(PoolAdoptLegacyReport),
 }
 
 impl PoolReport {
@@ -754,8 +757,130 @@ impl PoolReport {
                 block_number,
                 divergences,
             } => verification_lines(pool, *family, *block_number, divergences),
+            Self::AdoptLegacy(report) => {
+                vec![crate::operator::render_json_sorted(Some(
+                    &pool_adopt_legacy_json(report),
+                ))]
+            }
         }
     }
+}
+
+/// One refusal entry in the `pool adopt-legacy` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionRefusalReport {
+    pub subject: Option<String>,
+    pub class: &'static str,
+    pub reason: String,
+    pub scope: &'static str,
+}
+
+/// The baseline outcome portion of the `pool adopt-legacy` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionBaselineReport {
+    pub block: u64,
+    pub hash: String,
+    pub source: &'static str,
+    pub already_present: bool,
+}
+
+/// The resolution outcome portion of the `pool adopt-legacy` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionResolutionReport {
+    pub preserved_count: i64,
+    pub reset_count: i64,
+    pub cleared_staged_evidence: bool,
+    pub cleared_baseline: bool,
+}
+
+/// The `pool adopt-legacy` report (ADR-119 W6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolAdoptLegacyReport {
+    pub mode: &'static str,
+    pub dry_run: bool,
+    pub chain_id: i64,
+    pub exchange_id: Option<i64>,
+    pub name: String,
+    pub evidence_source: Option<&'static str>,
+    pub marker_block: Option<u64>,
+    pub marker_hash: Option<String>,
+    pub canonical_verification: Option<&'static str>,
+    pub adoptable_count: u64,
+    pub pending_count: u64,
+    pub resnapshot_required_count: u64,
+    pub refusals: Vec<AdoptionRefusalReport>,
+    pub baseline: Option<AdoptionBaselineReport>,
+    pub resolution: Option<AdoptionResolutionReport>,
+}
+
+impl PoolAdoptLegacyReport {
+    /// The terminal disposition for a whole-run refusal, if any.
+    #[must_use]
+    pub fn exit_disposition(&self) -> Option<TerminalDisposition> {
+        let refusal = self
+            .refusals
+            .iter()
+            .find(|refusal| refusal.scope == "whole_run")?;
+        match refusal.class {
+            "canonical_unavailable" => Some(TerminalDisposition::Retryable),
+            "schema_migration_required" => Some(TerminalDisposition::InterventionRequired),
+            _ => Some(TerminalDisposition::OperatorActionRequired),
+        }
+    }
+}
+
+fn pool_adopt_legacy_json(report: &PoolAdoptLegacyReport) -> Value {
+    let refusals: Vec<Value> = report
+        .refusals
+        .iter()
+        .map(|refusal| {
+            json!({
+                "subject": refusal.subject,
+                "class": refusal.class,
+                "reason": refusal.reason,
+                "scope": refusal.scope,
+            })
+        })
+        .collect();
+    let baseline = report.baseline.as_ref().map_or(Value::Null, |baseline| {
+        json!({
+            "label": "legacy_baseline",
+            "block": baseline.block,
+            "hash": baseline.hash,
+            "source": baseline.source,
+            "alreadyPresent": baseline.already_present,
+        })
+    });
+    let resolution = report
+        .resolution
+        .as_ref()
+        .map_or(Value::Null, |resolution| {
+            json!({
+                "label": "resolved_by_resnapshot",
+                "preservedCount": resolution.preserved_count,
+                "resetCount": resolution.reset_count,
+                "clearedStagedEvidence": resolution.cleared_staged_evidence,
+                "clearedBaseline": resolution.cleared_baseline,
+            })
+        });
+    json!({
+        "command": "pool adopt-legacy",
+        "mode": report.mode,
+        "dryRun": report.dry_run,
+        "chainId": report.chain_id,
+        "exchangeId": report.exchange_id,
+        "name": report.name,
+        "evidenceSource": report.evidence_source,
+        "markerBlock": report.marker_block,
+        "markerHash": report.marker_hash,
+        "canonicalVerification": report.canonical_verification,
+        "adoptableCount": report.adoptable_count,
+        "pendingCount": report.pending_count,
+        "resnapshotRequiredCount": report.resnapshot_required_count,
+        "refusals": refusals,
+        "baseline": baseline,
+        "resolution": resolution,
+    })
 }
 
 /// The lines for a coordinator-driven `pool update`: the derived per-pool state
@@ -2343,6 +2468,38 @@ fn insert_discovery_liquidity(map: &mut Map<String, Value>, sync: Option<&Exchan
             json!(sync.discovery.scanned_hash),
         );
         map.insert("discovery_origin".to_string(), json!(sync.discovery.origin));
+        map.insert(
+            "legacy_baseline_block".to_string(),
+            json!(sync.discovery.legacy_baseline_block),
+        );
+        map.insert(
+            "legacy_baseline_hash".to_string(),
+            json!(sync.discovery.legacy_baseline_hash),
+        );
+        map.insert(
+            "legacy_baseline_source".to_string(),
+            json!(sync.discovery.legacy_baseline_source),
+        );
+        map.insert(
+            "legacy_baseline_verification".to_string(),
+            json!(sync.discovery.legacy_baseline_verification),
+        );
+        map.insert(
+            "legacy_baseline_invalidated".to_string(),
+            json!(sync.discovery.legacy_baseline_invalidated),
+        );
+        map.insert(
+            "legacy_adoption_required".to_string(),
+            json!(sync.discovery.legacy_adoption_required),
+        );
+        map.insert(
+            "resolved_by_resnapshot".to_string(),
+            json!(sync.discovery.resolved_by_resnapshot),
+        );
+        map.insert(
+            "baseline_covered".to_string(),
+            json!(sync.discovery.baseline_covered),
+        );
         map.insert("total_pools".to_string(), json!(sync.liquidity.total_pools));
         map.insert(
             "pending_pools".to_string(),
@@ -2386,6 +2543,14 @@ fn insert_discovery_liquidity(map: &mut Map<String, Value>, sync: Option<&Exchan
             "discovery_scanned_block",
             "discovery_scanned_hash",
             "discovery_origin",
+            "legacy_baseline_block",
+            "legacy_baseline_hash",
+            "legacy_baseline_source",
+            "legacy_baseline_verification",
+            "legacy_baseline_invalidated",
+            "legacy_adoption_required",
+            "resolved_by_resnapshot",
+            "baseline_covered",
             "total_pools",
             "pending_pools",
             "missing_cursor_pools",

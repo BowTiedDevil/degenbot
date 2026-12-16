@@ -21,8 +21,9 @@ use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    DbPoolSyncStore, PoolSyncAdapter, PoolSyncCoordinator, StepOutcome, V2AdapterSpec,
-    V2EventPayload, V2PoolAdapter, V3AdapterSpec, V3EventPayload, V3PoolAdapter,
+    CoordinatorTrace, DbPoolSyncStore, PoolSyncAdapter, PoolSyncCoordinator, ScanSpool,
+    ScanSpoolCodec, SpoolSubjectKey, StepOutcome, V2AdapterSpec, V2EventPayload, V2PoolAdapter,
+    V3AdapterSpec, V3EventPayload, V3PoolAdapter,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -956,5 +957,467 @@ fn a_removed_creation_restart_leaves_the_named_row_pending_for_both_families() {
             )
             .unwrap();
         assert_eq!(positions, 0, "{family:?}: and was never snapshotted");
+    }
+}
+
+fn assert_family_spool<E: ScanSpoolCodec>(spool: &mut ScanSpool<E>, scanned: u64) {
+    assert_eq!(scanned, 90);
+    assert!(spool.chunk_count() > 1, "bounded subchunks");
+    assert!(spool.overflowed(), "one-record batch spilled");
+    assert_eq!(spool.record_count(), 5);
+    assert!(spool.in_memory_records() <= 1);
+    assert_eq!(spool.continuity().len(), spool.chunk_count());
+    let keys = spool.subjects_ordered();
+    assert_eq!(keys, vec![SpoolSubjectKey::Pool { id: 1 }]);
+    let records = spool.take_subject_records(&keys[0]).unwrap();
+    assert_eq!(records.len(), 5, "spilled payloads decode");
+    assert!(records.iter().all(|record| !record.is_discovery));
+}
+
+/// V2/V3 streaming scans consume an explicit range in bounded RPC chunks into
+/// a spilling spool; every decoded payload survives the spill codec.
+#[test]
+fn family_scans_stream_into_bounded_spool() {
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id, stub) = pinned(family);
+        {
+            let mut state = stub.state();
+            state.latest = 120;
+            state.finalized = 118;
+            for i in 0..5_u64 {
+                let block = 95 + i * 5;
+                let log = match family {
+                    Family::V2 => v2_sync_log(pair(), 1_500, 2_500, block, i + 1),
+                    Family::V3 => v3_mint_log(
+                        pair(),
+                        Address::repeat_byte(0x11),
+                        -60,
+                        60,
+                        500,
+                        block,
+                        i + 1,
+                    ),
+                };
+                state.logs.push(log);
+            }
+        }
+        let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+        match family {
+            Family::V2 => {
+                let mut adapter = V2PoolAdapter::new(
+                    &updater,
+                    Arc::new(provider(&stub)),
+                    V2AdapterSpec {
+                        exchange_id,
+                        chain_id: CHAIN,
+                        factory: FACTORY,
+                        kind: String::from("uniswap_v2"),
+                        fee_denominator: 1_000,
+                        fee_token: 3,
+                    },
+                    &[(1, pair())],
+                )
+                .unwrap()
+                .with_max_blocks_per_request(5);
+                let mut spool = ScanSpool::acquire_with_budget(exchange_id, 1);
+                let scanned = adapter
+                    .scan_window(90, coordinate(120), None, &mut spool)
+                    .unwrap()
+                    .unwrap();
+                assert_family_spool(&mut spool, scanned);
+            }
+            Family::V3 => {
+                let mut adapter = V3PoolAdapter::new(
+                    &updater,
+                    Arc::new(provider(&stub)),
+                    V3AdapterSpec {
+                        exchange_id,
+                        chain_id: CHAIN,
+                        factory: FACTORY,
+                        kind: String::from("uniswap_v3"),
+                        fee_denominator: 1_000_000,
+                    },
+                    &[(1, pair())],
+                )
+                .unwrap()
+                .with_max_blocks_per_request(5);
+                let mut spool = ScanSpool::acquire_with_budget(exchange_id, 1);
+                let scanned = adapter
+                    .scan_window(90, coordinate(120), None, &mut spool)
+                    .unwrap()
+                    .unwrap();
+                assert_family_spool(&mut spool, scanned);
+            }
+        }
+    }
+}
+
+/// V2/V3 crash-mid-window discovery: the scan spools its candidate without
+/// naming; a failed fold leaves zero discovery/cursor/receipt rows and the
+/// retry allocates id 2 atomically with no duplicate row.
+#[test]
+fn family_crash_mid_window_discovery_commits_nothing_and_resumes_once() {
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id, stub) = pinned(family);
+        let new_pool = Address::repeat_byte(0xb2);
+        {
+            let mut discovered = stub_pool();
+            discovered.pool = new_pool;
+            discovered.ticks = vec![(-60, 10, -10), (60, 10, 10)];
+            stub.state().pools.push(discovered);
+        }
+        {
+            let mut state = stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            let log = match family {
+                Family::V2 => v2_pair_created_log(
+                    FACTORY,
+                    new_pool,
+                    Address::repeat_byte(0x01),
+                    Address::repeat_byte(0x02),
+                    95,
+                    1,
+                ),
+                Family::V3 => common::bootstrap_node::v3_pool_created_log(
+                    FACTORY,
+                    Address::repeat_byte(0x01),
+                    Address::repeat_byte(0x02),
+                    3_000,
+                    60,
+                    new_pool,
+                    95,
+                    1,
+                ),
+            };
+            state.logs.push(log);
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_window_receipt BEFORE INSERT ON pool_sync_event_receipts \
+                 BEGIN SELECT RAISE(ABORT, 'simulated crash mid-window'); END;",
+            )
+            .unwrap();
+        }
+        let failed = step(&path, &stub, exchange_id, family, 1);
+        assert!(failed.is_err(), "{family:?}: the fold fails mid-window");
+        assert_eq!(
+            pool_ids(&path),
+            vec![1],
+            "{family:?}: zero main-DB discovery rows survive the failed window"
+        );
+        let conn = Connection::open(&path).unwrap();
+        let cursors: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pool_sync_cursors WHERE subject_kind = 'pool' AND subject_id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let receipts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pool_sync_event_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cursors, 0, "{family:?}: no cursor committed");
+        assert_eq!(receipts, 0, "{family:?}: no receipt committed");
+        assert_eq!(
+            cursor(&path),
+            (String::from("catching_up"), Some(90), Some(90)),
+            "{family:?}: the existing pool's committed cursor is unchanged"
+        );
+        conn.execute_batch("DROP TRIGGER fail_window_receipt;")
+            .unwrap();
+        drop(conn);
+
+        let outcome = step(&path, &stub, exchange_id, family, 1).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Snapshotted { .. }),
+            "{family:?}: resume discovers, registers and snapshots: {outcome:?}"
+        );
+        assert_eq!(pool_ids(&path), vec![1, 2], "{family:?}: one new id only");
+        let detail = match family {
+            Family::V2 => v2_detail_row(&path, 2),
+            Family::V3 => v3_detail_row(&path, 2),
+        };
+        assert_eq!(detail, 1, "{family:?}: detail row committed once");
+        let conn = Connection::open(&path).unwrap();
+        let discovered: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT state, snapshot_block FROM pool_sync_cursors \
+                 WHERE subject_kind = 'pool' AND subject_id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            discovered,
+            (String::from("catching_up"), Some(100)),
+            "{family:?}: resumed discovery allocated id 2 and snapshotted it"
+        );
+    }
+}
+
+fn assert_live_window_cursor_writes<A: PoolSyncAdapter>(
+    coordinator: &mut PoolSyncCoordinator<A, DbPoolSyncStore<'_>>,
+    ledger: &degenbot_db::sql_ledger::LedgerDb,
+    stub: &StubNode,
+    count: usize,
+    family: Family,
+) {
+    let baseline = ledger.records().unwrap().len();
+    let outcome = coordinator.step().unwrap();
+    assert!(
+        matches!(outcome, StepOutcome::CaughtUpOnly { .. }),
+        "{family:?}: live window: {outcome:?}"
+    );
+    let trace = coordinator.trace().to_vec();
+    let coverage: Vec<_> = trace
+        .iter()
+        .filter_map(|entry| match entry {
+            CoordinatorTrace::CoverageAdvanced { subjects, .. } => Some(subjects.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(coverage.len(), 1, "{family:?}: one commit window");
+    assert_eq!(
+        coverage[0].len(),
+        count,
+        "{family:?}: every live cursor once"
+    );
+    assert!(
+        stub.state().get_logs_count() > count,
+        "{family:?}: multiple RPC subchunks in the window"
+    );
+    let records = ledger.records().unwrap();
+    let captured = &records[baseline..];
+    let cursor_updates = captured
+        .iter()
+        .filter(|record| {
+            record
+                .normalized_sql
+                .starts_with("UPDATE pool_sync_cursors")
+        })
+        .count();
+    assert_eq!(
+        cursor_updates, count,
+        "{family:?}: one cursor UPDATE per live cursor, not per subchunk: {captured:?}"
+    );
+}
+
+/// Write amplification: many live cursors and many RPC subchunks inside ONE
+/// commit window advance each cursor once (cursor UPDATE count == live cursors,
+/// never live cursors x subchunks).
+#[test]
+fn family_bounded_window_advances_each_live_cursor_once() {
+    use degenbot_db::sql_ledger::LedgerDb;
+    for family in [Family::V2, Family::V3] {
+        let count = 6_usize;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(format!("{}-many.db", family.kind()));
+        let exchange_id = {
+            let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let exchange = db
+                .upsert_exchange(CHAIN, family.kind(), FACTORY, None)
+                .unwrap();
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+                 VALUES (1, ?1, ?2, 'T0', 'T0', 18), (2, ?1, ?3, 'T1', 'T1', 18)",
+                params![
+                    CHAIN,
+                    Address::repeat_byte(0x01).to_checksum(None),
+                    Address::repeat_byte(0x02).to_checksum(None)
+                ],
+            )
+            .unwrap();
+            for id in 1..=i64::try_from(count).unwrap() {
+                let address = Address::repeat_byte(u8::try_from(id + 0x40).unwrap());
+                conn.execute(
+                    "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                     VALUES (?1, ?2, ?3, ?4, 1, 2, ?5)",
+                    params![
+                        id,
+                        address.to_checksum(None),
+                        CHAIN,
+                        family.kind(),
+                        exchange.id
+                    ],
+                )
+                .unwrap();
+                let sql = match family {
+                    Family::V2 => format!(
+                        "INSERT INTO {} (pool_id, fee_token0, fee_token1, fee_denominator) \
+                         VALUES (?1, 3, 3, 1000)",
+                        family.marker_table()
+                    ),
+                    Family::V3 => format!(
+                        "INSERT INTO {} (pool_id, tick_spacing, fee_token0, fee_token1, \
+                         fee_denominator) VALUES (?1, 60, 3000, 3000, 1000000)",
+                        family.marker_table()
+                    ),
+                };
+                conn.execute(&sql, params![id]).unwrap();
+            }
+            exchange.id
+        };
+        let mut pools = Vec::new();
+        for id in 1..=count {
+            let mut stub = stub_pool();
+            stub.pool = Address::repeat_byte(u8::try_from(id + 0x40).unwrap());
+            pools.push(stub);
+        }
+        let mut state = StubState::new(CHAIN as u64, 18, pools);
+        state.honor_log_address_filter = true;
+        let stub = StubNode::spawn(state);
+        let known: Vec<PoolSubject> = (1..=i64::try_from(count).unwrap())
+            .map(|id| PoolSubject::Pool { id })
+            .collect();
+        // Initial snapshot of every pool at block 20.
+        {
+            let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+            let store = DbPoolSyncStore::new(&updater, exchange_id);
+            let outcome = match family {
+                Family::V2 => {
+                    let adapter = V2PoolAdapter::new(
+                        &updater,
+                        Arc::new(provider(&stub)),
+                        V2AdapterSpec {
+                            exchange_id,
+                            chain_id: CHAIN,
+                            factory: FACTORY,
+                            kind: String::from("uniswap_v2"),
+                            fee_denominator: 1_000,
+                            fee_token: 3,
+                        },
+                        &known
+                            .iter()
+                            .map(|subject| {
+                                (
+                                    subject.id(),
+                                    Address::repeat_byte(
+                                        u8::try_from(subject.id() + 0x40).unwrap(),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                    let mut coordinator =
+                        PoolSyncCoordinator::new(adapter, store, exchange_id, count, &known)
+                            .unwrap();
+                    coordinator.step().unwrap()
+                }
+                Family::V3 => {
+                    let adapter = V3PoolAdapter::new(
+                        &updater,
+                        Arc::new(provider(&stub)),
+                        V3AdapterSpec {
+                            exchange_id,
+                            chain_id: CHAIN,
+                            factory: FACTORY,
+                            kind: String::from("uniswap_v3"),
+                            fee_denominator: 1_000_000,
+                        },
+                        &known
+                            .iter()
+                            .map(|subject| {
+                                (
+                                    subject.id(),
+                                    Address::repeat_byte(
+                                        u8::try_from(subject.id() + 0x40).unwrap(),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap();
+                    let mut coordinator =
+                        PoolSyncCoordinator::new(adapter, store, exchange_id, count, &known)
+                            .unwrap();
+                    coordinator.step().unwrap()
+                }
+            };
+            assert!(
+                matches!(outcome, StepOutcome::Snapshotted { .. }),
+                "{family:?}: initial snapshot: {outcome:?}"
+            );
+        }
+        {
+            let mut state = stub.state();
+            state.latest = 80;
+            state.finalized = 78;
+            for id in 1..=u64::try_from(count).unwrap() {
+                let pool = Address::repeat_byte(u8::try_from(id + 0x40).unwrap());
+                let log = match family {
+                    Family::V2 => v2_sync_log(pool, 1_500, 2_500, 70, id),
+                    Family::V3 => {
+                        v3_mint_log(pool, Address::repeat_byte(0x11), -60, 60, 500, 70, id)
+                    }
+                };
+                state.logs.push(log);
+            }
+        }
+        let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+        let updater = PoolUpdaterDb::borrow_fixture(ledger.db());
+        let census: Vec<(i64, Address)> = known
+            .iter()
+            .map(|subject| {
+                (
+                    subject.id(),
+                    Address::repeat_byte(u8::try_from(subject.id() + 0x40).unwrap()),
+                )
+            })
+            .collect();
+        match family {
+            Family::V2 => {
+                let adapter = V2PoolAdapter::new(
+                    &updater,
+                    Arc::new(provider(&stub)),
+                    V2AdapterSpec {
+                        exchange_id,
+                        chain_id: CHAIN,
+                        factory: FACTORY,
+                        kind: String::from("uniswap_v2"),
+                        fee_denominator: 1_000,
+                        fee_token: 3,
+                    },
+                    &census,
+                )
+                .unwrap()
+                .with_max_blocks_per_request(5);
+                let store = DbPoolSyncStore::new(&updater, exchange_id);
+                let mut coordinator =
+                    PoolSyncCoordinator::new(adapter, store, exchange_id, count, &known)
+                        .unwrap()
+                        .with_catch_up_chunk_blocks(100_000);
+                assert_live_window_cursor_writes(&mut coordinator, &ledger, &stub, count, family);
+            }
+            Family::V3 => {
+                let adapter = V3PoolAdapter::new(
+                    &updater,
+                    Arc::new(provider(&stub)),
+                    V3AdapterSpec {
+                        exchange_id,
+                        chain_id: CHAIN,
+                        factory: FACTORY,
+                        kind: String::from("uniswap_v3"),
+                        fee_denominator: 1_000_000,
+                    },
+                    &census,
+                )
+                .unwrap()
+                .with_max_blocks_per_request(5);
+                let store = DbPoolSyncStore::new(&updater, exchange_id);
+                let mut coordinator =
+                    PoolSyncCoordinator::new(adapter, store, exchange_id, count, &known)
+                        .unwrap()
+                        .with_catch_up_chunk_blocks(100_000);
+                assert_live_window_cursor_writes(&mut coordinator, &ledger, &stub, count, family);
+            }
+        }
     }
 }

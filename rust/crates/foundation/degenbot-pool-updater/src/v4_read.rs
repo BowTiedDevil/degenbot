@@ -58,7 +58,9 @@ use crate::coordinator::{
     AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanReceipt, SnapshotRead,
     DISCOVERY_LOOKBACK_BLOCKS,
 };
+use crate::scan_spool::{ScanSpool, ScanSpoolCodec, SpoolSubjectKey};
 use crate::v4_batch::{persist_v4_snapshot, V4SnapshotWrite};
+use degenbot_db::sync::PoolSyncTransaction;
 
 /// The default pin-age budget, in blocks behind the head the batch selected.
 ///
@@ -496,6 +498,72 @@ pub trait V4EventHalf {
         let _ = managed_pool_id;
         None
     }
+
+    /// Stream this window into the ephemeral spool (production V4 event half);
+    /// the default returns `None` for legacy contract fakes.
+    ///
+    /// # Errors
+    ///
+    /// The scan's own refusals, including subchunk continuity.
+    fn scan_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<Self::Event>,
+    ) -> Result<Option<u64>, AdapterError> {
+        let _ = (after_block, through, previous_boundary, spool);
+        Ok(None)
+    }
+
+    /// Resolve a spooled V4 creation candidate inside the commit transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the candidate is not a V4 discovery or the door
+    /// refuses.
+    fn fold_discovery(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &Self::Event,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        let _ = (candidate, payload, tx);
+        Err(AdapterError::Other(String::from(
+            "this V4 event half has no deferred discovery naming",
+        )))
+    }
+
+    /// Fold one managed pool's applied event run on the transaction connection.
+    ///
+    /// # Errors
+    ///
+    /// [`AdapterError`] when the family write or fence refuses.
+    fn fold_subject_events(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<Self::Event>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        let _ = floor_block;
+        for event in events {
+            if event.subject() != subject {
+                return Err(AdapterError::Other(format!(
+                    "a V4 fold run for {subject:?} carried an event for {:?}",
+                    event.subject()
+                )));
+            }
+            self.apply_event(event, Some(tx.connection()))?;
+        }
+        Ok(())
+    }
+
+    /// Promote identities allocated by a committed fold; default no-op.
+    fn fold_committed(&mut self) {}
+
+    /// Discard identities allocated by an aborted fold; default no-op.
+    fn fold_aborted(&mut self) {}
 }
 
 /// The V4 [`PoolSyncAdapter`]: pinned snapshot reads over
@@ -624,7 +692,10 @@ impl<E: V4EventHalf> V4ChainAdapter<E> {
     }
 }
 
-impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E> {
+impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E>
+where
+    E::Event: ScanSpoolCodec,
+{
     type EventPayload = E::Event;
     type SnapshotPayload = V4PinnedSnapshot;
 
@@ -638,6 +709,12 @@ impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E> {
 
     fn canonical_head(&mut self) -> Result<BlockCoordinate, AdapterError> {
         self.head_coordinate()
+    }
+
+    fn endpoint_chain_id(&mut self) -> Result<Option<u64>, AdapterError> {
+        bridged_block_on(self.provider.get_chain_id())
+            .map(Some)
+            .map_err(|_| AdapterError::CanonicalUnavailable)
     }
 
     fn canonical_hash_at(&mut self, block_number: u64) -> Result<B256, AdapterError> {
@@ -656,6 +733,45 @@ impl<E: V4EventHalf> PoolSyncAdapter for V4ChainAdapter<E> {
         through: BlockCoordinate,
     ) -> Result<ScanReceipt<Self::EventPayload>, AdapterError> {
         self.events.scan_events(after_block, through)
+    }
+
+    fn scan_window(
+        &mut self,
+        after_block: u64,
+        through: BlockCoordinate,
+        previous_boundary: Option<BlockCoordinate>,
+        spool: &mut ScanSpool<Self::EventPayload>,
+    ) -> Result<Option<u64>, AdapterError> {
+        self.events
+            .scan_window(after_block, through, previous_boundary, spool)
+    }
+
+    fn fold_discovery(
+        &mut self,
+        candidate: &SpoolSubjectKey,
+        payload: &Self::EventPayload,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<PoolSubject, AdapterError> {
+        self.events.fold_discovery(candidate, payload, tx)
+    }
+
+    fn fold_subject_events(
+        &mut self,
+        subject: PoolSubject,
+        events: &[PoolSyncEvent<Self::EventPayload>],
+        floor_block: Option<u64>,
+        tx: &PoolSyncTransaction<'_>,
+    ) -> Result<(), AdapterError> {
+        self.events
+            .fold_subject_events(subject, events, floor_block, tx)
+    }
+
+    fn fold_committed(&mut self) {
+        self.events.fold_committed();
+    }
+
+    fn fold_aborted(&mut self) {
+        self.events.fold_aborted();
     }
 
     fn read_snapshot(

@@ -120,3 +120,27 @@ FROM exchanges e
 LEFT JOIN exchange_discovery_state d ON d.exchange_id = e.id
 LEFT JOIN liquidity l ON l.exchange_id = e.id
 LEFT JOIN updater_run_registry r ON r.projection_key = 'pool-exchange:' || e.chain_id || ':' || e.id;
+
+CREATE TABLE IF NOT EXISTS legacy_exchange_sync_evidence (
+	exchange_id INTEGER NOT NULL,
+	marker_block INTEGER,
+	marker_hash VARCHAR(66),
+	cursor_origin TEXT,
+	discovered_from_genesis INTEGER CHECK (discovered_from_genesis IS NULL OR discovered_from_genesis IN (0, 1)),
+	scanned_block INTEGER,
+	scanned_hash VARCHAR(66),
+	scanned_origin TEXT,
+	cursor_provenance TEXT,
+	captured_at_ms INTEGER NOT NULL CHECK (captured_at_ms >= 0),
+	source TEXT NOT NULL CHECK (source IN ('v25_staging', 'legacy_backup', 'operator_attestation')),
+	resolution_state TEXT NOT NULL DEFAULT 'unresolved' CHECK (resolution_state IN ('unresolved', 'adopted', 'resolved_by_resnapshot')),
+	adopted_block INTEGER,
+	adopted_hash VARCHAR(66),
+	PRIMARY KEY (exchange_id),
+	FOREIGN KEY(exchange_id) REFERENCES exchanges (id),
+	CHECK (marker_block IS NULL OR marker_block >= 0),
+	CHECK (scanned_block IS NULL OR scanned_block >= 0),
+	CHECK ((adopted_block IS NULL) = (adopted_hash IS NULL)),
+	CHECK (adopted_block IS NULL OR adopted_block >= 0),
+	CHECK (adopted_hash IS NULL OR (substr(adopted_hash, 1, 2) = '0x' AND length(adopted_hash) = 66))
+);

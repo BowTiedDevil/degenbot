@@ -152,13 +152,13 @@ def test_open_of_a_stale_rust_owned_db_refuses_migration_required(
 ):
     db_path = tmp_path / "refuse.db"
     create_v23_rust_owned_database(db_path)
+    stamp_before = _rust_stamp(db_path)
+    assert stamp_before == 23
 
     with pytest.raises(ValueError, match="requires migration"):
         _reader(db_path, node)
 
-    assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION - 1, (
-        "the refusing open wrote nothing"
-    )
+    assert _rust_stamp(db_path) == stamp_before, "the refusing open wrote nothing"
 
 
 def test_upgrade_refuses_while_the_maintenance_fence_is_held(
@@ -166,6 +166,8 @@ def test_upgrade_refuses_while_the_maintenance_fence_is_held(
 ):
     db_path = tmp_path / "fenced.db"
     create_v23_rust_owned_database(db_path)
+    stamp_before = _rust_stamp(db_path)
+    assert stamp_before == 23
 
     lock_path = _maintenance_lock_path(db_path)
     with lock_path.open("a") as holder:
@@ -176,9 +178,7 @@ def test_upgrade_refuses_while_the_maintenance_fence_is_held(
         finally:
             fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
 
-    assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION - 1, (
-        "the refused upgrade migrated nothing"
-    )
+    assert _rust_stamp(db_path) == stamp_before, "the refused upgrade migrated nothing"
     assert db_upgrade_database(str(db_path)) == "migrated"
     assert lock_path.exists(), "the fence file is never unlinked"
 

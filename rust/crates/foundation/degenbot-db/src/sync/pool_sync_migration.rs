@@ -654,3 +654,787 @@ fn write_cursor_on(
     )?;
     Ok(())
 }
+
+/// One exchange identity as the legacy-adoption door resolves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionExchange {
+    pub id: i64,
+    pub chain_id: i64,
+    pub name: String,
+    pub active: bool,
+}
+
+/// The v25 durable legacy evidence staging row for one exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedLegacyEvidence {
+    pub marker_block: Option<i64>,
+    pub marker_hash: Option<String>,
+    pub cursor_origin: Option<String>,
+    pub scanned_block: Option<i64>,
+    pub scanned_hash: Option<String>,
+    pub scanned_origin: Option<String>,
+    pub cursor_provenance: Option<String>,
+    pub source: String,
+    pub resolution_state: String,
+}
+
+/// The family class a registered subject belongs to for adoption admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionFamily {
+    V2,
+    V3,
+    V4,
+    NoPerSubjectStamp,
+    Unknown,
+}
+
+/// One registered subject's family evidence read for adoption admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionSubject {
+    pub kind: crate::discovery_coverage::LegacySubjectKind,
+    pub id: i64,
+    pub identity: String,
+    pub family: AdoptionFamily,
+    pub detail_present: bool,
+    pub stamp_block: Option<i64>,
+    pub stamp_log_index: Option<i64>,
+    pub map_rows: i64,
+    pub unreadable_reason: Option<String>,
+}
+
+/// One stored pool-sync cursor read for adoption admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionCursor {
+    pub kind: crate::discovery_coverage::LegacySubjectKind,
+    pub id: i64,
+    pub state: PoolSyncState,
+    pub snapshot: Option<(u64, String)>,
+    pub synced_through: Option<(u64, String)>,
+}
+
+/// Everything the adoption policy reads for one exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionSnapshot {
+    pub exchange: AdoptionExchange,
+    pub staged_evidence: Option<StagedLegacyEvidence>,
+    pub adoption_state: crate::discovery_coverage::LegacyAdoptionState,
+    pub baseline_subjects: Vec<(crate::discovery_coverage::LegacySubjectKind, i64)>,
+    pub subjects: Vec<AdoptionSubject>,
+    pub cursors: Vec<AdoptionCursor>,
+}
+
+/// A preview of the --resnapshot-unresolved disposition, without writing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionPreview {
+    pub preserved_count: i64,
+    pub reset_count: i64,
+    pub cleared_staged_evidence: bool,
+    pub cleared_baseline: bool,
+    pub pending_count: u64,
+    pub resnapshot_required_count: u64,
+    /// Whether the exchange carries any legacy adoption state at all (staged
+    /// evidence, baseline/provenance, invalidation, or a prior resolution).
+    pub has_legacy_state: bool,
+    /// Whether the exchange is already durably resolved with nothing left to
+    /// clear (a rerun is a zero-write idempotent success).
+    pub already_resolved: bool,
+}
+
+/// A migration-pool-sync refusal caused by legacy adoption state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyAdoptionMigrationRefusal {
+    pub exchange: i64,
+    pub name: String,
+    pub resolution_command: bool,
+    pub reason: String,
+}
+
+/// Look up an exchange by its chain-qualified name.
+///
+/// # Errors
+///
+/// The underlying SQLite failure.
+pub fn read_exchange_by_name_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    name: &str,
+) -> Result<Option<AdoptionExchange>, DbError> {
+    conn.query_row(
+        "SELECT id, chain_id, name, active FROM exchanges WHERE chain_id = ?1 AND name = ?2",
+        params![chain_id, name],
+        |row| {
+            Ok(AdoptionExchange {
+                id: row.get(0)?,
+                chain_id: row.get(1)?,
+                name: row.get(2)?,
+                active: row.get::<_, i64>(3)? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Look up an exchange by chain and id.
+///
+/// # Errors
+///
+/// The underlying SQLite failure.
+pub fn read_exchange_by_id_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+) -> Result<Option<AdoptionExchange>, DbError> {
+    conn.query_row(
+        "SELECT id, chain_id, name, active FROM exchanges WHERE id = ?1 AND chain_id = ?2",
+        params![exchange_id, chain_id],
+        |row| {
+            Ok(AdoptionExchange {
+                id: row.get(0)?,
+                chain_id: row.get(1)?,
+                name: row.get(2)?,
+                active: row.get::<_, i64>(3)? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Read the v25 staged legacy evidence row for an exchange.
+///
+/// # Errors
+///
+/// The underlying SQLite failure.
+pub fn read_staged_legacy_evidence_on_conn(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Option<StagedLegacyEvidence>, DbError> {
+    conn.query_row(
+        "SELECT marker_block, marker_hash, cursor_origin, scanned_block, scanned_hash, \
+                scanned_origin, cursor_provenance, source, resolution_state \
+         FROM legacy_exchange_sync_evidence WHERE exchange_id = ?1",
+        params![exchange_id],
+        |row| {
+            Ok(StagedLegacyEvidence {
+                marker_block: row.get(0)?,
+                marker_hash: row.get(1)?,
+                cursor_origin: row.get(2)?,
+                scanned_block: row.get(3)?,
+                scanned_hash: row.get(4)?,
+                scanned_origin: row.get(5)?,
+                cursor_provenance: row.get(6)?,
+                source: row.get(7)?,
+                resolution_state: row.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(DbError::from)
+}
+
+/// Read every registered subject's family evidence for adoption admission.
+///
+/// # Errors
+///
+/// A decode or SQLite failure.
+pub fn read_adoption_subjects_on_conn(
+    conn: &Connection,
+    exchange_id: i64,
+    exchange_name: &str,
+) -> Result<Vec<AdoptionSubject>, DbError> {
+    use std::collections::HashMap;
+    let manifest = crate::species::manifest();
+    let mut out = Vec::new();
+    let mut pools_by_kind: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    {
+        let mut statement = conn
+            .prepare("SELECT id, address, kind FROM pools WHERE exchange_id = ?1 ORDER BY id")
+            .map_err(DbError::Sqlite)?;
+        let rows = statement
+            .query_map(params![exchange_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(DbError::Sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(DbError::Sqlite)?;
+        for (id, address, kind) in rows {
+            pools_by_kind.entry(kind).or_default().push((id, address));
+        }
+    }
+    let mut kinds: Vec<String> = pools_by_kind.keys().cloned().collect();
+    kinds.sort();
+    for kind in kinds {
+        let Some(entries) = pools_by_kind.get(&kind) else {
+            continue;
+        };
+        let species = manifest.get(&kind);
+        match species.map(|s| (s.family, s.table.clone())) {
+            Some((crate::species::Family::V2, _)) => {
+                for (id, address) in entries {
+                    out.push(AdoptionSubject {
+                        kind: crate::discovery_coverage::LegacySubjectKind::Pool,
+                        id: *id,
+                        identity: format!("{exchange_name}:{address}"),
+                        family: AdoptionFamily::V2,
+                        detail_present: true,
+                        stamp_block: None,
+                        stamp_log_index: None,
+                        map_rows: 0,
+                        unreadable_reason: None,
+                    });
+                }
+            }
+            Some((crate::species::Family::Lfj, _)) => {
+                for (id, address) in entries {
+                    out.push(AdoptionSubject {
+                        kind: crate::discovery_coverage::LegacySubjectKind::Pool,
+                        id: *id,
+                        identity: format!("{exchange_name}:{address}"),
+                        family: AdoptionFamily::NoPerSubjectStamp,
+                        detail_present: true,
+                        stamp_block: None,
+                        stamp_log_index: None,
+                        map_rows: 0,
+                        unreadable_reason: None,
+                    });
+                }
+            }
+            Some((crate::species::Family::V3, table)) => {
+                if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    for (id, address) in entries {
+                        out.push(AdoptionSubject {
+                            kind: crate::discovery_coverage::LegacySubjectKind::Pool,
+                            id: *id,
+                            identity: format!("{exchange_name}:{address}"),
+                            family: AdoptionFamily::V3,
+                            detail_present: false,
+                            stamp_block: None,
+                            stamp_log_index: None,
+                            map_rows: 0,
+                            unreadable_reason: Some(format!("invalid family table {table:?}")),
+                        });
+                    }
+                    continue;
+                }
+                let sql = format!(
+                    "SELECT p.id, t.pool_id IS NOT NULL, t.liquidity_update_block, \
+                            t.liquidity_update_log_index, \
+                            (SELECT COUNT(*) FROM liquidity_positions lp WHERE lp.pool_id = p.id) \
+                     FROM pools p LEFT JOIN \"{table}\" t ON t.pool_id = p.id \
+                     WHERE p.exchange_id = ?1 AND p.kind = ?2 ORDER BY p.id"
+                );
+                let rows = conn
+                    .prepare(&sql)
+                    .map_err(DbError::Sqlite)?
+                    .query_map(params![exchange_id, kind], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)? != 0,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .map_err(DbError::Sqlite)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(DbError::Sqlite)?;
+                let addresses: HashMap<i64, String> =
+                    entries.iter().map(|(id, a)| (*id, a.clone())).collect();
+                for (id, detail_present, block, log_index, map_rows) in rows {
+                    let address = addresses
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("pool:{id}"));
+                    out.push(AdoptionSubject {
+                        kind: crate::discovery_coverage::LegacySubjectKind::Pool,
+                        id,
+                        identity: format!("{exchange_name}:{address}"),
+                        family: AdoptionFamily::V3,
+                        detail_present,
+                        stamp_block: block,
+                        stamp_log_index: log_index,
+                        map_rows: map_rows.max(0),
+                        unreadable_reason: None,
+                    });
+                }
+            }
+            Some((crate::species::Family::V4, _)) | None => {
+                let reason = species.map_or_else(
+                    || format!("unknown species kind {kind:?}"),
+                    |_| format!("V4 species {kind:?} is not a pools-row subject"),
+                );
+                for (id, address) in entries {
+                    out.push(AdoptionSubject {
+                        kind: crate::discovery_coverage::LegacySubjectKind::Pool,
+                        id: *id,
+                        identity: format!("{exchange_name}:{address}"),
+                        family: AdoptionFamily::Unknown,
+                        detail_present: false,
+                        stamp_block: None,
+                        stamp_log_index: None,
+                        map_rows: 0,
+                        unreadable_reason: Some(reason.clone()),
+                    });
+                }
+            }
+        }
+    }
+    {
+        let mut statement = conn
+            .prepare(
+                "SELECT mp.id, v.pool_hash, v.managed_pool_id IS NOT NULL, \
+                        v.liquidity_update_block, v.liquidity_update_log_index, \
+                        (SELECT COUNT(*) FROM managed_pool_liquidity_positions ml \
+                         WHERE ml.managed_pool_id = mp.id) \
+                 FROM managed_pools mp \
+                 JOIN pool_managers pm ON pm.id = mp.manager_id \
+                 LEFT JOIN uniswap_v4_pools v ON v.managed_pool_id = mp.id \
+                 WHERE pm.exchange_id = ?1 ORDER BY mp.id",
+            )
+            .map_err(DbError::Sqlite)?;
+        let rows = statement
+            .query_map(params![exchange_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(DbError::Sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(DbError::Sqlite)?;
+        for (id, pool_hash, detail_present, block, log_index, map_rows) in rows {
+            let identity = pool_hash.as_ref().map_or_else(
+                || format!("{exchange_name}:managed_pool:{id}"),
+                |hash| format!("{exchange_name}:{hash}"),
+            );
+            out.push(AdoptionSubject {
+                kind: crate::discovery_coverage::LegacySubjectKind::ManagedPool,
+                id,
+                identity,
+                family: AdoptionFamily::V4,
+                detail_present,
+                stamp_block: block,
+                stamp_log_index: log_index,
+                map_rows: map_rows.max(0),
+                unreadable_reason: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.identity
+            .cmp(&b.identity)
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
+}
+
+fn decode_optional_coordinate(
+    block: Option<i64>,
+    hash: Option<String>,
+    label: &str,
+) -> Result<Option<(u64, String)>, DbError> {
+    match (block, hash) {
+        (None, None) => Ok(None),
+        (Some(block), Some(hash)) => {
+            let block = u64::try_from(block)
+                .map_err(|_| DbError::Decode(format!("{label} block {block} is negative")))?;
+            Ok(Some((block, hash)))
+        }
+        _ => Err(DbError::Decode(format!("{label} has a partial coordinate"))),
+    }
+}
+
+/// Read every stored cursor row of an exchange for adoption admission.
+///
+/// # Errors
+///
+/// A decode or SQLite failure.
+pub fn read_adoption_cursors_on_conn(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<Vec<AdoptionCursor>, DbError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT subject_kind, subject_id, state, snapshot_block, snapshot_hash, \
+                    synced_through_block, synced_through_hash \
+             FROM pool_sync_cursors WHERE exchange_id = ?1 ORDER BY subject_kind, subject_id",
+        )
+        .map_err(DbError::Sqlite)?;
+    let rows = statement
+        .query_map(params![exchange_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .map_err(DbError::Sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(DbError::Sqlite)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (kind, id, state, sb, sh, tb, th) in rows {
+        let kind = crate::discovery_coverage::LegacySubjectKind::parse(&kind)
+            .ok_or_else(|| DbError::Decode(format!("unknown cursor subject kind {kind:?}")))?;
+        let state = PoolSyncState::parse(&state)
+            .ok_or_else(|| DbError::Decode(format!("unknown cursor state {state:?}")))?;
+        let snapshot = decode_optional_coordinate(sb, sh, "snapshot")?;
+        let synced_through = decode_optional_coordinate(tb, th, "synced_through")?;
+        out.push(AdoptionCursor {
+            kind,
+            id,
+            state,
+            snapshot,
+            synced_through,
+        });
+    }
+    Ok(out)
+}
+
+/// Count post-state pending and resnapshot_required subjects for an exchange.
+///
+/// # Errors
+///
+/// The underlying SQLite failure.
+pub fn registered_subject_state_counts_on_conn(
+    conn: &Connection,
+    exchange_id: i64,
+) -> Result<(u64, u64), DbError> {
+    let (pending, resnapshot): (i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(CASE WHEN c.state IS NULL OR c.state = 'pending' THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN c.state = 'resnapshot_required' THEN 1 ELSE 0 END), 0) \
+         FROM ( \
+             SELECT 'pool' AS subject_kind, p.id AS subject_id FROM pools p WHERE p.exchange_id = ?1 \
+             UNION ALL \
+             SELECT 'managed_pool', mp.id FROM managed_pools mp \
+             JOIN pool_managers pm ON pm.id = mp.manager_id WHERE pm.exchange_id = ?1 \
+         ) s \
+         LEFT JOIN pool_sync_cursors c \
+           ON c.subject_kind = s.subject_kind AND c.subject_id = s.subject_id AND c.exchange_id = ?1",
+        params![exchange_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let pending = u64::try_from(pending)
+        .map_err(|_| DbError::Decode(format!("negative pending subject count {pending}")))?;
+    let resnapshot = u64::try_from(resnapshot).map_err(|_| {
+        DbError::Decode(format!(
+            "negative resnapshot_required subject count {resnapshot}"
+        ))
+    })?;
+    Ok((pending, resnapshot))
+}
+
+/// Load every input the adoption policy needs for one exchange.
+///
+/// # Errors
+///
+/// A decode or SQLite failure.
+pub fn load_adoption_snapshot_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+) -> Result<Option<AdoptionSnapshot>, DbError> {
+    let Some(exchange) = read_exchange_by_id_on_conn(conn, chain_id, exchange_id)? else {
+        return Ok(None);
+    };
+    let staged_evidence = read_staged_legacy_evidence_on_conn(conn, exchange_id)?;
+    let adoption_state =
+        crate::discovery_coverage::legacy_adoption_state_on_conn(conn, chain_id, exchange_id)?;
+    let baseline_subjects =
+        crate::discovery_coverage::legacy_baseline_subjects_on_conn(conn, chain_id, exchange_id)?;
+    let subjects = read_adoption_subjects_on_conn(conn, exchange_id, &exchange.name)?;
+    let cursors = read_adoption_cursors_on_conn(conn, exchange_id)?;
+    Ok(Some(AdoptionSnapshot {
+        exchange,
+        staged_evidence,
+        adoption_state,
+        baseline_subjects,
+        subjects,
+        cursors,
+    }))
+}
+
+/// Apply an admitted adoption plan in the caller's transaction.
+///
+/// # Errors
+///
+/// [`DbError`] when a write is refused or fails; the caller's transaction rolls
+/// the whole plan back.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per typed adoption write set keeps the atomic call explicit"
+)]
+pub fn apply_adoption_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+    baseline_block: u64,
+    baseline_hash: B256,
+    source: crate::discovery_coverage::LegacyBaselineSource,
+    already_present: bool,
+    new_membership: &[(crate::discovery_coverage::LegacySubjectKind, i64)],
+    insert_cursors: &[(crate::discovery_coverage::LegacySubjectKind, i64)],
+    reseed_cursors: &[(crate::discovery_coverage::LegacySubjectKind, i64)],
+    evidence_behind_live: &[(crate::discovery_coverage::LegacySubjectKind, i64)],
+) -> Result<(), DbError> {
+    if already_present {
+        let state =
+            crate::discovery_coverage::legacy_adoption_state_on_conn(conn, chain_id, exchange_id)?;
+        let Some(baseline) = state.baseline else {
+            return Err(DbError::MissingRow(format!(
+                "exchange id={exchange_id} has no stored legacy baseline to reconcile"
+            )));
+        };
+        if !baseline.is_valid_stored()
+            || baseline.block() != baseline_block
+            || baseline.hash() != baseline_hash
+        {
+            return Err(DbError::Decode(format!(
+                "exchange id={exchange_id} legacy baseline diverged from the fenced marker"
+            )));
+        }
+    } else {
+        crate::discovery_coverage::record_adopted_baseline_on_conn(
+            conn,
+            chain_id,
+            exchange_id,
+            baseline_block,
+            baseline_hash,
+            source,
+            crate::discovery_coverage::CanonicalVerification::Verified,
+        )?;
+    }
+    if !new_membership.is_empty() {
+        crate::discovery_coverage::record_legacy_baseline_subjects_on_conn(
+            conn,
+            chain_id,
+            exchange_id,
+            new_membership,
+        )?;
+    }
+    let block_column = crate::integer_column::integer_column(baseline_block)?;
+    let hash_text = baseline_hash.to_string();
+    for (kind, id) in insert_cursors {
+        conn.execute(
+            "INSERT INTO pool_sync_cursors \
+             (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash, \
+              synced_through_block, synced_through_hash) \
+             VALUES (?1, ?2, ?3, 'catching_up', ?4, ?5, ?4, ?5)",
+            params![kind.as_str(), id, exchange_id, block_column, hash_text],
+        )?;
+    }
+    for (kind, id) in reseed_cursors {
+        let changed = conn.execute(
+            "UPDATE pool_sync_cursors \
+             SET state = 'catching_up', snapshot_block = ?4, snapshot_hash = ?5, \
+                 synced_through_block = ?4, synced_through_hash = ?5 \
+             WHERE subject_kind = ?1 AND subject_id = ?2 AND exchange_id = ?3",
+            params![kind.as_str(), id, exchange_id, block_column, hash_text],
+        )?;
+        if changed == 0 {
+            return Err(DbError::MissingRow(format!(
+                "cursor {}:{id} of exchange {exchange_id} was not found for reseeding",
+                kind.as_str()
+            )));
+        }
+    }
+    for (kind, id) in evidence_behind_live {
+        conn.execute(
+            "DELETE FROM pool_sync_event_receipts \
+             WHERE subject_kind = ?1 AND subject_id = ?2",
+            params![kind.as_str(), id],
+        )?;
+        let changed = conn.execute(
+            "UPDATE pool_sync_cursors SET state = 'resnapshot_required' \
+             WHERE subject_kind = ?1 AND subject_id = ?2 AND exchange_id = ?3 \
+               AND state IN ('catching_up', 'ready', 'snapshotting')",
+            params![kind.as_str(), id, exchange_id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::MissingRow(format!(
+                "live cursor {}:{id} of exchange {exchange_id} was not found for evidence_behind transition",
+                kind.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Preview the --resnapshot-unresolved disposition without writing.
+///
+/// # Errors
+///
+/// [`DbError::MissingRow`] for an absent/wrong-chain exchange, or a SQLite/decode
+/// failure.
+pub fn preview_resnapshot_resolution_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+) -> Result<ResolutionPreview, DbError> {
+    let state =
+        crate::discovery_coverage::legacy_adoption_state_on_conn(conn, chain_id, exchange_id)?;
+    let had_unresolved_staged: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM legacy_exchange_sync_evidence ev \
+         WHERE ev.exchange_id = ?1 AND ev.resolution_state = 'unresolved')",
+        params![exchange_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0;
+    let has_any_staging: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM legacy_exchange_sync_evidence WHERE exchange_id = ?1)",
+        params![exchange_id],
+        |row| row.get::<_, i64>(0),
+    )? != 0;
+    let baseline_present = state.baseline.is_some();
+    let invalidated = state.baseline_invalidated();
+    let registered: i64 = conn.query_row(
+        "SELECT COALESCE((SELECT COUNT(*) FROM pools p WHERE p.exchange_id = ?1), 0) + \
+                COALESCE((SELECT COUNT(*) FROM managed_pools mp \
+                    JOIN pool_managers pm ON pm.id = mp.manager_id \
+                    WHERE pm.exchange_id = ?1), 0)",
+        params![exchange_id],
+        |row| row.get(0),
+    )?;
+    let membership_len: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM legacy_baseline_subjects WHERE exchange_id = ?1",
+        params![exchange_id],
+        |row| row.get(0),
+    )?;
+    let movable: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM legacy_baseline_subjects ls \
+         JOIN pool_sync_cursors c ON c.subject_kind = ls.subject_kind \
+           AND c.subject_id = ls.subject_id AND c.exchange_id = ls.exchange_id \
+         WHERE ls.exchange_id = ?1 AND c.state IN ('catching_up', 'ready', 'snapshotting')",
+        params![exchange_id],
+        |row| row.get(0),
+    )?;
+    let reset_count = membership_len.max(movable).min(registered);
+    let preserved_count = (registered - reset_count).max(0);
+    let (current_pending, current_resnapshot) =
+        registered_subject_state_counts_on_conn(conn, exchange_id)?;
+    let movable_u64 = u64::try_from(movable)
+        .map_err(|_| DbError::Decode(format!("negative movable count {movable}")))?;
+    let has_clearable_state =
+        has_any_staging || baseline_present || membership_len > 0 || invalidated;
+    let has_legacy_state = has_clearable_state || state.resolved_by_resnapshot;
+    let already_resolved = state.resolved_by_resnapshot && !has_clearable_state;
+    Ok(ResolutionPreview {
+        preserved_count,
+        reset_count,
+        cleared_staged_evidence: had_unresolved_staged,
+        cleared_baseline: baseline_present,
+        pending_count: current_pending,
+        resnapshot_required_count: current_resnapshot.saturating_add(movable_u64),
+        has_legacy_state,
+        already_resolved,
+    })
+}
+
+/// Apply the --resnapshot-unresolved disposition in the caller's transaction.
+///
+/// # Errors
+///
+/// [`DbError::MissingRow`] for an absent/wrong-chain exchange, or a SQLite failure.
+pub fn apply_resnapshot_resolution_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    exchange_id: i64,
+) -> Result<(crate::discovery_coverage::LegacyResolutionCounts, u64, u64), DbError> {
+    let counts = crate::discovery_coverage::record_resnapshot_resolution_on_conn(
+        conn,
+        chain_id,
+        exchange_id,
+    )?;
+    let (pending_count, resnapshot_required_count) =
+        registered_subject_state_counts_on_conn(conn, exchange_id)?;
+    Ok((counts, pending_count, resnapshot_required_count))
+}
+
+impl PoolSyncMigrationStore<'_> {
+    /// The typed migration-pool-sync refusal when this exchange carries any
+    /// legacy adoption staging, baseline, provenance, invalidation, or
+    /// resolution state (ADR-119 W5).
+    ///
+    /// # Errors
+    ///
+    /// The underlying SQLite failure.
+    pub fn legacy_adoption_refusal(
+        &self,
+    ) -> Result<Option<LegacyAdoptionMigrationRefusal>, DbError> {
+        let conn = self.db.read_connection();
+        let exchange_row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT name, chain_id FROM exchanges WHERE id = ?1",
+                params![self.exchange_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((name, _chain_id)) = exchange_row else {
+            return Ok(None);
+        };
+        let has_staging: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM legacy_exchange_sync_evidence WHERE exchange_id = ?1)",
+            params![self.exchange_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        let has_membership: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM legacy_baseline_subjects WHERE exchange_id = ?1)",
+            params![self.exchange_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        let discovery_row: Option<(Option<i64>, i64, i64)> = conn
+            .query_row(
+                "SELECT legacy_adopted_block, legacy_baseline_invalidated, resolved_by_resnapshot \
+                 FROM exchange_discovery_state WHERE exchange_id = ?1",
+                params![self.exchange_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (baseline_present, invalidated, resolved) = discovery_row
+            .map_or((false, false, false), |(block, invalidated, resolved)| {
+                (block.is_some(), invalidated != 0, resolved != 0)
+            });
+        if !(has_staging || has_membership || baseline_present || invalidated || resolved) {
+            return Ok(None);
+        }
+        let resolution_command = baseline_present || has_membership || invalidated || resolved;
+        let reason = if resolution_command {
+            format!(
+                "exchange {} ({name}) carries legacy adoption {} state; run 'degenbot pool adopt-legacy --resnapshot-unresolved' (or 'degenbot pool adopt-legacy' for unadopted staged evidence) with zero cursors written here",
+                self.exchange_id,
+                if invalidated {
+                    "invalidated baseline"
+                } else if baseline_present {
+                    "baseline/provenance"
+                } else if resolved {
+                    "resolved"
+                } else {
+                    "provenance"
+                }
+            )
+        } else {
+            format!(
+                "exchange {} ({name}) carries unadopted legacy adoption staging evidence; run 'degenbot pool adopt-legacy' or 'degenbot pool adopt-legacy --resnapshot-unresolved' with zero cursors written here",
+                self.exchange_id
+            )
+        };
+        Ok(Some(LegacyAdoptionMigrationRefusal {
+            exchange: self.exchange_id,
+            name,
+            resolution_command,
+            reason,
+        }))
+    }
+}

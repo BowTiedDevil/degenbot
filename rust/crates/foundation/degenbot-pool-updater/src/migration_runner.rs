@@ -192,7 +192,20 @@ impl<'db> MigrationRunner<'db> {
     ///
     /// [`MigrationError::Ambiguous`] and [`MigrationError::TargetBelowEvidence`]
     /// from the policy, and [`MigrationError::Sink`] when the scan itself fails.
+    pub fn refuse_legacy_adoption(&self) -> Result<(), MigrationError> {
+        let store = PoolSyncMigrationStore::new(self.db, self.exchange_id);
+        match store.legacy_adoption_refusal() {
+            Ok(Some(refusal)) => Err(MigrationError::LegacyAdoptionState {
+                exchange: refusal.exchange,
+                reason: refusal.reason,
+            }),
+            Ok(None) => Ok(()),
+            Err(error) => Err(MigrationError::Sink(error.to_string())),
+        }
+    }
+
     pub fn dry_run(&self) -> Result<MigrationPlan, MigrationError> {
+        self.refuse_legacy_adoption()?;
         let store = PoolSyncMigrationStore::new(self.db, self.exchange_id);
         let mut rows = Vec::new();
         store
@@ -238,6 +251,7 @@ impl<'db> MigrationRunner<'db> {
         now_ms: i64,
         guard: &degenbot_db::sync::ProjectionWriterGuard,
     ) -> Result<ApplyReport, MigrationError> {
+        self.refuse_legacy_adoption()?;
         let mut adapter = PoolSyncMigrationAdapter::new(
             self.db,
             self.exchange_id,

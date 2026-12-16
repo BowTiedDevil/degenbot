@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use alloy::primitives::{Address, B256};
-use common::bootstrap_node::{StubNode, StubPool, StubState};
+use common::bootstrap_node::{block_hash, StubNode, StubPool, StubState};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
@@ -26,8 +26,8 @@ use degenbot_pool_updater::{
     assemble_v2_run,
     chain_sync::{run_chain_sync, ChainSyncOutcome, ChainSyncPolicy},
     drive_assembled, run_exchange_forever, run_exchange_sync, run_exchanges_forever,
-    run_exchanges_sync, CoordinatorRunError, CoordinatorRunReport, ExchangeSpec, PoolFamily,
-    RunStop, V4SnapshotReadPlan,
+    run_exchanges_sync, CoordinatorError, CoordinatorRunError, CoordinatorRunReport, ExchangeSpec,
+    PoolFamily, RunStop, V4SnapshotReadPlan,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -1189,10 +1189,10 @@ fn an_unverified_live_v4_head_with_a_durable_claim_still_cannot_complete() {
     assert_eq!(claim, Some(1), "the pre-existing claim is preserved");
 }
 
-/// B13-C2: the empty-live discovery branch verifies the SCANNED head before
-/// applying discovery, so an unverified reorg commits no cursor, writes no claim,
-/// and cannot complete even though the scan itself ran. A base row the scan named
-/// remains a cursor-less registered subject counted pending/incomplete.
+/// B13-C2 + ADR-119 W8: the empty-live discovery branch verifies the SCANNED
+/// head before folding its spool, so an unverified reorg commits no base row,
+/// no cursor, no receipt, and writes no claim, and the run cannot complete even
+/// though the scan itself ran.
 #[test]
 fn an_unverified_empty_live_v4_head_writes_no_claim_and_commits_no_discovery() {
     let (_dir, path, exchange_id) = seeded_v4_empty();
@@ -1212,12 +1212,12 @@ fn an_unverified_empty_live_v4_head_writes_no_claim_and_commits_no_discovery() {
     );
     assert_eq!(
         report.view.total(),
-        1,
-        "the scanned creation may name its base row, which stays a registered subject"
+        0,
+        "no scan-time naming commits a row before the scanned head is verified"
     );
-    assert_eq!(report.view.pending(), 1);
-    assert_eq!(report.view.missing_cursor(), 1);
-    assert_eq!(report.view.incomplete_count(), 1);
+    assert_eq!(report.view.pending(), 0);
+    assert_eq!(report.view.missing_cursor(), 0);
+    assert_eq!(report.view.incomplete_count(), 0);
     assert_eq!(
         report.view.ready(),
         0,
@@ -3556,4 +3556,181 @@ fn chain_pre_cancel_reports_durable_state_for_all_active_exchanges() {
         .collect();
     assert_eq!(names, vec!["uniswap_v2", "pancakeswap_v2"]);
     assert!(!report.is_complete());
+}
+
+fn seed_legacy_refusal_state(path: &std::path::Path, exchange_id: i64, mode: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE exchanges SET active = 1 WHERE id = ?1",
+        params![exchange_id],
+    )
+    .unwrap();
+    match mode {
+        "adoption_required" => {
+            conn.execute(
+                "INSERT INTO legacy_exchange_sync_evidence \
+                 (exchange_id, captured_at_ms, source, resolution_state) \
+                 VALUES (?1, 1, 'v25_staging', 'unresolved')",
+                params![exchange_id],
+            )
+            .unwrap();
+        }
+        "baseline_invalidated" => {
+            conn.execute(
+                "INSERT INTO exchange_discovery_state \
+                 (exchange_id, legacy_adopted_block, legacy_adopted_hash, legacy_adopted_source, \
+                  legacy_baseline_verification, legacy_baseline_invalidated) \
+                 VALUES (?1, 50, ?2, 'v25_staging', 'mismatch', 1)",
+                params![exchange_id, block_hash(50)],
+            )
+            .unwrap();
+        }
+        "anchor_within_lookback" => {
+            conn.execute(
+                "INSERT INTO exchange_discovery_state \
+                 (exchange_id, legacy_adopted_block, legacy_adopted_hash, legacy_adopted_source, \
+                  legacy_baseline_verification, legacy_baseline_invalidated) \
+                 VALUES (?1, 0, ?2, 'v25_staging', 'verified', 0)",
+                params![exchange_id, block_hash(0)],
+            )
+            .unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn clear_legacy_refusal_state(path: &std::path::Path, exchange_id: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "DELETE FROM legacy_exchange_sync_evidence WHERE exchange_id = ?1",
+        params![exchange_id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE exchange_discovery_state SET \
+           resolved_by_resnapshot = 1, \
+           legacy_baseline_invalidated = 0, \
+           legacy_adopted_block = NULL, \
+           legacy_adopted_hash = NULL, \
+           legacy_adopted_source = NULL, \
+           legacy_baseline_verification = NULL \
+         WHERE exchange_id = ?1",
+        params![exchange_id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn legacy_refusals_record_retryable_anchor_unavailable_and_admit_post_recovery_run() {
+    for (mode, expected_message) in [
+        ("adoption_required", "legacy_adoption_required"),
+        ("baseline_invalidated", "legacy_baseline_invalidated"),
+        ("anchor_within_lookback", "anchor_within_lookback"),
+    ] {
+        let (_dir, path, exchange_id) = seeded_v2();
+        let projection = v2_projection(&path, exchange_id);
+        seed_legacy_refusal_state(&path, exchange_id, mode);
+        let stub = StubNode::spawn(StubState::new(CHAIN as u64, 88, vec![stub_pool()]));
+        let cancel = AtomicBool::new(false);
+        let first = {
+            let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+            run_exchange_sync(
+                &updater,
+                provider(&stub),
+                &spec(exchange_id),
+                Some(88),
+                &cancel,
+                plan(),
+            )
+        };
+        assert!(first.is_err(), "legacy refusal must fail the run");
+        let error = first.err().unwrap();
+        assert!(
+            matches!(error, CoordinatorRunError::Coordinator(_)),
+            "{mode}: typed coordinator refusal, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains(expected_message),
+            "{mode}: typed refusal text preserved: {error}"
+        );
+        assert!(
+            matches!(
+                error,
+                CoordinatorRunError::Coordinator(
+                    CoordinatorError::LegacyAdoptionRequired { .. }
+                        | CoordinatorError::LegacyBaselineInvalidated { .. }
+                        | CoordinatorError::AnchorWithinLookback { .. }
+                )
+            ),
+            "{mode}: typed legacy refusal variant preserved: {error:?}"
+        );
+        let record = load_run_record(&path, &projection);
+        assert_eq!(record.lifecycle, Lifecycle::Stopped, "{mode}");
+        assert_eq!(
+            record.stop_reason,
+            Some(StopReason::AnchorUnavailable),
+            "{mode}: legacy refusal must be retryable anchor_unavailable"
+        );
+        assert_eq!(
+            record.disposition,
+            TerminalDisposition::Retryable,
+            "{mode}: legacy refusal disposition"
+        );
+        assert!(
+            record.clear_satisfied(),
+            "{mode}: retryable record needs no intervention acknowledgement"
+        );
+        assert_eq!(
+            record.declared_clear().unwrap(),
+            DeclaredClear::ClearUpdater,
+            "{mode}: not a destructive PoolReset clear"
+        );
+        assert_ne!(
+            record.declared_clear().unwrap(),
+            DeclaredClear::PoolReset,
+            "{mode}"
+        );
+        assert!(
+            record
+                .last_error
+                .as_deref()
+                .is_some_and(|last_error| last_error.contains(expected_message)),
+            "{mode}: terminal error evidence preserved: {:?}",
+            record.last_error
+        );
+        let first_run = record.run_id;
+
+        // Recovery clears the legacy refusal state; the next run is admitted
+        // without a PoolReset or clear-updater acknowledgement.
+        clear_legacy_refusal_state(&path, exchange_id);
+        let recovery_cancel = AtomicBool::new(true);
+        let second = {
+            let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+            let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+            run_exchange_sync(
+                &updater,
+                provider(&stub),
+                &spec(exchange_id),
+                Some(88),
+                &recovery_cancel,
+                plan(),
+            )
+        };
+        assert!(
+            second.is_ok(),
+            "{mode}: post-recovery run must be admitted, not ClearRequired: {second:?}"
+        );
+        let next = load_run_record(&path, &projection);
+        assert_ne!(next.run_id, first_run, "{mode}: a new run was admitted");
+        assert_eq!(
+            next.predecessor_run_id, first_run,
+            "{mode}: the admitted run supersedes the refused record"
+        );
+        assert_ne!(
+            next.disposition,
+            TerminalDisposition::InterventionRequired,
+            "{mode}: no blocking intervention remains"
+        );
+    }
 }

@@ -113,3 +113,99 @@ fn coordinator_frontier_commits_to_discovery_state_and_rolls_back_on_refusal() {
         "the independent claim preserves the frontier"
     );
 }
+
+#[test]
+fn production_store_reads_and_invalidates_the_durable_legacy_baseline() {
+    let (_dir, path) = seeded();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin) \
+             VALUES (?1, 1, 90, ?2, 'windowed')",
+            rusqlite::params![EXCHANGE, B256::repeat_byte(0xCC).to_string()],
+        )
+        .unwrap();
+        degenbot_db::discovery_coverage::record_adopted_baseline_on_conn(
+            &conn,
+            CHAIN,
+            EXCHANGE,
+            100,
+            B256::repeat_byte(0xDD),
+            degenbot_db::discovery_coverage::LegacyBaselineSource::V25Staging,
+            degenbot_db::discovery_coverage::CanonicalVerification::Verified,
+        )
+        .unwrap();
+    }
+    let (updater, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let mut store = DbPoolSyncStore::new(&updater, EXCHANGE);
+    let state = store.legacy_adoption().unwrap();
+    let baseline = state.baseline.expect("baseline read from production store");
+    assert_eq!(baseline.block(), 100);
+    assert_eq!(baseline.hash(), B256::repeat_byte(0xDD));
+    assert_eq!(
+        baseline.source(),
+        degenbot_db::discovery_coverage::LegacyBaselineSource::V25Staging
+    );
+    assert_eq!(
+        baseline.verification(),
+        degenbot_db::discovery_coverage::CanonicalVerification::Verified
+    );
+    assert!(!baseline.invalidated());
+    assert!(!state.adoption_required);
+
+    store.invalidate_legacy_baseline().unwrap();
+    let after = store.legacy_adoption().unwrap();
+    assert!(after.baseline.as_ref().unwrap().invalidated());
+    assert_eq!(
+        after.baseline.as_ref().unwrap().verification(),
+        degenbot_db::discovery_coverage::CanonicalVerification::Mismatch
+    );
+    let conn = Connection::open(&path).unwrap();
+    let (claim, scanned, invalidated, verification): (i64, Option<i64>, i64, String) = conn
+        .query_row(
+            "SELECT covered_from_genesis, scanned_block, legacy_baseline_invalidated, \
+                    legacy_baseline_verification \
+             FROM exchange_discovery_state WHERE exchange_id = ?1",
+            rusqlite::params![EXCHANGE],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (claim, scanned),
+        (1, Some(90)),
+        "invalidation touches only the baseline"
+    );
+    assert_eq!((invalidated, verification.as_str()), (1, "mismatch"));
+}
+
+#[test]
+fn production_store_surfaces_staged_unadopted_and_resolved_states() {
+    let (_dir, path) = seeded();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO legacy_exchange_sync_evidence \
+             (exchange_id, captured_at_ms, source, resolution_state) \
+             VALUES (?1, 1, 'v25_staging', 'unresolved')",
+            rusqlite::params![EXCHANGE],
+        )
+        .unwrap();
+    }
+    let (updater, _state) = PoolUpdaterDb::open(&path).unwrap();
+    let store = DbPoolSyncStore::new(&updater, EXCHANGE);
+    let state = store.legacy_adoption().unwrap();
+    assert!(state.adoption_required);
+    assert!(state.baseline.is_none());
+
+    let conn = Connection::open(&path).unwrap();
+    let counts = degenbot_db::discovery_coverage::record_resnapshot_resolution_on_conn(
+        &conn, CHAIN, EXCHANGE,
+    )
+    .unwrap();
+    assert!(counts.cleared_staged_evidence);
+    assert!(!counts.cleared_baseline);
+    let state = store.legacy_adoption().unwrap();
+    assert!(!state.adoption_required);
+    assert!(state.resolved_by_resnapshot);
+}

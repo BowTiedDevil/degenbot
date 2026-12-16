@@ -327,7 +327,7 @@ degenbot database upgrade --force
    than waited out or raced; the lock file is created if absent and never
    unlinked.
 2. **Shape-preflight before trusting the stamp.** A Rust-owned database whose
-   actual tables/columns/view/indexes match the verified current v24 target is
+   actual tables/columns/view/indexes match the verified current target is
    a true no-op (no writes, no re-stamp). A well-formed Rust-owned database
    stamped behind the binary applies the pending steps in order (each its own
    transaction; a failed step rolls back to the last-good stamp). A recognized
@@ -349,9 +349,51 @@ degenbot database upgrade --force
    the verified pre-upgrade backup, then rerun `database upgrade` (or
    `database heal` for a recognized legacy shape).
 
+**Schema v25 legacy adoption surface (ADR-119 amendment 2026-12-16).** The v25
+step upgrades the v24 target with the legacy adoption baseline/provenance,
+preservation staging, and resolution/invalidation state. For a pre-existing
+v24 file it creates the new surface without losing discovery or cursor rows;
+for a v23 file the v24 step preserves the legacy exchange marker, discovery
+claim/frontier, and cursor provenance in the staging relation before the
+legacy columns/table are dropped, and v25 owns the adoption surface. Migration
+never seeds `pool_sync_cursors`, never writes `legacy_adopted_block`/
+`legacy_adopted_hash`, and never certifies discovery or a genesis claim; an
+active exchange with preserved unadopted evidence and no valid baseline
+surfaces `legacy_adoption_required`, and an adopted-but-invalidated baseline
+surfaces `legacy_baseline_invalidated`. Recovery is
+`degenbot pool adopt-legacy --resnapshot-unresolved`, never manual SQLite
+surgery. On a pre-existing v24 file the v25 step records the unresolved
+`legacy_adoption_required` disposition only for active exchanges with subjects,
+no baseline/claim/frontier, no live/ready cursors, and surviving evidence of
+prior legacy/fixed-pin state; a brand-new never-scanned all-pending exchange
+and an active exchange with authoritative ready cursors/discovery facts are not
+flagged.
+
 Take a backup (`degenbot database backup`) first when the upgrade matters: the
 operation does not take one automatically, and rollback is restoring that
 backup.
+
+### `degenbot database migrate-pool-sync`
+
+Classify an exchange's legacy per-pool sync rows and migrate them to the
+coordinator's per-pool cursor vocabulary. The command stays **local/offline**
+(no RPC).
+
+#### Behavior
+
+- It never carries legacy adoption state across the migration: an exchange
+  carrying legacy adoption staging evidence, an adopted legacy baseline or
+  provenance membership, an invalidation state, or a resolution state is
+  **refused** with a typed error naming the exchange, directing the operator to
+  `degenbot pool adopt-legacy` (unadopted/staged evidence) or
+  `degenbot pool adopt-legacy --resnapshot-unresolved` (invalidated/adopted/
+  resolved state) as applicable, and writing **zero cursors**. `--dry-run` and
+  apply refuse identically; contract tests cover adopted and invalidated
+  fixtures (ADR-119 W5).
+- It never seeds cursors from an exchange marker, never fabricates a legacy
+  baseline, and never drops or rewrites legacy adoption facts. Legacy evidence
+  belongs to the explicit `degenbot pool adopt-legacy` door, not to this
+  migration.
 
 ### `degenbot database cutover`
 
@@ -532,8 +574,12 @@ degenbot database status [--json]
    configuration row is gone is still reported as an orphan so an intervention
    cannot hide.
 3. **Compose pool-exchange status from the view, not an inner join.** Every
-   configured exchange appears once with its real discovery-state category
-   (`scanned`, `claim_only`, `frontier_unavailable`, or `never_scanned`),
+   configured exchange appears once with its real discovery-state classification
+   from the total ordered table in ADR-119 W11
+   (`legacy_baseline_invalidated`, `legacy_adoption_required`, `baseline_scanned`,
+   `claim_baseline`, `baseline_only`, `resolved_by_resnapshot`, `scanned`,
+   `claim_only`, `frontier_unavailable`, `never_scanned`), plus the independent
+   legacy/discovery fields,
    per-pool counts, missing-cursor count, and sticky coverage/snapshot floors —
    including a configured exchange that has never run (run fields null,
    `run_health` `not_applicable`). An orphan registry entry preserves its run
@@ -577,7 +623,11 @@ Each entry carries:
 - Discovery/liquidity (pool exchanges; all `null` for Aave and orphans):
   `discovery_state`, `discovery_state_present`, `discovery_from_genesis`,
   `discovery_scanned`, `discovery_scanned_block`, `discovery_scanned_hash`,
-  `discovery_origin`, `total_pools`, `pending_pools`,
+  `discovery_origin`, `legacy_baseline_block`, `legacy_baseline_hash`,
+  `legacy_baseline_source`, `legacy_baseline_verification`,
+  `legacy_baseline_invalidated`, `legacy_adoption_required`,
+  `resolved_by_resnapshot`, `baseline_covered`,
+  `total_pools`, `pending_pools`,
   `missing_cursor_pools`, `snapshotting_pools`, `catching_up_pools`,
   `ready_pools`, `resnapshot_required_pools`, `incomplete_pools`,
   `liquidity_coverage_floor`, `snapshot_floor`.
@@ -599,7 +649,23 @@ Each entry carries:
   `fence_state`, `fence_probe_device`, and `fence_probe_inode`.
 
 For `claim_only`, `discovery_from_genesis` is `true`, `discovery_scanned` is
-`false`, and the scanned block/hash/origin fields are `null`. An orphan entry
+`false`, and the scanned block/hash/origin fields are `null`. The independent
+legacy fields report baseline provenance/facts regardless of classification:
+`legacy_baseline_block`/`legacy_baseline_hash` are null when no baseline,
+`legacy_baseline_source` is `v25_staging`, `legacy_backup`,
+`operator_attestation`, or null, `legacy_baseline_verification` is the stored
+six-value verification result (only `verified` at baseline creation, `mismatch`
+on durable invalidation, null without a baseline), `legacy_baseline_invalidated`,
+`legacy_adoption_required`, and `resolved_by_resnapshot` are booleans, and
+`baseline_covered` is the ADR-120 stored forward-complete predicate for this
+read-only surface (false for `legacy_baseline_invalidated`/
+`legacy_adoption_required`). Read-only status performs no RPC, so "verified
+legacy baseline" means the durable baseline's stored
+`legacy_baseline_verification = verified` and not durably invalidated; it does
+not assert target/head reach or live canonical re-verification (those belong to
+coordinator/run reports, ADR-120 R3/R5). A legacy baseline
+never sets `discovery_from_genesis`; a baseline-anchored scan records its real
+non-genesis origin (`windowed`). An orphan entry
 has `orphan: true`, parsed `chain_id`/`exchange_id` when available, null
 discovery/liquidity fields, and all run/disposition/health fields preserved.
 
@@ -612,6 +678,21 @@ discovery/liquidity fields, and all run/disposition/health fields preserved.
   cursor lag was not evaluated.
 - A claim-only discovery row renders `from genesis: yes; scan frontier
   unavailable (claim retained)` and is never reported as `never scanned`.
+- A legacy adoption baseline renders `legacy baseline at block N` and is never
+  reported as genesis coverage: it never sets `covered_from_genesis=1` and a
+  baseline-only or baseline+scanned row renders `from genesis: no` unless an
+  independent genesis claim coexists (`claim_baseline`). `baseline_covered=true`
+  in this read-only report is the stored forward-completeness fact from the
+  baseline floor through the stored scan frontier — not block-0 coverage, not
+  liquidity completeness, and not a live chain verification or target/head
+  claim (coordinator/run reports perform live canonical re-verification and
+  target/head reach).
+- `legacy_adoption_required` and `legacy_baseline_invalidated` outrank every
+  frontier classification (including `frontier_unavailable`) and render the
+  actionable command (`degenbot pool adopt-legacy` or
+  `degenbot pool adopt-legacy --resnapshot-unresolved`); `resolved_by_resnapshot`
+  outranks the frontier categories so the durable resolution stays observable
+  even when an independent frontier/claim was preserved.
 - A configured exchange that has never run still reports real discovery and
   liquidity data with `run: none` / `run_health: not_applicable`.
 - A record whose declared clear is acknowledged at its current `record_version`
@@ -1080,6 +1161,37 @@ exchange marker. The v24 contraction is irreversible to older binaries, so
 production upgrade requires a verified `degenbot database backup` and rollback
 uses the restore runbook above; `pool_sync_migration_checkpoints` remains a
 legacy migration table, not coordinator progress.
+
+### Legacy sync adoption (schema v25 contract, ADR-119 amendment 2026-12-16)
+
+Schema v25 adds the legacy adoption baseline/provenance, preservation staging,
+and invalidation/resolution surface on the discovery-state home plus a durable
+preservation relation for pre-v24 exchange markers, discovery claim/frontier,
+and cursor provenance. The baseline is independent of `covered_from_genesis`
+and the scanned frontier (`scanned_block`, `scanned_hash`, `scanned_origin`): it
+never sets a genesis claim, never writes a `genesis` scan origin, and never
+fabricates a marker hash. Migration preserves legacy evidence into staging with
+no cursor seeding and no baseline write (the legacy step-25 disposition marks
+only eligible pre-existing v24 exchanges `legacy_adoption_required`).
+
+`degenbot pool adopt-legacy` (and its local/offline recovery mode
+`--resnapshot-unresolved`) is the only writer of legacy adoption facts (ADR-119
+W1–W10); `degenbot database migrate-pool-sync` refuses exchanges carrying any
+legacy adoption staging, baseline/provenance, invalidation, or resolution state
+and directs the operator to that door with zero cursor writes. An exchange
+surfaced as `legacy_adoption_required` or `legacy_baseline_invalidated` is
+refused by the coordinator instead of scanning from block 0; recovery clears
+only unadopted staged evidence or the invalidated/adopted baseline and
+preserves independent real cursors and discovery claim/frontier. `degenbot pool
+status` and `degenbot database status --json` expose the total ordered
+classification (`legacy_baseline_invalidated` > `legacy_adoption_required` >
+`baseline_scanned` > `claim_baseline` > `baseline_only` >
+`resolved_by_resnapshot` > `scanned` > `claim_only` > `frontier_unavailable` >
+`never_scanned`) and independent legacy/discovery fields (`legacy_baseline_*`,
+`baseline_covered`, etc.). `pool reset` and `database reset` purge all new
+staging/membership/baseline/resolution state with the exchange; no manual
+SQLite surgery is required for any recovery state. See ADR-119 W9–W11 and
+ADR-120 R1–R5.
 
 ## Dependencies
 

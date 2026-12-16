@@ -26,10 +26,12 @@ use degenbot_db::sync::{
     pool_sync_family, BlockCoordinate, EventPosition, PoolSubject, ReceiptVerdict,
 };
 use degenbot_db::{ApplyLiquidityAtTick, BlockLog, LiquidityWriteSet, PoolUpdaterDb};
+use degenbot_pool_updater::coordinator::FoldOutcome;
 use degenbot_pool_updater::{
     AdapterError, CoordinatorError, CoordinatorTrace, DbPoolSyncStore, PoolSyncCoordinator,
-    PoolSyncStore, ResnapshotReason, StepOutcome, SyncReportView, V4ChainAdapter, V4EventHalf,
-    V4EventPayload, V4PoolEvents, V4ReadIdentity, V4SnapshotReadPlan,
+    PoolSyncEvent, PoolSyncStore, ResnapshotReason, ScanSpool, SpoolSubjectKey, StepOutcome,
+    SyncReportView, V4ChainAdapter, V4EventHalf, V4EventPayload, V4PoolEvents, V4ReadIdentity,
+    V4SnapshotReadPlan,
 };
 use degenbot_pools::{v4_pool_id, V4PoolKey};
 use degenbot_rpc::provider::AlloyProvider;
@@ -1695,54 +1697,102 @@ fn v4_live_scale_registry_loads_once_and_scans_stay_incremental() {
             1,
         ));
     }
-    let first = events.scan_events(90, pin(100)).unwrap().into_events();
-    let first_creation = first
-        .iter()
-        .find(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
-        .expect("the scan names the creation");
-    let first_row_exists = match first_creation.payload() {
-        V4EventPayload::Creation(creation) => creation.row_exists(),
-        _ => unreachable!(),
+    let mut spool = ScanSpool::acquire_with_budget(exchange_id, 8);
+    let scanned = events
+        .scan_window(90, pin(100), None, &mut spool)
+        .unwrap()
+        .expect("the production V4 scan writes its window spool");
+    assert_eq!(scanned, 90);
+    assert_eq!(spool.subject_count(), 1);
+    let candidate_key = spool
+        .subjects_ordered()
+        .into_iter()
+        .find(|key| matches!(key, SpoolSubjectKey::V4Candidate { .. }))
+        .expect("the fresh creation is a spooled candidate");
+    let first_record = spool
+        .take_subject_records(&candidate_key)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("one spooled Initialize");
+    let V4EventPayload::Creation(first_creation) = &first_record.payload else {
+        unreachable!("a candidate Initialize carries a creation payload");
     };
-    assert!(!first_row_exists, "a fresh creation has no committed row");
-    let candidate_id = first_creation.subject().id();
-    assert!(candidate_id > 128);
+    assert!(
+        !first_creation.row_exists(),
+        "a fresh creation has no committed row"
+    );
     assert_eq!(
         bootstrap_reads(&ledger)
             .iter()
             .filter(|sql| !sql.contains("managed.id = ?"))
             .count(),
         1,
-        "naming a candidate never triggers another full registry load"
+        "spooling a candidate never triggers another full registry load"
+    );
+    let rows_before_fold = managed_pool_rows(&path);
+    assert_eq!(
+        rows_before_fold,
+        (1..=128).collect::<Vec<i64>>(),
+        "the scan writes no main-DB pool identity before the fold"
     );
 
-    {
-        let mut guard = ledger.db().lock();
-        let transaction = guard.transaction().unwrap();
-        events
-            .apply_event(first_creation, Some(&*transaction))
-            .expect("the creation detail writes");
-        transaction.commit().unwrap();
-    }
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    let payload = first_record.payload.clone();
+    let outcome = store
+        .fold_atomically(&mut |tx| {
+            let subject = events.fold_discovery(&candidate_key, &payload, tx)?;
+            let event = PoolSyncEvent::new(subject, 95, 1, payload.clone()).with_discovery(subject);
+            events.fold_subject_events(subject, &[event], None, tx)?;
+            tx.register(&[subject])
+                .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries: vec![subject],
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 1,
+            })
+        })
+        .expect("the commit fold names the candidate inside one transaction");
+    events.fold_committed();
+    assert_eq!(
+        outcome.discoveries,
+        vec![subject(129)],
+        "the fold allocates the next managed-pool id"
+    );
+    assert_eq!(managed_pool_rows(&path), (1..=129).collect::<Vec<i64>>());
+    assert_eq!(detail_row_count(&path, 129), 1);
 
-    let second = events.scan_events(90, pin(100)).unwrap().into_events();
-    let second_creation = second
-        .iter()
-        .find(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
+    let mut second_spool = ScanSpool::acquire_with_budget(exchange_id, 8);
+    events
+        .scan_window(90, pin(100), None, &mut second_spool)
+        .unwrap()
+        .expect("the second scan still uses the spooled path");
+    let second_key = second_spool
+        .subjects_ordered()
+        .into_iter()
+        .find(|key| matches!(key, SpoolSubjectKey::ManagedPool { .. }))
+        .expect("the committed row is named by a known subject key");
+    assert_eq!(second_key, SpoolSubjectKey::ManagedPool { id: 129 });
+    let second_record = second_spool
+        .take_subject_records(&second_key)
+        .unwrap()
+        .into_iter()
+        .next()
         .expect("the duplicate Initialize is still decoded");
-    let second_row_exists = match second_creation.payload() {
-        V4EventPayload::Creation(creation) => creation.row_exists(),
-        _ => unreachable!(),
+    let V4EventPayload::Creation(second_creation) = &second_record.payload else {
+        unreachable!("a duplicate Initialize carries a creation payload");
     };
     assert!(
-        second_row_exists,
-        "the committed detail is promoted by the next scan's single-row check"
+        second_creation.row_exists(),
+        "the committed row answers the duplicate Initialize"
     );
     assert_eq!(
         events
-            .identity_for(candidate_id)
+            .identity_for(129)
             .map(|identity| identity.managed_pool_id()),
-        Some(candidate_id)
+        Some(129)
     );
     let reads = bootstrap_reads(&ledger);
     assert_eq!(
@@ -1755,10 +1805,11 @@ fn v4_live_scale_registry_loads_once_and_scans_stay_incremental() {
     );
 }
 
-/// LG5YFP: many new `Initialize` creations in one scan share ONE naming
-/// transaction rather than opening a write transaction per discovered pool.
+/// LG5YFP + ADR-119 W8: a scan writes no main-DB pool rows; many new
+/// `Initialize` creations are spooled as candidates and named inside ONE
+/// commit-fold transaction rather than opening a write transaction per pool.
 #[test]
-fn multiple_new_creations_are_named_in_one_scan_transaction() {
+fn multiple_new_creations_are_named_in_one_commit_fold() {
     let keys = vec![(1_i64, key(0x02))];
     let (_dir, path, exchange_id) = seeded(&keys);
     let state = stub_state(
@@ -1801,27 +1852,81 @@ fn multiple_new_creations_are_named_in_one_scan_transaction() {
     .unwrap();
     let baseline = ledger.records().unwrap().len();
 
-    let scanned = events.scan_events(0, pin(100)).unwrap().into_events();
-
-    let creations: Vec<_> = scanned
-        .iter()
-        .filter(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
-        .collect();
-    assert_eq!(creations.len(), 2, "both new pools are named creations");
-    assert_ne!(
-        creations[0].subject(),
-        creations[1].subject(),
-        "distinct new pools get distinct named subjects"
+    let mut spool = ScanSpool::acquire_with_budget(exchange_id, 8);
+    assert_eq!(
+        events
+            .scan_window(0, pin(100), None, &mut spool)
+            .unwrap()
+            .expect("the production V4 scan writes its window spool"),
+        0
     );
     let records = ledger.records().unwrap();
-    let captured = &records[baseline..];
-    let begins = captured
+    let scan_captured = &records[baseline..];
+    assert!(
+        scan_captured
+            .iter()
+            .all(|record| !record.normalized_sql.starts_with("BEGIN")
+                && !record.normalized_sql.contains("INSERT INTO managed_pools")
+                && !record
+                    .normalized_sql
+                    .contains("INSERT INTO uniswap_v4_pools")),
+        "a scan performs no main-DB discovery writes: {scan_captured:?}"
+    );
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1],
+        "the scan names no new pool row"
+    );
+    let keys = spool.subjects_ordered();
+    assert_eq!(keys.len(), 2, "both new pools are spooled candidates");
+    assert!(keys
+        .iter()
+        .all(|key| matches!(key, SpoolSubjectKey::V4Candidate { .. })));
+    let mut prepared = Vec::new();
+    for key in keys {
+        let mut subject_records = spool.take_subject_records(&key).unwrap();
+        assert_eq!(subject_records.len(), 1);
+        let record = subject_records.remove(0);
+        prepared.push((key, record.payload, record.block_number, record.log_index));
+    }
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    let fold_baseline = ledger.records().unwrap().len();
+    let outcome = store
+        .fold_atomically(&mut |tx| {
+            let mut discoveries = Vec::new();
+            for (key, payload, block, log_index) in &prepared {
+                let subject = events.fold_discovery(key, payload, tx)?;
+                let event = PoolSyncEvent::new(subject, *block, *log_index, payload.clone())
+                    .with_discovery(subject);
+                events.fold_subject_events(subject, &[event], None, tx)?;
+                tx.register(&[subject])
+                    .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+                discoveries.push(subject);
+            }
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries,
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 2,
+            })
+        })
+        .expect("both discoveries commit in one fold transaction");
+    assert_eq!(outcome.discoveries.len(), 2);
+    assert_ne!(
+        outcome.discoveries[0], outcome.discoveries[1],
+        "distinct new pools get distinct named subjects"
+    );
+    assert_eq!(managed_pool_rows(&path), vec![1, 2, 3]);
+    let records = ledger.records().unwrap();
+    let fold_captured = &records[fold_baseline..];
+    let begins = fold_captured
         .iter()
         .filter(|record| record.normalized_sql.starts_with("BEGIN"))
         .count();
     assert_eq!(
         begins, 1,
-        "two new creations share one naming transaction: {captured:?}"
+        "two new creations share one commit-fold transaction: {fold_captured:?}"
     );
 }
 
@@ -1919,49 +2024,84 @@ fn a_rolled_back_creation_is_retried_by_the_same_instance() {
         MAX_BLOCKS_PER_REQUEST,
     )
     .unwrap();
-    let creation = |scanned: &[degenbot_pool_updater::PoolSyncEvent<V4EventPayload>]| {
-        scanned
-            .iter()
-            .find(|event| matches!(event.payload(), V4EventPayload::Creation(_)))
-            .cloned()
-            .expect("the scan names the creation")
+    let scan_creation = |events: &mut V4PoolEvents<'_>, exchange_id: i64| {
+        let mut spool = ScanSpool::acquire_with_budget(exchange_id, 8);
+        assert_eq!(
+            events
+                .scan_window(90, pin(100), None, &mut spool)
+                .unwrap()
+                .expect("the production V4 scan writes its window spool"),
+            90
+        );
+        let key = spool
+            .subjects_ordered()
+            .into_iter()
+            .find(|key| matches!(key, SpoolSubjectKey::V4Candidate { .. }))
+            .expect("the unregistered Initialize is a spooled candidate");
+        let mut records = spool.take_subject_records(&key).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].is_discovery);
+        let record = records.remove(0);
+        (key, record.payload, record.block_number, record.log_index)
     };
-
-    let first = creation(&events.scan_events(90, pin(100)).unwrap().into_events());
-    {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        events
-            .apply_event(&first, Some(&*transaction))
-            .expect("the creation write succeeds inside the transaction");
-        // The transaction is dropped without a commit: the row is rolled back.
-    }
-    // IN5VQV: the creation door NAMES the row before the detail exists, so a
-    // rolled-back chunk leaves the base row (idempotently re-found by the next
-    // scan) but no detail and no cursor.
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    let (first_key, first_payload, first_block, first_log) =
+        scan_creation(&mut events, exchange_id);
     assert_eq!(
         managed_pool_rows(&path),
-        vec![1, 2],
-        "the door named the base row"
+        vec![1],
+        "the scan writes no main-DB pool row"
+    );
+    let rolled_back = store.fold_atomically(&mut |tx| {
+        let subject = events.fold_discovery(&first_key, &first_payload, tx)?;
+        let event = PoolSyncEvent::new(subject, first_block, first_log, first_payload.clone())
+            .with_discovery(subject);
+        events.fold_subject_events(subject, &[event], None, tx)?;
+        tx.register(&[subject])
+            .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+        Err::<FoldOutcome, AdapterError>(AdapterError::Other(String::from(
+            "simulated crash mid-window",
+        )))
+    });
+    assert!(rolled_back.is_err(), "the simulated crash aborts the fold");
+    // ADR-119 W8: a crash or failure mid-window leaves zero managed-pool,
+    // base, detail, cursor or receipt rows from the uncommitted creation.
+    assert_eq!(
+        managed_pool_rows(&path),
+        vec![1],
+        "the rolled-back fold leaves zero pool_manager rows"
     );
     assert_eq!(
         detail_row_count(&path, 2),
         0,
-        "the rolled-back chunk wrote no detail row"
+        "the rolled-back fold wrote no detail row"
     );
     assert_eq!(cursor_opt(&path, 2), None, "and no cursor");
 
-    // The same instance retries: the scan rebuilds from committed rows, so the
-    // pool is still a creation and the row write is not skipped.
-    let retry = creation(&events.scan_events(90, pin(100)).unwrap().into_events());
-    {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        events
-            .apply_event(&retry, Some(&*transaction))
-            .expect("the retry writes the row");
-        transaction.commit().unwrap();
-    }
+    // The same instance retries: the aborted fold promoted no speculative
+    // identity, so the pool is still a creation and the retry names id 2.
+    let (retry_key, retry_payload, retry_block, retry_log) =
+        scan_creation(&mut events, exchange_id);
+    let outcome = store
+        .fold_atomically(&mut |tx| {
+            let subject = events.fold_discovery(&retry_key, &retry_payload, tx)?;
+            let event = PoolSyncEvent::new(subject, retry_block, retry_log, retry_payload.clone())
+                .with_discovery(subject);
+            events.fold_subject_events(subject, &[event], None, tx)?;
+            tx.register(&[subject])
+                .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries: vec![subject],
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 1,
+            })
+        })
+        .expect("the retry commits the discovery atomically");
+    assert_eq!(outcome.discoveries, vec![subject(2)]);
+    events.fold_committed();
+    assert_eq!(managed_pool_rows(&path), vec![1, 2]);
     assert_eq!(
         detail_row_count(&path, 2),
         1,
@@ -2049,13 +2189,12 @@ fn a_repeated_new_initialize_creates_one_pool() {
     assert!(lane.report().is_complete_for(pin(110)));
 }
 
-/// B3-C5: the fold's base map is read outside the coordinator's transaction, so
-/// the write is fenced against the marker that base was read with. A family
-/// writer that moved the rows between the scan and the apply makes the chunk
-/// refuse instead of overwriting its work and certifying cover for a movement the
-/// map no longer holds.
+/// ADR-119 W7: the fold reads the base map through the transaction connection
+/// and re-reads the family marker inside the same transaction, so a committed
+/// family write between scan and fold is part of the base the movement folds
+/// onto instead of being overwritten by a stale scan-time map cache.
 #[test]
-fn a_concurrent_family_write_between_the_scan_and_the_apply_is_refused() {
+fn a_concurrent_family_write_between_the_scan_and_the_apply_is_folded_on() {
     let keys = vec![(1_i64, key(0x02))];
     let (_dir, path, exchange_id) = seeded(&keys);
     let state = stub_state(
@@ -2123,31 +2262,37 @@ fn a_concurrent_family_write_between_the_scan_and_the_apply_is_refused() {
     }
     assert!(tick_rows(&path, 1).contains(&180));
 
-    let error = {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        let outcome = events.apply_event(&scanned[0], Some(&*transaction));
-        // Dropped without a commit: nothing the refused apply wrote survives.
-        outcome.expect_err("the fence refuses the stale base")
-    };
-    let AdapterError::Other(message) = error else {
-        unreachable!("expected the fence's refusal, got {error:?}");
-    };
-    assert!(
-        message.contains("moved under the scan"),
-        "the refusal names the divergence: {message}"
-    );
-    assert!(
-        message.contains("block: 97") && message.contains("log_index: 4"),
-        "the refusal states what the transaction holds: {message}"
-    );
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    let event = scanned[0].clone();
+    store
+        .fold_atomically(&mut |tx| {
+            events.fold_subject_events(
+                event.subject(),
+                std::slice::from_ref(&event),
+                Some(90),
+                tx,
+            )?;
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries: Vec::new(),
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 1,
+            })
+        })
+        .expect("the transaction-connection fold applies to the current base");
     assert!(
         tick_rows(&path, 1).contains(&180),
-        "the concurrent writer's row survives"
+        "the concurrent writer's row survives in the folded base"
     );
     assert!(
-        !tick_rows(&path, 1).contains(&-120) && !tick_rows(&path, 1).contains(&120),
-        "the refused movement wrote nothing"
+        tick_rows(&path, 1).contains(&-120) && tick_rows(&path, 1).contains(&120),
+        "the movement folded onto that current base"
+    );
+    assert_eq!(
+        marker(&path, 1),
+        Some((95, 1)),
+        "the movement stamped its own marker after the in-transaction fence"
     );
 }
 
@@ -2231,12 +2376,11 @@ fn a_matching_log_without_its_position_refuses_the_chunk() {
     }
 }
 
-/// B3-C6 (consumer half): the snapshot write now states its marker by
-/// construction, and the fence it feeds also covers a concurrent
-/// snapshot-style replacement — a family write that replaces the map under a
-/// moved marker is refused exactly like the delta path.
+/// B3-C6 (consumer half) under ADR-119 W7: a concurrent snapshot-style
+/// replacement between scan and fold is read inside the fold transaction and
+/// re-stamped by the movement rather than being overwritten by a stale cache.
 #[test]
-fn a_concurrent_snapshot_replacement_between_the_scan_and_the_apply_is_refused() {
+fn a_concurrent_snapshot_replacement_between_the_scan_and_the_apply_is_folded_on() {
     let keys = vec![(1_i64, key(0x02))];
     let (_dir, path, exchange_id) = seeded(&keys);
     let state = stub_state(
@@ -2305,26 +2449,32 @@ fn a_concurrent_snapshot_replacement_between_the_scan_and_the_apply_is_refused()
         "the replacement replaced the map"
     );
 
-    let error = {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        let outcome = events.apply_event(&scanned[0], Some(&*transaction));
-        outcome.expect_err("the fence refuses the stale base")
-    };
-    let AdapterError::Other(message) = error else {
-        unreachable!("expected the fence's refusal, got {error:?}");
-    };
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    let event = scanned[0].clone();
+    store
+        .fold_atomically(&mut |tx| {
+            events.fold_subject_events(
+                event.subject(),
+                std::slice::from_ref(&event),
+                Some(90),
+                tx,
+            )?;
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries: Vec::new(),
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 1,
+            })
+        })
+        .expect("the transaction-connection fold applies on the replaced map");
     assert!(
-        message.contains("moved under the scan"),
-        "the refusal names the divergence: {message}"
-    );
-    assert!(
-        message.contains("block: 97") && message.contains("log_index: 2"),
-        "the refusal states what the transaction holds: {message}"
+        tick_rows(&path, 1).contains(&240),
+        "the concurrent replacement survives in the folded base"
     );
     assert_eq!(
-        tick_rows(&path, 1),
-        vec![240],
-        "the concurrent replacement survives and the refused movement wrote nothing"
+        marker(&path, 1),
+        Some((95, 1)),
+        "the movement stamped its own marker after the in-transaction fence"
     );
 }

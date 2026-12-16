@@ -1147,10 +1147,13 @@ fn answer(
 
 fn block(number: u64) -> serde_json::Value {
     let word = |fill: u8| format!("0x{}", alloy::hex::encode([fill; 32]));
+    // A streaming scan checks parent-hash linkage across subchunks: every
+    // non-genesis header chains to the same stub hash its predecessor serves.
+    let parent_hash = if number == 0 { word(0x00) } else { word(0xab) };
     serde_json::json!({
         "number": format!("0x{number:x}"),
         "hash": word(0xab),
-        "parentHash": word(0xcd),
+        "parentHash": parent_hash,
         "sha3Uncles": word(0x11),
         "miner": format!("0x{}", alloy::hex::encode([0xee; 20])),
         "stateRoot": word(0x22),
@@ -1988,4 +1991,108 @@ fn pool_status_fence_states_render_compromised_and_stale_and_orphan_entries_exit
     let (filtered_outcome, filtered) = pool_status_json(&db, "8453", Some("dex_orphan"));
     assert_eq!(filtered_outcome.exit_code, ExitCode::Success);
     assert!(filtered["entries"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn pool_status_renders_legacy_adoption_states_labels_and_json_fields() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let chain = 8453;
+    for (id, name) in [
+        (1, "dex_invalidated"),
+        (2, "dex_adoption"),
+        (3, "uniswap_v4"),
+    ] {
+        status_exchange(&db, id, chain, name, true);
+    }
+    let h = format!("0x{}", "33".repeat(32));
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO exchange_discovery_state \
+             (exchange_id, covered_from_genesis, scanned_block, scanned_hash, scanned_origin, \
+              legacy_adopted_block, legacy_adopted_hash, legacy_adopted_source, \
+              legacy_baseline_verification, legacy_baseline_invalidated) \
+             VALUES (1, 0, 200, ?1, 'windowed', 100, ?1, 'legacy_backup', 'mismatch', 1), \
+                    (3, 0, 9000, ?1, 'windowed', 6000, ?1, 'v25_staging', 'verified', 0)",
+            rusqlite::params![h],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO legacy_exchange_sync_evidence \
+             (exchange_id, captured_at_ms, source, resolution_state) \
+             VALUES (2, 1, 'v25_staging', 'unresolved')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let outcome = pool_status_run(&db, "8453", None, false);
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains(
+            "discovery:  legacy_baseline_invalidated (legacy baseline at block 100 invalidated; run degenbot pool adopt-legacy --resnapshot-unresolved)"
+        ),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(
+            "discovery:  legacy_adoption_required (legacy evidence staged; run degenbot pool adopt-legacy or --resnapshot-unresolved)"
+        ),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(
+            "discovery:  legacy baseline at block 6000; scanned through 9000 (windowed, from genesis: no)"
+        ),
+        "{joined}"
+    );
+
+    let (json_outcome, value) = pool_status_json(&db, "8453", None);
+    assert_eq!(json_outcome.exit_code, ExitCode::Success);
+    let entries = value["entries"].as_array().unwrap();
+    let invalidated = entries.iter().find(|e| e["exchange_id"] == 1).unwrap();
+    assert_eq!(
+        invalidated["discovery_state"],
+        "legacy_baseline_invalidated"
+    );
+    assert_eq!(invalidated["legacy_baseline_block"], 100);
+    assert_eq!(invalidated["legacy_baseline_source"], "legacy_backup");
+    assert_eq!(invalidated["legacy_baseline_verification"], "mismatch");
+    assert_eq!(invalidated["legacy_baseline_invalidated"], true);
+    assert_eq!(invalidated["legacy_adoption_required"], false);
+    assert_eq!(invalidated["resolved_by_resnapshot"], false);
+    assert_eq!(invalidated["baseline_covered"], false);
+    assert_eq!(invalidated["discovery_from_genesis"], false);
+    assert_eq!(invalidated["discovery_scanned"], true);
+
+    let staged = entries.iter().find(|e| e["exchange_id"] == 2).unwrap();
+    assert_eq!(staged["discovery_state"], "legacy_adoption_required");
+    assert_eq!(staged["legacy_baseline_block"], serde_json::Value::Null);
+    assert_eq!(staged["legacy_baseline_hash"], serde_json::Value::Null);
+    assert_eq!(staged["legacy_baseline_source"], serde_json::Value::Null);
+    assert_eq!(
+        staged["legacy_baseline_verification"],
+        serde_json::Value::Null
+    );
+    assert_eq!(staged["legacy_adoption_required"], true);
+    assert_eq!(staged["baseline_covered"], false);
+
+    let baseline = entries.iter().find(|e| e["exchange_id"] == 3).unwrap();
+    assert_eq!(baseline["discovery_state"], "baseline_scanned");
+    assert_eq!(baseline["legacy_baseline_block"], 6000);
+    assert_eq!(baseline["legacy_baseline_source"], "v25_staging");
+    assert_eq!(baseline["legacy_baseline_verification"], "verified");
+    assert_eq!(baseline["legacy_baseline_invalidated"], false);
+    assert_eq!(baseline["legacy_adoption_required"], false);
+    assert_eq!(baseline["resolved_by_resnapshot"], false);
+    assert_eq!(baseline["baseline_covered"], true);
+    assert_eq!(baseline["discovery_from_genesis"], false);
 }

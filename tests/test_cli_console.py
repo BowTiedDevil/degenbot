@@ -138,6 +138,8 @@ def test_ordinary_open_of_an_unmigrated_db_exits_69(tmp_path: Path) -> None:
     """An ordinary open never migrates: the console refuses with EX_UNAVAILABLE
     and points at the one explicit remedy."""
     db_path = _stale_rust_owned(tmp_path)
+    stamp_before = _stamp(db_path)
+    assert stamp_before == 23, "the stale fixture starts at schema 23"
 
     proc = _run([
         *_console_executable(),
@@ -151,7 +153,7 @@ def test_ordinary_open_of_an_unmigrated_db_exits_69(tmp_path: Path) -> None:
     output = proc.stdout + proc.stderr
     assert "requires" in output, output
     assert "degenbot database upgrade" in output, output
-    assert _stamp(db_path) == db_schema_version() - 1, "the refusing open wrote nothing"
+    assert _stamp(db_path) == stamp_before, "the refusing open wrote nothing"
 
 
 def test_a_consumed_interrupt_is_the_consoles_verdict_not_a_host_traceback(tmp_path: Path) -> None:

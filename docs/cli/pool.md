@@ -116,6 +116,8 @@ A registered subject with no cursor row counts as `pending`, increments
 `missing_cursor`, counts as `incomplete`, and forces the floors unknown.
 Differing pins are normal; a single exchange stamp would misstate the registry.
 
+7. **Legacy-synced exchanges refuse or anchor honestly.** An active exchange with unadopted legacy evidence refuses with typed `legacy_adoption_required` naming `degenbot pool adopt-legacy` and `--resnapshot-unresolved` instead of scanning from block 0; an invalidated legacy baseline refuses `legacy_baseline_invalidated`. A verified canonical legacy baseline anchors discovery at `after_block = baseline_block - family_lookback` (never 0), completes forward discovery without setting `covered_from_genesis=1` (ADR-120 `baseline_covered`), and defensively excludes live cursors below the baseline or floor by marking them `resnapshot_required` (see `degenbot pool adopt-legacy`).
+
 A one-shot cooperative cancel is a terminal success: committed batches stay
 durable and the report says what remains. A `--follow` run runs until cooperative
 cancel/SIGINT (poll cadence 250 ms while idle), then exits 0 with the durable
@@ -155,6 +157,123 @@ per-exchange state a rerun picks up from. The report never presents a requested
 ceiling as reached when the per-pool coverage or the discovery census says work
 remains.
 
+### `degenbot pool adopt-legacy`
+
+One-time explicit adoption of an existing legacy-synced exchange that has no per-pool coordinator cursors (ADR-119 amendment 2026-12-16, W1–W10). It verifies a hash-bearing exchange marker, admits only V3/V4 subjects with a consistent non-NULL family stamp at or below the marker, and records a durable legacy adoption baseline separate from `covered_from_genesis`; it never fabricates a genesis claim, a marker hash, or a V2 baseline.
+
+```bash
+degenbot pool adopt-legacy --chain <CHAIN> --name <NAME> \
+    [--legacy-db <PATH> | --anchor-block <BLOCK> --anchor-hash <HASH>] \
+    --rpc-url <URL> [--dry-run] [--force]
+
+degenbot pool adopt-legacy --chain <CHAIN> --name <NAME> \
+    --resnapshot-unresolved [--dry-run] [--force]
+```
+
+#### Parameters
+
+| Flag | Required | Description |
+|---|---|---|
+| `--chain <CHAIN>` | yes | Chain selector (slug or numeric chain id); chain-qualifies the exchange. |
+| `--name <NAME>` | yes | Exchange name slug for that chain. |
+| `--legacy-db <PATH>` | source | Read-only pre-v24 (schema-21) backup carrying the legacy marker; provenance `legacy_backup`. Never modified. |
+| `--anchor-block <BLOCK>` + `--anchor-hash <HASH>` | source | Explicit operator-attested marker pair (both required together); provenance `operator_attestation`. |
+| `--rpc-url <URL>` | adoption modes | Canonical-hash verification endpoint. Verified BEFORE the maintenance/writer fence and SQLite transaction (no RPC inside a DB transaction). Not used by `--resnapshot-unresolved`. |
+| `--resnapshot-unresolved` | mode | Local/offline recovery disposition (no RPC required or issued); mutually exclusive with `--legacy-db` and `--anchor-*`. |
+| `--dry-run` | no | Compute and report the plan/refusal/resolution counts; writes nothing. |
+| `--force` | no | Skip interactive confirmation of an already-valid plan only; never bypasses verification, admission, schema, lookback, evidence, or any refusal outcome. |
+
+With **no source flag**, the v25 staged evidence is used (`v25_staging`). Sources are mutually exclusive; conflicting flags or a partial `--anchor-*` pair are argv usage errors (exit 2). The command requires schema v25; an older schema returns typed `MigrationRequired` naming `degenbot database upgrade` (exit 69, zero writes). Ordinary opens never auto-upgrade.
+
+#### Behavior
+
+1. **Verify the marker before touching state.** The marker hash must be supplied by the evidence class; family stamps are eligibility corroboration only and never a source of branch hash (a hashless stamp cannot seed a cursor or synthesize a hash). `canonicalVerification` is exactly one of `verified`, `mismatch`, `unavailable`, `missing_hash`, `malformed_hash`, or `wrong_chain`. Only `verified` may plan or apply; every other value is a whole-run typed refusal with nonzero exit and zero cursor/baseline/staging/discovery writes (dry-run reports it but presents no appliable plan). See the [Rust CLI page](../rust-cli.md) and ADR-119 W2 for RPC-before-fence ordering.
+2. **Admit subjects.** Registered subjects come from the shared subject union. V2 subjects are never marker-adopted (`family_no_per_subject_stamp`); V3/V4 subjects are adoptable only with a non-NULL family stamp block `<= marker.block` and a consistent stamped map. NULL/absent stamps (`null_stamp`, and `ambiguous_family_state` when the map is non-empty or the pair is unreadable/conflicting), stamps above the marker (`stamp_after_anchor`), and independent cursor conflicts (`evidence_ahead` preserved; `evidence_behind` preserved and live/ready/snapshotting -> `resnapshot_required`, pending stays pending) are named per-subject in `refusals[]`; `evidence_ahead` never aborts a run that adopts other eligible subjects. Adoptable subjects are seeded at `snapshot = synced_through = (marker.block, marker.hash)`, state `catching_up`.
+3. **Zero adoptable subjects refuses cleanly.** Any apply with an empty adoptable set (V2-only, all-NULL V3/V4, or mixed with no eligible subject) records no baseline, writes zero cursors, leaves staged evidence intact, and returns typed `no_adoptable_subjects` pointing to `--resnapshot-unresolved`. Staged V2/all-NULL evidence clears only through that resolution.
+4. **One transaction under the writer fence.** Apply commits all cursor updates, the legacy baseline `(legacy_adopted_block, legacy_adopted_hash)`, provenance membership bound to that coordinate/hash, and `evidence_behind` transitions in ONE SQLite transaction under maintenance participation and the `pool-exchange:<chain>:<exchange>` writer fence. A failure or interruption at the cursor-write or baseline-write boundary leaves zero changed cursors, no baseline, and no partial live cohort. A valid baseline at the same `(block, hash)` is idempotent: baseline members are already adopted (never `evidence_ahead`/`evidence_behind`/`no_adoptable_subjects`) and only unadopted conflicts reconcile.
+5. **Recovery disposition.** `--resnapshot-unresolved` is local/offline and records `resolved_by_resnapshot` in one fenced transaction: it clears only unadopted staged evidence or the invalidated/adopted legacy baseline and its provenance, and preserves independent canonical real cursors, independent discovery claim/frontier, and independent `snapshotting` rows. Transition table: baseline-dependent adopted `catching_up`/`ready`/`snapshotting` -> `resnapshot_required`; independent `snapshotting` preserved for normal stale-snapshotting recovery; `pending`/unproven subjects stay `pending` (never marked `resnapshot_required`; `Pending -> ResnapshotRequired` is `IllegalTransition`). The report gives preserved-vs-reset counts. After resolution, normal coordinator snapshots proceed without a legacy baseline or genesis claim.
+
+Refusal classes (complete table in ADR-119 W4): whole-run `missing_marker_hash`, `malformed_marker_hash`, `canonical_mismatch`, `canonical_unavailable`, `wrong_chain_rpc`, `anchor_within_lookback` (marker block at or below family discovery lookback; would force a block-0 scan/genesis claim), `no_legacy_evidence`, `schema_migration_required`, `no_adoptable_subjects`, `exchange_evidence_conflict`; per-subject `evidence_ahead`, `evidence_behind`, `family_no_per_subject_stamp`, `null_stamp`, `stamp_after_anchor`, `ambiguous_family_state`. Exit codes: usage 2; `canonical_unavailable` 75 (retryable); `schema_migration_required` 69; other whole-run refusals 64; per-subject exclusions do not fail an apply that adopts eligible subjects.
+
+#### Report fields
+
+The authoritative flag/exit-code reference `docs/rust-cli.md` must carry this command's row, flags, and exit codes with the CLI implementation card (CQ3ER3); until then this page and ADR-119 W5–W6 are the contract.
+
+Dry-run and apply emit the same deterministic report: `command`, `mode` (`adopt` | `resnapshot_unresolved`), `dryRun`, `chainId`, `exchangeId`, `name`, `evidenceSource` (`v25_staging` | `legacy_backup` | `operator_attestation` | null), `markerBlock`, `markerHash`, `canonicalVerification`, `adoptableCount`, `pendingCount`, `resnapshotRequiredCount`, `refusals[]` (each `{subject, class, reason, scope}`; whole-run first then subjects sorted), `baseline` (`{label:"legacy_baseline", block, hash, source, alreadyPresent}` or null), and `resolution` (`{label:"resolved_by_resnapshot", preservedCount, resetCount, clearedStagedEvidence, clearedBaseline}` in recovery mode, else null). Dry-run writes nothing.
+
+#### Example usage
+
+```bash
+degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 --dry-run
+degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 --legacy-db ~/.local/state/degenbot/db/degenbot.db.pre-b14-live-backup --rpc-url "$ETH_RPC_URL" --dry-run
+degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 --legacy-db ~/.local/state/degenbot/db/degenbot.db.pre-b14-live-backup --rpc-url "$ETH_RPC_URL" --force
+degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 --resnapshot-unresolved --dry-run
+degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 --resnapshot-unresolved --force
+```
+
+#### Failure output
+
+A refusal names the exchange, the refusal class, and the next action: unadopted staged/V2/all-NULL evidence points to `degenbot pool adopt-legacy --resnapshot-unresolved`; a reorged/invalidated baseline points to the same recovery; a schema-v24 database points to `degenbot database upgrade`. No refusal writes cursors, baseline, provenance, or discovery state, and `--force` never converts a refusal into a write.
+
+#### Operator runbook: chain-1 V4 legacy recovery
+
+This is the rehearsed chain-1 live-DB sequence for exchange 7
+(`ethereum`/`uniswap_v4`). The schema-21 pre-b14 backup
+(`~/.local/state/degenbot/db/degenbot.db.pre-b14-live-backup`) is only ever
+opened read-only; all rehearsal writes ran on a scrubbed copy.
+
+1. Stop the bot/supervisor and take a maintenance backup. On a copy, clear any
+   inherited live run-registry rows to stopped (`administrative_stop`) because
+   their recorded fence device/inode belongs to the live database directory.
+2. Upgrade explicitly; ordinary opens never migrate:
+   `degenbot database upgrade --force`. Confirm schema 25 plus
+   `legacy_exchange_sync_evidence` and `legacy_baseline_subjects`; exchange 7
+   holds an unresolved `v25_staging` row and keeps all 221,352 cursors pending.
+3. Inspect read-only status:
+   `degenbot pool status --chain ethereum --name uniswap_v4 --json` reports
+   `legacy_adoption_required`, 221,352 total/pending pools, and no baseline.
+4. Dry-run adoption against the read-only pre-b14 backup:
+   ```bash
+   degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 \
+       --legacy-db ~/.local/state/degenbot/db/degenbot.db.pre-b14-live-backup \
+       --rpc-url "$ETH_RPC_URL" --dry-run
+   ```
+   Expect `canonicalVerification: verified`, `markerBlock: 26575116`, marker
+   hash `0xcf0db8f1b2c7a8825007f16b39ba001040268d2c941ed8d5f39e2c6c281b1dcb`,
+   `adoptableCount: 208902`, `pendingCount: 12450`, 12,450 subject
+   `null_stamp` refusals, `baseline.alreadyPresent: false`, and zero writes.
+5. Apply the same command with `--force` in place of `--dry-run`. Exchange 7
+   records the verified `legacy_backup` baseline at
+   `26575116`/`0xcf0db8...1dcb`; 208,902 subjects seed `catching_up` cursors at
+   the marker with provenance membership, while the 12,450 NULL-stamp subjects
+   remain `pending` with named reasons. Re-running apply is idempotent
+   (`alreadyPresent: true`, no write).
+6. Run the bounded one-shot update (`degenbot pool update --to-block latest` or
+   an explicit ceiling) and observe RSS. The coordinator verifies the baseline
+   against canonical head, anchors V4 discovery at
+   `after_block = 26575116 - 5000 = 26570116` (never block 0), and advances the
+   live cohort without setting `covered_from_genesis`. Status keeps the baseline
+   and reports the remaining pending/resnapshot counts.
+7. Recovery disposition (staged/unadopted or invalidated baseline):
+   `degenbot pool adopt-legacy --chain ethereum --name uniswap_v4 --resnapshot-unresolved --dry-run`
+   then `--force`. The report names `resolved_by_resnapshot`; the baseline and
+   provenance are cleared, baseline-dependent `catching_up`/`ready`/
+   `snapshotting` subjects become `resnapshot_required`, pending subjects stay
+   `pending`, and independent cursors/claim/frontier are preserved. Status then
+   renders `resolved_by_resnapshot`.
+8. Legacy refusals record retryable `anchor_unavailable` (non-blocking), so
+   after `pool adopt-legacy` or `--resnapshot-unresolved` clears the exchange
+   state the next `pool update` is admitted without `pool reset` or
+   `database clear-updater`. Adopt or resolve before updating a staged exchange
+   so the run does not stop on the refusal.
+
+The reusable rehearsal harness is
+`scripts/rehearse_v4_legacy_recovery.py`: the fixture phase exercises the
+refusal/recovery matrix against small v25 fixtures and a deterministic local
+JSON-RPC mock, and the big-db phase copies the live database, upgrades, adopts,
+runs the bounded update with RSS/request-range observation, and verifies
+recovery plus live/backup immutability.
+
 ### `degenbot pool status`
 
 Probe-backed, read-only status for one chain's pool exchanges: discovery
@@ -187,6 +306,12 @@ Text output renders three groups per exchange:
               | from genesis: yes; scan frontier unavailable (claim retained)
               | from genesis: no; scan frontier unavailable
               | never scanned
+              | legacy baseline at <block>; scanned through <block> (<origin>, from genesis: yes|no)
+              | legacy baseline at <block>; from genesis: yes; scan frontier unavailable (claim retained)
+              | legacy baseline at <block>; from genesis: no; scan frontier unavailable (baseline retained)
+              | legacy_adoption_required (legacy evidence staged; run degenbot pool adopt-legacy or --resnapshot-unresolved)
+              | legacy_baseline_invalidated (legacy baseline at <block> invalidated; run degenbot pool adopt-legacy --resnapshot-unresolved)
+              | resolved_by_resnapshot (forward scan may proceed; not genesis coverage)
   liquidity:  <ready> ready, <catching_up> catching up, <pending> pending,
               <snapshotting> snapshotting, <resnapshot_required> resnapshot
               required, <missing_cursor> missing cursor, incomplete <N>,
@@ -195,10 +320,19 @@ Text output renders three groups per exchange:
   health:     <run_health>
 ```
 
-Discovery categories are `scanned`, `claim_only`, `frontier_unavailable`, and
-`never_scanned`. A claim-only row is the valid ADR-120 completeness state
+Discovery categories are the total ordered classification from ADR-119 W11 (first match wins): `legacy_baseline_invalidated` > `legacy_adoption_required` > `baseline_scanned` > `claim_baseline` > `baseline_only` > `resolved_by_resnapshot` > `scanned` > `claim_only` > `frontier_unavailable` > `never_scanned`. Blocking legacy states outrank every frontier; all legacy/baseline/resolution states outrank `frontier_unavailable`, which outranks only `never_scanned`. A claim-only row is the valid ADR-120 completeness state
 `from genesis: yes; scan frontier unavailable (claim retained)` and is never
-rendered as `never scanned`.
+rendered as `never scanned`. A legacy baseline never renders `from genesis: yes`
+unless an independent genesis claim coexists (`claim_baseline`); a resolved
+exchange with a preserved NULL frontier renders `resolved_by_resnapshot`, never
+`frontier_unavailable`. Read-only status performs no RPC: "verified legacy
+baseline" in the baseline rows means the durable baseline's stored
+`legacy_baseline_verification = verified` and not durably invalidated, and
+`baseline_covered` is the stored forward-completeness fact (stored verified,
+not invalidated, baseline block above family lookback, stored non-null scan
+frontier with no stored gap, no blocking legacy state) without asserting
+target/head reach; coordinator/run reports perform the live canonical
+re-verification and target/head reach check (ADR-120 R3/R5).
 
 Liquidity counts come from the subject union of `pools` and managed V4 pools
 through their manager's exchange. A registered subject with no cursor row is
@@ -258,6 +392,14 @@ then projection key):
       "discovery_scanned_block": 100,
       "discovery_scanned_hash": "0x...",
       "discovery_origin": "genesis",
+      "legacy_baseline_block": null,
+      "legacy_baseline_hash": null,
+      "legacy_baseline_source": null,
+      "legacy_baseline_verification": null,
+      "legacy_baseline_invalidated": false,
+      "legacy_adoption_required": false,
+      "resolved_by_resnapshot": false,
+      "baseline_covered": false,
       "total_pools": 1,
       "pending_pools": 0,
       "missing_cursor_pools": 0,
@@ -297,7 +439,18 @@ then projection key):
 
 For `claim_only`, `discovery_from_genesis` is `true`,
 `discovery_scanned` is `false`, and the scanned block/hash/origin fields are
-`null`. For an orphan, `orphan` is `true`, discovery/liquidity fields are
+`null`. The legacy fields are independent of `discovery_state`:
+`legacy_baseline_block`/`legacy_baseline_hash` are null when no baseline,
+`legacy_baseline_source` is the provenance enum (`v25_staging`, `legacy_backup`,
+`operator_attestation`) or null, `legacy_baseline_verification` is the stored
+six-value verification result (only `verified` at baseline creation,
+`mismatch` on durable invalidation, null without a baseline), and
+`baseline_covered` is the ADR-120 stored forward-complete boolean for
+read-only status (false for any `legacy_baseline_invalidated` or
+`legacy_adoption_required` row; run/lifecycle reports evaluate the full live
+predicate with target/head reach). A baseline never sets
+`discovery_from_genesis`; an independent genesis claim may coexist
+(`claim_baseline`). For an orphan, `orphan` is `true`, discovery/liquidity fields are
 `null`, `chain_id`/`exchange_id` are parsed from the projection key, and the
 run/disposition/health fields are preserved. When present, `run` carries the
 full stored record (`run_id`, `writer_epoch`, `process_id`,
@@ -326,7 +479,9 @@ returns to `ColdBoot`, and a new run starts from there. It is not a phase of
 ordinary operation and it is not a repair tool for a refused chunk.
 
 The purge of that exchange's pools, tick maps, V4 managed pools, continuous
-evidence, `exchange_discovery_state`, `pool_sync_cursors`, and
+evidence, `exchange_discovery_state` (including any legacy adoption baseline,
+provenance membership, invalidation, and resolution state), legacy adoption
+staging evidence, `pool_sync_cursors`, and
 `pool_sync_event_receipts`, and the re-seed of the configuration substrate a
 fresh activation writes (the exchange row's identity and its `pool_managers`
 anchor), commit in ONE transaction under the database's exclusive maintenance
@@ -463,7 +618,8 @@ row mirrors from `degenbot.db`; the updater writes through Rust-owned seams:
 | Table | Fields Updated | Notes |
 |-------|----------------|-------|
 | `exchanges` | `active` (plus configuration identity `chain_id`, `name`, `factory`, `deployer`) | Configuration only (schema v24): no progress-looking columns; never snapshot-seed, completion, or resume authority |
-| `exchange_discovery_state` | `covered_from_genesis`, `scanned_block`, `scanned_hash`, `scanned_origin` | Per-exchange discovery completeness: independent historical genesis claim plus durable canonical-hash scan frontier; absent row = never scanned, claim-only row is valid (rendered `claim_only`, never `never scanned`) |
+| `exchange_discovery_state` | `covered_from_genesis`, `scanned_block`, `scanned_hash`, `scanned_origin`, plus v25 legacy adoption facts (`legacy_adopted_block`, `legacy_adopted_hash`, provenance source, invalidation/resolution state) | Per-exchange discovery completeness: independent historical genesis claim plus durable canonical-hash scan frontier; absent row = never scanned, claim-only row is valid (rendered `claim_only`, never `never scanned`). The legacy adoption baseline is independent of the claim/frontier and never claims block-0 coverage (ADR-119 W9, ADR-120 R1–R3) |
+| legacy adoption preservation / provenance relations (schema v25, schema card names them) | staged marker/discovery evidence, per-subject adoption provenance bound to the adopted snapshot coordinate/hash | Preserved unadopted legacy evidence (including V2/all-NULL staging) and baseline membership; cleared only by adoption or `--resnapshot-unresolved`; reset/purge removes them with the exchange |
 | `exchange_sync_status` | Derived read-only view | One row per configured exchange (LEFT JOIN discovery, subject/cursor aggregate, run registry): discovery/liquidity counts and sticky floors plus run record; not liveness evidence and never a writable summary table |
 | `pool_sync_cursors` | `state`, `snapshot_block`, `snapshot_hash`, `synced_through_block`, `synced_through_hash` | Per-pool liquidity progress and coverage truth, committed with the chunk; initial state `pending`, aggregate non-ready count `incomplete` |
 | `pool_sync_event_receipts` | Applied event positions | Per-pool redelivery dedupe receipts committed with the cursor/coverage |

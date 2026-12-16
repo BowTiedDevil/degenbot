@@ -315,6 +315,14 @@ fn pool_purge_steps() -> Vec<PurgeStep> {
             predicate: EXCHANGE_ROWS,
         },
         PurgeStep {
+            table: "legacy_baseline_subjects",
+            predicate: EXCHANGE_ROWS,
+        },
+        PurgeStep {
+            table: "legacy_exchange_sync_evidence",
+            predicate: EXCHANGE_ROWS,
+        },
+        PurgeStep {
             table: "pool_sync_event_receipts",
             predicate: EXCHANGE_ROWS,
         },

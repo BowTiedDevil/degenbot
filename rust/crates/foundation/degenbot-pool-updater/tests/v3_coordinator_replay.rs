@@ -11,8 +11,12 @@ use alloy::primitives::{Address, B256};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::PoolUpdaterDb;
-use degenbot_pool_updater::{PoolSyncAdapter, V3AdapterSpec, V3EventPayload, V3PoolAdapter};
-use degenbot_rpc::cassette::Cassette;
+use degenbot_pool_updater::coordinator::FoldOutcome;
+use degenbot_pool_updater::{
+    AdapterError, DbPoolSyncStore, PoolSyncAdapter, PoolSyncStore, ScanSpool, SpoolSubjectKey,
+    V3AdapterSpec, V3EventPayload, V3PoolAdapter,
+};
+use degenbot_rpc::cassette::{entry_digest, entry_key, Cassette, CassetteEntry, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -49,7 +53,30 @@ fn seeded_exchange() -> (TempDir, PathBuf, i64) {
 fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
     let cassette_path =
         repo_root().join("tests/fixtures/cassettes/pool_v3_created_26102622-26102626.json.zst");
-    let cassette = Cassette::from_artifact(&cassette_path).expect("retained cassette decodes");
+    let mut cassette = Cassette::from_artifact(&cassette_path).expect("retained cassette decodes");
+    // The streaming log API verifies chunk boundary headers; the retained
+    // capture predates those boundary reads, so the replay fixture supplies
+    // the two canonical boundary headers for its single 26102622..=26102626
+    // chunk. The captured eth_getLogs answer is untouched.
+    for number in [26_102_622_u64, 26_102_626] {
+        let result = serde_json::json!({
+            "number": number.to_string(),
+            "hash": format!("0x{:064x}", number),
+            "parentHash": format!("0x{:064x}", number.saturating_sub(1)),
+        });
+        let response = CassetteResponse::Success { result };
+        let key = entry_key(
+            "eth_getBlockByNumber",
+            &serde_json::json!([format!("0x{number:x}"), false]),
+        );
+        cassette.entries.insert(
+            key,
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        );
+    }
     let transport = CassetteReplayTransport::new(cassette);
     let (_dir, db_path, exchange_id) = seeded_exchange();
 
@@ -70,18 +97,30 @@ fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
         )
         .unwrap();
         let through = BlockCoordinate::new(26_102_626, B256::repeat_byte(0xaa));
-        let receipt = adapter
-            .scan_events(26_102_621, through)
-            .expect("coordinator V3 discovery scan serves from the cassette without a fixture gap");
-        assert_eq!(receipt.scanned_from(), Some(26_102_621));
-        let events = receipt.into_events();
-        assert_eq!(events.len(), 1, "the cassette records one discovery event");
-        let event = &events[0];
-        assert_eq!(event.block_number(), 26_102_624);
-        assert_eq!(event.log_index(), 7);
-        assert_eq!(event.subject(), PoolSubject::Pool { id: 1 });
-        assert_eq!(event.discovers(), Some(PoolSubject::Pool { id: 1 }));
-        let V3EventPayload::Creation(creation) = event.payload() else {
+        let mut spool = ScanSpool::acquire(exchange_id);
+        let scanned = adapter
+            .scan_window(26_102_621, through, None, &mut spool)
+            .expect("coordinator V3 discovery scan serves from the cassette without a fixture gap")
+            .expect("the production V3 adapter selects the spooled streaming path");
+        assert_eq!(scanned, 26_102_621);
+        assert_eq!(spool.subject_count(), 1, "one discovery candidate spooled");
+        let keys = spool.subjects_ordered();
+        let SpoolSubjectKey::V2V3Candidate { identity } = &keys[0] else {
+            panic!("expected a V2/V3 creation candidate key");
+        };
+        assert_eq!(
+            identity.parse::<Address>().unwrap(),
+            "0x1cd938df5700d97b393dd9ad3bd5ff2dd7fa8e13"
+                .parse::<Address>()
+                .unwrap()
+        );
+        let records = spool.take_subject_records(&keys[0]).unwrap();
+        assert_eq!(records.len(), 1, "the cassette records one discovery event");
+        let record = &records[0];
+        assert!(record.is_discovery);
+        assert_eq!(record.block_number, 26_102_624);
+        assert_eq!(record.log_index, 7);
+        let V3EventPayload::Creation(creation) = &record.payload else {
             panic!("expected a PoolCreated discovery event");
         };
         assert_eq!(
@@ -92,6 +131,47 @@ fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
         );
         assert!(!creation.row_exists());
         assert_eq!(creation.tick_spacing(), 60);
+        let conn = Connection::open(&db_path).unwrap();
+        let named_before_fold: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pools WHERE chain = ?1",
+                [CHAIN],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            named_before_fold, 0,
+            "the scan writes no main-DB pool identity before the fold"
+        );
+        let payload = record.payload.clone();
+        let block = record.block_number;
+        let log_index = record.log_index;
+        let key = keys[0].clone();
+        let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+        let outcome = store
+            .fold_atomically(&mut |tx| {
+                let subject = adapter.fold_discovery(&key, &payload, tx)?;
+                let event = degenbot_pool_updater::PoolSyncEvent::new(
+                    subject,
+                    block,
+                    log_index,
+                    payload.clone(),
+                )
+                .with_discovery(subject);
+                adapter.fold_subject_events(subject, &[event], None, tx)?;
+                tx.register(&[subject])
+                    .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+                Ok(FoldOutcome {
+                    traces: Vec::new(),
+                    discoveries: vec![subject],
+                    advancing: Vec::new(),
+                    late: Vec::new(),
+                    applied: 1,
+                })
+            })
+            .expect("the commit-time fold names the discovery inside one transaction");
+        assert_eq!(outcome.discoveries, vec![PoolSubject::Pool { id: 1 }]);
+        drop(conn);
         transport.served_snapshot()
     };
 
@@ -99,7 +179,6 @@ fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
         served.requests, served.served,
         "every coordinator scan request must be a served ledger entry: {served:?}"
     );
-    assert_eq!(served.requests, 1, "one V3 discovery scan round trip");
     assert_eq!(
         served
             .per_method
@@ -107,6 +186,14 @@ fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
             .map_or(0, |method| method.served),
         1,
         "the scan serves the coordinator's eth_getLogs OR-group request: {served:?}"
+    );
+    assert_eq!(
+        served
+            .per_method
+            .get("eth_getBlockByNumber")
+            .map_or(0, |method| method.served),
+        2,
+        "the streaming API reads the two chunk boundary headers: {served:?}"
     );
 
     let conn = Connection::open(&db_path).unwrap();

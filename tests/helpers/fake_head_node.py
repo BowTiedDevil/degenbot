@@ -26,11 +26,16 @@ def _hex(value: int) -> str:
 
 
 def _header(number: int) -> dict[str, str]:
-    """Build the complete header alloy requires for one resolved tag."""
+    """Build the complete header alloy requires for one resolved tag.
+
+    Every height carries a non-zero deterministic hash linked to its parent:
+    hash(N) is word(N+1), and parentHash(N) is word(N) for N > 0 (which is
+    hash(N-1)); block 0 keeps the zero parentHash its genesis linkage allows.
+    """
     return {
         "number": _hex(number),
-        "hash": "0x" + format(number, "064x"),
-        "parentHash": "0x" + format(number - 1, "064x"),
+        "hash": "0x" + format(number + 1, "064x"),
+        "parentHash": "0x" + format(number, "064x"),
         "sha3Uncles": "0x" + "11" * 32,
         "miner": "0x" + "ee" * 20,
         "stateRoot": "0x" + "22" * 32,

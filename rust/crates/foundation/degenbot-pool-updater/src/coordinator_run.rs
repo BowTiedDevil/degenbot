@@ -109,6 +109,38 @@ pub enum CoordinatorRunError {
     Fence(#[from] SyncError),
 }
 
+/// Assemble the durable legacy baseline metadata a run report carries.
+fn baseline_report_metadata<A: PoolSyncAdapter, S: PoolSyncStore>(
+    coordinator: &PoolSyncCoordinator<A, S>,
+) -> Result<
+    (
+        bool,
+        Option<u64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ),
+    CoordinatorRunError,
+> {
+    let state = coordinator
+        .legacy_baseline_state()
+        .map_err(CoordinatorError::Store)?;
+    let discovery_from_genesis = coordinator
+        .store()
+        .discovery_covered_from_genesis()
+        .map_err(CoordinatorError::Store)?;
+    let (block, hash, source, verification) =
+        state.baseline.map_or((None, None, None, None), |baseline| {
+            (
+                Some(baseline.block()),
+                Some(baseline.hash().to_string()),
+                Some(baseline.source().as_str().to_string()),
+                Some(baseline.verification().as_str().to_string()),
+            )
+        });
+    Ok((discovery_from_genesis, block, hash, source, verification))
+}
+
 /// The shared coordinator run capability: the outer entry records lifecycle
 /// evidence and the store reconciles the same held fences inside commits.
 type CoordinatorFence<'db> = Rc<RefCell<PoolCoordinatorRun<'db>>>;
@@ -184,6 +216,19 @@ pub struct CoordinatorRunReport {
     pub scan_frontier: Option<ScanFrontier>,
     /// The last canonical head this run selected.
     pub last_head: Option<BlockCoordinate>,
+    /// Whether this run reached forward completeness from a live-verified
+    /// canonical legacy baseline (ADR-120 R3) without a genesis claim.
+    pub baseline_covered: bool,
+    /// Whether the independent durable genesis coverage claim is set.
+    pub discovery_from_genesis: bool,
+    /// The durable legacy baseline block, when one exists.
+    pub legacy_baseline_block: Option<u64>,
+    /// The durable legacy baseline hash, when one exists.
+    pub legacy_baseline_hash: Option<String>,
+    /// The durable legacy baseline provenance source, when one exists.
+    pub legacy_baseline_source: Option<String>,
+    /// The durable legacy baseline verification result, when one exists.
+    pub legacy_baseline_verification: Option<String>,
 }
 
 impl CoordinatorRunReport {
@@ -192,6 +237,34 @@ impl CoordinatorRunReport {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.stop == RunStop::Complete
+    }
+
+    /// The discovery-completeness rendering: baseline forward completeness is
+    /// never rendered as genesis coverage (ADR-120 R4).
+    #[must_use]
+    pub fn discovery_text(&self) -> String {
+        if self.baseline_covered {
+            format!(
+                "forward-complete from legacy baseline at block {} (not genesis coverage)",
+                self.legacy_baseline_block.unwrap_or_default()
+            )
+        } else if self.discovery_from_genesis {
+            format!(
+                "from genesis: yes; scanned through {}",
+                self.scan_frontier.map_or_else(
+                    || "unknown".to_string(),
+                    |frontier| frontier.coordinate().block_number().to_string()
+                )
+            )
+        } else {
+            format!(
+                "from genesis: no; scanned through {}",
+                self.scan_frontier.map_or_else(
+                    || "none".to_string(),
+                    |frontier| frontier.coordinate().block_number().to_string()
+                )
+            )
+        }
     }
 }
 
@@ -543,8 +616,21 @@ fn error_stop_reason(error: &CoordinatorRunError) -> StopReason {
         },
         CoordinatorRunError::Coordinator(CoordinatorError::Adapter(_))
         | CoordinatorRunError::Coordinator(CoordinatorError::Incomplete { .. })
+        | CoordinatorRunError::Coordinator(CoordinatorError::LegacyBaselineUnverified { .. })
         | CoordinatorRunError::Ceiling(_)
         | CoordinatorRunError::Census { .. } => StopReason::AnchorUnavailable,
+        // Legacy adoption refusals are anchor-level operator actions, not a
+        // destructive pool reset: `AnchorUnavailable` is the retryable,
+        // clear-updater-compatible stop reason, so after
+        // `pool adopt-legacy --resnapshot-unresolved` a normal update is
+        // admitted without a forced pool reset (ADR-119 W10).
+        CoordinatorRunError::Coordinator(CoordinatorError::LegacyAdoptionRequired { .. })
+        | CoordinatorRunError::Coordinator(CoordinatorError::LegacyBaselineInvalidated {
+            ..
+        })
+        | CoordinatorRunError::Coordinator(CoordinatorError::AnchorWithinLookback { .. }) => {
+            StopReason::AnchorUnavailable
+        }
         CoordinatorRunError::Coordinator(CoordinatorError::ZeroBatchLimit)
         | CoordinatorRunError::Coordinator(CoordinatorError::StalePin { .. })
         | CoordinatorRunError::Coordinator(CoordinatorError::PinMismatch { .. })
@@ -794,6 +880,7 @@ struct ForeverMember<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> {
     aborted_batches: u64,
     resnapshot_marks: u64,
     idle_head: Option<BlockCoordinate>,
+    baseline_covered: bool,
 }
 
 impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
@@ -824,6 +911,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
             aborted_batches: 0,
             resnapshot_marks: 0,
             idle_head: None,
+            baseline_covered: false,
         }
     }
 
@@ -929,9 +1017,16 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         let covered_from_scan = (self.durable_coverage)(
             scan_from_genesis && !self.discovery_refused && !self.head_unverified,
         )?;
+        let baseline_covered = !self.discovery_refused
+            && !self.head_unverified
+            && self
+                .coordinator
+                .baseline_covered(Some(head), head)
+                .map_err(CoordinatorError::Store)?;
+        self.baseline_covered = baseline_covered;
         let missing = (self.recheck)(self.candidates.as_slice())?;
         let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
-        let discovery_incomplete = !covered_from_scan
+        let discovery_incomplete = !(covered_from_scan || baseline_covered)
             || self.discovery_refused
             || self.head_unverified
             || !missing.is_empty();
@@ -963,7 +1058,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
             return Ok(MemberStep::DiscoveryIncomplete(
                 RunStop::DiscoveryIncomplete {
                     candidates: unreconciled_count,
-                    covered_history: covered_from_scan,
+                    covered_history: covered_from_scan || baseline_covered,
                     range_unavailable: self.discovery_refused,
                 },
             ));
@@ -979,6 +1074,13 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
     fn report(&self, stop: RunStop) -> Result<CoordinatorRunReport, CoordinatorRunError> {
         let final_view = self.coordinator.report()?;
         let reconciliation_overshoot = final_view.total().saturating_sub(self.reported);
+        let (
+            discovery_from_genesis,
+            legacy_baseline_block,
+            legacy_baseline_hash,
+            legacy_baseline_source,
+            legacy_baseline_verification,
+        ) = baseline_report_metadata(&self.coordinator)?;
         Ok(CoordinatorRunReport {
             view: final_view,
             reconciliation_overshoot,
@@ -991,6 +1093,12 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
                 CoordinatorRunError::Coordinator(CoordinatorError::Store(error))
             })?,
             last_head: self.coordinator.last_head(),
+            baseline_covered: self.baseline_covered,
+            discovery_from_genesis,
+            legacy_baseline_block,
+            legacy_baseline_hash,
+            legacy_baseline_source,
+            legacy_baseline_verification,
         })
     }
 }
@@ -1474,6 +1582,7 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
     let mut counted: usize = 0;
     let mut discovery_refused = false;
     let mut head_unverified = false;
+    let mut final_baseline_covered = false;
     let mut stop = RunStop::StepBudget {
         steps: MAX_STEPS,
         target,
@@ -1548,12 +1657,23 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
         let scan_from_genesis = coordinator.verified_scanned_from() == Some(0);
         let covered_from_scan =
             (durable_coverage)(scan_from_genesis && !discovery_refused && !head_unverified)?;
+        let baseline_covered = !discovery_refused
+            && !head_unverified
+            && match coordinator.last_head() {
+                Some(head) => coordinator
+                    .baseline_covered(target, head)
+                    .map_err(CoordinatorError::Store)?,
+                None => false,
+            };
+        final_baseline_covered = baseline_covered;
         // The decision is made of IDENTITIES, not counts: `missing` names every
         // factory candidate that still has no row, so no subtraction can absorb one.
         let missing = (recheck)(candidates.as_slice())?;
         let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
-        let discovery_incomplete =
-            !covered_from_scan || discovery_refused || head_unverified || !missing.is_empty();
+        let discovery_incomplete = !(covered_from_scan || baseline_covered)
+            || discovery_refused
+            || head_unverified
+            || !missing.is_empty();
         let reached = !discovery_incomplete
             && target.map_or_else(
                 || view.total() == 0 || view.incomplete_count() == 0,
@@ -1597,7 +1717,7 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
             unreconciled = missing;
             stop = RunStop::DiscoveryIncomplete {
                 candidates: unreconciled_count,
-                covered_history: covered_from_scan,
+                covered_history: covered_from_scan || baseline_covered,
                 range_unavailable: discovery_refused,
             };
             break;
@@ -1615,6 +1735,13 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
     }
     let final_view = coordinator.report()?;
     let reconciliation_overshoot = final_view.total().saturating_sub(reported);
+    let (
+        discovery_from_genesis,
+        legacy_baseline_block,
+        legacy_baseline_hash,
+        legacy_baseline_source,
+        legacy_baseline_verification,
+    ) = baseline_report_metadata(&coordinator)?;
     Ok(CoordinatorRunReport {
         view: final_view,
         reconciliation_overshoot,
@@ -1628,6 +1755,12 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
             .scan_frontier()
             .map_err(|error| CoordinatorRunError::Coordinator(CoordinatorError::Store(error)))?,
         last_head: coordinator.last_head(),
+        baseline_covered: final_baseline_covered,
+        discovery_from_genesis,
+        legacy_baseline_block,
+        legacy_baseline_hash,
+        legacy_baseline_source,
+        legacy_baseline_verification,
     })
 }
 /// The exchange's committed V4 pools as read identities, projected from the
@@ -2475,6 +2608,49 @@ mod tests {
             row,
             (1, None),
             "the coordinator claim lands as a claim-only discovery row"
+        );
+    }
+
+    #[test]
+    fn legacy_refusals_map_to_a_non_blocking_clear_updater_stop_reason() {
+        use degenbot_db::sync::{DeclaredClear, ProjectionFamily, TerminalDisposition};
+        let family = ProjectionFamily::PoolExchange {
+            chain_id: 1,
+            exchange_id: 7,
+        };
+        for error in [
+            CoordinatorError::LegacyAdoptionRequired { exchange_id: 7 },
+            CoordinatorError::LegacyBaselineInvalidated {
+                exchange_id: 7,
+                block: 100,
+            },
+            CoordinatorError::AnchorWithinLookback {
+                baseline_block: 5_000,
+                lookback: 5_000,
+            },
+        ] {
+            let reason = error_stop_reason(&CoordinatorRunError::Coordinator(error));
+            assert_eq!(
+                reason.declared_clear(family),
+                DeclaredClear::ClearUpdater,
+                "legacy refusal must never declare a destructive pool reset"
+            );
+            assert_ne!(
+                reason.disposition(),
+                TerminalDisposition::InterventionRequired,
+                "legacy refusal must not block the post-recovery normal update"
+            );
+        }
+        let genuine_reset = CoordinatorRunError::Coordinator(CoordinatorError::Store(
+            degenbot_db::sync::PoolSyncError::Db(degenbot_db::DbError::CursorResetRequired {
+                exchange_id: 7,
+                state: String::from("cursor_origin=unknown"),
+            }),
+        ));
+        assert_eq!(
+            error_stop_reason(&genuine_reset),
+            StopReason::ResetRequired,
+            "genuine reset conditions keep the ResetRequired/PoolReset mapping"
         );
     }
 }

@@ -1,6 +1,6 @@
 # ADR-120 — Discovery completeness is a two-sided predicate
 
-- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4); amended 2026-12-15 to bind the durable scan frontier and target-scoped UntilTarget completeness (ADR-119 amendment U4/U9); amended 2026-12-16: v24 implements `exchange_discovery_state` (durable frontier + genesis claim), chain-qualified doors, claim-only classification, and target-scoped UntilTarget**
+- Status: **accepted (implemented; live Base V4 registry run completed with 0 pending pools and the property matrix binding P1–P4); amended 2026-12-15 to bind the durable scan frontier and target-scoped UntilTarget completeness (ADR-119 amendment U4/U9); amended 2026-12-16: v24 implements `exchange_discovery_state` (durable frontier + genesis claim), chain-qualified doors, claim-only classification, and target-scoped UntilTarget; amended 2026-12-16: legacy adoption baseline recorded as a durable discovery fact separate from genesis coverage, with the named `baseline_covered`/forward-complete predicate (design; implementation pending schema v25)**
 - Decided: during `ITMPEG` boundary 6
 - Supersedes: nothing
 - Related: [ADR-119](ADR-119-moving-pin-pool-synchronization.md) (the coordinator this predicate governs), [ADR-073](ADR-073-central-dispatch-census.md) (the census whose scan is broader than its rule)
@@ -107,6 +107,54 @@ Target-scoped `UntilTarget` is implemented: completion considers only pools
 discovered at or before the resolved target, post-target creations remain
 durable pending work, and `Forever` absorbs continuous churn. P1–P4 and known
 limits 1–5 are unchanged.
+
+## Amendment (2026-12-16) — legacy adoption baseline and forward completeness (schema v25 design; implementation pending)
+
+**Status of this amendment: accepted design contract for the schema v25 cards; implementation pending.** P1–P4 and the 2026-12-15 amendment are unchanged.
+
+### R1 — The discovery baseline is a durable fact separate from genesis coverage and the scan frontier
+
+A verified legacy adoption baseline (ADR-119 amendment W9) is one durable per-exchange discovery fact `(legacy_adopted_block, legacy_adopted_hash, source)` on the discovery-state home, independent of:
+
+- `covered_from_genesis` (the historical block-0 claim), and
+- the scanned frontier `(scanned_block, scanned_hash, scanned_origin)`.
+
+Adopting a baseline never sets `covered_from_genesis=1`, never writes a `genesis` scanned origin, never fabricates a claim, and never claims block-0 coverage. A baseline says only that the exchange's adopted stamped subjects are trustworthy at `(B, H)` and that forward discovery may anchor above the family lookback. A baseline-anchored scan has origin `windowed` and its scanned triple records what it actually scanned.
+
+### R2 — P1 and P2 restated and unchanged
+
+- **P1 (safety — never eager):** a run never reports `Complete` while `outstanding > 0`.
+- **P2 (liveness — never strict):** `Complete` is reachable when `outstanding == 0`.
+- **P3 (scope)** and **P4 (overshoot)** are unchanged.
+
+Adoption/baseline state neither relaxes nor replaces P1–P4: an adopted exchange still runs the same factory/candidate reconciliation and its known-limit shape (V4 and non-enumerating V3 have no candidate census; completeness for them rests on verified coverage plus absence of `range_unavailable`). A baseline is not a candidate census and never reduces `outstanding`.
+
+### R3 — Named `baseline_covered` / forward-complete predicate
+
+For a **coordinator/run/lifecycle evaluation with a resolved target/head**, `baseline_covered` is a named boolean predicate, true iff **all** hold (condition 1 is this pass's live canonical verification result, not merely a stored one):
+
+1. **Verified canonical baseline.** A legacy adoption baseline exists, its canonical verification result is `verified` (not merely stored), and it is not durably `legacy_baseline_invalidated`.
+2. **Scan floor above lookback.** The baseline block `B` is strictly greater than the family discovery lookback (`B > lookback`, so `B - lookback > 0`; `anchor_within_lookback` did not fire) and the effective scan floor used by the forward scan is at least `B - lookback` (never `0` or below `B - lookback`). No live cursor whose required floor is `<= lookback` was admitted; any such cursor is excluded and marked `resnapshot_required` (ADR-119 W9/W10).
+3. **Forward scan reaches target/head.** A durable non-null canonical scan frontier exists, is canonical-hash-verified at its block, is chain-linked from the baseline/anchor (no fork, stale, or unanchored boundary), and reaches the target: `scanned_block >= target.block` for `UntilTarget`, or `scanned_block >= observed canonical head` for `Forever`/a reporting pass. No range gap or scan refusal is recorded over `[scan_floor, scanned_block]`.
+4. **No blocking exclusions.** No exchange-level legacy refusal state (`legacy_adoption_required`, `legacy_baseline_invalidated`); no recorded scan-level exclusion/refusal (`range_unavailable` or equivalent) over the forward interval; no baseline/frontier coordinate that failed canonical verification. An `unavailable`/wrong-chain verification aborts without writing and cannot make the predicate true — it reports false with the unverified reason.
+
+**Scope of the predicate.** `baseline_covered` describes **forward discovery coverage** from the baseline floor. Per-subject liquidity states (`pending`, `resnapshot_required`, NULL-stamp/unadmitted subjects) are **not** blocking exclusions for `baseline_covered`; they are reported independently by the liquidity counts and require normal snapshots. `baseline_covered=true` never implies `covered_from_genesis=true` and never implies all subjects are ready.
+
+**Read-only status semantics (stored predicate, no RPC).** `degenbot pool status` and `degenbot database status --json` issue no RPC, resolve no target/head, and cannot live-verify a chain. In those surfaces `baseline_covered` is the **stored forward-completeness fact**: true iff the durable baseline's stored `legacy_baseline_verification = verified`, it is not durably `legacy_baseline_invalidated`, `B > family lookback` (local family configuration), the stored scan frontier is non-null with no stored scan gap/exclusion over its interval, and no stored blocking legacy state exists. It does not assert target/head reach and does not claim a live canonical re-verification; "verified legacy baseline" in ADR-119 W11 rows 3–5 means exactly this stored fact. Coordinator/run/lifecycle reports evaluate the full four-condition predicate including resolved target/head reach and this pass's live canonical verification result. Both contexts expose the stored `legacy_baseline_verification` field so the basis is visible.
+
+### R4 — Discovery state, run/lifecycle reports, and status
+
+- Status/report JSON exposes `baseline_covered` (bool) plus the independent legacy/discovery fields from ADR-119 W11 (`discovery_from_genesis=false` unless an independent genesis claim exists; `discovery_scanned*`/`discovery_origin` from the real frontier; `legacy_baseline_block|hash|source|verification`, `legacy_baseline_invalidated`, `legacy_adoption_required`, `resolved_by_resnapshot`). Read-only status evaluates the stored predicate above with no RPC; run/lifecycle reports evaluate the full live predicate after canonical re-verification and resolved target/head reach.
+- **Homogeneous predicate.** A run's discovery-complete outcome for an exchange is true iff EITHER the existing genesis-scoped discovery predicate holds (P1/P2 with genesis-inclusive coverage) OR `baseline_covered` holds. In the second case the report must carry `baseline_covered: true` and `discovery_from_genesis: false`, name the baseline coordinate/hash/source and the scan frontier, and render `forward-complete from legacy baseline at block N (not genesis coverage)` — never `from genesis: yes`. `discovery_state` classification follows ADR-119 W11 (`baseline_scanned`, `claim_baseline`, `baseline_only`, `resolved_by_resnapshot`, etc.) so status and run reports never disagree.
+- **Coordinator anchoring.** An adopted exchange with verified canonical baseline `B` and live cursors at/near `B` selects `after_block = B - family_lookback` (never `0`, never below `B - lookback`); it requests no block-0 V4 state logs. `anchor_within_lookback` (`B <= lookback`) refuses typed with zero scan and no genesis claim. Live cursors below the baseline or with required floor `<= lookback` are defensively excluded and marked `resnapshot_required`; they never lower the scan to block 0 and never allow skipping `(C, B]`.
+- **Lifecycle, RunStop, and discovery-complete reporting tests.** A baseline-completed run reports forward completeness from the baseline with `baseline_covered=true`, `covered_from_genesis` untouched at 0, and `discovery_from_genesis=false`; a run missing any R3 condition reports incomplete (never a false `Complete`), and status classification agrees with ADR-119 W11.
+
+### R5 — Reorg/stale handling and known limits
+
+- **Reorged/stale baseline.** If canonical verification of the adopted baseline is `mismatch` (noncanonical/reorged), the coordinator durably marks `legacy_baseline_invalidated`, `baseline_covered` is false, status is `legacy_baseline_invalidated`, and the exchange refuses with a typed error naming `degenbot pool adopt-legacy --resnapshot-unresolved` (zero scan/genesis claim). Recovery is `--resnapshot-unresolved` (ADR-119 W10), preserving independent real cursors and discovery claim/frontier; normal snapshots then proceed with no legacy baseline and no genesis claim.
+- **Unverified baseline.** In a coordinator/run pass, `unavailable`/transport error/wrong-chain verification aborts with **zero writes** and the baseline unchanged (never durably invalidates or anchors on unverified evidence); that pass's `baseline_covered` is not certified (reported false with the unverified reason) until a later verification succeeds. A changed/reorged scan frontier or broken chain linkage drops the live `baseline_covered` to false until a re-verified forward scan; run/lifecycle evaluation never reuses a prior pass's `baseline_covered` across verification. Read-only status performs no verification and reports the stored `baseline_covered` fact from durable rows; it can therefore show the stored fact as true until a coordinator pass durably records invalidation or a newer frontier (see known limit 4).
+- **Resolution.** A `resolved_by_resnapshot` exchange has no baseline; `baseline_covered` is false until a new valid adoption baseline exists (there is no fabricated baseline). Its independent claim/frontier remain whatever they were before resolution.
+- **Known limits.** (1) Baseline coverage starts at the baseline floor; blocks before `B` are never claimed or scanned, and adopted subjects rely on verified stamps/maps at `B`; unadmitted NULL-stamp/V2 subjects stay pending/resnapshot. (2) ADR-120 known limits 1–5 are unchanged: no enumeration for V4 or canonical V3, undetectable withheld `Initialize`/truncated ranges, row-less attribution ambiguity, P1 stated over the scanned interval, and the permanent V4 candidate cells. (3) `baseline_covered` is a forward-discovery predicate only — not liquidity completeness (subject counts still govern readiness) and never block-0 completeness. (4) A stale/reorged baseline is detectable only through canonical verification in a coordinator/run pass (or adoption); read-only status reports stored facts and cannot distinguish a baseline that has just been reorged on-chain from a current one until the coordinator observes it and durably invalidates it or records a newer frontier.
 
 ## Known limits
 

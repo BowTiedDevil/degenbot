@@ -197,8 +197,8 @@ def _rpc_header(number: int) -> dict[str, str]:
 
     return {
         "number": hex(number),
-        "hash": word(number),
-        "parentHash": word(max(number - 1, 0)),
+        "hash": word(number + 1),
+        "parentHash": word(number),
         "sha3Uncles": "0x" + "11" * 32,
         "miner": "0x" + "ee" * 20,
         "stateRoot": "0x" + "22" * 32,
@@ -294,7 +294,7 @@ def test_one_shot_empty_exchange_with_explicit_ceiling_is_complete(
     assert exchange["coverage"] is None
     assert exchange["scan_frontier"] == {
         "block": 100,
-        "hash": "0x" + format(100, "064x"),
+        "hash": "0x" + format(101, "064x"),
         "origin": "genesis",
     }
 

@@ -19,9 +19,11 @@ use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::PoolUpdaterDb;
+use degenbot_pool_updater::coordinator::FoldOutcome;
 use degenbot_pool_updater::{
-    CoordinatorTrace, DbPoolSyncStore, PoolSyncAdapter, PoolSyncCoordinator, StepOutcome,
-    V3AdapterSpec, V3EventPayload, V3PoolAdapter,
+    AdapterError, CoordinatorTrace, DbPoolSyncStore, PoolSyncAdapter, PoolSyncCoordinator,
+    PoolSyncEvent, PoolSyncStore, ScanSpool, SpoolSubjectKey, StepOutcome, V3AdapterSpec,
+    V3PoolAdapter,
 };
 use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::{params, Connection};
@@ -705,44 +707,78 @@ fn a_rolled_back_v3_creation_is_retried_by_the_same_instance() {
     .unwrap();
     let through = BlockCoordinate::new(100, block_hash(100).parse().unwrap());
     let creation = |adapter: &mut V3PoolAdapter<'_>| {
-        adapter
-            .scan_events(90, through)
+        let mut spool = ScanSpool::acquire(exchange_id);
+        let scanned = adapter
+            .scan_window(90, through, None, &mut spool)
             .unwrap()
-            .into_events()
+            .expect("the production V3 adapter writes its window spool");
+        assert_eq!(scanned, 90);
+        let key = spool
+            .subjects_ordered()
             .into_iter()
-            .find(|event| matches!(event.payload(), V3EventPayload::Creation(_)))
-            .expect("the scan names the creation")
+            .find(|key| matches!(key, SpoolSubjectKey::V2V3Candidate { .. }))
+            .expect("the unregistered creation is a spooled candidate");
+        let records = spool.take_subject_records(&key).unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].is_discovery);
+        let payload = records[0].payload.clone();
+        (key, payload, records[0].block_number, records[0].log_index)
     };
 
-    let first = creation(&mut adapter);
-    {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        adapter
-            .apply_event(&first, Some(&*transaction))
-            .expect("the creation write succeeds inside the transaction");
-        // Dropped without a commit: the row rolls back.
-    }
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    let (first_key, first_payload, first_block, first_log) = creation(&mut adapter);
     assert_eq!(
         pool_row_count(&path),
-        2,
-        "the creation door named the base row at scan time"
+        1,
+        "the scan itself names no main-DB pool row"
+    );
+    let rolled_back = store.fold_atomically(&mut |tx| {
+        let subject = adapter.fold_discovery(&first_key, &first_payload, tx)?;
+        let event = PoolSyncEvent::new(subject, first_block, first_log, first_payload.clone())
+            .with_discovery(subject);
+        adapter.fold_subject_events(subject, &[event], None, tx)?;
+        tx.register(&[subject])
+            .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+        Err::<FoldOutcome, AdapterError>(AdapterError::Other(String::from(
+            "simulated crash mid-window",
+        )))
+    });
+    assert!(rolled_back.is_err(), "the simulated crash aborts the fold");
+    assert_eq!(
+        pool_row_count(&path),
+        1,
+        "the rolled-back fold leaves zero base discovery rows"
     );
     assert_eq!(
         v3_detail_count(&path, 2),
         0,
-        "the rolled-back chunk wrote no detail row"
+        "the rolled-back fold wrote no detail row"
     );
 
-    let retry = creation(&mut adapter);
-    {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        adapter
-            .apply_event(&retry, Some(&*transaction))
-            .expect("the retry writes the row");
-        transaction.commit().unwrap();
-    }
+    let (retry_key, retry_payload, retry_block, retry_log) = creation(&mut adapter);
+    let outcome = store
+        .fold_atomically(&mut |tx| {
+            let subject = adapter.fold_discovery(&retry_key, &retry_payload, tx)?;
+            let event = PoolSyncEvent::new(subject, retry_block, retry_log, retry_payload.clone())
+                .with_discovery(subject);
+            adapter.fold_subject_events(subject, &[event], None, tx)?;
+            tx.register(&[subject])
+                .map_err(|error| AdapterError::Other(format!("register failed: {error}")))?;
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries: vec![subject],
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 1,
+            })
+        })
+        .expect("the retry commits the discovery atomically");
+    assert_eq!(
+        outcome.discoveries,
+        vec![PoolSubject::Pool { id: 2 }],
+        "the retry allocates the next id"
+    );
+    assert_eq!(pool_row_count(&path), 2, "exactly one new pool row");
     assert_eq!(
         v3_detail_count(&path, 2),
         1,
@@ -795,10 +831,11 @@ fn a_repeated_v3_pool_created_creates_one_pool() {
     );
 }
 
-/// The commit-time fence covers the V3 family door: a concurrent replacement
-/// between the scan and the apply is refused, not overwritten.
+/// ADR-119 W7 for V3: the fold reads the base map through the transaction
+/// connection and re-reads the marker inside that transaction, so a committed
+/// replacement between scan and fold is part of the folded base, not lost.
 #[test]
-fn a_concurrent_v3_family_write_between_the_scan_and_the_apply_is_refused() {
+fn a_concurrent_v3_family_write_between_the_scan_and_the_apply_is_folded_on() {
     let (_dir, path, exchange_id, stub) = pinned("uniswap_v3");
     {
         let mut state = stub.state();
@@ -857,19 +894,33 @@ fn a_concurrent_v3_family_write_between_the_scan_and_the_apply_is_refused() {
         )
         .expect("the concurrent replacement commits");
     }
-    let error = {
-        let mut guard = fixture.lock();
-        let transaction = guard.transaction().unwrap();
-        adapter
-            .apply_event(&scanned[0], Some(&*transaction))
-            .err()
-            .expect("the fence refuses the stale base")
-    };
+    let mut store = DbPoolSyncStore::new(&updater, exchange_id);
+    store
+        .fold_atomically(&mut |tx| {
+            adapter.fold_subject_events(scanned[0].subject(), &scanned, Some(90), tx)?;
+            Ok(FoldOutcome {
+                traces: Vec::new(),
+                discoveries: Vec::new(),
+                advancing: Vec::new(),
+                late: Vec::new(),
+                applied: 1,
+            })
+        })
+        .expect("the transaction-connection fold applies to the current base");
+    let ticks = tick_rows(&path);
     assert!(
-        format!("{error}").contains("moved under the scan"),
-        "the refusal names the divergence: {error}"
+        ticks.contains(&240),
+        "the concurrent replacement survives in the folded base: {ticks:?}"
     );
-    assert_eq!(tick_rows(&path), vec![240], "the concurrent map survives");
+    assert!(
+        ticks.contains(&-60) && ticks.contains(&60),
+        "the movement folded onto that current base: {ticks:?}"
+    );
+    assert_eq!(
+        marker(&path),
+        (Some(95), Some(1)),
+        "the movement stamped its own marker after the in-transaction fence"
+    );
 }
 
 /// Two of the three shared refusals, exercised through the V3 adapter: a

@@ -1,6 +1,6 @@
 # ADR-119: Moving-pin pool synchronization — fresh per-batch pins, per-pool cursors, one coordinator
 
-**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091; amended 2026-12-15: one-coordinator / two-policy / durable-scan-frontier contract implemented, with the legacy forward pool engine and exchange-marker liquidity authority retired; amended 2026-12-16: v24 exchange-sync consolidation implemented — configuration-only `exchanges`, durable `exchange_discovery_state`, derived `exchange_sync_status`, probe-backed `pool status`/`database status --json`, restore/recovery contract and launcher guard, and the `pending`/`incomplete`/`missing_cursor` vocabulary).** Pool
+**Status: accepted (implemented; boundary 14 live Base V4 rollout reached 3,489,683 ready per-pool cursors at synced-through block 70,547,091; amended 2026-12-15: one-coordinator / two-policy / durable-scan-frontier contract implemented, with the legacy forward pool engine and exchange-marker liquidity authority retired; amended 2026-12-16: v24 exchange-sync consolidation implemented — configuration-only `exchanges`, durable `exchange_discovery_state`, derived `exchange_sync_status`, probe-backed `pool status`/`database status --json`, restore/recovery contract and launcher guard, and the `pending`/`incomplete`/`missing_cursor` vocabulary; amended 2026-12-16: legacy sync adoption contract recorded for schema v25 — legacy baseline/provenance/staging/resolution semantics, adopt-legacy door and refusal table, D5 transaction-connection fold and D6 commit-time discovery naming amendments (design; implementation pending)).** Pool
 bootstrap and catch-up against a pruned node use fresh explicit pins per
 snapshot batch and authoritative per-pool sync cursors, sequenced by one
 coordinator. A fixed exchange-wide pin is retired as the bootstrap mechanism:
@@ -544,6 +544,269 @@ commits/cleans up. Post-publish validation failure is a fail-closed `PUBLISHED`
 hold requiring `degenbot database restore --recover`; normal opens return
 `RecoveryRequired`, and the canonical `run_bot.sh` launcher refuses any driver
 launch while a sibling restore manifest exists.
+
+## Amendment (2026-12-16) — legacy sync adoption contract (schema v25 design; implementation pending)
+
+**Status of this amendment: accepted design contract for the schema v25 / coordinator / CLI adoption cards; no production code is described as built here.** This section is the source of truth for the adoption door, refusal taxonomy, status classification, recovery transitions, and the D5/D6 amendments below. The v24 amendment above remains in force.
+
+### W1 — Legacy evidence classes and hash provenance (adds to D5/D6)
+
+An exchange created before v24 has legacy-synced state but no per-pool coordinator cursors. Adoption recovers it without pretending a genesis scan happened. Exactly three evidence sources are legal, and the door selects at most one:
+
+| Provenance (`evidenceSource`) | Source | Marker evidence |
+|---|---|---|
+| `v25_staging` | default when no source flag is given: the v25 durable preservation relation staged by upgrade/heal (the schema card owns its exact relation name) | staged exchange marker `(block, hash, cursor_origin)` plus preserved discovery claim/frontier/cursor provenance |
+| `legacy_backup` | `--legacy-db <PATH>`: a read-only pre-v24 (schema-21) backup file | the exchange row's legacy marker `(last_update_block, last_update_block_hash, cursor_origin)` |
+| `operator_attestation` | `--anchor-block <BLOCK> --anchor-hash <HASH>` | the explicit marker pair |
+
+- The backup file is opened read-only and never modified.
+- Per-subject family stamps (`liquidity_update_block`/`liquidity_update_log_index` on V3/V4 family rows) and liquidity maps are **eligibility corroboration only**; they are never a source of the branch hash. A hashless family stamp — or an entire family stamp set with no exchange marker hash — cannot seed a cursor and cannot supply or synthesize a marker hash. No path derives a marker hash from the current node or from family stamp heights.
+- The marker hash must come from the selected evidence class. An absent/null hash is `missing_hash` (whole-run refusal `missing_marker_hash`); a hash that is not `0x` followed by 64 hex characters is `malformed_hash` (`malformed_marker_hash`). A hashless staged or backup marker refuses whole-run even when every subject carries a non-NULL family stamp.
+- Provenance source and verification result are durable facts recorded with the adopted baseline and reported on every dry-run, apply, and recovery report.
+
+### W2 — Marker canonical verification (six-value enum) and RPC ordering
+
+Before any state changes, the supplied marker hash is verified as the canonical block hash at `marker.block` on the exchange's chain. The verification outcome is exactly one of the six values:
+
+`verified` | `mismatch` | `unavailable` | `missing_hash` | `malformed_hash` | `wrong_chain`
+
+Derivation, in order:
+
+1. absent/null marker hash -> `missing_hash` (refusal `missing_marker_hash`);
+2. marker hash fails `0x` + 64-hex validation -> `malformed_hash` (refusal `malformed_marker_hash`);
+3. the RPC endpoint's chain id differs from the exchange's configured `chain_id` -> `wrong_chain` (refusal `wrong_chain_rpc`);
+4. RPC transport error, timeout, or block lookup with no canonical block response -> `unavailable` (refusal `canonical_unavailable`);
+5. canonical hash at `marker.block` differs from the supplied marker hash -> `mismatch` (refusal `canonical_mismatch`);
+6. equal -> `verified`.
+
+**Only `verified` may compute a plan or apply.** Every other value is a whole-run typed refusal with nonzero exit and zero cursor/baseline/provenance/staging/discovery writes. Dry-run reports the refusal state (`canonicalVerification` plus the whole-run refusal entry, `baseline: null`) but never computes or presents an appliable plan. `--force` never overrides any of these values (W6).
+
+**RPC-before-transaction ordering (ADR-112).** Marker reads from staging/backup/argv and canonical-hash acquisition run **before** acquiring the maintenance participation/writer fence (`ProjectionWriterGuard` for `pool-exchange:<chain>:<exchange>`) and before opening the SQLite write transaction. No RPC call occurs inside any database transaction. The fenced transaction re-reads the exchange identity and the marker evidence it depends on as an in-transaction fence; any divergence aborts with `exchange_evidence_conflict` and zero writes.
+
+### W3 — Subject admission and the zero-adoptable rule
+
+Registered subjects are the exchange's shared subject union: V2/V3 rows from `pools` by family and managed-V4 rows through `pool_managers`. For each subject, apply the idempotent-baseline precedence (W6) first, then classify in this precedence order:
+
+1. `evidence_ahead` (stored independent cursor conflict; W4);
+2. `evidence_behind` (stored independent cursor conflict; W4);
+3. `family_no_per_subject_stamp` — **every V2 subject**: V2 rows carry only fee/config columns and have no per-subject stamp or liquidity map, so V2 is explicitly never marker-adopted;
+4. `null_stamp` — V3/V4 subject whose family stamp block is NULL/absent and that has no attributable liquidity map/position rows;
+5. `stamp_after_anchor` — V3/V4 subject whose non-NULL family stamp block is greater than `marker.block`;
+6. `ambiguous_family_state` — V3/V4 subject whose stamp/map pair cannot be attributed unambiguously: a NULL/absent stamp **with** non-empty liquidity map/position rows, or a non-NULL stamp whose required stamped map relation is unreadable/missing or whose family rows carry conflicting stamps;
+7. otherwise the subject is **adoptable**: V3/V4 with a non-NULL family stamp block `<= marker.block` and a consistent stamped map.
+
+`upsert_v4_pools` creates NULL-stamp rows, so a NULL stamp is not proof of coverage. The chain-1 V4 case (12,450 NULL-stamp subjects) is exactly this rule: those subjects fail admission (`null_stamp` or `ambiguous_family_state`) and remain pending/resnapshot; they are never seeded.
+
+Each non-adoptable subject is named in `refusals[]` with `subject`, `class`, `reason`, `scope: "subject"`. Per-subject exclusions do not by themselves fail a run that adopts at least one eligible subject; they leave the named subject pending/resnapshot per W4. Existing real cursor coordinates are never overwritten.
+
+An adoptable subject is seeded at the marker coordinate: `snapshot = synced_through = (marker.block, marker.hash)`, cursor state `catching_up`, with adoption provenance bound to `(marker.block, marker.hash)` (W9).
+
+**Zero-adoptable rule.** Any apply whose adoptable set is empty — V2-only, all-NULL V3/V4, or a mixed exchange with no eligible subject (including one whose only eligible subjects are excluded ahead/behind) — records **no legacy baseline**, writes **zero cursors**, leaves staged evidence intact, and returns the typed whole-run refusal `no_adoptable_subjects` pointing to `--resnapshot-unresolved`. Dry-run reports the same refusal state and counts without presenting an appliable plan. Staged V2/all-NULL evidence is cleared only by the `--resnapshot-unresolved` resolution before normal snapshots run; the zero-adoptable refusal is never a dead end (W10). V2 baseline fabrication is never permitted.
+
+### W4 — Complete refusal-class table
+
+Whole-run refusals (`scope: "whole_run"`, `subject: null`). Any one ends the run with zero writes to cursors, baseline, provenance, discovery state, or staged evidence (a refusal never clears staged evidence):
+
+| Class | Trigger | Exit |
+|---|---|---|
+| `missing_marker_hash` | selected/implied evidence yields no marker hash (`canonicalVerification = missing_hash`) | 64 |
+| `malformed_marker_hash` | marker hash fails `0x` + 64-hex validation (`malformed_hash`) | 64 |
+| `canonical_mismatch` | canonical hash at `marker.block` differs from the marker hash (`mismatch`) | 64 |
+| `canonical_unavailable` | RPC transport/block lookup unavailable (`unavailable`) | 75 (retryable) |
+| `wrong_chain_rpc` | RPC endpoint chain id differs from the exchange chain (`wrong_chain`) | 64 |
+| `anchor_within_lookback` | `marker.block <= family discovery lookback`: the forward scan floor `marker.block - lookback` would be `<= 0`, forcing a block-0 scan/genesis claim | 64 |
+| `no_legacy_evidence` | the selected/implied evidence source yields no marker evidence at all (no v25 staged evidence, backup lacks the exchange marker row, or the requested chain/exchange has no legacy evidence) | 64 |
+| `schema_migration_required` | database schema is behind v25; typed `MigrationRequired` naming `degenbot database upgrade` (ordinary opens never auto-upgrade) | 69 |
+| `no_adoptable_subjects` | verified plan whose adoptable set is empty (W3); points to `--resnapshot-unresolved` | 64 |
+| `exchange_evidence_conflict` | exchange-level contradiction or rewind: absent exchange for the requested chain/name, evidence belonging to another chain/exchange, in-transaction marker/evidence divergence from the pre-RPC read, or a stored exchange-level fact that contradicts the requested adoption | 64 |
+
+Check ordering: argv/usage errors exit `2` before any DB/RPC access; schema (`schema_migration_required`); exchange identity/evidence read (`no_legacy_evidence`, `exchange_evidence_conflict`); local hash validation (`missing_marker_hash`, `malformed_marker_hash`); RPC verification (`wrong_chain_rpc`, `canonical_unavailable`, `canonical_mismatch`); lookback (`anchor_within_lookback`); then admission and zero-adoptable (`no_adoptable_subjects`). The first failing check is the single whole-run refusal reported; subject refusals are computed only once verification and lookback pass.
+
+Per-subject exclusions (`scope: "subject"`, `subject` names the pool identity):
+
+| Class | Trigger | Effect on that subject |
+|---|---|---|
+| `evidence_ahead` | stored independent canonical cursor has canonical height `> marker.block` (snapshot or synced-through), or the adoption plan would rewind it | **Preserve** the cursor and its coordinates as-is (never seed at marker); list in `refusals[]`; continue adopting other eligible subjects |
+| `evidence_behind` | stored independent cursor is below the marker (either coordinate block `< marker.block`), or mismatched with the marker (coordinate at `marker.block` whose hash differs from `marker.hash`) | Preserve stored coordinates and independent evidence; never seed at marker; transition `catching_up`/`ready`/`snapshotting` (live) to `resnapshot_required` with D7 receipt invalidation; `pending` stays `pending` (and already `resnapshot_required` stays) — never resnapshot-mark a pending row; list in `refusals[]`; continue adopting other eligible subjects |
+| `family_no_per_subject_stamp` | every V2 subject (no per-subject stamp/map) | Never marker-adopted; seed zero V2 cursors; leave pending/resnapshot as-is |
+| `null_stamp` | V3/V4 subject with NULL/absent family stamp and no attributable map rows | Left pending/resnapshot as-is; never seeded |
+| `stamp_after_anchor` | V3/V4 subject with non-NULL stamp block `> marker.block` | Left pending/resnapshot as-is; never seeded |
+| `ambiguous_family_state` | V3/V4 subject with NULL stamp + non-empty map, or non-NULL stamp with unreadable/missing/conflicting map/stamp relation | Left pending/resnapshot as-is; never seeded |
+
+`refusals[]` ordering is deterministic: a whole-run entry (when present) first, then subject entries sorted by subject identity ascending. `reason` is a stable human-readable string naming the concrete conflict/coordinate detail.
+
+`exchange_evidence_conflict` is reserved for exchange-level contradiction/rewind; per-subject ahead/behind conflicts are never exchange-wide refusals (an independent ahead cursor is preserved per-subject and does not abort a run that adopts others). When a subject matches both a cursor conflict and a family-stamp exclusion, the cursor exclusion (`evidence_ahead`, then `evidence_behind`) names it.
+
+### W5 — Exact adoption/recovery door, arguments, and provenance enum
+
+```bash
+degenbot pool adopt-legacy --chain <CHAIN> --name <NAME> \
+    [--legacy-db <PATH> | --anchor-block <BLOCK> --anchor-hash <HASH>] \
+    --rpc-url <URL> [--dry-run] [--force]
+
+degenbot pool adopt-legacy --chain <CHAIN> --name <NAME> \
+    --resnapshot-unresolved [--dry-run] [--force]
+```
+
+- `--chain` and `--name` are required and chain-qualify the exchange. An absent exchange for that chain/name or a wrong-chain identity is refused with zero writes (`exchange_evidence_conflict` on the adoption door; a typed missing-row refusal on the resolution door).
+- Source selection (mutually exclusive):
+  - no source flag -> v25 staged evidence, provenance `v25_staging`;
+  - `--legacy-db <PATH>` -> read-only pre-v24 backup, provenance `legacy_backup`;
+  - `--anchor-block <BLOCK> --anchor-hash <HASH>` (both required together) -> explicit operator marker, provenance `operator_attestation`;
+  - `--resnapshot-unresolved` -> the recovery disposition (W10); local/offline, no `--rpc-url` required, and no RPC call is issued in this mode (a supplied `--rpc-url` is ignored). It is mutually exclusive with `--legacy-db` and `--anchor-*`.
+- Any conflicting source combination, a partial `--anchor-*` pair, or a missing required flag is an argv usage error (exit `2`) before any database or RPC access.
+- `--rpc-url <URL>` is required for adoption modes and irrelevant to recovery mode.
+- `--dry-run` computes and reports the plan/refusal/resolution counts and writes **nothing** (no cursor, baseline, provenance, staging, discovery, or resolution write).
+- `--force` skips **only** the interactive confirmation of an already-valid apply/resolution plan. It never changes verification (`canonicalVerification`), admission, schema, lookback, evidence, or any refusal outcome: a mismatch plus `--force` (or any whole-run refusal plus `--force`) exits nonzero with zero writes. Apply without `--dry-run` prompts unless `--force`; declining confirmation writes nothing.
+- The door requires schema v25: any older schema returns typed `MigrationRequired` naming `degenbot database upgrade` (exit 69, zero writes). Ordinary opens never auto-upgrade.
+- `degenbot database migrate-pool-sync` stays local/offline, but **must refuse** any exchange carrying legacy adoption staging, adopted legacy baseline/provenance, invalidation, or resolution state. Its typed refusal names the exchange, directs the operator to `degenbot pool adopt-legacy` or `degenbot pool adopt-legacy --resnapshot-unresolved` as applicable, exits 64, and writes zero cursors (contract tests on adopted and invalidated fixtures). It never drops, rewrites, or seeds legacy adoption facts.
+- **CLI reference delivery.** `docs/rust-cli.md` is the authoritative flag/exit-code reference: the CLI implementation card (CQ3ER3) must add its `pool adopt-legacy` row/flags/exit codes and the W11 discovery vocabulary to the `pool status` and `database status` rows so it does not disagree with this contract. This contract card owns only the ADR and `docs/cli/pool.md`/`docs/cli/database.md` surfaces.
+
+Provenance enum (exact JSON spelling) for `evidenceSource` and the durable baseline source: `v25_staging` | `legacy_backup` | `operator_attestation`.
+
+### W6 — Idempotency precedence, `--force`, and report/error fields
+
+A valid existing legacy baseline at the same `(marker.block, marker.hash)` takes precedence before per-subject admission: baseline-provenance subjects (membership bound to that coordinate/hash) are **already adopted**. They are never reported as `evidence_ahead` or `evidence_behind`, and they never contribute to a `no_adoptable_subjects` zero-adoptable determination. An idempotent rerun after catch-up progress reports idempotent success (exit 0, `baseline.alreadyPresent: true`) and reconciles only unadopted conflicts: subjects outside the existing baseline membership are classified and admitted/excluded by W3/W4, while existing members keep their cursors and coordinates untouched. A valid existing baseline at a different `(block, hash)` is an `exchange_evidence_conflict` whole-run refusal (never silently replace or mix baselines; the operator uses `--resnapshot-unresolved` first).
+
+Report JSON (deterministic, keys fixed; dry-run and apply emit the same schema; recovery mode sets adoption-only fields to null):
+
+```json
+{
+  "command": "pool adopt-legacy",
+  "mode": "adopt",
+  "dryRun": true,
+  "chainId": 1,
+  "exchangeId": 7,
+  "name": "uniswap_v4",
+  "evidenceSource": "legacy_backup",
+  "markerBlock": 26575116,
+  "markerHash": "0xcf0db8f1b2c7a8825007f16b39ba001040268d2c941ed8d5f39e2c6c281b1dcb",
+  "canonicalVerification": "verified",
+  "adoptableCount": 208902,
+  "pendingCount": 12450,
+  "resnapshotRequiredCount": 0,
+  "refusals": [
+    { "subject": "uniswap_v4:0x...", "class": "ambiguous_family_state", "reason": "...", "scope": "subject" }
+  ],
+  "baseline": {
+    "label": "legacy_baseline",
+    "block": 26575116,
+    "hash": "0xcf0db8f1b2c7a8825007f16b39ba001040268d2c941ed8d5f39e2c6c281b1dcb",
+    "source": "legacy_backup",
+    "alreadyPresent": false
+  },
+  "resolution": null
+}
+```
+
+Field definitions:
+
+- `mode`: exact JSON spelling `adopt` for both adoption sources (dry-run and apply) or `resnapshot_unresolved` for the recovery disposition.
+- `evidenceSource`: provenance enum above; `null` in recovery mode.
+- `markerBlock` / `markerHash`: the marker coordinate verified or refused; null when `no_legacy_evidence` or in recovery mode. On `missing_marker_hash`, `markerHash` is null; on `malformed_marker_hash`, it carries the rejected input string.
+- `canonicalVerification`: the six-value enum whenever hash verification ran or the hash was absent/malformed; `null` only when the refusal precedes hash acquisition (`schema_migration_required`, `no_legacy_evidence`, or a pre-verification `exchange_evidence_conflict` such as an absent/wrong exchange identity detected before the RPC call) and in recovery mode. A **post-verification** `exchange_evidence_conflict` (in-transaction marker/evidence divergence from the pre-RPC read, or an existing valid baseline at a different `(block, hash)`) preserves the computed enum value (for example `verified`). Only `verified` yields a plan/apply; every other value is a whole-run refusal (W2) with nonzero exit and zero writes.
+- `adoptableCount`: post-run registered subjects that are baseline-provenance adopted under this baseline coordinate/hash (existing members included, so an idempotent rerun is nonzero when the baseline has members); `0` on any whole-run refusal or in recovery mode.
+- `pendingCount`: post-run registered subjects remaining `pending` (including no-cursor synthesized pending); on whole-run refusal, the unchanged current count. In recovery mode it is the post-resolution `pending` count (pending/unproven rows stay pending).
+- `resnapshotRequiredCount`: post-run registered subjects in `resnapshot_required` (including `evidence_behind` transitions and pre-existing resnapshot rows); on whole-run refusal, the unchanged current count. In recovery mode it is the post-resolution `resnapshot_required` count, including baseline-dependent live/ready/snapshotting rows moved to `resnapshot_required`.
+- `refusals[]`: whole-run entry (if any) first, then subject entries sorted by subject identity; each has exactly `{subject, class, reason, scope}`, with `subject: null` for whole-run.
+- `baseline`: `{"label":"legacy_baseline","block":<int>,"hash":"0x…","source":<provenance>,"alreadyPresent":<bool>}` for a verified plan/apply/idempotent rerun; `null` on whole-run refusal and in recovery mode.
+- `resolution`: `null` in adoption mode; in recovery mode `{"label":"resolved_by_resnapshot","preservedCount":<int>,"resetCount":<int>,"clearedStagedEvidence":<bool>,"clearedBaseline":<bool>}` (W10).
+
+**One-transaction atomicity.** Apply commits all cursor updates, baseline/provenance membership writes, invalidation transitions, and staging clearing in **one** SQLite transaction under maintenance participation and the writer fence. Any failure or interruption at the cursor-write or baseline-write boundary rolls back the whole transaction: zero changed cursors, no baseline, no provenance membership, no partial live cohort, staged evidence intact. No observer sees a partial live cohort. Idempotent rerun converges.
+
+### W7 — D5 amendment: bounded transaction-connection fold reads
+
+D5's "the fold's base map is read outside the commit" is amended for the coordinator's fold:
+
+- A bounded fold map read **may** run on the coordinator's writer-fence SQLite transaction connection through typed on-connection readers, **one pool at a time**, with no nested store-handle lock: the public typed on-connection map/marker reader doors (`v3_liquidity_map`, `v4_liquidity_map`, marker reads; the scan card promotes the existing `pub(crate)` on-connection bodies) are called while the single writer-fenced `BEGIN IMMEDIATE` transaction is open, the map is folded and written, and the map is discarded before the next pool. No second store handle is opened or locked during the fold.
+- The in-transaction family-marker re-read is **retained** as the fence: the scan records the family marker (last liquidity-update block and log index) each base was read with; immediately before writing, the fold re-reads that marker through the transaction connection and aborts the whole chunk on divergence (nothing written, coverage unadvanced, position redelivered to a later scan).
+- Correctness is strengthened, not replaced: the writer fence (single-writer exclusion for `pool-exchange:<chain>:<exchange>`; ADR-112) **plus** the SQLite write transaction excludes non-coordinator writers from intervening between the map read and the write; a writer that bypasses both is outside this contract as before. The fold stays bounded to one pool's map at a time (no pre-transaction full-map caching of every touched pool).
+
+### W8 — D6 amendment: commit-boundary discovery naming for ALL families
+
+D6's carve-out that "the door's placement fixes that naming at SCAN time, outside the chunk's transaction" is amended for **all families** (V2, V3, and V4):
+
+- Discovery naming moves into the commit-boundary fold. Scans never write main-DB pool identities, pool rows, or base discovery rows. During a scan window, discoveries are spooled in the ephemeral per-scan scan spool: V4 creations keyed by pool hash, and V2/V3 `PairCreated`/`PoolCreated` candidates keyed by their family identity. The spool is owned by the scan and never visible to other processes.
+- At the commit boundary, inside the single writer-fenced transaction, the fold allocates the managed-pool/pool id and family row via public on-connection doors and writes the base row, family/detail rows, cursor, and event receipt atomically inside that transaction. No scan-time main-DB naming occurs.
+- A crash or failure mid-window therefore leaves **zero** `pools`, `pool_managers`, base discovery, detail, cursor, or receipt rows for V2/V3/V4 creations from the uncommitted window; the stale ephemeral spool is cleaned on the next acquisition, and resume re-discovers from the last committed boundary without duplicate or skipped identities. A created pool enters `Pending` per D6; discovery still makes the exchange incomplete (D8).
+
+### W9 — Durable legacy baseline, provenance, and invalidation
+
+The legacy adoption baseline is a durable discovery fact on the exchange's discovery-state home (schema v25), strictly separate from `covered_from_genesis` and the scanned frontier `(scanned_block, scanned_hash, scanned_origin)`:
+
+- The nullable pair `(legacy_adopted_block, legacy_adopted_hash)` with paired-null/hash-format CHECKs, plus durable provenance (`v25_staging` | `legacy_backup` | `operator_attestation`), invalidation state, and resolution state sufficient to represent `legacy_adoption_required`, `legacy_baseline_invalidated`, and `resolved_by_resnapshot` without manual SQLite surgery.
+- Per-subject adoption membership/provenance bound to the adopted snapshot coordinate/hash distinguishes baseline-dependent adopted subjects from independent pre-existing real cursors. Any later independent coordinator snapshot commit for a subject **must retire that subject's legacy-baseline provenance inside the snapshot's commit transaction**, so provenance never carries onto a new snapshot.
+- Writing the baseline never sets `covered_from_genesis=1`, never writes the scanned triple, and never claims block-0 coverage. A baseline-anchored scan records its true non-genesis origin (`scanned_origin = 'windowed'`, never `genesis`).
+- The baseline durably stores its verification result: adoption writes a baseline only with stored `canonicalVerification = verified`; durable invalidation records `mismatch`. Read-only status reports these stored results and performs no RPC (W11); live canonical re-verification is a coordinator/run-time act (ADR-120 R3/R5).
+- Schema migration and heal preserve legacy evidence only: they never seed `pool_sync_cursors`, never write `legacy_adopted_block`/`legacy_adopted_hash`, and never certify discovery. Only the explicit `degenbot pool adopt-legacy` door adopts a baseline.
+- `legacy_adoption_required`: active exchange with preserved unadopted legacy evidence (v25 staging including V2/all-NULL staged evidence, the step-25 unresolved disposition for pre-existing v24 exchanges with surviving legacy evidence, or a missing/untranslatable marker) and no valid baseline. Coordinator one-shot/follow refuses that exchange with a typed `legacy_adoption_required` error naming `degenbot pool adopt-legacy` and `--resnapshot-unresolved` instead of starting a block-0 scan; zero cursor/discovery writes.
+- `legacy_baseline_invalidated`: the stored adopted baseline coordinate/hash failed canonical verification (reorg/noncanonical hash mismatch) at coordinator/read-time verification. The coordinator durably marks the baseline invalid and refuses with typed `legacy_baseline_invalidated` naming `degenbot pool adopt-legacy --resnapshot-unresolved`, zero scan/genesis writes. Unavailable/wrong-chain verification is a typed refusal/abort with zero writes and the baseline unchanged — unverified evidence never durably invalidates or anchors a baseline. Reorged/stale baselines are recoverable, never silently treated as covered.
+- `resolved_by_resnapshot`: durable resolution recorded by the recovery disposition (W10); a supported state, never a dead end.
+
+### W10 — Recovery dispositions and `--resnapshot-unresolved` transition table
+
+`legacy_adoption_required` and `legacy_baseline_invalidated` are supported recoverable states, not dead ends. Recovery is:
+
+```bash
+degenbot pool adopt-legacy --chain <CHAIN> --name <NAME> --resnapshot-unresolved [--dry-run] [--force]
+```
+
+Local/offline (no RPC required or issued), under maintenance participation and the writer fence, in **one** transaction it:
+
+1. durably records the resolution (`resolved_by_resnapshot`);
+2. clears **only** the exchange's unadopted staged evidence (including the step-25 unresolved disposition; V2/all-NULL staged evidence is cleared only here) **or** its invalidated/adopted legacy baseline and baseline-provenance membership;
+3. preserves independent canonical real cursor coordinates, the independent discovery claim/frontier (`covered_from_genesis` and the scanned triple are never modified), and all independent cursor provenance.
+
+It clears `legacy_adoption_required` and `legacy_baseline_invalidated` so normal coordinator snapshots proceed without a legacy baseline or a fabricated genesis claim. It never creates a baseline, never sets `covered_from_genesis`, never deletes independent real cursors, and requires no manual SQLite surgery. Dry-run reports preserved/reset counts and writes nothing; confirmation is required unless `--force`.
+
+Per-state transition table (writer-fenced, re-read inside the transaction):
+
+| Subject state & provenance | Resolution action |
+|---|---|
+| baseline-dependent adopted `catching_up` | -> `resnapshot_required` (D7 receipt invalidation) |
+| baseline-dependent adopted `ready` | -> `resnapshot_required` (D7 receipt invalidation) |
+| baseline-dependent adopted `snapshotting` | -> `resnapshot_required` under the writer fence |
+| independent `snapshotting` (no baseline provenance) | **Preserved** as `snapshotting` for normal coordinator stale-snapshotting recovery |
+| independent `catching_up` / `ready` (real canonical cursor) | **Preserved** unchanged (state and coordinates) |
+| `pending` / unproven / NULL-stamp / V2 / no-cursor synthesized | **Stay `pending`** — never call `mark_resnapshot_required` on a pending subject (the state machine rejects `Pending -> ResnapshotRequired` as `IllegalTransition`) |
+| already `resnapshot_required` | Stays `resnapshot_required` (baseline membership, if any, retired) |
+
+Any `snapshotting` state is handled under the writer fence (no snapshot commit can race the resolution). Baseline-dependent live/ready rows move to `resnapshot_required`; pending and unproven rows never transition to `resnapshot_required` here. The resolution outcome reports preserved-vs-reset counts: `preservedCount` counts cursor rows whose state, coordinates, and independent provenance are byte-identical before/after (independent real cursors, preserved independent `snapshotting`, pending/unproven rows); `resetCount` counts subjects whose baseline-provenance membership is retired or whose state moves to `resnapshot_required`; `preservedCount + resetCount` equals the exchange's registered subject count. `clearedStagedEvidence` reports clearing of unadopted staged evidence and/or the step-25 unresolved disposition; `clearedBaseline` reports clearing of an adopted/invalidated legacy baseline.
+
+Every durable refusal state has a recovery path: `legacy_adoption_required` and `legacy_baseline_invalidated` are cleared only by `--resnapshot-unresolved` (or a fresh verified adoption); `no_legacy_evidence` is a transient refusal for a request with nothing to recover, not a persisted exchange state.
+
+Recovery refusals: schema behind v25 -> `schema_migration_required` (exit 69, typed `MigrationRequired` naming `degenbot database upgrade`); exchange absent/wrong-chain -> typed missing-row refusal, zero writes; exchange with nothing to clear and no prior resolution (no staged evidence, no baseline, no invalidation, no unresolved disposition) -> `no_legacy_evidence` (exit 64, zero writes); already-resolved exchange with nothing left to clear -> idempotent success exit 0 with resolution counts and zero writes. `--force` only skips confirmation; `--dry-run` writes nothing.
+
+### W11 — Total ordered status classification
+
+Status surfaces (`exchange_sync_status` view plus typed readers, `degenbot pool status`, `degenbot database status --json`, text and JSON) expose a deterministic `discovery_state` classification for every configured exchange, computed from the independent stored facts (legacy state, stored baseline verification/invalidation, resolution, claim, scanned triple) with no RPC. First matching row wins:
+
+| Precedence | Condition | `discovery_state` (exact JSON spelling) | Text discovery line |
+|---|---|---|---|
+| 1 | baseline present and durably invalidated | `legacy_baseline_invalidated` | `legacy_baseline_invalidated (legacy baseline at block N invalidated; run degenbot pool adopt-legacy --resnapshot-unresolved)` |
+| 2 | unadopted staged legacy evidence / unresolved step-25 disposition / missing-or-untranslatable marker, no valid baseline | `legacy_adoption_required` | `legacy_adoption_required (legacy evidence staged; run degenbot pool adopt-legacy or --resnapshot-unresolved)` |
+| 3 | verified legacy baseline AND non-null scanned triple | `baseline_scanned` | `legacy baseline at block N; scanned through M (origin, from genesis: yes\|no)` |
+| 4 | verified legacy baseline, NULL scanned triple, independent genesis claim = 1 | `claim_baseline` | `legacy baseline at block N; from genesis: yes; scan frontier unavailable (claim retained)` |
+| 5 | verified legacy baseline, NULL scanned triple, genesis claim = 0 | `baseline_only` | `legacy baseline at block N; from genesis: no; scan frontier unavailable (baseline retained)` |
+| 6 | durable resolution recorded, no valid/invalidated baseline and no blocking legacy state | `resolved_by_resnapshot` | `resolved_by_resnapshot (forward scan may proceed; not genesis coverage)` |
+| 7 | present row, non-null scanned triple | `scanned` | `scanned through M (origin, from genesis: yes\|no)` |
+| 8 | present row, NULL scanned triple, genesis claim = 1 | `claim_only` | `from genesis: yes; scan frontier unavailable (claim retained)` |
+| 9 | present row, NULL scanned triple, genesis claim = 0 | `frontier_unavailable` | `from genesis: no; scan frontier unavailable` |
+| 10 | absent row and no legacy state | `never_scanned` | `never scanned` |
+
+Precedence rules made explicit:
+
+- Blocking legacy states (`legacy_baseline_invalidated`, `legacy_adoption_required`) outrank every baseline, resolution, and frontier classification — an exchange that refuses coordination is never presented as scanned or complete, even if an independent frontier exists.
+- All legacy/baseline/resolution classifications (rows 1–6) outrank `frontier_unavailable`. `frontier_unavailable` ranks above only `never_scanned` and requires a present discovery row with genesis claim 0, a NULL scanned triple, and no legacy/resolution state. A baseline with a NULL scanned triple is `baseline_only` or `claim_baseline`, never `frontier_unavailable`; a resolved exchange with a preserved NULL frontier is `resolved_by_resnapshot`, never `frontier_unavailable`.
+- `resolved_by_resnapshot` outranks the independent frontier classifications so the durable resolution disposition remains observable even when an independent scanned frontier or claim was preserved; the independent discovery fields report the true frontier/claim.
+- `baseline_scanned` outranks `claim_baseline`/`baseline_only`: a non-null scanned triple selects `baseline_scanned` regardless of the independent genesis claim. Among NULL-triple baseline states, genesis claim 1 selects `claim_baseline`, else `baseline_only`.
+- Existing classification behavior without any legacy/baseline/resolution state is unchanged: `scanned` > `claim_only` > `frontier_unavailable` > `never_scanned`.
+
+Independent discovery/legacy fields are always exposed alongside `discovery_state` (exact JSON keys): `discovery_state`, `discovery_state_present`, `discovery_from_genesis`, `discovery_scanned`, `discovery_scanned_block`, `discovery_scanned_hash`, `discovery_origin`, `legacy_baseline_block`, `legacy_baseline_hash`, `legacy_baseline_source`, `legacy_baseline_verification`, `legacy_baseline_invalidated`, `legacy_adoption_required`, `resolved_by_resnapshot`, `baseline_covered`. `discovery_from_genesis` is true only from the independent genesis claim — never from a baseline; `discovery_scanned`/block/hash/origin report the real frontier independently. `legacy_baseline_block`/`legacy_baseline_hash` are null when no baseline; `legacy_baseline_source` is the provenance enum or null; `legacy_baseline_verification` is the stored six-value verification result (only `verified` at baseline creation; `mismatch` recorded on invalidation) or null when no baseline; the four flags are booleans. `baseline_covered` is the ADR-120 stored forward-complete predicate and is false for rows 1–2.
+
+**Read-only status semantics (no RPC).** `degenbot pool status` and `degenbot database status --json` issue no RPC and have no resolved target/head. For them, "verified legacy baseline" in rows 3–5 means the durable baseline's stored `legacy_baseline_verification = verified` and not durably invalidated; and `baseline_covered` is the stored forward-completeness fact of ADR-120 R3 evaluated from durable rows only (stored verified, not invalidated, `B > family lookback` from local family configuration, stored non-null scan frontier with no stored scan gap/exclusion, no blocking legacy state). Status does not assert target/head reach and does not claim a live canonical re-verification; a coordinator/run pass performs the live verification and target/head reach check (ADR-120 R3/R5).
+
+Contract tests derive from this table: every row, precedence collisions (legacy state + scanned frontier; baseline + scanned; baseline + claim; baseline-only; resolved + preserved frontier; `frontier_unavailable` against each legacy state), exact JSON spellings, and text labels.
 
 ## Acceptance examples
 

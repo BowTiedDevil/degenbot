@@ -365,6 +365,22 @@ impl<'db> PoolUpdaterDb<'db> {
         crate::discovery_coverage::covers_genesis_on_conn(&conn, chain_id, exchange_id)
     }
 
+    /// The durable legacy adoption/resolution state for `exchange_id` on
+    /// `chain_id` (schema v25 baseline, staged evidence, resolution).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] for an absent or wrong-chain exchange, or a
+    /// decode failure for a malformed stored baseline.
+    pub fn exchange_legacy_adoption_state(
+        &self,
+        chain_id: i64,
+        exchange_id: i64,
+    ) -> Result<crate::discovery_coverage::LegacyAdoptionState, DbError> {
+        let conn = self.db().lock();
+        crate::discovery_coverage::legacy_adoption_state_on_conn(&conn, chain_id, exchange_id)
+    }
+
     /// The durable discovery/event scan frontier for `exchange_id`, or `None`
     /// when no verified scan has recorded one yet. Distinct from per-pool
     /// liquidity cursors: this is never a completeness stamp.

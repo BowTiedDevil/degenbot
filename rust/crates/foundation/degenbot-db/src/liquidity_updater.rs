@@ -943,6 +943,89 @@ impl DegenbotDb {
         Ok(())
     }
 
+    /// Read a V3 pool's committed liquidity-update marker on the caller's
+    /// connection. The marker is the fence the coordinator fold re-reads
+    /// inside its transaction before writing any tick row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure or
+    /// [`DbError::Decode`] when the committed kind is not a V2/V3 family.
+    pub(crate) fn fetch_v3_liquidity_marker_on_conn(
+        conn: &rusqlite::Connection,
+        pool_id: i64,
+    ) -> Result<Option<BlockLog>, DbError> {
+        let kind: Option<String> = conn
+            .query_row(
+                &format!("SELECT kind FROM {POOLS} WHERE id = ?1"),
+                rusqlite::params![pool_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(kind) = kind else {
+            return Ok(None);
+        };
+        let Some(subclass_table) = v2_v3_subclass_table(&kind) else {
+            return Ok(None);
+        };
+        let row: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                &format!(
+                    "SELECT liquidity_update_block, liquidity_update_log_index FROM {subclass_table} WHERE pool_id = ?1"
+                ),
+                rusqlite::params![pool_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(block), Some(log_index))) => Some(BlockLog {
+                block: u64::try_from(block).map_err(|_| {
+                    DbError::Decode(format!("pool {pool_id}'s marker block is negative"))
+                })?,
+                log_index: u64::try_from(log_index).map_err(|_| {
+                    DbError::Decode(format!("pool {pool_id}'s marker log index is negative"))
+                })?,
+            }),
+            _ => None,
+        })
+    }
+
+    /// V4 twin of [`Self::fetch_v3_liquidity_marker_on_conn`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure or
+    /// [`DbError::Decode`] for a negative stored marker.
+    pub(crate) fn fetch_v4_liquidity_marker_on_conn(
+        conn: &rusqlite::Connection,
+        managed_pool_id: i64,
+    ) -> Result<Option<BlockLog>, DbError> {
+        let row: Option<(Option<i64>, Option<i64>)> = conn
+            .query_row(
+                &format!(
+                    "SELECT liquidity_update_block, liquidity_update_log_index FROM {UNISWAP_V4_POOLS} WHERE managed_pool_id = ?1"
+                ),
+                rusqlite::params![managed_pool_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(block), Some(log_index))) => Some(BlockLog {
+                block: u64::try_from(block).map_err(|_| {
+                    DbError::Decode(format!(
+                        "managed pool {managed_pool_id}'s marker block is negative"
+                    ))
+                })?,
+                log_index: u64::try_from(log_index).map_err(|_| {
+                    DbError::Decode(format!(
+                        "managed pool {managed_pool_id}'s marker log index is negative"
+                    ))
+                })?,
+            }),
+            _ => None,
+        })
+    }
+
     /// Set the V4 pool's `liquidity_update_block`/`liquidity_update_log_index`
     /// stamp (on the `uniswap_v4_pools` row, keyed by `managed_pool_id`).
     ///

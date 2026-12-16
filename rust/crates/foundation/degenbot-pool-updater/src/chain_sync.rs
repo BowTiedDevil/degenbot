@@ -366,6 +366,27 @@ fn durable_unvisited_run(
     let scan_frontier = db
         .exchange_scan_frontier(spec.id)
         .map_err(|error| CoordinatorRunError::Coordinator(CoordinatorError::Store(error)))?;
+    let adoption = db
+        .exchange_legacy_adoption_state(spec.chain_id, spec.id)
+        .map_err(CoordinatorRunError::Db)?;
+    let discovery_from_genesis = db
+        .exchange_discovered_from_genesis(spec.chain_id, spec.id)
+        .map_err(CoordinatorRunError::Db)?;
+    let (
+        legacy_baseline_block,
+        legacy_baseline_hash,
+        legacy_baseline_source,
+        legacy_baseline_verification,
+    ) = adoption
+        .baseline
+        .map_or((None, None, None, None), |baseline| {
+            (
+                Some(baseline.block()),
+                Some(baseline.hash().to_string()),
+                Some(baseline.source().as_str().to_string()),
+                Some(baseline.verification().as_str().to_string()),
+            )
+        });
     Ok(ExchangeRun {
         name: spec.name.clone(),
         report: CoordinatorRunReport {
@@ -378,6 +399,12 @@ fn durable_unvisited_run(
             unreconciled: Vec::new(),
             scan_frontier,
             last_head: None,
+            baseline_covered: false,
+            discovery_from_genesis,
+            legacy_baseline_block,
+            legacy_baseline_hash,
+            legacy_baseline_source,
+            legacy_baseline_verification,
         },
     })
 }
@@ -598,6 +625,12 @@ mod tests {
             unreconciled: Vec::new(),
             scan_frontier: Some(ScanFrontier::new(pin, ScanFrontierOrigin::Windowed)),
             last_head: Some(pin),
+            baseline_covered: false,
+            discovery_from_genesis: false,
+            legacy_baseline_block: None,
+            legacy_baseline_hash: None,
+            legacy_baseline_source: None,
+            legacy_baseline_verification: None,
         };
         let partial = finish_chain_report(&updater, policy, &specs, vec![visited]).unwrap();
         assert_eq!(partial.outcome, ChainSyncOutcome::Cancelled);
@@ -628,6 +661,12 @@ mod tests {
                 unreconciled: Vec::new(),
                 scan_frontier: None,
                 last_head: None,
+                baseline_covered: false,
+                discovery_from_genesis: false,
+                legacy_baseline_block: None,
+                legacy_baseline_hash: None,
+                legacy_baseline_source: None,
+                legacy_baseline_verification: None,
             },
         };
         let ready_a = SyncReportView::new(1, 1, 0, 0, 0, 0, 1, 0, Some(pin));
