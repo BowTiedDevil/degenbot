@@ -204,15 +204,38 @@ fn warn_config_filters_ignored_once() {
 
 /// Install the process panic hook (ADR-043 §2).
 ///
-/// Fires exactly one ERROR carrying the panic payload and the thread/task name,
-/// with the active span marked ERROR so the `OTel` layer exports it as a span
-/// exception. Chains the previously installed hook, so the default backtrace
-/// still prints. Both consumers (the pure-Rust binary and the `PyO3` binding)
-/// call this once at startup; the last installer wins, which is fine because
-/// the behavior is identical.
+/// At normal runtime this fires exactly one ERROR carrying the panic payload
+/// and the thread/task name, with the active span marked ERROR so the `OTel`
+/// layer exports it as a span exception. It chains the previously installed
+/// hook, so the default backtrace still prints. Both consumers (the pure-Rust
+/// binary and the `PyO3` binding) call this once at startup; the last installer
+/// wins, which is fine because the behavior is identical.
+///
+/// Once `process_exit`'s libc handler sets the exit latch, the hook writes one
+/// plain TLS-free raw-fd line (location + payload) and returns without tracing,
+/// thread/span access, or chaining the previous hook. A panic raised before
+/// `on_exit` runs — in a TLS destructor or in an exit handler that libc's LIFO
+/// order runs first — is outside that latch and uses the normal path.
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if crate::process_exit::exit_in_progress() {
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic payload>");
+            match info.location() {
+                Some(location) => crate::process_exit::exit_diagnostic(core::format_args!(
+                    "[degenbot exit] panic at {location}: {payload}"
+                )),
+                None => crate::process_exit::exit_diagnostic(core::format_args!(
+                    "[degenbot exit] panic: {payload}"
+                )),
+            }
+            return;
+        }
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("<unnamed>").to_owned();
         let payload = info

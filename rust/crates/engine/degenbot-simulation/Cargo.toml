@@ -205,6 +205,10 @@ proptest = "^1.12"
 # `hex` — revert-reason hex formatting in the relocated tier-3 CL parity oracles
 # (inline `hex::encode`).
 hex = "^0.4"
+# Adversarial exit-chain regression tests: the child processes reproduce the
+# Python driver's `fmt` layer (its thread-local `BUF` is destroyed before
+# `atexit`). The minimal feature set matches the Python binding's fmt path.
+tracing-subscriber = { version = "^0.3", default-features = false, features = ["std", "fmt", "registry"] }
 
 # Integration tests that drive the executor-grammar harness. `required-features`
 # is the only way an integration test can depend on a feature of the crate it

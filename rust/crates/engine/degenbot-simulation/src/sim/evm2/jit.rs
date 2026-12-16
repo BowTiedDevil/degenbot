@@ -101,9 +101,11 @@ pub fn shared_runner() -> Option<Arc<dyn InterpreterRunner<BaseEvmTypes>>> {
 ///
 /// Takes the holder out of the process slot and drops it, which joins every
 /// compile worker before it returns; no later [`shared_runner`] arms a pool
-/// again. The process-exit hook the first arming installs calls this, so a
-/// compile still in codegen is joined before libc's exit handlers reach LLVM's
-/// `cl::opt` statics.
+/// again. Both this public entry point and the process-exit hook installed at
+/// arming use the tracing-free exit reporter (silent on a clean drain); a
+/// residual handle or an overrun names itself on stderr without tracing or TLS.
+/// A compile still in codegen is joined before libc's exit handlers reach
+/// LLVM's `cl::opt` statics.
 pub fn shutdown() {
     #[cfg(feature = "evm2-jit")]
     armed::shutdown();
@@ -500,14 +502,12 @@ mod armed {
         )
     }
 
-    /// Reports one drain. A drain that left handles alive, or did not finish
-    /// inside the deadline, is named: the pool outlives the call and the exit
-    /// handlers can still reach the statics it uses.
-    fn report_drain(kind: &'static str, outcome: &DrainOutcome) {
+    /// Reports one clean-stop drain through structured tracing (ADR-043).
+    fn report_clean_stop_drain(outcome: &DrainOutcome) {
         if outcome.shared_runners > 0 {
             op_warn!(
                 domain = sim,
-                drain = kind,
+                drain = "clean-stop",
                 shared_runners = outcome.shared_runners,
                 "handles still hold the JIT runner after the drain; the pool stays alive with them"
             );
@@ -515,7 +515,7 @@ mod armed {
         if outcome.joined {
             op_info!(
                 domain = sim,
-                drain = kind,
+                drain = "clean-stop",
                 elapsed_ms = outcome.elapsed_ms,
                 in_flight = outcome.in_flight,
                 "the JIT pool drained"
@@ -523,11 +523,29 @@ mod armed {
         } else {
             op_error!(
                 domain = sim,
-                drain = kind,
+                drain = "clean-stop",
                 elapsed_ms = outcome.elapsed_ms,
                 in_flight = outcome.in_flight,
                 "the JIT drain overran its deadline; the compile workers are still running"
             );
+        }
+    }
+
+    /// Reports an exit drain without tracing or TLS: a clean drain is silent,
+    /// while a residual handle or an overrun names itself on fd 2.
+    fn report_exit_drain(outcome: &DrainOutcome) {
+        if outcome.shared_runners > 0 {
+            process_exit::exit_diagnostic(core::format_args!(
+                "[degenbot exit] evm2-jit: handles still hold the JIT runner after the exit drain (shared_runners={}); the pool stays alive with them",
+                outcome.shared_runners
+            ));
+        }
+        if !outcome.joined {
+            process_exit::exit_diagnostic(core::format_args!(
+                "[degenbot exit] evm2-jit: drain overran its deadline (elapsed_ms={}, in_flight={}); compile workers still running",
+                outcome.elapsed_ms,
+                outcome.in_flight
+            ));
         }
     }
 
@@ -539,7 +557,7 @@ mod armed {
     /// against the compile the deadline did not wait out.
     pub(super) fn shutdown() {
         let outcome = drain(take_from_slot(HolderSlot::seal));
-        report_drain("exit", &outcome);
+        report_exit_drain(&outcome);
         if !outcome.joined {
             process_exit::exit_without_handlers(DRAIN_OVERRUN_EXIT_STATUS);
         }
@@ -549,7 +567,7 @@ mod armed {
     /// inside [`DRAIN_DEADLINE`], leaving the slot serving so the next demand
     /// arms a fresh pool.
     pub(super) fn release() {
-        report_drain("clean-stop", &drain(take_from_slot(HolderSlot::release)));
+        report_clean_stop_drain(&drain(take_from_slot(HolderSlot::release)));
     }
 
     /// Whether the slot may still serve or build a holder.
@@ -963,7 +981,7 @@ mod armed {
 mod tests {
     use std::ffi::OsStr;
     use std::path::Component;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use ::evm2_jit::eyre;
@@ -1706,6 +1724,211 @@ mod tests {
             "the child exited {status:?}; 73 = the clean-stop chain served the same pool again, \
              71 = a sealed slot still served a holder, 72 = the pool's workers outlived the \
              drain (stderr: {stderr})"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureEvents {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = String::new();
+            event.record(&mut EventVisitor(&mut text));
+            self.events.lock().expect("the capture").push(text);
+        }
+    }
+
+    struct EventVisitor<'a>(&'a mut String);
+
+    impl tracing::field::Visit for EventVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use std::fmt::Write as _;
+
+            let _ = write!(self.0, "{}={value} ", field.name());
+        }
+    }
+
+    /// Installs the Python driver's subscriber shape — a `fmt` layer over the
+    /// registry with a silenced writer — and emits one event on this thread so
+    /// the layer's thread-local `BUF` is initialized, and its destructor
+    /// registered, on the thread that later exits.
+    fn install_fmt_sink_subscriber() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("the child installs its only subscriber");
+        degenbot_core::op_info!(
+            domain = sim,
+            probe = true,
+            "initialize the fmt layer buffer"
+        );
+    }
+
+    /// The child: initializes the fmt layer's thread-local buffer on this
+    /// test-worker thread, arms the JIT, and exits from the same thread so
+    /// libc runs this thread's TLS destructors before `on_exit`. Nothing in
+    /// the child drains the slot itself.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "spawned by a_clean_exit_with_a_fmt_subscriber_does_not_abort"]
+    #[expect(
+        clippy::exit,
+        reason = "the child exits from the test-worker thread so glibc runs its TLS destructors before on_exit"
+    )]
+    fn exit_with_fmt_subscriber_returns_cleanly() {
+        install_fmt_sink_subscriber();
+        let holder = super::armed::holder().expect("the slot arms: sim_jit defaults on");
+        drop(holder);
+        std::process::exit(0);
+    }
+
+    /// Exiting through the libc exit handler with a `fmt` subscriber installed
+    /// and its thread-local buffer initialized on the exiting thread must stay
+    /// clean: the exit drain is TLS-free and emits nothing on the happy path.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_exit_with_a_fmt_subscriber_does_not_abort() {
+        let (status, stderr) = run_child_test("exit_with_fmt_subscriber_returns_cleanly");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child exited {status:?}; expected a clean exit with a fmt subscriber \
+             installed (stderr: {stderr})"
+        );
+        assert!(
+            !stderr.contains("thread panicked while processing panic"),
+            "no double panic at exit: {stderr}"
+        );
+        assert!(
+            !stderr.contains("thread/local.rs"),
+            "no destroyed-TLS panic at exit: {stderr}"
+        );
+        assert!(
+            stderr.trim().is_empty(),
+            "a clean exit drain emits nothing on stderr: {stderr}"
+        );
+    }
+
+    /// The child: under the same fmt subscriber and the installed panic hook,
+    /// registers an observer hook (which reverse drain order runs last), a
+    /// panicking hook, then arms the JIT (its exit hook runs first), and exits
+    /// from this thread. The panic must be caught and reported without aborting
+    /// and the observer must still run.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "spawned by a_panicking_exit_hook_under_a_fmt_subscriber_is_caught_and_reported"]
+    #[expect(
+        clippy::exit,
+        clippy::panic,
+        reason = "the child registers a deliberately panicking exit hook and exits from the test-worker thread"
+    )]
+    fn panicking_exit_hook_with_fmt_subscriber_returns_cleanly() {
+        install_fmt_sink_subscriber();
+        degenbot_core::telemetry::install_panic_hook();
+        degenbot_core::process_exit::register_exit("exit-observer-marker", || {
+            degenbot_core::process_exit::exit_diagnostic(core::format_args!(
+                "TEST-OBSERVER-EXIT-MARKER"
+            ));
+        });
+        degenbot_core::process_exit::register_exit("exit-panic-marker", || {
+            panic!("EXIT-PANIC-PAYLOAD-MARKER");
+        });
+        let holder = super::armed::holder().expect("the slot arms: sim_jit defaults on");
+        drop(holder);
+        std::process::exit(0);
+    }
+
+    /// A panicking exit hook under a fmt subscriber and the installed panic
+    /// hook is caught, reported through the TLS-free exit reporters, and the
+    /// drain continues to the observer without a SIGABRT.
+    #[cfg(unix)]
+    #[test]
+    fn a_panicking_exit_hook_under_a_fmt_subscriber_is_caught_and_reported() {
+        let (status, stderr) =
+            run_child_test("panicking_exit_hook_with_fmt_subscriber_returns_cleanly");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child exited {status:?}; a caught exit-hook panic must not abort (stderr: {stderr})"
+        );
+        assert!(
+            !stderr.contains("thread panicked while processing panic"),
+            "no double panic at exit: {stderr}"
+        );
+        assert!(
+            !stderr.contains("thread/local.rs"),
+            "no destroyed-TLS panic at exit: {stderr}"
+        );
+        assert!(
+            stderr.contains("[degenbot exit] panic at "),
+            "the panic hook's TLS-free exit line carries location and payload: {stderr}"
+        );
+        assert!(
+            stderr.contains("EXIT-PANIC-PAYLOAD-MARKER"),
+            "the panic payload marker reaches stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("hook 'exit-panic-marker' panicked"),
+            "run_guarded's TLS-free exit line names the panicking hook: {stderr}"
+        );
+        assert!(
+            stderr.contains("TEST-OBSERVER-EXIT-MARKER"),
+            "the drain continues past the caught panic to the observer: {stderr}"
+        );
+    }
+
+    /// The child: arms the JIT and runs the clean-stop drain with a capturing
+    /// subscriber installed, proving the clean-stop path still reports through
+    /// tracing at normal runtime.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "spawned by the_clean_stop_drain_reports_through_tracing"]
+    fn clean_stop_drain_emits_tracing_event() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let capture = CaptureEvents::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("the child installs its only subscriber");
+        let holder = super::armed::holder().expect("the slot arms: sim_jit defaults on");
+        drop(holder);
+        degenbot_core::process_exit::drain_clean_stop();
+        let events = capture.events.lock().expect("the capture").join("\n");
+        assert!(
+            events.contains("the JIT pool drained"),
+            "clean-stop drain emits its info report: {events}"
+        );
+        assert!(
+            events.contains("drain=clean-stop"),
+            "clean-stop report names its drain phase: {events}"
+        );
+    }
+
+    /// The clean-stop path keeps its structured tracing report while the exit
+    /// path is tracing-free.
+    #[cfg(unix)]
+    #[test]
+    fn the_clean_stop_drain_reports_through_tracing() {
+        let (status, stderr) = run_child_test("clean_stop_drain_emits_tracing_event");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the child exited {status:?}; the clean-stop drain must still report through \
+             tracing (stderr: {stderr})"
         );
     }
 }

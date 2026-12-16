@@ -17,6 +17,15 @@
 //! - **Explicitly among our own hooks.** Both chains drain in reverse
 //!   registration order, so a hook registered later is torn down earlier — the
 //!   consumer before the thing it reads.
+//! - **After the thread's TLS destructors.** libc's `__run_exit_handlers` runs
+//!   thread-local destructors before the exit-function list. An exit hook
+//!   therefore runs after TLS-backed state may already be destroyed (including
+//!   `tracing`'s fmt layer thread-local buffer): exit hooks must be TLS-free,
+//!   must not emit through `tracing`, and must not panic. The panic hook checks
+//!   the exit-in-progress latch set by the libc handler and switches to a plain
+//!   raw-fd line; a panic raised before the handler runs — in a TLS destructor
+//!   or in an exit handler that libc's LIFO order runs first — is outside that
+//!   latch.
 //!
 //! The two chains differ in what they promise:
 //!
@@ -38,6 +47,8 @@
 //! On non-unix the chains and their drains work unchanged (the clean-stop path);
 //! no libc exit handler is installed, so a process that exits without a clean
 //! stop does not drain them.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One hook in the process-exit chain.
 struct ExitHook {
@@ -63,6 +74,15 @@ static EXIT_CHAIN: parking_lot::Mutex<Vec<ExitHook>> = parking_lot::Mutex::new(V
 static CLEAN_STOP_CHAIN: parking_lot::Mutex<Vec<CleanStopHook>> =
     parking_lot::Mutex::new(Vec::new());
 
+/// Set by the libc exit handler before the exit chain drains. The panic hook
+/// reads it to switch to its TLS-free fallback line.
+static EXIT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Whether process exit has entered the libc handler's drain.
+pub(crate) fn exit_in_progress() -> bool {
+    EXIT_IN_PROGRESS.load(Ordering::Acquire)
+}
+
 /// Whether this process installed its libc exit handler. Installed on the first
 /// [`register_exit`], never before: a process that registers no exit hook pays
 /// no exit-time work.
@@ -76,6 +96,12 @@ static EXIT_HANDLER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// handler: the order of [`install_exit_handler`] against the C++ destructors is
 /// the drain's whole guarantee, so the owner of those statics names when it is
 /// installed.
+///
+/// Exit hooks run after libc has destroyed the exiting thread's TLS values, so
+/// `hook` must be TLS-free, must not call `tracing` or a locking I/O path, and
+/// must not panic. A panic is caught here and reported through the raw-fd exit
+/// diagnostic, but it still runs the process panic hook first; that hook is
+/// exit-safe only once the libc handler has set the exit latch.
 pub fn register_exit(label: &'static str, hook: impl FnOnce() + Send + 'static) {
     EXIT_CHAIN.lock().push(ExitHook {
         label,
@@ -121,7 +147,7 @@ pub fn drain_clean_stop() {
         .map(|hook| (hook.label, std::sync::Arc::clone(&hook.run)))
         .collect();
     for (label, run) in hooks.into_iter().rev() {
-        run_guarded(label, move || run());
+        run_guarded(label, move || run(), HookPhase::CleanStop);
     }
 }
 
@@ -135,7 +161,7 @@ pub fn drain_exit() {
     let hooks: Vec<ExitHook> = std::mem::take(&mut *EXIT_CHAIN.lock());
     for hook in hooks.into_iter().rev() {
         let label = hook.label;
-        run_guarded(label, hook.run);
+        run_guarded(label, hook.run, HookPhase::Exit);
     }
 }
 
@@ -161,25 +187,117 @@ pub fn exit_without_handlers(_status: i32) -> ! {
     std::process::abort()
 }
 
+/// Which chain is running a hook, and therefore which reporter is safe.
+#[derive(Clone, Copy)]
+enum HookPhase {
+    /// After libc's TLS destructors: only the raw-fd reporter is safe.
+    Exit,
+    /// Normal runtime: structured tracing is safe and required.
+    CleanStop,
+}
+
 /// Runs one hook with a panic boundary: a panic must not cross the
 /// `extern "C"` exit handler, and one hook's panic must not skip the rest.
-fn run_guarded(label: Label, run: impl FnOnce() + Send) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
-        crate::op_warn!(
-            domain = sim,
-            hook = label,
-            "a teardown hook panicked; the teardown continues without it"
-        );
+fn run_guarded(label: Label, run: impl FnOnce() + Send, phase: HookPhase) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        match phase {
+            HookPhase::Exit => report_exit_hook_panic(label, payload.as_ref()),
+            HookPhase::CleanStop => {
+                crate::op_warn!(
+                    domain = sim,
+                    hook = label,
+                    "a teardown hook panicked; the teardown continues without it"
+                );
+            }
+        }
     }
 }
+
+/// Reports a panicking exit hook on fd 2 without allocation, locking, or TLS.
+fn report_exit_hook_panic(label: Label, payload: &(dyn std::any::Any + Send)) {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>");
+    exit_diagnostic(core::format_args!(
+        "[degenbot exit] hook '{label}' panicked: {message}; teardown continues"
+    ));
+}
+
+/// Writes one plain diagnostic line to stderr without allocation, locking, or
+/// thread-local state, for use by exit hooks after TLS teardown.
+///
+/// Best-effort: write errors are ignored and no panic path is reachable. On
+/// non-unix platforms no libc exit handler is installed, so this is a no-op.
+pub fn exit_diagnostic(args: core::fmt::Arguments<'_>) {
+    write_exit_diagnostic(args);
+}
+
+#[cfg(unix)]
+fn write_exit_diagnostic(args: core::fmt::Arguments<'_>) {
+    struct RawStderr {
+        buf: [u8; 256],
+        len: usize,
+    }
+
+    impl RawStderr {
+        fn flush(&mut self) {
+            let mut offset = 0usize;
+            while offset < self.len {
+                // SAFETY: `write` reads `self.len - offset` bytes from the live
+                // stack buffer at a valid pointer and writes them to fd 2.
+                let written =
+                    unsafe { sys::write(2, self.buf[offset..].as_ptr().cast(), self.len - offset) };
+                if written <= 0 {
+                    break;
+                }
+                let Ok(chunk) = usize::try_from(written) else {
+                    break;
+                };
+                offset += chunk;
+            }
+            self.len = 0;
+        }
+    }
+
+    impl core::fmt::Write for RawStderr {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            let mut bytes = text.as_bytes();
+            while !bytes.is_empty() {
+                let room = self.buf.len() - self.len;
+                let take = bytes.len().min(room);
+                self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+                self.len += take;
+                bytes = &bytes[take..];
+                if self.len == self.buf.len() {
+                    self.flush();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut stderr = RawStderr {
+        buf: [0; 256],
+        len: 0,
+    };
+    let _ = core::fmt::write(&mut stderr, args);
+    let _ = core::fmt::write(&mut stderr, core::format_args!("\n"));
+    stderr.flush();
+}
+
+#[cfg(not(unix))]
+fn write_exit_diagnostic(_args: core::fmt::Arguments<'_>) {}
 
 /// Installs the libc exit handler that drains the exit chain, once.
 #[cfg(unix)]
 fn install_handler_once() {
     EXIT_HANDLER.get_or_init(|| {
-        // SAFETY: `on_exit` touches only this module's process-wide chains and
-        // no thread-local state, so it is valid to run from libc's exit
-        // machinery on whichever thread calls `exit`.
+        // SAFETY: `on_exit` sets the exit latch and drains only process-wide
+        // chains after libc's TLS destructors. The hooks and reporters it calls
+        // are TLS-free and panic-guarded; the panic hook checks the latch before
+        // any TLS access.
         if unsafe { sys::atexit(on_exit) } != 0 {
             crate::op_warn!(
                 domain = sim,
@@ -189,13 +307,14 @@ fn install_handler_once() {
     });
 }
 
-/// The libc exit handler: the exit chain, panic-guarded.
+/// The libc exit handler: latches exit-in-progress, then drains the exit chain.
 #[cfg(unix)]
 extern "C" fn on_exit() {
+    EXIT_IN_PROGRESS.store(true, Ordering::Release);
     drain_exit();
 }
 
-/// The two C entry points this module uses, declared here rather than pulling
+/// The C entry points this module uses, declared here rather than pulling
 /// `libc` into this leaf crate.
 #[cfg(unix)]
 mod sys {
@@ -207,23 +326,61 @@ mod sys {
         pub fn atexit(callback: extern "C" fn()) -> c_int;
         /// Leaves the process at once, running no handler.
         pub fn _exit(status: c_int) -> !;
+        /// Writes to a file descriptor; returns the byte count or `-1`.
+        pub fn write(fd: c_int, buf: *const core::ffi::c_void, count: usize) -> isize;
     }
 }
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
+    use std::fmt::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct Capture {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = String::new();
+            event.record(&mut Visitor(&mut text));
+            self.events.lock().expect("the capture").push(text);
+        }
+    }
+
+    struct Visitor<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Visitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let _ = write!(self.0, "{}={value:?} ", field.name());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            let _ = write!(self.0, "{}={value} ", field.name());
+        }
+    }
 
     /// One test walks the process-global chains: a second test in this binary
     /// would register into the same chains and race the drain it asserts on.
     #[test]
     #[expect(
         clippy::panic,
-        reason = "the test deliberately panics inside a registered hook to prove the drain catches it"
+        reason = "the test deliberately panics inside registered hooks to prove both drains catch it"
     )]
     fn the_chains_drain_in_reverse_and_a_panicking_hook_skips_nothing() {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
         let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let clean_stops = Arc::new(AtomicUsize::new(0));
 
@@ -244,6 +401,9 @@ mod tests {
         super::register_clean_stop("clean", move || {
             stops.fetch_add(1, Ordering::Relaxed);
         });
+        super::register_clean_stop("clean-panics", move || {
+            panic!("the clean-stop hook's own failure");
+        });
 
         // Reverse of registration: the last hook runs first, and the panicking
         // hook neither skips the one after it nor escapes the drain.
@@ -252,6 +412,11 @@ mod tests {
             *order.lock().expect("the recorder"),
             ["last", "panics", "first"],
             "the exit chain drains in reverse registration order, past a panic"
+        );
+        assert!(
+            capture.events.lock().expect("the capture").is_empty(),
+            "the exit drain emits no tracing after TLS teardown: {:?}",
+            capture.events.lock().expect("the capture")
         );
 
         // A second drain has nothing left: each exit hook runs at most once.
@@ -263,13 +428,21 @@ mod tests {
         );
 
         // The clean-stop chain is repeatable, so a process that stops twice
-        // runs its hooks twice.
+        // runs its hooks twice, and its panicking hook still reports through
+        // tracing at normal runtime.
         super::drain_clean_stop();
         super::drain_clean_stop();
         assert_eq!(
             clean_stops.load(Ordering::Relaxed),
             2,
             "the clean-stop chain runs on every drain"
+        );
+        let events = capture.events.lock().expect("the capture");
+        assert!(
+            events.iter().any(|event| {
+                event.contains("a teardown hook panicked") && event.contains("hook=clean-panics")
+            }),
+            "clean-stop hook panics still report through tracing: {events:?}"
         );
     }
 }

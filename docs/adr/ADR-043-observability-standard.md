@@ -89,7 +89,12 @@ site. Forensic dumps carry calldata, never transport auth.
     a bare "task failed". `record_exception` sets the active OTel span's
     `Status::Error`, so the Jaeger view of a failure seam is complete rather
     than a log line beside a green span. This is the class of the current
-    `eprintln!` abort in `fleet_solve_executor.rs`.
+    `eprintln!` abort in `fleet_solve_executor.rs`. Once libc's exit handler
+    has begun (after TLS destructors), the hook switches to one plain raw-fd
+    stderr line (location + payload) with no tracing, span record, or
+    previous-hook chaining; a panic raised before that exit latch (a TLS
+    destructor or an exit handler that LIFO order runs first) uses the normal
+    path.
 - **WARN** — degraded but continuing: tripwire, quarantine, retry exhaustion,
   verify failure, posture cordon, auto-recovering seam.
 - **INFO** — process lifecycle and outcomes only. Per block: one block
@@ -215,7 +220,10 @@ Core crates use `tracing` only: no `println!`/`eprintln!` on production
 paths, no level policy, no subscriber installation. Libraries own no console.
 Only *wiring* installs, via `try_init` so a host subscriber always wins. The
 standalone Rust bot wiring defaults to `WARN`; the Python driver defaults to
-`INFO`.
+`INFO`. Sanctioned exception: process-exit diagnostics after libc's TLS
+destructors use a raw `write(2)` stack-buffer sink
+(`process_exit::exit_diagnostic`), because tracing, thread-local state, and
+stdio locking are no longer safe there.
 
 **Exactly one console-emitting writer per process** — `fmt` layer *or*
 `PythonLogLayer`, never both. The `DEGENBOT_LOG_FMT` two-tunnel hack is
