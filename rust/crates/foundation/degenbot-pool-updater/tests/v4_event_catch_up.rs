@@ -436,11 +436,12 @@ fn events_immediately_before_and_after_a_pin_are_classified_by_the_cursor() {
             105,
             2,
         ));
-        state.logs.push(v4_swap_log(
+        state.logs.push(v4_modify_liquidity_log(
             MANAGER,
             v4_pool_id(&key(0x03)),
-            0,
-            1_000_000,
+            -60,
+            60,
+            25,
             100,
             4,
         ));
@@ -449,8 +450,8 @@ fn events_immediately_before_and_after_a_pin_are_classified_by_the_cursor() {
     assert_eq!(outcome, StepOutcome::CaughtUpOnly { head: pin(110) });
 
     // Pool 2: the pre-pin movement is already reflected and never applied; the
-    // post-pin movement is applied exactly once; the swap at the pin block is
-    // reflected too.
+    // post-pin movement is applied exactly once; the movement at the pin block
+    // is reflected too.
     assert!(has(
         &trace,
         &CoordinatorTrace::EventAlreadyReflected {
@@ -1525,8 +1526,65 @@ fn retry_budget_exhaustion_does_not_resnapshot_or_delete_receipts() {
     );
 }
 
+/// Only Initialize (cold discovery) and Initialize + ModifyLiquidity (live
+/// catch-up) are requested; a served Swap log is ignored and leaves no receipt
+/// or tick row.
+#[test]
+fn v4_scan_topics_exclude_swap_and_served_swaps_are_ignored() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    let lane = Lane::new(path.clone(), stub, exchange_id, keys);
+    let (outcome, _trace) = lane.step();
+    assert!(matches!(outcome, StepOutcome::Snapshotted { .. }));
+    {
+        let mut state = lane.stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state
+            .logs
+            .push(v4_swap_log(MANAGER, v4_pool_id(&key(0x02)), 0, 100, 95, 1));
+    }
+    let (outcome, _trace) = lane.step();
+    assert_eq!(outcome, StepOutcome::CaughtUpOnly { head: pin(100) });
+    assert_eq!(
+        receipts(&path, 1),
+        Vec::<(i64, i64)>::new(),
+        "a Swap is neither fetched nor receipted"
+    );
+    assert_eq!(
+        tick_rows(&path, 1),
+        vec![-60, 60],
+        "a Swap moves no tick row"
+    );
+    let initialize = degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC.to_string();
+    let modify =
+        degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC.to_string();
+    let swap = degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC.to_string();
+    let mut saw_live_modify = false;
+    for params in lane.stub.state().get_logs.clone() {
+        let topics = params[0]["topics"].to_string();
+        assert!(!topics.contains(&swap), "V4 never requests Swap: {params}");
+        assert!(
+            topics.contains(&initialize),
+            "every V4 scan asks Initialize: {params}"
+        );
+        if topics.contains(&modify) {
+            saw_live_modify = true;
+        }
+    }
+    assert!(
+        saw_live_modify,
+        "the live catch-up asks for ModifyLiquidity"
+    );
+}
+
 /// B3-C4: a log whose signature matches but whose body does not decode is
-/// malformed evidence, not a non-event. All three matched kinds refuse the chunk
+/// malformed evidence, not a non-event. Both matched kinds refuse the chunk
 /// with the position and the kind named, and nothing is written or advanced.
 #[test]
 fn a_malformed_log_after_a_signature_match_refuses_the_chunk() {
@@ -1548,16 +1606,6 @@ fn a_malformed_log_after_a_signature_match_refuses_the_chunk() {
             degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
             vec![
                 degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
-                pool_id,
-                Address::repeat_byte(0x11).into_word(),
-            ],
-            vec![0_u8; 32],
-        ),
-        (
-            "Swap",
-            degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
-            vec![
-                degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
                 pool_id,
                 Address::repeat_byte(0x11).into_word(),
             ],
@@ -2318,11 +2366,6 @@ fn a_matching_log_without_its_position_refuses_the_chunk() {
             "Initialize",
             v4_initialize_log(MANAGER, &key(0x07), U256::from(1_u8) << 96, 0, 95, 1),
             "logIndex",
-        ),
-        (
-            "Swap",
-            v4_swap_log(MANAGER, v4_pool_id(&key(0x02)), 0, 1_000_000, 95, 1),
-            "blockNumber",
         ),
     ];
     for (kind, log, field) in cases {

@@ -947,8 +947,9 @@ impl<E> Drop for ScanSpool<E> {
         if let Ok(mut guard) = active_spool_dirs().lock() {
             guard.remove(&self.dir);
         }
-        // Remove the root when it became empty; ignore races.
-        let _ = fs::remove_dir(spool_root());
+        // The shared root stays: removing it races another process's
+        // `create_dir_all` under the same root and turns its scan into ENOENT.
+        // Stale per-scan directories are swept by the next `acquire`.
     }
 }
 

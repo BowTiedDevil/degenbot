@@ -72,9 +72,9 @@ pub use coordinator_run::{
     CoordinatorRunReport, RunContext, RunStop, FOREVER_MAX_RETAINED_BATCH_TIMINGS,
 };
 pub use family_sync::{
-    V2AdapterSpec, V2Creation, V2EventPayload, V2Observed, V2ObservedKind, V2PoolAdapter,
-    V2Reserves, V2SnapshotWrite, V3AdapterSpec, V3Creation, V3EventPayload, V3LiquidityMovement,
-    V3Observed, V3PoolAdapter, V3SnapshotWrite,
+    V2AdapterSpec, V2Creation, V2EventPayload, V2PoolAdapter, V2Reserves, V2SnapshotWrite,
+    V3AdapterSpec, V3Creation, V3EventPayload, V3LiquidityMovement, V3Observed, V3PoolAdapter,
+    V3SnapshotWrite,
 };
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,
@@ -95,9 +95,7 @@ pub use scan_spool::{
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use v4_batch::{apply_v4_delta, persist_v4_snapshot, V4SnapshotWrite};
-pub use v4_events::{
-    V4Creation, V4EventPayload, V4LiquidityMovement, V4Observed, V4ObservedKind, V4PoolEvents,
-};
+pub use v4_events::{V4Creation, V4EventPayload, V4LiquidityMovement, V4Observed, V4PoolEvents};
 pub use v4_read::{
     PinnedLane, ReadPlanRefusal, V4ChainAdapter, V4EventHalf, V4PinnedSnapshot, V4ReadIdentity,
     V4ReadIdentityRefusal, V4SnapshotReadPlan, DEFAULT_PIN_AGE_BUDGET_BLOCKS,

@@ -12,7 +12,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use common::bootstrap_node::{
     block_hash, v2_pair_created_log, v2_sync_log, v3_mint_log, StubNode, StubPool, StubState,
 };
@@ -38,6 +38,28 @@ fn pair() -> Address {
 
 fn coordinate(block: u64) -> BlockCoordinate {
     BlockCoordinate::new(block, block_hash(block).parse().unwrap())
+}
+
+/// The topic0 OR-group an `eth_getLogs` request names, flattened.
+fn requested_topics(params: &serde_json::Value) -> Vec<B256> {
+    let mut out = Vec::new();
+    if let Some(groups) = params[0]
+        .get("topics")
+        .and_then(serde_json::Value::as_array)
+    {
+        for group in groups {
+            if let Some(list) = group.as_array() {
+                for topic in list {
+                    if let Some(text) = topic.as_str() {
+                        out.push(text.parse::<B256>().unwrap());
+                    }
+                }
+            } else if let Some(text) = group.as_str() {
+                out.push(text.parse::<B256>().unwrap());
+            }
+        }
+    }
+    out
 }
 
 /// The family under test.
@@ -165,6 +187,15 @@ fn receipts(path: &std::path::Path) -> Vec<(i64, i64)> {
         .unwrap()
         .map(|row| row.unwrap())
         .collect()
+}
+
+/// A V2 `Sync` is never scanned (V2 has no state-bearing pool events), so only
+/// V3's `Mint` activity event is receipted.
+fn activity_receipts(family: Family) -> Vec<(i64, i64)> {
+    match family {
+        Family::V2 => Vec::new(),
+        Family::V3 => vec![(95, 1)],
+    }
 }
 
 /// One coordinator step for either family.
@@ -318,6 +349,103 @@ fn refused_family_scans_do_not_record_scanned_from() {
     }
 }
 
+/// Only state-bearing topics are ever requested: a V2 scan asks for its own
+/// creation event alone; a V3 scan asks for creation or `Mint`/`Burn`. Neither
+/// requests the no-op V2 `Sync`/`Swap` or V3 `Swap` topics.
+#[test]
+fn family_scans_request_only_state_bearing_topics() {
+    let v2_creation = degenbot_decoders::pool_created_decoder::V2_PAIR_CREATED_TOPIC;
+    let v2_sync = degenbot_decoders::v2_sync_decoder::V2_SYNC_TOPIC;
+    let v2_swap = degenbot_decoders::v2_swap_decoder::V2_SWAP_TOPIC;
+    let v3_creation = degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC;
+    let v3_mint = degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC;
+    let v3_burn = degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC;
+    let v3_swap = degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC;
+    for family in [Family::V2, Family::V3] {
+        let (_dir, path, exchange_id, stub) = pinned(family);
+        {
+            let mut state = stub.state();
+            state.latest = 100;
+            state.finalized = 98;
+            let log = match family {
+                Family::V2 => v2_sync_log(pair(), 1_500, 2_500, 95, 1),
+                Family::V3 => v3_mint_log(pair(), Address::repeat_byte(0x11), -60, 60, 500, 95, 1),
+            };
+            state.logs.push(log);
+        }
+        step(&path, &stub, exchange_id, family, 1).unwrap();
+        let requests = stub.state().get_logs.clone();
+        assert!(!requests.is_empty(), "{family:?}: the scan issued requests");
+        for params in requests {
+            let topics = requested_topics(&params);
+            match family {
+                Family::V2 => assert_eq!(
+                    topics,
+                    vec![v2_creation],
+                    "V2 asks only for PairCreated: {params}"
+                ),
+                Family::V3 => assert!(
+                    topics == vec![v3_creation]
+                        || (topics.len() == 2
+                            && topics.contains(&v3_mint)
+                            && topics.contains(&v3_burn)),
+                    "V3 asks for PoolCreated or Mint/Burn only: {params}"
+                ),
+            }
+            for banned in [v2_sync, v2_swap, v3_swap] {
+                assert!(
+                    !topics.contains(&banned),
+                    "{family:?}: requested a no-op pool event topic: {params}"
+                );
+            }
+        }
+    }
+}
+
+/// Aerodrome V2's live/factory scan requests only its `PoolCreated` topic, not
+/// the canonical V2 `PairCreated` or any `Sync`/`Swap` topic.
+#[test]
+fn aerodrome_v2_scans_only_its_own_creation_topic() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("aerodrome-v2-topics.db");
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let exchange_id = 1_i64;
+    let mut state = StubState::new(CHAIN as u64, 10, Vec::new());
+    state.latest = 12;
+    state.finalized = 10;
+    state.honor_log_address_filter = true;
+    let stub = StubNode::spawn(state);
+    let mut adapter = V2PoolAdapter::new(
+        &updater,
+        Arc::new(provider(&stub)),
+        V2AdapterSpec {
+            exchange_id,
+            chain_id: CHAIN,
+            factory: FACTORY,
+            kind: String::from("aerodrome_v2"),
+            fee_denominator: 10_000,
+            fee_token: 0,
+        },
+        &[],
+    )
+    .unwrap();
+    let mut spool = ScanSpool::acquire(exchange_id);
+    adapter
+        .scan_window(0, coordinate(12), None, &mut spool)
+        .unwrap();
+    drop(spool);
+    let requests = stub.state().get_logs.clone();
+    assert!(!requests.is_empty(), "the scan issued a request");
+    for params in requests {
+        assert_eq!(
+            requested_topics(&params),
+            vec![degenbot_decoders::pool_created_decoder::AERODROME_V2_POOL_CREATED_TOPIC],
+            "Aerodrome V2 asks only for its own PoolCreated: {params}"
+        );
+    }
+}
+
 /// A node enforcing Reth's 1000-address `eth_getLogs` cap (modeled at cap 1)
 /// must not fail either the cold discovery scan or the live catch-up scan: the
 /// family scans never combine every known pool with the factory in one filter.
@@ -352,7 +480,7 @@ fn family_scans_respect_a_node_address_cap() {
             },
             "{family:?}: live catch-up respects the cap"
         );
-        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(receipts(&path), activity_receipts(family), "{family:?}");
         assert!(
             stub.state().get_logs.iter().all(|params| {
                 let count = match params.get(0).and_then(|filter| filter.get("address")) {
@@ -423,7 +551,7 @@ fn crash_after_the_snapshot_resumes_from_cursors_for_both_families() {
             (String::from("ready"), Some(90), Some(100)),
             "{family:?}: the snapshot pin is not restated"
         );
-        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(receipts(&path), activity_receipts(family), "{family:?}");
     }
 }
 
@@ -444,7 +572,8 @@ fn http_503_scan_failure_keeps_family_cursors_and_receipts() {
             state.logs.push(log);
         }
         step(&path, &stub, exchange_id, family, 1).unwrap();
-        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        let expected_receipts = activity_receipts(family);
+        assert_eq!(receipts(&path), expected_receipts, "{family:?}");
         assert_eq!(
             cursor(&path),
             (String::from("ready"), Some(90), Some(100)),
@@ -463,7 +592,7 @@ fn http_503_scan_failure_keeps_family_cursors_and_receipts() {
             !error.to_string().contains("event range unavailable"),
             "{family:?}: HTTP 503 must not classify EventRangeUnavailable: {error}"
         );
-        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(receipts(&path), expected_receipts, "{family:?}");
         assert_eq!(
             cursor(&path),
             (String::from("ready"), Some(90), Some(100)),
@@ -489,7 +618,8 @@ fn retry_budget_exhaustion_keeps_family_cursors_and_receipts() {
             state.logs.push(log);
         }
         step(&path, &stub, exchange_id, family, 1).unwrap();
-        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        let expected_receipts = activity_receipts(family);
+        assert_eq!(receipts(&path), expected_receipts, "{family:?}");
 
         {
             let mut state = stub.state();
@@ -504,7 +634,7 @@ fn retry_budget_exhaustion_keeps_family_cursors_and_receipts() {
             !error.to_string().contains("event range unavailable"),
             "{family:?}: retry exhaustion must not classify EventRangeUnavailable: {error}"
         );
-        assert_eq!(receipts(&path), vec![(95, 1)], "{family:?}");
+        assert_eq!(receipts(&path), expected_receipts, "{family:?}");
         assert_eq!(
             cursor(&path),
             (String::from("ready"), Some(90), Some(100)),
@@ -546,7 +676,7 @@ fn duplicate_delivery_is_skipped_for_both_families() {
         );
         assert_eq!(
             receipts(&path),
-            vec![(95, 1)],
+            activity_receipts(family),
             "{family:?}: the redelivery adds no receipt"
         );
         assert_eq!(
@@ -960,7 +1090,11 @@ fn a_removed_creation_restart_leaves_the_named_row_pending_for_both_families() {
     }
 }
 
-fn assert_family_spool<E: ScanSpoolCodec>(spool: &mut ScanSpool<E>, scanned: u64) {
+fn assert_family_spool<E: ScanSpoolCodec>(
+    spool: &mut ScanSpool<E>,
+    scanned: u64,
+    expect_discovery: bool,
+) {
     assert_eq!(scanned, 90);
     assert!(spool.chunk_count() > 1, "bounded subchunks");
     assert!(spool.overflowed(), "one-record batch spilled");
@@ -971,7 +1105,12 @@ fn assert_family_spool<E: ScanSpoolCodec>(spool: &mut ScanSpool<E>, scanned: u64
     assert_eq!(keys, vec![SpoolSubjectKey::Pool { id: 1 }]);
     let records = spool.take_subject_records(&keys[0]).unwrap();
     assert_eq!(records.len(), 5, "spilled payloads decode");
-    assert!(records.iter().all(|record| !record.is_discovery));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.is_discovery == expect_discovery),
+        "every record is a creation iff the fixture served creations"
+    );
 }
 
 /// V2/V3 streaming scans consume an explicit range in bounded RPC chunks into
@@ -987,7 +1126,14 @@ fn family_scans_stream_into_bounded_spool() {
             for i in 0..5_u64 {
                 let block = 95 + i * 5;
                 let log = match family {
-                    Family::V2 => v2_sync_log(pair(), 1_500, 2_500, block, i + 1),
+                    Family::V2 => v2_pair_created_log(
+                        FACTORY,
+                        pair(),
+                        Address::repeat_byte(0x01),
+                        Address::repeat_byte(0x02),
+                        block,
+                        i + 1,
+                    ),
                     Family::V3 => v3_mint_log(
                         pair(),
                         Address::repeat_byte(0x11),
@@ -1025,7 +1171,7 @@ fn family_scans_stream_into_bounded_spool() {
                     .scan_window(90, coordinate(120), None, &mut spool)
                     .unwrap()
                     .unwrap();
-                assert_family_spool(&mut spool, scanned);
+                assert_family_spool(&mut spool, scanned, true);
             }
             Family::V3 => {
                 let mut adapter = V3PoolAdapter::new(
@@ -1047,7 +1193,7 @@ fn family_scans_stream_into_bounded_spool() {
                     .scan_window(90, coordinate(120), None, &mut spool)
                     .unwrap()
                     .unwrap();
-                assert_family_spool(&mut spool, scanned);
+                assert_family_spool(&mut spool, scanned, false);
             }
         }
     }

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use alloy::primitives::{Address, U256};
 use common::bootstrap_node::{
-    block_hash, mark_removed, v3_burn_log, v3_mint_log, v3_pool_created_log, v4_log, StubNode,
-    StubPool, StubState,
+    aerodrome_v3_pool_created_log, block_hash, mark_removed, v3_burn_log, v3_mint_log,
+    v3_pool_created_log, v4_log, StubNode, StubPool, StubState,
 };
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
@@ -85,6 +85,21 @@ fn stub_pool() -> StubPool {
         tick_spacing: 60,
         sqrt_price: 1_u128 << 96,
         v3_fee: Some(3_000),
+    }
+}
+
+fn discovered_stub_pool(pool: Address, tick_spacing: i32, fee: Option<u32>) -> StubPool {
+    StubPool {
+        pool,
+        token0: Address::repeat_byte(0x01),
+        token1: Address::repeat_byte(0x02),
+        factory: FACTORY,
+        reserves: (1_000, 2_000, 1_700_000_100),
+        solidly: None,
+        ticks: vec![(-2 * tick_spacing, 10, -10), (2 * tick_spacing, 10, 10)],
+        tick_spacing,
+        sqrt_price: 1_u128 << 96,
+        v3_fee: fee,
     }
 }
 
@@ -348,6 +363,46 @@ fn a_v3_mint_folds_into_the_committed_map() {
     assert_eq!(cursor(&path), (String::from("ready"), Some(90), Some(100)));
 }
 
+/// A zero-amount V3 `Mint` moves no state and is skipped at decode: no
+/// receipt, no marker move, while coverage still advances to the head.
+#[test]
+fn a_v3_zero_amount_mint_is_not_spooled_or_receipted() {
+    let (_dir, path, exchange_id, stub) = pinned("uniswap_v3");
+    {
+        let mut state = stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v3_mint_log(
+            pool_address(),
+            Address::repeat_byte(0x11),
+            -60,
+            60,
+            0,
+            95,
+            1,
+        ));
+    }
+    let outcome = drive(&path, &stub, exchange_id, "uniswap_v3").unwrap();
+    assert_eq!(
+        outcome,
+        StepOutcome::CaughtUpOnly {
+            head: BlockCoordinate::new(100, block_hash(100).parse().unwrap())
+        }
+    );
+    assert_eq!(
+        tick_rows(&path),
+        vec![-120, 120],
+        "the zero-amount mint moves no tick row"
+    );
+    assert_eq!(
+        receipts(&path),
+        Vec::<(i64, i64)>::new(),
+        "the zero-amount mint records no receipt"
+    );
+    assert_eq!(marker_in(&path, "uniswap_v3"), (Some(90), Some(0)));
+    assert_eq!(cursor(&path), (String::from("ready"), Some(90), Some(100)));
+}
+
 /// A `Burn` that empties a tick deletes its row, and the marker follows.
 #[test]
 fn a_v3_burn_drains_the_tick_it_empties() {
@@ -452,9 +507,10 @@ fn off_grid_and_inverted_v3_movements_are_refused() {
     }
 }
 
-/// A `Swap` is sequenced as coverage evidence and moves no tick row.
+/// A `Swap` is never fetched or sequenced: it moves no tick row and its log
+/// yields no receipt, while the scan's topic filters carry no Swap topic.
 #[test]
-fn a_v3_swap_is_sequenced_without_touching_the_tick_map() {
+fn a_v3_swap_is_not_fetched_or_sequenced() {
     let (_dir, path, exchange_id, stub) = pinned("uniswap_v3");
     {
         let mut state = stub.state();
@@ -483,12 +539,24 @@ fn a_v3_swap_is_sequenced_without_touching_the_tick_map() {
         vec![-120, 120],
         "a swap moves no tick row"
     );
-    assert_eq!(receipts(&path), vec![(95, 1)], "the swap is receipted");
+    assert_eq!(
+        receipts(&path),
+        Vec::<(i64, i64)>::new(),
+        "the V3 swap log yields no receipt"
+    );
     assert_eq!(
         marker_in(&path, "uniswap_v3"),
         (Some(90), Some(0)),
         "the liquidity marker does not move for a swap"
     );
+    let v3_swap = degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC.to_string();
+    for params in stub.state().get_logs.clone() {
+        let topics = params[0]["topics"].to_string();
+        assert!(
+            !topics.contains(&v3_swap),
+            "the V3 scan never requests the Swap topic: {params}"
+        );
+    }
 }
 
 /// B4-C2 plus B4-SC1: EVERY V3 subclass keeps its marker on its own subclass
@@ -614,6 +682,167 @@ fn a_mismatched_or_duplicated_census_is_refused() {
         assert!(
             format!("{error}").contains("census"),
             "the refusal names the census: {error}"
+        );
+    }
+}
+
+fn aerodrome_v3_detail(path: &std::path::Path, pool_id: i64) -> (i64, i64, i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT tick_spacing, fee_token0, fee_token1 FROM aerodrome_v3_pools WHERE pool_id = ?1",
+        params![pool_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// Aerodrome V3 discovery: its own `PoolCreated` topic is scanned (never
+/// canonical V3's or Swap), the event decodes its indexed tick spacing, and
+/// the fee is read from the factory's `getSwapFee(pool)` at the creation
+/// block before the detail row is written.
+#[test]
+fn aerodrome_v3_creation_is_discovered_with_factory_swap_fee() {
+    let (_dir, path, exchange_id, stub) = pinned("aerodrome_v3");
+    let new_pool = Address::repeat_byte(0xa2);
+    {
+        let mut state = stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.get_logs.clear();
+        state.call_pins.clear();
+        state
+            .pools
+            .push(discovered_stub_pool(new_pool, 200, Some(500)));
+        state.logs.push(aerodrome_v3_pool_created_log(
+            FACTORY,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            200,
+            new_pool,
+            95,
+            1,
+        ));
+    }
+    let (_outcome, trace) = drive_trace(&path, &stub, exchange_id, "aerodrome_v3");
+    assert!(
+        trace.iter().any(|entry| matches!(
+            entry,
+            CoordinatorTrace::PoolDiscovered { subject } if subject.id() == 2
+        )),
+        "the Aerodrome V3 creation discovers the pool: {trace:?}"
+    );
+    assert_eq!(pool_row_count(&path), 2);
+    assert_eq!(
+        aerodrome_v3_detail(&path, 2),
+        (200, 500, 500),
+        "the event's tick spacing and the factory's getSwapFee price the detail row"
+    );
+    let state = stub.state();
+    assert!(
+        state.call_pins.contains(&Some(95)),
+        "the getSwapFee read is pinned at the creation event's block: {:?}",
+        state.call_pins
+    );
+    let aerodrome =
+        degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC.to_string();
+    let canonical = degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC.to_string();
+    let swap = degenbot_decoders::v3_swap_decoder::V3_SWAP_TOPIC.to_string();
+    let mut saw_aerodrome = false;
+    for params in &state.get_logs {
+        let topics = params[0]["topics"].to_string();
+        saw_aerodrome |= topics.contains(&aerodrome);
+        assert!(
+            !topics.contains(&canonical),
+            "Aerodrome V3 never asks for canonical PoolCreated: {params}"
+        );
+        assert!(
+            !topics.contains(&swap),
+            "Aerodrome V3 never asks for Swap: {params}"
+        );
+    }
+    assert!(
+        saw_aerodrome,
+        "the discovery stream requests the Aerodrome PoolCreated topic"
+    );
+}
+
+/// Aerodrome V3 creation fee failure: no zero-fee row and no advanced coverage.
+#[test]
+fn aerodrome_v3_creation_fee_read_failure_refuses_the_scan() {
+    let (_dir, path, exchange_id, stub) = pinned("aerodrome_v3");
+    let new_pool = Address::repeat_byte(0xa3);
+    {
+        let mut state = stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.pools.push(discovered_stub_pool(new_pool, 200, None));
+        state.logs.push(aerodrome_v3_pool_created_log(
+            FACTORY,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            200,
+            new_pool,
+            95,
+            1,
+        ));
+    }
+    let error = drive(&path, &stub, exchange_id, "aerodrome_v3")
+        .expect_err("an unanswered getSwapFee refuses the scan");
+    let text = format!("{error}");
+    assert!(
+        text.contains("getSwapFee"),
+        "the refusal names the failed fee read: {text}"
+    );
+    assert_eq!(
+        pool_row_count(&path),
+        1,
+        "a failed fee read writes no pool row"
+    );
+    assert_eq!(receipts(&path), Vec::<(i64, i64)>::new());
+}
+
+/// Canonical V3 never requests or decodes the Aerodrome V3 creation event: the
+/// wire filter carries its own `PoolCreated` topic, not Aerodrome's.
+#[test]
+fn canonical_v3_ignores_an_aerodrome_v3_creation_log() {
+    let (_dir, path, exchange_id, stub) = pinned("uniswap_v3");
+    let new_pool = Address::repeat_byte(0xa4);
+    {
+        let mut state = stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.get_logs.clear();
+        state
+            .pools
+            .push(discovered_stub_pool(new_pool, 60, Some(500)));
+        state.logs.push(aerodrome_v3_pool_created_log(
+            FACTORY,
+            Address::repeat_byte(0x01),
+            Address::repeat_byte(0x02),
+            60,
+            new_pool,
+            95,
+            1,
+        ));
+    }
+    let (_outcome, trace) = drive_trace(&path, &stub, exchange_id, "uniswap_v3");
+    assert_eq!(
+        pool_row_count(&path),
+        1,
+        "the canonical V3 family ignores the Aerodrome creation topic"
+    );
+    assert!(
+        !trace
+            .iter()
+            .any(|entry| matches!(entry, CoordinatorTrace::PoolDiscovered { .. })),
+        "no Aerodrome creation is discovered as canonical V3: {trace:?}"
+    );
+    let aerodrome =
+        degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC.to_string();
+    for params in &stub.state().get_logs {
+        assert!(
+            !params[0]["topics"].to_string().contains(&aerodrome),
+            "canonical V3 never requests the Aerodrome PoolCreated topic: {params}"
         );
     }
 }

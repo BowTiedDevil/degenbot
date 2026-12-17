@@ -249,21 +249,37 @@ pub async fn resolve_aerodrome_fee(
             Ok(Some(fee_answer_to_i64(fee.to::<u64>())?))
         }
         (RpcFeeCall::AerodromeV3, DecodedPoolCreated::AerodromeV3(event)) => {
-            let fee = read
-                .read(
-                    spec.factory,
-                    ICLFactory::getSwapFeeCall {
-                        pool: event.pool_address,
-                    },
-                    Some(block),
-                )
-                .await?;
-            Ok(Some(fee_answer_to_i64(fee.to::<u64>())?))
+            read_aerodrome_v3_swap_fee(read, spec.factory, event.pool_address, block)
+                .await
+                .map(Some)
         }
         (call, decoded) => Err(ProviderError::DecodingError {
             message: format!("{} ({call:?}) cannot price a {decoded:?} event", spec.name),
         }),
     }
+}
+
+/// Read an Aerodrome V3 pool's swap fee from the factory at `block`.
+///
+/// The CL factory's `getSwapFee(pool)` is the only source of the fee: the
+/// Aerodrome V3 `PoolCreated` event carries a tick spacing where canonical V3
+/// carries its fee tier, and the CL fee can move after creation.
+///
+/// # Errors
+///
+/// Returns the `eth_call` failure, a decode failure for an answer that is not
+/// a `uint24`, or a decoding error when the answer does not fit the `i64`
+/// fee column.
+pub(crate) async fn read_aerodrome_v3_swap_fee(
+    read: &impl ContractRead,
+    factory: Address,
+    pool: Address,
+    block: u64,
+) -> ProviderResult<i64> {
+    let fee = read
+        .read(factory, ICLFactory::getSwapFeeCall { pool }, Some(block))
+        .await?;
+    fee_answer_to_i64(fee.to::<u64>())
 }
 
 /// Narrow an on-chain fee answer into the `i64` the fee columns hold.
@@ -284,29 +300,7 @@ fn fee_answer_to_i64(fee: u64) -> ProviderResult<i64> {
 /// `(block, log_index)` ordering invariant).
 #[must_use]
 pub fn decode_v3_liquidity_log(log: &Log) -> Option<LiquidityDelta> {
-    let (tick_lower, tick_upper, magnitude) = decode_v3_mint_log(log)
-        .map(|mint| (mint.tick_lower, mint.tick_upper, mint.amount))
-        .or_else(|| {
-            decode_v3_burn_log(log).map(|burn| (burn.tick_lower, burn.tick_upper, burn.amount))
-        })?;
-    if magnitude == 0 {
-        return None; // ignore zero-amount events
-    }
-    let block_number = log.block_number?;
-    let log_index = log.log_index?;
-    // Mint → positive delta; Burn → negative. `u128` → `I256` always succeeds
-    // (u128::MAX < 2^255); negation via `Neg`.
-    let signed_magnitude = I256::try_from(magnitude).ok()?;
-    let liquidity_delta = match decode_v3_burn_log(log) {
-        Some(_) => -signed_magnitude,
-        None => signed_magnitude,
-    };
-    Some(LiquidityDelta::range(
-        ChainPosition::at_log(block_number, log_index),
-        tick_lower,
-        tick_upper,
-        liquidity_delta,
-    ))
+    decode_v3_liquidity_log_with_pool(log).map(|(_, event)| event)
 }
 
 /// Decode a V4 `ModifyLiquidity` log into the workspace's one [`LiquidityDelta`].
@@ -363,8 +357,8 @@ pub async fn fetch_v3_liquidity_logs(
 
 /// Fetch every V4 `PoolManager` state-change log in a block range, in the node's
 /// canonical order, filtered to one manager: `Initialize` (the creation
-/// carve-out), `ModifyLiquidity` (the liquidity transition) and `Swap`
-/// (sequenced coverage evidence with no family effect).
+/// carve-out) and `ModifyLiquidity` (the liquidity transition). `Swap` moves
+/// no committed row and is never fetched.
 ///
 /// One shared scan serves every pool of the exchange: the caller post-filters by
 /// `PoolId`, which is what makes catch-up cost scale with the chain range rather
@@ -389,7 +383,6 @@ pub async fn fetch_v4_state_change_logs(
         Some(vec![
             degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
             degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
-            degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
         ]),
     )
     .await
@@ -646,6 +639,32 @@ async fn fetch_logs(
         .await
 }
 
+/// Multi-topic fetch with positioned topic filters (each entry is one
+/// `topics[i]` OR-group sent to the node).
+async fn fetch_logs_with_topic_positions(
+    fetcher: &LogFetcher,
+    from_block: u64,
+    to_block: u64,
+    addresses: Option<Vec<Address>>,
+    topic_positions: Option<Vec<Vec<B256>>>,
+) -> ProviderResult<Vec<Log>> {
+    let addresses = addresses.map(|addrs| {
+        addrs
+            .iter()
+            .map(degenbot_core::address_utils::address_to_checksum_string)
+            .collect::<Vec<_>>()
+    });
+    let topic_filter = topic_positions.map(|positions| {
+        positions
+            .iter()
+            .map(|opts| opts.iter().map(B256::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    });
+    fetcher
+        .fetch_logs_chunked(from_block, to_block, addresses, topic_filter)
+        .await
+}
+
 /// Multi-topic fetch (V3 `Mint`|`Burn` or V4 `ModifyLiquidity` — a topic0 OR-group).
 async fn fetch_logs_with_topics(
     fetcher: &LogFetcher,
@@ -654,17 +673,14 @@ async fn fetch_logs_with_topics(
     addresses: Option<Vec<Address>>,
     topic0_group: Option<Vec<B256>>,
 ) -> ProviderResult<Vec<Log>> {
-    let addresses = addresses.map(|addrs| {
-        addrs
-            .iter()
-            .map(degenbot_core::address_utils::address_to_checksum_string)
-            .collect::<Vec<_>>()
-    });
-    let topic_filter =
-        topic0_group.map(|opts| vec![opts.iter().map(B256::to_string).collect::<Vec<_>>()]);
-    fetcher
-        .fetch_logs_chunked(from_block, to_block, addresses, topic_filter)
-        .await
+    fetch_logs_with_topic_positions(
+        fetcher,
+        from_block,
+        to_block,
+        addresses,
+        topic0_group.map(|opts| vec![opts]),
+    )
+    .await
 }
 
 // (No trailing re-export — the fetchers above take `&LogFetcher` directly;
@@ -755,13 +771,16 @@ impl LiquidityLogSource for AlloyLiquidityLogSource {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
             let result = async {
-                let logs = fetch_logs_with_topics(
+                let logs = fetch_logs_with_topic_positions(
                     &fetcher,
                     from_block,
                     to_block,
                     Some(vec![pool_manager]),
                     Some(vec![
-                        degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+                        vec![
+                            degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
+                        ],
+                        vec![pool_id],
                     ]),
                 )
                 .await?;

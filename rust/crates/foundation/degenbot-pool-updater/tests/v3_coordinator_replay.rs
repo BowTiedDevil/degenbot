@@ -1,7 +1,7 @@
 //! Real V3 coordinator-discovery replay proof over the retained committed
 //! cassette: the coordinator's `V3PoolAdapter::scan_events` issues the
-//! PoolCreated + Mint + Burn + Swap topic0 OR-group request and must discover
-//! the recorded pool through `CassetteReplayTransport` without a fixture gap.
+//! PoolCreated-only discovery request and must discover the recorded pool
+//! through `CassetteReplayTransport` without a fixture gap.
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
@@ -45,15 +45,35 @@ fn seeded_exchange() -> (TempDir, PathBuf, i64) {
     (dir, path, exchange_id)
 }
 
-/// The retained V3 cassette now serves the LIVE coordinator V3 scan request
-/// (the four-topic OR group, canonicalized with sorted topic options), and
-/// driving the real V3 adapter over it discovers the recorded pool instead of
-/// returning a fixture gap.
+/// The retained V3 cassette's recorded getLogs answer is re-keyed under the
+/// LIVE coordinator V3 discovery request (PoolCreated only; the capture
+/// predates the narrower topic filter and holds the four-topic OR group's
+/// answer), and driving the real V3 adapter over it discovers the recorded
+/// pool instead of returning a fixture gap.
 #[test]
 fn v3_adapter_discovers_recorded_pool_from_coordinator_multi_topic_cassette() {
     let cassette_path =
         repo_root().join("tests/fixtures/cassettes/pool_v3_created_26102622-26102626.json.zst");
     let mut cassette = Cassette::from_artifact(&cassette_path).expect("retained cassette decodes");
+    // The retained capture recorded the old four-topic OR-group request;
+    // re-key its answer under the current PoolCreated-only discovery request.
+    let recorded_key = cassette
+        .entries
+        .keys()
+        .find(|key| key.starts_with("[\"eth_getLogs\"") && key.contains("26102622"))
+        .cloned()
+        .expect("the retained cassette holds the range's getLogs answer");
+    let recorded = cassette.entries[&recorded_key].clone();
+    let discovery_key = entry_key(
+        "eth_getLogs",
+        &serde_json::json!([{
+            "address": "0x1f98431c8ad98523631ae4a59f267346ea31f984",
+            "fromBlock": "26102622",
+            "toBlock": "26102626",
+            "topics": [degenbot_decoders::pool_created_decoder::V3_POOL_CREATED_TOPIC.to_string()],
+        }]),
+    );
+    cassette.entries.insert(discovery_key, recorded);
     // The streaming log API verifies chunk boundary headers; the retained
     // capture predates those boundary reads, so the replay fixture supplies
     // the two canonical boundary headers for its single 26102622..=26102626

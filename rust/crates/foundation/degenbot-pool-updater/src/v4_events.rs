@@ -117,20 +117,19 @@ fn log_position(log: &alloy::rpc::types::Log) -> Option<(u64, u64)> {
     Some((log.block_number?, log.log_index?))
 }
 
-/// The three V4 state-change kinds this family scans, keyed by signature.
+/// The two V4 state-change kinds this family scans, keyed by signature.
 ///
 /// The discriminator exists so the scan can separate "a log of a kind this
 /// family certifies coverage for" from "a log of some other kind": only the
 /// former may be refused for a defect, and only the former makes a claim about
-/// the range's evidence.
+/// the range's evidence. `Swap` moves no committed row (the snapshot reads
+/// Slot0/liquidity/tick maps at its pin), so it is never fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum V4ScannedKind {
     /// `Initialize`: the creation carve-out.
     Initialize,
     /// `ModifyLiquidity`: the liquidity transition the fold applies.
     ModifyLiquidity,
-    /// `Swap`: sequenced coverage evidence with no family effect.
-    Swap,
 }
 
 impl V4ScannedKind {
@@ -142,8 +141,6 @@ impl V4ScannedKind {
             == degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC
         {
             Some(Self::ModifyLiquidity)
-        } else if topic0 == degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC {
-            Some(Self::Swap)
         } else {
             None
         }
@@ -154,7 +151,6 @@ impl V4ScannedKind {
         match self {
             Self::Initialize => "Initialize",
             Self::ModifyLiquidity => "ModifyLiquidity",
-            Self::Swap => "Swap",
         }
     }
 }
@@ -247,28 +243,15 @@ impl V4LiquidityMovement {
     }
 }
 
-/// A state-change event that is sequenced as coverage evidence and moves no
-/// committed family state.
+/// A `ModifyLiquidity` for a pool this coordinator has not snapshotted: it is
+/// sequenced only to bound the pending pool's snapshot pin, since the snapshot
+/// taken later already includes it (ADR-119 D6). A zero-delta movement changes
+/// nothing and is skipped at decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V4Observed {
     managed_pool_id: i64,
-    kind: V4ObservedKind,
     block_number: u64,
     log_index: u64,
-}
-
-/// Why an event carries no family effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum V4ObservedKind {
-    /// A `Swap` moved the pool's price and active liquidity; a swap never
-    /// changes a tick row's `liquidityGross`/`liquidityNet`.
-    Swap,
-    /// A `ModifyLiquidity` for a pool this coordinator has not snapshotted: it
-    /// is discarded as a pending-pool event and the snapshot taken later already
-    /// includes it (ADR-119 D6).
-    PendingPoolMovement,
-    /// A `ModifyLiquidity` that states no movement (a zero delta).
-    EmptyMovement,
 }
 
 impl V4Observed {
@@ -276,12 +259,6 @@ impl V4Observed {
     #[must_use]
     pub const fn managed_pool_id(&self) -> i64 {
         self.managed_pool_id
-    }
-
-    /// Why it carries no family effect.
-    #[must_use]
-    pub const fn kind(&self) -> V4ObservedKind {
-        self.kind
     }
 
     /// The block the event sits in.
@@ -656,7 +633,6 @@ impl V4PoolEvents<'_> {
             vec![
                 degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC,
                 degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC,
-                degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
             ]
         } else {
             vec![degenbot_decoders::pool_created_decoder::V4_INITIALIZE_TOPIC]
@@ -780,15 +756,23 @@ impl V4PoolEvents<'_> {
                             }
                         }
                         V4ScannedKind::ModifyLiquidity => {
+                            // The indexed pool id is topic[1]; an untracked pool's
+                            // log is never this coordinator's evidence, so skip it
+                            // before paying for a full ABI decode.
+                            let Some(pool_id_topic) = log.topics().get(1).copied() else {
+                                callback_error = Some(decode_failure("ModifyLiquidity", position));
+                                return ControlFlow::Break(());
+                            };
+                            let Some(identity) = identities.get(&B256::from(pool_id_topic)) else {
+                                continue;
+                            };
                             let Some(decoded) = degenbot_decoders::v4_modify_liquidity_decoder::decode_v4_modify_liquidity_log(log) else {
                                 callback_error = Some(decode_failure("ModifyLiquidity", position));
                                 return ControlFlow::Break(());
                             };
-                            let Some(identity) = identities.get(&B256::from(decoded.pool_id)) else {
-                                continue;
-                            };
                             let managed_pool_id = identity.managed_pool_id();
-                            let payload = if floors.contains_key(&managed_pool_id) {
+                            let live = floors.contains_key(&managed_pool_id);
+                            if live {
                                 if let Err(error) = V4PoolEvents::validate_bounds(
                                     identity.key().tick_spacing,
                                     decoded.tick_lower,
@@ -797,28 +781,23 @@ impl V4PoolEvents<'_> {
                                     callback_error = Some(error);
                                     return ControlFlow::Break(());
                                 }
-                                if decoded.liquidity_delta.is_zero() {
-                                    V4EventPayload::Observed(V4Observed {
-                                        managed_pool_id,
-                                        kind: V4ObservedKind::EmptyMovement,
-                                        block_number,
-                                        log_index,
-                                    })
-                                } else {
-                                    V4EventPayload::Liquidity(V4LiquidityMovement {
-                                        managed_pool_id,
-                                        delta: LiquidityDelta::range(
-                                            ChainPosition::at_log(block_number, log_index),
-                                            decoded.tick_lower,
-                                            decoded.tick_upper,
-                                            decoded.liquidity_delta,
-                                        ),
-                                    })
-                                }
+                            }
+                            if decoded.liquidity_delta.is_zero() {
+                                continue;
+                            }
+                            let payload = if live {
+                                V4EventPayload::Liquidity(V4LiquidityMovement {
+                                    managed_pool_id,
+                                    delta: LiquidityDelta::range(
+                                        ChainPosition::at_log(block_number, log_index),
+                                        decoded.tick_lower,
+                                        decoded.tick_upper,
+                                        decoded.liquidity_delta,
+                                    ),
+                                })
                             } else {
                                 V4EventPayload::Observed(V4Observed {
                                     managed_pool_id,
-                                    kind: V4ObservedKind::PendingPoolMovement,
                                     block_number,
                                     log_index,
                                 })
@@ -829,33 +808,6 @@ impl V4PoolEvents<'_> {
                                 log_index,
                                 is_discovery: false,
                                 payload,
-                            };
-                            if let Err(error) = spool.push(record) {
-                                spool_error = Some(error);
-                                return ControlFlow::Break(());
-                            }
-                        }
-                        V4ScannedKind::Swap => {
-                            let Some(decoded) = degenbot_decoders::v4_swap_decoder::decode_v4_swap_log(log) else {
-                                callback_error = Some(decode_failure("Swap", position));
-                                return ControlFlow::Break(());
-                            };
-                            let Some(identity) = identities.get(&B256::from(decoded.pool_id)) else {
-                                continue;
-                            };
-                            let record = SpoolRecord {
-                                subject: SpoolSubjectKey::ManagedPool {
-                                    id: identity.managed_pool_id(),
-                                },
-                                block_number,
-                                log_index,
-                                is_discovery: false,
-                                payload: V4EventPayload::Observed(V4Observed {
-                                    managed_pool_id: identity.managed_pool_id(),
-                                    kind: V4ObservedKind::Swap,
-                                    block_number,
-                                    log_index,
-                                }),
                             };
                             if let Err(error) = spool.push(record) {
                                 spool_error = Some(error);
@@ -879,7 +831,7 @@ impl V4PoolEvents<'_> {
                     || message.contains("carries no log index")
                 {
                     return AdapterError::Other(format!(
-                        "a matching V4 log (Initialize/ModifyLiquidity/Swap) states no complete position (blockNumber/logIndex missing): {message}"
+                        "a matching V4 log (Initialize/ModifyLiquidity) states no complete position (blockNumber/logIndex missing): {message}"
                     ));
                 }
             }
@@ -1232,11 +1184,6 @@ impl ScanSpoolCodec for V4EventPayload {
             Self::Observed(observed) => {
                 out.u8(2);
                 out.i64(observed.managed_pool_id);
-                out.u8(match observed.kind {
-                    V4ObservedKind::Swap => 0,
-                    V4ObservedKind::PendingPoolMovement => 1,
-                    V4ObservedKind::EmptyMovement => 2,
-                });
                 out.u64(observed.block_number);
                 out.u64(observed.log_index);
             }
@@ -1283,17 +1230,10 @@ impl ScanSpoolCodec for V4EventPayload {
             }
             2 => {
                 let managed_pool_id = input.i64()?;
-                let kind = match input.u8()? {
-                    0 => V4ObservedKind::Swap,
-                    1 => V4ObservedKind::PendingPoolMovement,
-                    2 => V4ObservedKind::EmptyMovement,
-                    other => return Err(format!("unknown V4 observed kind {other}")),
-                };
                 let block_number = input.u64()?;
                 let log_index = input.u64()?;
                 Self::Observed(V4Observed {
                     managed_pool_id,
-                    kind,
                     block_number,
                     log_index,
                 })

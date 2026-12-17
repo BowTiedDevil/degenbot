@@ -11,8 +11,7 @@ use std::sync::Arc;
 
 use alloy::primitives::{Address, B256, U256};
 use common::bootstrap_node::{
-    block_hash, v4_initialize_log, v4_modify_liquidity_log, v4_swap_log, StubNode, StubState,
-    StubV4Pool,
+    block_hash, v4_initialize_log, v4_modify_liquidity_log, StubNode, StubState, StubV4Pool,
 };
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
@@ -20,10 +19,10 @@ use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::sync::{BlockCoordinate, PoolSubject};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    AdapterError, CoordinatorError, CoordinatorTrace, DbPoolSyncStore, PoolSyncAdapter,
-    PoolSyncCoordinator, ScanReceipt, ScanSpool, ScanSpoolCodec, SnapshotRead, SpoolRecord,
-    SpoolSubjectKey, StepOutcome, V4ChainAdapter, V4EventHalf, V4EventPayload, V4PoolEvents,
-    V4ReadIdentity, V4SnapshotReadPlan,
+    AdapterError, AlloyLiquidityLogSource, CoordinatorError, CoordinatorTrace, DbPoolSyncStore,
+    LiquidityLogSource, PoolSyncAdapter, PoolSyncCoordinator, ScanReceipt, ScanSpool,
+    ScanSpoolCodec, SnapshotRead, SpoolRecord, SpoolSubjectKey, StepOutcome, V4ChainAdapter,
+    V4EventHalf, V4EventPayload, V4PoolEvents, V4ReadIdentity, V4SnapshotReadPlan,
 };
 use degenbot_pools::{v4_pool_id, V4PoolKey};
 use degenbot_rpc::provider::AlloyProvider;
@@ -341,11 +340,11 @@ fn v4_discovery_requests_only_initialize_logs() {
     assert_eq!(managed_pool_rows(&path), vec![1]);
 }
 
-/// Two V4 passes over a lookback window: pass 1 receipts/discards the Swap
-/// position; pass 2 re-offers it and skips it from the durable receipt rather
-/// than marking the pool ResnapshotRequired.
+/// Two V4 passes over a lookback window: pass 1 receipts the
+/// ModifyLiquidity position; pass 2 re-offers it and skips it from the durable
+/// receipt rather than marking the pool ResnapshotRequired.
 #[test]
-fn two_pass_v4_swap_lookback_keeps_receipts_and_does_not_resnapshot() {
+fn two_pass_v4_receipted_movement_lookback_keeps_receipts_and_does_not_resnapshot() {
     let keys = vec![(1_i64, key(0x02))];
     let (_dir, path, exchange_id) = seeded(&keys);
     let state = stub_state(
@@ -361,7 +360,7 @@ fn two_pass_v4_swap_lookback_keeps_receipts_and_does_not_resnapshot() {
         state.finalized = 98;
         state
             .logs
-            .push(v4_swap_log(MANAGER, pool_id, 0, 100, 95, 1));
+            .push(v4_modify_liquidity_log(MANAGER, pool_id, -60, 60, 1, 95, 1));
     }
     let (outcome, trace) =
         step_with(&path, &stub, exchange_id, &keys, &StepConfig::default()).unwrap();
@@ -375,7 +374,7 @@ fn two_pass_v4_swap_lookback_keeps_receipts_and_does_not_resnapshot() {
                 log_index: 1
             }
         )),
-        "pass 1 sequences the no-effect Swap: {trace:?}"
+        "pass 1 sequences the movement: {trace:?}"
     );
     assert!(!has_trace(&trace, |entry| matches!(
         entry,
@@ -400,7 +399,7 @@ fn two_pass_v4_swap_lookback_keeps_receipts_and_does_not_resnapshot() {
                 log_index: 1
             }
         )),
-        "pass 2 sees the durable receipt for the Swap: {trace:?}"
+        "pass 2 sees the durable receipt for the movement: {trace:?}"
     );
     assert!(
         !has_trace(&trace, |entry| matches!(
@@ -408,7 +407,7 @@ fn two_pass_v4_swap_lookback_keeps_receipts_and_does_not_resnapshot() {
             CoordinatorTrace::PoolsMarkedResnapshotRequired { .. }
                 | CoordinatorTrace::EventLateArrivalResnapshotRequired { .. }
         )),
-        "the lookback rescan must not classify the receipted Swap as late: {trace:?}"
+        "the lookback rescan must not classify the receipted movement as late: {trace:?}"
     );
     assert_eq!(receipts(&path, 1), vec![(95, 1)]);
     assert_eq!(
@@ -436,11 +435,12 @@ fn v4_large_range_streams_bounded_chunks_into_spilling_spool() {
         state.latest = 200;
         state.finalized = 198;
         for (i, block) in (101..=190).step_by(10).enumerate() {
-            state.logs.push(v4_swap_log(
+            state.logs.push(v4_modify_liquidity_log(
                 MANAGER,
                 v4_pool_id(&key(0x02)),
-                0,
-                100,
+                -60,
+                60,
+                1,
                 block,
                 i as u64 + 1,
             ));
@@ -480,11 +480,92 @@ fn v4_large_range_streams_bounded_chunks_into_spilling_spool() {
     let keys = spool.subjects_ordered();
     let records = spool.take_subject_records(&keys[0]).unwrap();
     assert_eq!(records.len(), 9, "all spilled V4 records decode back");
-    assert!(records.iter().all(|record| matches!(
-        &record.payload,
-        V4EventPayload::Observed(observed)
-            if observed.kind() == degenbot_pool_updater::v4_events::V4ObservedKind::Swap
-    )));
+    assert!(records
+        .iter()
+        .all(|record| matches!(&record.payload, V4EventPayload::Liquidity(_))));
+}
+
+/// A zero-delta V4 `ModifyLiquidity` moves no state and is skipped at decode:
+/// no spool record, no receipt, and no apply trace, while coverage still
+/// advances to the head.
+#[test]
+fn v4_zero_delta_modify_liquidity_is_not_spooled_or_receipted() {
+    let keys = vec![(1_i64, key(0x02))];
+    let (_dir, path, exchange_id) = seeded(&keys);
+    let state = stub_state(
+        90,
+        vec![stub_pool(key(0x02), vec![(-60, 100, -100), (60, 100, 100)])],
+    );
+    let stub = StubNode::spawn(state);
+    step_with(&path, &stub, exchange_id, &keys, &StepConfig::default()).unwrap();
+    {
+        let mut state = stub.state();
+        state.latest = 100;
+        state.finalized = 98;
+        state.logs.push(v4_modify_liquidity_log(
+            MANAGER,
+            v4_pool_id(&key(0x02)),
+            -60,
+            60,
+            0,
+            95,
+            1,
+        ));
+    }
+    let (outcome, trace) =
+        step_with(&path, &stub, exchange_id, &keys, &StepConfig::default()).unwrap();
+    assert_eq!(outcome, StepOutcome::CaughtUpOnly { head: pin(100) });
+    assert!(
+        !has_trace(&trace, |entry| matches!(
+            entry,
+            CoordinatorTrace::EventApplied { .. }
+        )),
+        "the zero-delta movement is never sequenced: {trace:?}"
+    );
+    assert_eq!(receipts(&path, 1), Vec::<(i64, i64)>::new());
+    assert_eq!(
+        cursor(&path, 1),
+        Some((String::from("ready"), Some(90), Some(100)))
+    );
+}
+
+/// Per-pool V4 liquidity backfill filters server-side by the indexed pool id
+/// (topic[1]), so the node never returns another pool's ModifyLiquidity events
+/// for the caller to decode and discard.
+#[test]
+fn per_pool_v4_liquidity_fetch_filters_by_pool_id_topic() {
+    let pool_id = v4_pool_id(&key(0x02));
+    let other_id = v4_pool_id(&key(0x03));
+    let mut state = stub_state(90, Vec::new());
+    state
+        .logs
+        .push(v4_modify_liquidity_log(MANAGER, pool_id, -60, 60, 1, 95, 1));
+    state.logs.push(v4_modify_liquidity_log(
+        MANAGER, other_id, -60, 60, 2, 96, 1,
+    ));
+    let stub = StubNode::spawn(state);
+    let source = AlloyLiquidityLogSource::new(Arc::new(provider(&stub)), 1_000);
+    let events = source
+        .fetch_v4_liquidity_events(MANAGER, pool_id, 90, 100)
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "only the requested pool's event survives the fetch/decode"
+    );
+    let requests = stub.state().get_logs.clone();
+    assert_eq!(requests.len(), 1, "the range fits one chunked request");
+    let topics = requests[0][0]["topics"].to_string();
+    assert!(
+        topics.contains(&pool_id.to_string()),
+        "the request filters topic[1] to the pool id: {requests:?}"
+    );
+    assert!(
+        topics.contains(
+            &degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC.to_string()
+        ),
+        "the request filters topic[0] to ModifyLiquidity: {requests:?}"
+    );
 }
 
 /// Dense V4 window: one touched pool's map is read on the transaction

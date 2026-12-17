@@ -946,6 +946,31 @@ pub fn v3_burn_log(
     v4_log(pool, topics, data, block, log_index)
 }
 
+/// An Aerodrome V3 (CL) `PoolCreated` log: `token0`/`token1`/`tickSpacing`
+/// indexed, then the single `pool` data word. The event carries no fee.
+pub fn aerodrome_v3_pool_created_log(
+    factory: Address,
+    token0: Address,
+    token1: Address,
+    tick_spacing: i32,
+    pool: Address,
+    block: u64,
+    log_index: u64,
+) -> Value {
+    let mut spacing_word = [0_u8; 32];
+    spacing_word[28..32].copy_from_slice(&tick_spacing.to_be_bytes());
+    if tick_spacing < 0 {
+        spacing_word[..28].fill(0xff);
+    }
+    let topics = vec![
+        degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC,
+        B256::from_slice(&word_address(token0)),
+        B256::from_slice(&word_address(token1)),
+        B256::new(spacing_word),
+    ];
+    v4_log(factory, topics, word_address(pool), block, log_index)
+}
+
 /// A canonical V3 `PoolCreated` log: `token0`/`token1`/`fee` indexed, then
 /// `(tickSpacing, pool)`.
 pub fn v3_pool_created_log(
