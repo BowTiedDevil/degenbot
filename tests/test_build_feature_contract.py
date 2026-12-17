@@ -51,6 +51,22 @@ def test_development_features_have_one_canonical_alias() -> None:
     assert cargo_check in justfile
 
 
+def test_extension_builds_do_not_override_the_repo_rustflags() -> None:
+    """RUSTFLAGS in the environment replaces .cargo/config.toml rustflags.
+
+    The config already supplies tokio_unstable (and the container's lld linker
+    flag); setting RUSTFLAGS in the develop/wheel paths would fork a parallel
+    artifact universe and drop the linker.
+    """
+    script = (REPO_ROOT / "scripts/build_extension.sh").read_text(encoding="utf-8")
+    config = (REPO_ROOT / ".cargo/config.toml").read_text(encoding="utf-8")
+
+    assert "tokio_unstable" in config
+    for mode in ("develop", "wheel"):
+        block = script.split(f"    {mode})", 1)[1].split(";;", 1)[0]
+        assert "RUSTFLAGS" not in block, f"{mode} must not set RUSTFLAGS over the repo config"
+
+
 def test_installed_version_matches_the_cargo_workspace_single_source():
     """The installed dist metadata must equal the Cargo workspace version (ADR-009).
 

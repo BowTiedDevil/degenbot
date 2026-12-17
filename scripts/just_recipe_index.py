@@ -11,14 +11,18 @@ A missing `just` executable or a justfile that will not parse refuses the
 answer outright.
 
     python3 scripts/just_recipe_index.py --justfile justfile NAME
+    python3 scripts/just_recipe_index.py --justfile justfile --batch NAME...
 
-    exit 0   NAME resolves to an invocable recipe
-    exit 1   NAME is unknown in a well-formed justfile
+    exit 0   every NAME resolves to an invocable recipe
+    exit 1   at least one NAME is unknown in a well-formed justfile
     exit 2   refusal: no `just` executable, or a justfile that will not parse
 
-The adapter is silent on exists and unknown: the missing-recipe finding is the
-caller's to word and print. Standard library only; no uv environment required.
-Parse validation and name lookups are cached within each process.
+The single-name adapter is silent on exists and unknown: the missing-recipe
+finding is the caller's to word and print. Batch mode answers many names from
+one `--dump --dump-format json` parse and prints only the unknown names, one per
+line, so a caller checking dozens of recipe references does not pay a `just`
+process per name. Standard library only; no uv environment required. Parse
+validation and name lookups are cached within each process.
 
 The invocation graph asks the same `just` for `--dump --dump-format json`, so
 a recipe's declared dependencies and the `just <recipe>` calls in its body come
@@ -145,6 +149,34 @@ class RecipeIndex:
                 msg = f"refusing to answer for {name!r}: {_reason(proc)}"
                 raise RecipeIndexRefusal(msg)
         return self._lookups[name]
+
+    def exists_many(self, names: Iterable[str]) -> dict[str, bool]:
+        """Answer existence for many names from one `just --dump` parse.
+
+        Batch callers (the ci-parity gate) otherwise pay one `just` process per
+        referenced recipe. The dump is just's own parse and lists every recipe
+        (private and parameterized included), while variables and directives
+        live in other tables and are not recipes.
+
+        Args:
+            names: Recipe names to check.
+
+        Returns:
+            One `name -> exists` entry per requested name, in input order.
+
+        Raises:
+            RecipeIndexRefusal: `just` cannot run, the justfile will not parse,
+                or the dump is not JSON.
+
+        """
+        recipes = self.dump().get("recipes", {})
+        if not isinstance(recipes, dict):
+            message = "refusing to answer: the justfile dump carries no recipe table"
+            raise RecipeIndexRefusal(message)
+        return {
+            name: name in recipes if _RECIPE_NAME.match(name) is not None else False
+            for name in names
+        }
 
     def dump(self) -> dict[str, Any]:
         """The justfile's own parse, as `just --dump --dump-format json`.
@@ -341,13 +373,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         0 when the name resolves, 1 when it is unknown, 2 on refusal.
 
     """
-    parser = argparse.ArgumentParser(description="Ask `just` whether one name is a recipe.")
+    parser = argparse.ArgumentParser(description="Ask `just` whether names are recipes.")
     parser.add_argument("--justfile", default="justfile", help="the justfile (default: justfile)")
-    parser.add_argument("name", help="one recipe name")
+    parser.add_argument(
+        "--batch",
+        action="store_true",
+        help="check every NAME from one dump and print only the unknown names",
+    )
+    parser.add_argument("names", nargs="+", metavar="NAME", help="recipe name(s)")
     args = parser.parse_args(argv)
     index = RecipeIndex(Path(args.justfile))
+    if args.batch:
+        try:
+            answers = index.exists_many(args.names)
+        except RecipeIndexRefusal as error:
+            print(f"just-recipe-index: {error}", file=sys.stderr)
+            return EXIT_REFUSAL
+        unknown = [name for name in args.names if not answers[name]]
+        for name in unknown:
+            print(name)
+        return EXIT_UNKNOWN if unknown else EXIT_EXISTS
+    if len(args.names) != 1:
+        parser.error("a single NAME is required unless --batch is given")
     try:
-        known = index.exists(args.name)
+        known = index.exists(args.names[0])
     except RecipeIndexRefusal as error:
         print(f"just-recipe-index: {error}", file=sys.stderr)
         return EXIT_REFUSAL

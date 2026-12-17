@@ -33,7 +33,12 @@ fn market(db: &Path, market_id: i64) -> ProjectionId {
 fn spawn_holder(db: &Path, dir: &Path, markets: &str) -> Child {
     let ready = dir.join(format!("holder-{}.ready", markets.replace(',', "_")));
     let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fence_holder_child", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "sync_fences::fence_holder_child",
+            "--ignored",
+            "--nocapture",
+        ])
         .env("SYNC_FENCE_DB", db)
         .env("SYNC_FENCE_READY", &ready)
         .env("SYNC_FENCE_MARKETS", markets)

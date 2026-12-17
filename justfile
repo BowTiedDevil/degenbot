@@ -120,10 +120,11 @@ bump-version version:
 # ========== Rust Development ==========
 
 # Local Cargo and maturin development builds intentionally use the workspace
-# [profile.dev]: opt-level = 1, no LTO or stripping, and line-tables-only debug
-# info. This favors representative optimization while keeping rebuilds cheaper
-# than release. Release builds keep thin LTO and stripping, with the ADR-088
-# codegen shape: member default 16 units, the degenbot_rs cdylib pinned to 1.
+# [profile.dev]: opt-level = 1, no LTO or stripping, and debug info off (the
+# same test-binary shape as CI's CARGO_PROFILE_DEV_DEBUG=0). Use
+# `cargo test --profile dev-debug` when line-table backtraces are needed.
+# Release builds keep thin LTO and stripping, with the ADR-088 codegen shape:
+# member default 16 units, the degenbot_rs cdylib pinned to 1.
 
 # Print the active Rust toolchain and the repository policy. The root
 # rust-toolchain.toml pins development and release builds to Rust 1.100.1;
@@ -164,9 +165,9 @@ node-identity:
 test-standalone:
     cargo run --locked --manifest-path rust/Cargo.toml -p degenbot --example standalone_consumer
     # The WS-ingestion crate's headless boot (no Python, no net) is an
-    # owning-crate integration test, invoked directly: this recipe backs
-    # `test-rust-dev` in CI with NO uv, and `test-rust-nextest` strictly
-    # requires uv.
+    # owning-crate integration test, invoked directly so the standalone smoke
+    # stays pure cargo; `test-rust-dev` runs this recipe before its
+    # uv-required nextest lane.
     cargo test --locked --manifest-path rust/Cargo.toml -p degenbot-ingestion --test headless_boot
 
 # ========== Tests ==========
@@ -218,40 +219,30 @@ pre-push:
 # verdict.
 test-rust: check-toolchain test-rust-dev test-rust-release
 
-# The dev-profile half of `test-rust`: the standalone smoke plus every workspace
-# suite. Pure cargo plus a `python3` on PATH (the `degenbot-config`
-# env-surface adapters run the shared scanner in `scripts/env_surface.py`; a
-# declared test-tool dependency, and its absence is a named refusal), and it
-# tolerates a missing `uv` (best-effort LIBDIR probe).
+# The dev-profile half of `test-rust`: the standalone smoke, the canonical
+# workspace nextest suite (per-test process isolation and cross-binary
+# parallelism, replacing the serial `cargo test --test-threads=1` run), and the
+# workspace doctests nextest does not execute. `test-rust-nextest` owns the
+# workspace selection and gated feature list; this recipe adds only the vendor
+# mirror check and the doctest leg, in one target/feature universe.
 test-rust-dev: check-toolchain test-standalone
     #!/usr/bin/env bash
     set -euo pipefail
 
     # The venv python's LIBDIR for LD_LIBRARY_PATH (dep-crate test binaries
-    # link libpython). BEST-EFFORT BY CONTRACT, unlike the rest of this recipe
-    # (which fails closed): CI's `rust-test` job provisions no `uv`; an omitted
-    # probe just lets rust-lld autoprobe a LIBDIR. Tolerated ONLY here --
-    # `test-rust-nextest` and the coverage recipe are uv-required by design and
-    # stay strict.
-    python_libdir=""
-    if command -v uv >/dev/null 2>&1; then
-        python_libdir="$({{ py_run }} python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))' || true)"
-    else
-        echo "note: uv not found; skipping the python-libdir probe (best-effort)" >&2
-    fi
+    # link libpython). Required like the rest of the nextest lane.
+    python_libdir="$({{ py_run }} python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
     export LD_LIBRARY_PATH="${python_libdir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     # vendored deployments.json (degenbot-uniswap) must match the canonical
     # Python-tree registry file byte-for-byte: a crate can only embed
     # in-tarball files, so the embed uses the in-crate mirror
     cmp -s src/degenbot/registry/deployments.json rust/crates/foundation/degenbot-uniswap/src/deployments.json || { echo 'ERROR: deployments.json vendor drift (canonical vs degenbot-uniswap mirror)' >&2; exit 1; }
     # The fixture-corpus and lab features ride every workspace lane (ADR-084
-    # D3): the corpora, the simulation harness, and the cache-lab strategies
-    # stay EXECUTED here, never silently skipped behind required-features, and
-    # the assertion-free green exit of a zero-match filter can not hide a lost
-    # corpus.
-    # Cargo shares process-global signal and tracing state across test workers;
-    # nextest supplies the process isolation these tests require by default.
-    cargo test --locked --manifest-path rust/Cargo.toml --workspace --features {{ gated_features }} -- --test-threads=1
+    # D3); `test-rust-nextest` carries the canonical gated list and process
+    # isolation.
+    just test-rust-nextest
+    # Doctests are the one target nextest does not run.
+    cargo test --locked --manifest-path rust/Cargo.toml --workspace --features {{ gated_features }} --doc
 
 # The fixture surface (`probe_support`) is a NON-DEFAULT feature of both engine
 # crates: a default build compiles none of it and links none of its deps, so
@@ -438,7 +429,7 @@ test-rust-nextest *args: check-toolchain
     # corpora, the simulation harness, the cache-lab strategies behind their
     # gated module, and degenbot-db's statement-ledger fixture capability (its
     # integration tests name `fixture::FixtureDb`) are executed here, never
-    # silently skipped behind required-features. Every entry is tagged with its
+    # silently skipped behind a feature gate. Every entry is tagged with its
     # owning package, the text before the first `/` (the same prefix cargo
     # binds a feature spec to).
     fixed_features="{{ gated_features }}"
@@ -461,7 +452,7 @@ test-rust-nextest *args: check-toolchain
         # packages declare. Handing it the whole list is a cargo error (the
         # package does not contain another package's features), and passing
         # none when some are owned would leave that package's corpora behind
-        # required-features — green over a silently skipped corpus. The
+        # a feature gate — green over a silently skipped corpus. The
         # unselected packages' gated binaries are not in this run at all, so
         # nothing is skipped by leaving their features out.
         selected_features=""
@@ -486,8 +477,8 @@ test-rust-nextest *args: check-toolchain
 # The feature-gated lane (offline): every test the canonical gated features
 # and the observability family compile, selected by ONE filter GENERATED from
 # scripts/feature_lane_inventory.py -- never a hand list. The script enumerates
-# every feature-gated test target and inline item mechanically (cargo metadata
-# for required-features targets, a module walk for inline cfged items), reads the
+# every feature-gated test module and inline item mechanically (cargo metadata
+# targets plus a module walk for cfg-gated modules and inline cfged items), reads the
 # owning-ADR dispositions that keep live/ignored/measurement units out of this
 # lane, and prints the nextest -E expression those dispositions imply. The same
 # generated expression then runs the suite, and the two lists captured
@@ -615,7 +606,7 @@ test-rust-policy-lane package policy='default':
 # opt-level 3). The gated feature list narrows to what the selected packages own
 # — `test-rust-nextest`'s rule: a feature naming an unselected package is a
 # cargo error, and dropping `degenbot-simulation/test-harness` would leave the
-# harness modules behind required-features.
+# harness modules behind their cfg gate.
 #
 # Plain `cargo test`, not nextest: this leg is CI's `rust-release-tests` job,
 # a cargo lane — it provisions neither nextest nor `uv`. A nextest-shaped body
@@ -660,18 +651,18 @@ test-rust-release: check-toolchain
 # default domains, so a workspace run cannot reach this configuration at all
 # (`test-rust-policy-lane` narrows for the same reason). LIBDIR is exported
 # exactly as `test-rust-nextest` exports it: the selection is not pyo3-free, so
-# its test binaries link libpython. The test targets that need a live
-# interpreter carry their own `required-features = ["auto-initialize"]`, so they
-# are skipped by construction rather than by a filter, and the lane's own unit
-# tests are the ones that run.
+# its test binaries link libpython. The integration modules that need a live
+# interpreter are gated behind `auto-initialize`, so they are skipped by
+# construction rather than by a filter, and the lane's own unit tests are the
+# ones that run.
 #
 # `pyo3/auto-initialize` is not a domain, and the lane's claim is about domains:
 # the binding's older unit tests call Python APIs, and without interpreter
 # auto-initialization each one fails with pyo3's "interpreter is not initialized"
 # panic. The dependency-feature spelling is deliberate -- the crate's own
-# `auto-initialize` feature is a `required-features` gate on two `[[test]]`
-# targets that need domains this lane must not have, so naming it would build
-# test targets the no-domain shape cannot compile.
+# `auto-initialize` feature gates two modules in the consolidated integration
+# target that need domains this lane must not have, so naming it would compile
+# modules the no-domain shape cannot build.
 # No `--features` forwarding: the recipe IS the configuration it claims, so a
 # caller cannot re-unify the domains on and get a green run of some other build.
 test-rust-binding-no-default: check-toolchain
@@ -1462,7 +1453,7 @@ check-rust-binding-no-default:
 # telemetry features are not part of the release-wheel or standalone-default
 # matrix. The dev wheel uses the system allocator; mimalloc is a separate opt-in.
 check-rust-dev-features:
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$(scripts/build_extension.sh rustflags)" cargo check --locked -p degenbot_rs --all-targets --manifest-path rust/Cargo.toml --features dev-features
+    cargo check --locked -p degenbot_rs --all-targets --manifest-path rust/Cargo.toml --features dev-features
 
 # Check the release-equivalent extension feature set in the release profile.
 # The release maturin command uses `pyo3/extension-module`; this package feature
@@ -1474,7 +1465,7 @@ check-rust-extension-release:
 # default gate. It intentionally includes test-only and mutually exclusive
 # variants and must never be used to validate default or release behavior.
 check-rust-all-features:
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$(scripts/build_extension.sh rustflags)" cargo check --locked --workspace --all-targets --all-features --manifest-path rust/Cargo.toml
+    cargo check --locked --workspace --all-targets --all-features --manifest-path rust/Cargo.toml
 
 # The development-tool lanes (`rust/tools/`): one named check per tool package
 # feature family, each its own cargo invocation. This is a grouping of separate
@@ -1577,12 +1568,11 @@ check-dev-tools *lanes:
     done
 
 # Hotpath test lane. Tokio's full RuntimeMetrics getters sit behind the
-# unstable API and there is no global rustflag, so any direct hotpath
-# Cargo/maturin invocation must set the cfg explicitly. Extra args forward to
-# `cargo test` (e.g. `just test-hotpath -- frame_pipeline`).
-# Canonical form; do not hand-type the RUSTFLAGS.
+# unstable API; `.cargo/config.toml` supplies the cfg for every build, so this
+# lane only selects the feature. Extra args forward to `cargo test` (e.g.
+# `just test-hotpath -- frame_pipeline`).
 test-hotpath *args:
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$(scripts/build_extension.sh rustflags)" cargo test --locked --manifest-path rust/Cargo.toml -p degenbot-bot --features hotpath {{ args }}
+    cargo test --locked --manifest-path rust/Cargo.toml -p degenbot-bot --features hotpath {{ args }}
 
 # Forbid file-level inner "#![allow]" - clippy's allow_attributes catches only the
 # outer #[allow] form; this closes the historical inner-attribute loophole it
@@ -2492,21 +2482,21 @@ test-tier3 family='all':
     run_family() {
         local harness pkg test
         case "$1" in
-            step)     harness=build-tier3-harnesses.sh;           pkg=degenbot-math; test=tier3_compute_swap_step_vs_reference_bytecode ;;
-            swap)     harness=build-tier3-v3-swap-harness.sh;     pkg=degenbot-simulation; test=tier3_v3_pool_swap_vs_reference_bytecode ;;
-            v2)       harness=build-tier3-v2-swap-harness.sh;     pkg=degenbot-pools; test=tier3_v2_pair_swap_vs_reference_bytecode ;;
-            v4)       harness=build-tier3-v4-swap-harness.sh;     pkg=degenbot-simulation; test=tier3_v4_pool_swap_vs_reference_bytecode ;;
-            path5000) harness=build-tier3-v4-swap-harness.sh;     pkg=degenbot; test=tier3_path5000_v4_clamp ;;
-            curve)    harness=build-tier3-curve-swap-harness.sh;  pkg=degenbot-pools; test=tier3_curve_swap_vs_reference_bytecode ;;
-            balancer) harness=build-tier3-balancer-swap-harness.sh; pkg=degenbot-pools; test=tier3_balancer_swap_vs_reference_bytecode ;;
-            pancake)  harness=build-tier3-pancake-v3-swap-harness.sh; pkg=degenbot-simulation; test=tier3_pancake_v3_swap_vs_reference_bytecode ;;
-            pancake2) harness=build-tier3-pancake-v2-swap-harness.sh; pkg=degenbot-pools; test=tier3_pancake_v2_swap_vs_reference_bytecode ;;
+            step)     harness=build-tier3-harnesses.sh;           pkg=degenbot-math; target=integration; test=tier3_compute_swap_step_vs_reference_bytecode ;;
+            swap)     harness=build-tier3-v3-swap-harness.sh;     pkg=degenbot-simulation; target=integration_7; test=tier3_v3_pool_swap_vs_reference_bytecode ;;
+            v2)       harness=build-tier3-v2-swap-harness.sh;     pkg=degenbot-pools; target=integration_3; test=tier3_v2_pair_swap_vs_reference_bytecode ;;
+            v4)       harness=build-tier3-v4-swap-harness.sh;     pkg=degenbot-simulation; target=integration_7; test=tier3_v4_pool_swap_vs_reference_bytecode ;;
+            path5000) harness=build-tier3-v4-swap-harness.sh;     pkg=degenbot; target=integration_3; test=tier3_path5000_v4_clamp ;;
+            curve)    harness=build-tier3-curve-swap-harness.sh;  pkg=degenbot-pools; target=integration_3; test=tier3_curve_swap_vs_reference_bytecode ;;
+            balancer) harness=build-tier3-balancer-swap-harness.sh; pkg=degenbot-pools; target=integration_3; test=tier3_balancer_swap_vs_reference_bytecode ;;
+            pancake)  harness=build-tier3-pancake-v3-swap-harness.sh; pkg=degenbot-simulation; target=integration_7; test=tier3_pancake_v3_swap_vs_reference_bytecode ;;
+            pancake2) harness=build-tier3-pancake-v2-swap-harness.sh; pkg=degenbot-pools; target=integration_3; test=tier3_pancake_v2_swap_vs_reference_bytecode ;;
             *) echo "unknown tier-3 family '$1' (families: step swap v2 v4 path5000 curve balancer pancake pancake2 | all)" >&2; exit 2 ;;
         esac
         tier3-oracle/"$harness"
         python_libdir="$({{ py_run }} python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
         export LD_LIBRARY_PATH="${python_libdir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        cargo test --locked --manifest-path rust/Cargo.toml -p "$pkg" --test "$test"
+        cargo test --locked --manifest-path rust/Cargo.toml -p "$pkg" --test "$target" -- "$test"
     }
 
     if [ "{{ family }}" = "all" ]; then

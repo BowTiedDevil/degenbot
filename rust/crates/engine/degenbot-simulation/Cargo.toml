@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-simulation"
 description = "In-process evm2 simulation executor + dispatch fan-out (pyo3-free core; ADR-019 D4 fold, ADR-089 engine)."
 keywords = ["simulation", "evm2", "evm", "mev"]
@@ -119,19 +120,6 @@ tokio = { version = "^1.54", features = ["rt", "sync"] }
 # feature (the same vendored fork as evm2).
 evm2-jit-build = { workspace = true, optional = true }
 
-# The JIT spine's fail-soft + verdict-parity gate (needs the runner type).
-[[test]]
-name = "jit_spine"
-path = "tests/jit_spine.rs"
-required-features = ["evm2-jit"]
-
-# The frame-replay path's compiled-path gate: program residency survives
-# across replays (needs the runner type).
-[[test]]
-name = "frame_replay_jit"
-path = "tests/frame_replay_jit.rs"
-required-features = ["evm2-jit"]
-
 [features]
 default = []
 # The evm2 pilot engine (src/sim/evm2). Opt-in parallel implementation;
@@ -212,86 +200,38 @@ tracing-subscriber = { version = "^0.3", default-features = false, features = ["
 # Shared tracing capture subscriber for the clean-stop telemetry oracle.
 degenbot-core = { workspace = true, features = ["test-support"] }
 
-# Integration tests that drive the executor-grammar harness. `required-features`
-# is the only way an integration test can depend on a feature of the crate it
-# tests: these targets compile where a lane enables `test-harness` and are
-# skipped elsewhere instead of dying on a cfg'd-out module. The tier-3 artifact
-# drift guard is deliberately absent — it hashes files, not the harness API, so
-# it runs in the harness-free default build too.
+# Integration modules that drive the executor-grammar harness are cfg-gated
+# behind `test-harness` in the consolidated tests/integration_*.rs groups: they
+# compile where a lane enables the feature and are skipped elsewhere instead of
+# dying on a cfg'd-out import. The tier-3 artifact drift guard is deliberately
+# absent — it hashes files, not the harness API, so it runs in the
+# harness-free default build too.
+
 
 [[test]]
-name = "harness_artifact_probes"
-required-features = ["test-harness"]
+name = "integration_1"
+path = "tests/integration_1.rs"
 
 [[test]]
-name = "harness_declarative"
-required-features = ["test-harness"]
+name = "integration_2"
+path = "tests/integration_2.rs"
 
 [[test]]
-name = "harness_poolv3"
-required-features = ["test-harness"]
+name = "integration_3"
+path = "tests/integration_3.rs"
 
 [[test]]
-name = "spike_derivation"
-required-features = ["test-harness"]
-
-# The fixture-surface pins. `required-features` is the only way an integration
-# test can depend on a feature of the crate it tests: these targets compile
-# where a lane enables `probe-support` and are skipped elsewhere instead of
-# dying on a cfg'd-out module.
-[[test]]
-name = "bal_candidate_scaling"
-required-features = ["probe-support"]
+name = "integration_4"
+path = "tests/integration_4.rs"
 
 [[test]]
-name = "bal_capability"
-required-features = ["probe-support"]
+name = "integration_5"
+path = "tests/integration_5.rs"
 
 [[test]]
-name = "bal_corpus_segments"
-required-features = ["probe-support"]
+name = "integration_6"
+path = "tests/integration_6.rs"
 
 [[test]]
-name = "bal_delta_rounds"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_delta_snapshot"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_head_lifecycle"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_head_lifecycle_probe"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_head_pipeline"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_production_relevance"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_real_read_oracle"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_retention"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_session_relevance"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bal_wall_ceiling"
-required-features = ["probe-support"]
-
-[[test]]
-name = "bot_state_storage_view"
-required-features = ["probe-support"]
-
+name = "integration_7"
+path = "tests/integration_7.rs"

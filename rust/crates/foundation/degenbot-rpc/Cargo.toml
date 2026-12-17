@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-rpc"
 description = "Pure-Rust Ethereum RPC provider, contract interface, and subscription core."
 keywords = ["ethereum", "rpc", "evm", "subscriptions"]
@@ -80,3 +81,7 @@ cassette-artifacts = ["dep:zstd"]
 # feature is the seam. `AlloyProvider::from_provider` is not part of it — that
 # constructor is ungated, because the offline provider builds on it at runtime.
 test-utils = []
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

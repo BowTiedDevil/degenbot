@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-price"
 description = "Pure-Rust on-chain price readers — Chainlink aggregator + Aave oracle over degenbot-rpc eth_call."
 keywords = ["price", "oracle", "chainlink", "evm"]
@@ -39,3 +40,7 @@ default = []
 # Enables `impl From<PriceError> for pyo3::PyErr`. Enabled by the
 # `degenbot-python` binding crate; never enabled by the umbrella.
 pyo3 = ["dep:pyo3"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

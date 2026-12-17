@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-runs"
 description = "Per-session run-artifact directories (stdout log + trace JSONL) for degenbot engines"
 keywords = ["mev", "logging", "artifacts", "runs"]
@@ -29,3 +30,7 @@ default = []
 # `LogWriter` `MakeWriter`. Enabled by the sidecar bin; never by the umbrella's
 # default build.
 tracing = ["dep:tracing-subscriber"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-bot"
 description = "Rust-owned bot state (BotState) + Möbius solvers + unified Uniswap V2/V3/V4 engine."
 keywords = ["mev", "arbitrage", "bot", "evm"]
@@ -170,3 +171,27 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 # solve_dirty span-gate regression test so that
 # span-parenting invariants run in the DEFAULT test gate, not just --features otel.
 tracing-subscriber = { version = "^0.3", default-features = false, features = ["std", "fmt", "env-filter", "registry"] }
+
+[[test]]
+name = "observability_snapshots"
+path = "tests/observability_snapshots.rs"
+
+[[test]]
+name = "otel_jaeger_e2e"
+path = "tests/otel_jaeger_e2e.rs"
+
+[[test]]
+name = "otel_tls_repro"
+path = "tests/otel_tls_repro.rs"
+
+[[test]]
+name = "config_smoke_boot"
+path = "tests/config_smoke_boot.rs"
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"

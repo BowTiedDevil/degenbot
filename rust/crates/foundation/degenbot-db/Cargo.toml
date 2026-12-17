@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-db"
 description = "SQLite persistence substrate for the degenbot Rust core — pyo3-free read handle with an Alembic-aware schema gate."
 keywords = ["sqlite", "database", "persistence", "mev"]
@@ -89,3 +90,27 @@ tempfile = { version = "^3.27" }
 [[bench]]
 name = "sweep_snapshot"
 harness = false
+
+[[test]]
+name = "metadata_writer"
+path = "tests/metadata_writer.rs"
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"
+
+[[test]]
+name = "integration_3"
+path = "tests/integration_3.rs"
+
+[[test]]
+name = "integration_4"
+path = "tests/integration_4.rs"
+
+[[test]]
+name = "integration_5"
+path = "tests/integration_5.rs"

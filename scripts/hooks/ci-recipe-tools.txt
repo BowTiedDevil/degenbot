@@ -67,7 +67,7 @@ test-executor-offline|uv,dev-venv,foundry,tier3-libs|
 test-golden-replay|cargo-nextest,uv|
 test-python-noise-gate|uv,dev-venv|
 test-rust-binding-no-default|cargo-nextest,uv|
-test-rust-dev|llvm23,python3|
+test-rust-dev|cargo-nextest,uv,llvm23,python3|
 test-rust-feature-lanes|cargo-nextest,uv,llvm23|
 test-rust-release||
 test-rust-policy-lane|cargo-nextest,uv|

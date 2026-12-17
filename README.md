@@ -1664,10 +1664,12 @@ The extension is pre-built in published packages. For source builds:
 - maturin (installed automatically with `uv sync`)
 
 Local Rust and maturin development builds intentionally use the workspace
-`[profile.dev]`: `opt-level = 1`, no LTO or stripping, and line-tables-only
-debug information. This favors representative optimization over an
-unoptimized debug build while keeping iterative rebuilds cheaper than
-release. Release builds use `[profile.release]` (thin LTO, stripped), with the
+`[profile.dev]`: `opt-level = 1`, no LTO or stripping, and debug information
+off (matching CI's `CARGO_PROFILE_DEV_DEBUG=0` test-binary shape). This favors
+representative optimization over an unoptimized debug build while keeping
+iterative rebuilds cheaper than release; use `--profile dev-debug` when
+line-table backtraces are needed. Release builds use `[profile.release]` (thin
+LTO, stripped), with the
 shipped `degenbot_rs` cdylib pinned to `codegen-units = 1` so the final link
 gets maximal codegen granularity; every other member library and third-party
 dependency compiles at the profile default of 16 units and is re-converged by

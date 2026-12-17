@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-config"
 version.workspace = true
 edition.workspace = true
@@ -23,3 +24,19 @@ toml_edit = "0.25"
 
 [lints]
 workspace = true
+
+[[test]]
+name = "doc_generation"
+path = "tests/doc_generation.rs"
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"
+
+[[test]]
+name = "integration_3"
+path = "tests/integration_3.rs"

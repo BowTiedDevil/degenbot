@@ -19,7 +19,7 @@ fn second_interrupt_restores_sigint_default_disposition() {
     let output = std::process::Command::new(current_exe)
         .args([
             "--exact",
-            "second_interrupt_restores_sigint_default_disposition",
+            "sigint_escalation::second_interrupt_restores_sigint_default_disposition",
             "--nocapture",
         ])
         .env(CHILD, "1")

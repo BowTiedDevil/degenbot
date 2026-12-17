@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-strategy"
 description = "The strategy plane: the six-slot Strategy vocabulary and the concrete executable strategies composed over the capability crates (execution adapter seam + submission surface). pyo3-free."
 keywords = ["mev", "strategy", "arbitrage", "evm"]
@@ -64,3 +65,15 @@ default = []
 # integration (the architecture gates' rule), so the soak's engine half lives
 # with the composition roots. On-demand only.
 soak = []
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"
+
+[[test]]
+name = "integration_3"
+path = "tests/integration_3.rs"

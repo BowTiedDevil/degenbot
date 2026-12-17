@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-order-index"
 description = "Convex-hull / upper-envelope order index for ranking path results by net profit under a variable gas price."
 keywords = ["mev", "arbitrage", "optimization", "evm"]
@@ -23,3 +24,7 @@ alloy-primitives = { version = "^1.7", default-features = false, features = ["st
 
 [dev-dependencies]
 proptest = "^1.12"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

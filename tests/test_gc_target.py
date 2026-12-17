@@ -112,3 +112,68 @@ def test_dry_run_reports_complete_families_without_deleting(tmp_path: Path) -> N
 
     protected = _fields(result.stdout, "protected")
     assert any(path.endswith("/rust/target/maturin") for path in protected)
+
+
+def test_cargo_unit_layout_is_swept_and_duplicate_binaries_are_kept_newest(
+    tmp_path: Path,
+) -> None:
+    """Cargo 1.100 keeps units under build/<crate>/<hash>/{out,fingerprint}.
+
+    A unique unit (even an old one) stays because it is warm cache the next
+    build reuses; only duplicate large variants are deduped in favor of the
+    newest, and a per-run sqlite maintenance lock at the target root is swept.
+    """
+    repo = tmp_path / "repo"
+    target = repo / "rust" / "target"
+    stale_unit = target / "debug" / "build" / "demo" / "aaaaaaaaaaaaaaaa"
+    fresh_unit = target / "debug" / "build" / "demo" / "bbbbbbbbbbbbbbbb"
+    dup_old_unit = target / "debug" / "build" / "demo" / "cccccccccccccccc"
+    dup_new_unit = target / "debug" / "build" / "demo" / "dddddddddddddddd"
+    stale_artifact = stale_unit / "out" / "stale_tool-aaaaaaaaaaaaaaaa"
+    fresh_artifact = fresh_unit / "out" / "fresh_tool-bbbbbbbbbbbbbbbb"
+    dup_old_artifact = dup_old_unit / "out" / "dupbin-cccccccccccccccc"
+    dup_new_artifact = dup_new_unit / "out" / "dupbin-dddddddddddddddd"
+    lock = target / "degenbot-crawl-boot-1-ThreadId(2).sqlite.maintenance.lock"
+
+    _write(stale_artifact, "stale\n", old=True)
+    _write(fresh_artifact, "fresh\n")
+    _write(lock, "", old=True)
+    for unit, artifact, age_seconds in (
+        (dup_old_unit, dup_old_artifact, 1000),
+        (dup_new_unit, dup_new_artifact, 0),
+    ):
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        with artifact.open("wb") as handle:
+            handle.truncate(11 * 1024 * 1024)
+        os.utime(
+            artifact,
+            (time.time() - age_seconds, time.time() - age_seconds),
+        )
+        os.utime(unit, (time.time() - age_seconds, time.time() - age_seconds))
+
+    before = _snapshot(repo)
+    dry = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [str(SCRIPT)],
+        cwd=REPO_ROOT,
+        env={**os.environ, "AGE": "7", "DRY_RUN": "1", "GC_TARGET_DIR": str(target)},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _snapshot(repo) == before
+    assert int(_fields(dry.stdout, "reclaimable-bytes")[0]) > 0
+
+    result = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [str(SCRIPT)],
+        cwd=REPO_ROOT,
+        env={**os.environ, "AGE": "7", "GC_TARGET_DIR": str(target)},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _fields(result.stdout, "action") == ["cleanup"]
+    assert stale_artifact.is_file(), "a unique old unit is warm cache, not litter"
+    assert fresh_artifact.is_file()
+    assert not dup_old_artifact.exists()
+    assert dup_new_artifact.is_file()
+    assert not lock.exists()

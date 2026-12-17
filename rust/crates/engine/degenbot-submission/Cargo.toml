@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-submission"
 description = "Pure-Rust transaction-submission mechanism — operator-key holding LocalSigner + EIP-1559 type-2 encoding, nonce-leased dispatch, raw/relay broadcast, receipt monitoring, and submission-ledger reconciliation."
 keywords = ["mev", "eip-1559", "signing", "transactions"]
@@ -103,3 +104,7 @@ default = []
 # Enables `impl From<SubmissionError> for pyo3::PyErr`. Enabled by the
 # `degenbot-python` binding crate; never enabled by the umbrella.
 pyo3 = ["dep:pyo3"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

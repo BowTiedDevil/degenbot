@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-arbitrage"
 description = "The settlement-arbitrage searcher strategy — the 7-call pre/post-balance bundle, gross/net + priority-fee sizing, dispatch fan-out + categorization policy. One example strategy over the degenbot-simulation engine (ADR-019 D4/D7; pyo3-free Rust core)."
 keywords = ["mev", "arbitrage", "evm", "uniswap", "strategy"]
@@ -106,12 +107,9 @@ probe-support = [
     "degenbot-simulation/probe-support",
 ]
 
-# The fixture-surface pins compile only with `probe-support`, so `cargo test`
-# without it skips them instead of dying on a cfg'd-out module.
-[[test]]
-name = "bal_dispatch_scaling"
-required-features = ["probe-support"]
-
+# The consolidated integration target cfg-gates its fixture-surface module
+# behind `probe-support`, so `cargo test` without it skips the module instead of
+# dying on a cfg'd-out import.
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.23", features = ["registry", "ansi"] }
 # The crate's own dispatch test modules read the scripted chain's JSON and its
@@ -124,3 +122,11 @@ tokio = { version = "^1.54", features = ["macros", "rt", "rt-multi-thread", "syn
 degenbot-rpc = { workspace = true, features = ["test-utils"] }
 # the dispatch unit suite's delaying transport
 alloy-json-rpc = "2.8.0"
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"

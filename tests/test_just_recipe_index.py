@@ -109,6 +109,53 @@ def test_a_parameterized_recipe_exists(justfile: pathlib.Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def _run_batch_cli(
+    path: pathlib.Path, *names: str, **overrides: str
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env.update(overrides)
+    return subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true]
+        [sys.executable, str(_MODULE), "--justfile", str(path), "--batch", *names],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def test_batch_check_answers_every_name_from_one_parse(justfile: pathlib.Path) -> None:
+    index = _index(justfile)
+
+    assert index.exists_many(["build", "_hidden", "_param", "py_run", "set", "nope"]) == {
+        "build": True,
+        "_hidden": True,
+        "_param": True,
+        "py_run": False,
+        "set": False,
+        "nope": False,
+    }
+
+    all_known = _run_batch_cli(justfile, "build", "_hidden", "_param")
+    assert all_known.returncode == 0, all_known.stdout + all_known.stderr
+    assert not all_known.stdout
+    assert not all_known.stderr
+
+    with_unknown = _run_batch_cli(justfile, "build", "py_run", "nope")
+    assert with_unknown.returncode == 1, with_unknown.stdout + with_unknown.stderr
+    assert with_unknown.stdout.split() == ["py_run", "nope"]
+    assert not with_unknown.stderr
+
+
+def test_batch_check_refuses_a_malformed_justfile(tmp_path: pathlib.Path) -> None:
+    bad = tmp_path / "justfile"
+    bad.write_text("this is : not valid\n:::\n", encoding="utf-8")
+
+    result = _run_batch_cli(bad, "build", "other")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "refusing to index" in result.stderr
+
+
 def test_a_variable_is_not_a_recipe(justfile: pathlib.Path) -> None:
     assert _index(justfile).exists("py_run") is False
 

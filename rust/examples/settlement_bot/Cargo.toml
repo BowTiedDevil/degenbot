@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-settlement-bot-example"
 description = "Rust-owned settlement-arbitrage bot — the external consumer's parity twin of examples/eth_settlement_arbitrage_v2_v3_v4_rust.py + src/degenbot/runner (docs/architecture/rust-settlement-bot-parity.md). Depends ONLY on the umbrella `degenbot` crate, exercising exactly what `cargo add degenbot` gives a pure-Rust bot builder — including its gaps."
 version.workspace = true
@@ -63,3 +64,11 @@ hotpath = ["degenbot/hotpath"]
 # start_paused + tokio::time::advance give the session-watch tests a
 # controlled clock instead of real sleeps ("test-util" enables paused time).
 tokio = { version = "^1.54", features = ["test-util"] }
+
+[[test]]
+name = "boot_gate"
+path = "tests/boot_gate.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

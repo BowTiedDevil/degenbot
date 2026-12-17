@@ -272,18 +272,19 @@ strip = false
 
 # Dev profile (default for `cargo test` / `just dev`): favor representative
 # optimization over a fully unoptimized debug build, while keeping iteration
-# substantially cheaper than release. No LTO or stripping; line-tables-only
-# debug info preserves useful backtraces without the full development DWARF cost.
-# This is intentionally opt-level 1: the development extension
-# should exercise representative optimized code, and release remains the only
-# profile that pays for thin LTO and stripping.
+# substantially cheaper than release. No LTO or stripping. Debug info is off so
+# local dev/test artifacts match CI's CARGO_PROFILE_DEV_DEBUG=0 binary shape and
+# dev and test builds share one artifact universe instead of duplicating deps.
+# This is intentionally opt-level 1: the development extension should exercise
+# representative optimized code, and release remains the only profile that pays
+# for thin LTO and stripping.
 [profile.dev]
 # More codegen units for faster incremental dev builds across all crates.
 opt-level = 1
-# "Relaxed debug-info" (per the comment above, but it was omitted until the
-# 422G rust/target incident): line tables keep `RUST_BACKTRACE`, perf, and
-# flamegraphs resolving to file:line while dropping the variable/type DWARF
-# that bloated every test binary to ~0.5 GiB x hundreds of hash variants.
-# Ad-hoc deep debugging a single suite: RUSTFLAGS="-C debuginfo=2 cargo test ...
-# (Rust >= 1.71 syntax: "line-tables-only"; older spellings: -C debuginfo=1.)
+debug = 0
+
+# Debug-info companion to dev for ad-hoc backtraces and profiling. A separate
+# profile name keeps line tables out of the default dev/test artifact graph.
+[profile.dev-debug]
+inherits = "dev"
 debug = "line-tables-only"

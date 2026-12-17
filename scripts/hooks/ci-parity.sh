@@ -75,17 +75,40 @@ fi
 
 fail=0
 
-# Does the justfile define this recipe? `just` is the authority (private
-# recipes count): the recipe index answers one name per call -- 0 exists,
-# 1 unknown, 2 refusal (no `just`, or a justfile that will not parse).
-recipe_exists() {
-    local rc=0
-    python3 "${repo_root}/scripts/just_recipe_index.py" --justfile "$jf" "$1" || rc=$?
+# Every `just <recipe>` the manifest or ci.yml names is collected and checked
+# in ONE recipe-index call. Asking per name would spawn one Python interpreter
+# AND one `just --show` parse per reference (~80 processes on this tree), which
+# made each ci-parity probe take seconds.
+declare -a needed_recipes=()
+declare -A needed_seen=()
+declare -A recipe_context=()
+
+need_recipe() {
+    local name="$1" context="$2"
+    if [ -z "${needed_seen[$name]+present}" ]; then
+        needed_seen["$name"]=1
+        needed_recipes+=("$name")
+    fi
+    if [ -n "$context" ] && [ -z "${recipe_context[$name]:-}" ]; then
+        recipe_context["$name"]="$context"
+    fi
+}
+
+check_needed_recipes() {
+    ((${#needed_recipes[@]} == 0)) && return 0
+    local rc=0 output unknown
+    output="$(python3 "${repo_root}/scripts/just_recipe_index.py" --justfile "$jf" --batch "${needed_recipes[@]}")" || rc=$?
     case "$rc" in
         0) return 0 ;;
-        1) return 1 ;;
+        1)
+            while IFS= read -r unknown; do
+                [ -n "$unknown" ] || continue
+                echo "ci-parity: ${recipe_context[$unknown]:-just recipe '$unknown' does not exist in ${jf}}" >&2
+                fail=1
+            done <<< "$output"
+            ;;
         *)
-            echo "ci-parity: refusing to pass: ${jf} cannot be asked about recipe '$1' (recipe index exit ${rc})" >&2
+            echo "ci-parity: refusing to pass: ${jf} cannot be asked about recipes (recipe index exit ${rc})" >&2
             exit 2
             ;;
     esac
@@ -119,10 +142,7 @@ while IFS='|' read -r job kind notes extra; do
     in_manifest["${job}"]=1
     # Every `just <recipe>` the notes name must exist ...
     for name in $(printf '%s' "${notes}" | grep -oE 'just [a-z0-9_-]+' | awk '{print $2}' | sort -u || true); do
-        if ! recipe_exists "${name}"; then
-            echo "ci-parity: job '${job}' names just recipe '${name}' which does not exist in ${jf}" >&2
-            fail=1
-        fi
+        need_recipe "${name}" "job '${job}' names just recipe '${name}' which does not exist in ${jf}"
     done
 done < "$manifest_file"
 
@@ -181,11 +201,9 @@ if [ "${#ci_just[@]}" -eq 0 ]; then
     exit 2
 fi
 for name in "${ci_just[@]}"; do
-    if ! recipe_exists "${name}"; then
-        echo "ci-parity: ${ci} runs 'just ${name}' which does not exist in ${jf}" >&2
-        fail=1
-    fi
+    need_recipe "${name}" "${ci} runs 'just ${name}' which does not exist in ${jf}"
 done
+check_needed_recipes
 
 # --- Toolchain parity -------------------------------------------------------
 # A `just` recipe whose tool the running job never installs fails at shell level

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-pool-updater"
 description = "Pure-Rust pool-updater chunk-loop core: typed RPC event fetching + decode-to-row-input mapping."
 keywords = ["mev", "pools", "events", "evm"]
@@ -57,3 +58,11 @@ degenbot-rpc = { workspace = true, features = ["cassette-artifacts"] }
 # serializes JSON-RPC itself).
 serde_json = { version = "^1" }
 tempfile = { version = "^3.27" }
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"

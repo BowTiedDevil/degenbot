@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-aave"
 description = "Pure-Rust Aave V3 domain crate: the updater chunk-loop (transactional apply of decoded Aave events under one rusqlite Transaction) + the position-analysis math (health-factor / LTV / eMode / isolation) + the Aave V3 fixed-point math libraries (WadRayMath / PercentageMath)."
 keywords = ["mev", "aave", "lending", "evm"]
@@ -101,3 +102,11 @@ measurement = []
 name = "continuous_evidence_bench"
 harness = false
 required-features = ["measurement"]
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-batch-executor"
 description = "Core batch executor: the per-batch dispatch choreography — assembly, payload merge, and the ordered sim-submit lane — as one value-configured engine module."
 keywords = ["mev", "arbitrage", "batch", "dispatch"]
@@ -80,3 +81,7 @@ tracing-subscriber = { version = "^0.3", default-features = false, features = [
 # execute → simulate → submit path over (no node, no broadcast).
 tower = { version = "^0.5", default-features = false }
 tokio = { version = "^1.54", features = ["rt-multi-thread", "macros", "time"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

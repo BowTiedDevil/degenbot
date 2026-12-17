@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-pools"
 description = "Value-only pool identity/state structs, stateless swap simulation, and the multi-hop solve tree for the degenbot pool families."
 keywords = ["mev", "pools", "uniswap", "swap"]
@@ -91,32 +92,18 @@ evm2 = { workspace = true, features = [
 # test build needs alloy's consensus types.
 alloy = { version = "^2.8", features = ["consensus"] }
 
-# Fixture-reading integration tests: required-features keeps the default
-# `-p degenbot-pools` build compiling while the lanes that own the corpora
-# enable `capture-fixtures` explicitly.
-[[test]]
-name = "offline_heavy_replay"
-required-features = ["capture-fixtures"]
-
+# Fixture-reading integration tests keep their feature gate: the named targets
+# retain `required-features`, while the consolidated integration-group modules
+# carry the same gates as cfg attributes. That keeps the default
+# `-p degenbot-pools` build compiling while lanes enable `capture-fixtures`
+# explicitly.
 [[test]]
 name = "concentrated_liquidity_golden_replay"
 required-features = ["capture-fixtures"]
 
 [[test]]
-name = "v2_degenerate_cl_parity"
-required-features = ["capture-fixtures"]
-
-[[test]]
 name = "profit_envelope_tests"
 required-features = ["capture-fixtures"]
-
-[[test]]
-name = "concentrated_liquidity_cache_lab_goldens"
-required-features = ["capture-fixtures", "cache-lab"]
-
-[[test]]
-name = "concentrated_liquidity_cache_patch_regressions"
-required-features = ["capture-fixtures", "cache-lab"]
 
 [[bench]]
 name = "digest"
@@ -130,3 +117,19 @@ harness = false
 name = "stable_arms"
 harness = false
 
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"
+
+[[test]]
+name = "integration_3"
+path = "tests/integration_3.rs"
+
+[[test]]
+name = "integration_4"
+path = "tests/integration_4.rs"

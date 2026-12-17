@@ -1,0 +1,15 @@
+//! Consolidated integration-test target.
+//!
+//! Cargo links one test executable per top-level `tests/*.rs` file.
+//! Wrapping the files as modules lets one binary link all of a group
+//! while each test keeps its original file stem as the module prefix.
+
+#![expect(clippy::duplicate_mod)]
+#[path = "tier3_pancake_v3_swap_vs_reference_bytecode.rs"]
+pub mod tier3_pancake_v3_swap_vs_reference_bytecode;
+
+#[path = "tier3_v3_pool_swap_vs_reference_bytecode.rs"]
+pub mod tier3_v3_pool_swap_vs_reference_bytecode;
+
+#[path = "tier3_v4_pool_swap_vs_reference_bytecode.rs"]
+pub mod tier3_v4_pool_swap_vs_reference_bytecode;

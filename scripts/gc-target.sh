@@ -149,9 +149,11 @@ _path_shelters_root() {
 
 add_candidate() {
     local family="$1"
-    local path root
-    path="$(realpath -m -- "$2")"
+    local path="$2" root
 
+    # Callers hand over paths already rooted at a realpath'd target root
+    # (from find under it), so this is canonical without a per-candidate
+    # realpath fork; on a 45k-unit target that fork cost minutes.
     # The deletion boundary is the union of the target roots: anything
     # outside them cannot enter this list.
     _path_in_union "$path" || return
@@ -182,12 +184,13 @@ select_stale_children() {
     done < <(find "$root" -mindepth 1 -maxdepth 1 -mtime "+$age" -print0 2>/dev/null)
 }
 
-cargo_subtrees=(deps examples build .fingerprint)
+build_roots=()
 for root in "${target_roots[@]}"; do
-    for build_root in "$root/debug" "$root/release" "$root/rust-analyzer/debug"; do
+    for build_root in "$root/debug" "$root/release" "$root/release-tests" "$root/rust-analyzer/debug"; do
         [[ -d "$build_root" ]] || continue
+        build_roots+=("$build_root")
         add_candidate normal-cargo "$build_root/incremental"
-        for subtree in "${cargo_subtrees[@]}"; do
+        for subtree in deps examples .fingerprint; do
             select_stale_children normal-cargo "$build_root/$subtree"
         done
     done
@@ -195,18 +198,18 @@ done
 
 # Cargo hashes metadata into executable names. Feature and environment churn
 # can therefore leave many old variants of the same test binary; retain the
-# newest large extensionless executable in each basename group.
+# newest large extensionless executable in each basename group. The old layout
+# keeps them flat in deps/examples; the Cargo 1.100 layout keeps each unit's
+# output under build/<crate>/<hash>/out/<name>-<hash>.
+#
+# Units are NEVER age-swept here: a third-party rlib compiled months ago is
+# still the warm cache the next build reuses, and deleting it turns housekeeping
+# into a full cold recompile. Duplicate variants are the bloat; unique units
+# stay.
 duplicates_file="$(mktemp)"
 trap 'rm -f "$duplicates_file"' EXIT
-for root in "${target_roots[@]}"; do
-    for dir in \
-        "$root/debug/deps" \
-        "$root/debug/examples" \
-        "$root/release/deps" \
-        "$root/release/examples" \
-        "$root/rust-analyzer/debug/deps" \
-        "$root/rust-analyzer/debug/examples"
-    do
+for build_root in "${build_roots[@]}"; do
+    for dir in "$build_root/deps" "$build_root/examples"; do
         [[ -d "$dir" ]] || continue
         : >"$duplicates_file"
         find "$dir" -maxdepth 1 -type f -size +10M -printf '%T@ %f\n' 2>/dev/null \
@@ -233,6 +236,53 @@ for root in "${target_roots[@]}"; do
             add_candidate normal-cargo "$dir/$duplicate"
         done <"$duplicates_file"
     done
+    if [[ -d "$build_root/build" ]]; then
+        : >"$duplicates_file"
+        find "$build_root/build" -type f -path '*/out/*' -size +10M \
+            -printf '%T@ %f %p\n' 2>/dev/null \
+            | awk '{
+                stamp = $1
+                name = $2
+                path = $3
+                basename = name
+                sub(/-[0-9a-f]{16}$/, "", basename)
+                if (basename in newest) {
+                    if (stamp > newest[basename]) {
+                        print previous[basename]
+                        newest[basename] = stamp
+                        previous[basename] = path
+                    } else {
+                        print path
+                    }
+                } else {
+                    newest[basename] = stamp
+                    previous[basename] = path
+                }
+            }' >"$duplicates_file"
+        while IFS= read -r duplicate; do
+            [[ -n "$duplicate" ]] || continue
+            parent="${duplicate%/*}"
+            unit="${parent%/*}"
+            # A duplicate file inside an already-selected stale unit would
+            # double-count its bytes and make rm race the ancestor delete.
+            if [[ -n "${candidate_seen[$unit]+present}" || -n "${candidate_seen[$parent]+present}" ]]; then
+                continue
+            fi
+            add_candidate normal-cargo "$duplicate"
+        done <"$duplicates_file"
+    fi
+done
+
+# Per-run SQLite maintenance locks land directly in the target root and are
+# never reused; age-sweep them with the rest of the Cargo litter.
+for root in "${target_roots[@]}"; do
+    [[ -d "$root" ]] || continue
+    while IFS= read -r -d '' artifact; do
+        add_candidate normal-cargo "$artifact"
+    done < <(
+        find "$root" -mindepth 1 -maxdepth 1 -type f -name '*.sqlite*' \
+            -mtime "+$age" -print0 2>/dev/null
+    )
 done
 
 for root in "${target_roots[@]}"; do
@@ -256,7 +306,7 @@ for root in "${target_roots[@]}"; do
     )
 done
 
-family_size["normal-cargo"]="$(family_size_for debug release rust-analyzer)"
+family_size["normal-cargo"]="$(family_size_for debug release release-tests rust-analyzer)"
 family_size["maturin"]="$(family_size_for maturin)"
 family_size["coverage"]="$(family_size_for coverage)"
 family_size["llvm-coverage"]="$(family_size_for llvm-cov-target)"
@@ -304,11 +354,21 @@ printf 'protected=%s\n' "$maturin_dir"
 
 deleted_paths=0
 if [[ "$action" == "cleanup" ]]; then
-    for path in "${candidate_paths[@]}"; do
-        if rm -rf -- "$path" 2>/dev/null; then
-            deleted_paths=$((deleted_paths + 1))
+    # Delete in chunks: one rm process per candidate made a 67k-path sweep take
+    # tens of minutes, while a few hundred batched invocations finish in minutes.
+    chunk_size=128
+    for ((offset = 0; offset < ${#candidate_paths[@]}; offset += chunk_size)); do
+        chunk=("${candidate_paths[@]:offset:chunk_size}")
+        if rm -rf -- "${chunk[@]}" 2>/dev/null; then
+            deleted_paths=$((deleted_paths + ${#chunk[@]}))
         else
-            echo "WARN: could not fully remove $path (a build may be writing into it)" >&2
+            for path in "${chunk[@]}"; do
+                if [[ -e "$path" || -L "$path" ]]; then
+                    echo "WARN: could not fully remove $path (a build may be writing into it)" >&2
+                else
+                    deleted_paths=$((deleted_paths + 1))
+                fi
+            done
         fi
     done
 fi

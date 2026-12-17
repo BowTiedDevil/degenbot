@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-abi"
 description = "Pure-Rust ABI type/decode/encode and function-signature parsing."
 keywords = ["mev", "solidity", "abi", "evm"]
@@ -21,3 +22,7 @@ thiserror = { version = "^2.0" }
 
 [dev-dependencies]
 proptest = "^1.12"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

@@ -2,16 +2,17 @@
 """Feature-gated test lanes: one mechanical inventory, one verified filter.
 
 A feature-gated test is a test the compiler only builds when a cargo feature is
-on: a whole target behind `required-features` or a file-level `#![cfg(...)]`, or
-an inline `#[test]`/`#[tokio::test]` item behind a feature `cfg`. Nothing in the
-workspace lists those units, so a lane that \"enables the feature\" can pass green
-over a target it never built, and a lane can silently drag a live probe or an
-abort-by-design repro into an offline gate. This script is the one inventory and
-the one filter:
+on: a whole target behind `required-features`, a module wrapper or file-level
+`#![cfg(...)]`, or an inline `#[test]`/`#[tokio::test]` item behind a feature
+`cfg`. Nothing in the workspace lists those units, so a lane that \"enables the
+feature\" can pass green over a target it never built, and a lane can silently
+drag a live probe or an abort-by-design repro into an offline gate. This script
+is the one inventory and the one filter:
 
 * the inventory is mechanical -- cargo metadata names the targets and their
-  `required-features`, and a module walker derives every inline item's full test
-  path and effective gate. No hand-maintained list exists to fall out of date.
+  `required-features`, and a module walker derives every module-level or inline
+  item's full test path and effective gate. No hand-maintained list exists to
+  fall out of date.
 * `scripts/feature-lane-dispositions.txt` classifies the units that must not run
   in the offline lane (`live`, `ignored`, `measurement`), each with its owning
   ADR. Everything not named there is `offline`, so a newly added offline test is
@@ -255,24 +256,34 @@ _ITEM_KEYWORD = re.compile(
     r"\b(?:struct|enum|union|trait|impl|const|static|type|use|let|macro_rules)\b"
 )
 _PATH_ATTRIBUTE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+# One search scans past the ordinary source text to the next construct the
+# walker reacts to; per-character regex probing was the whole walk cost.
+_HOT_TOKEN = re.compile(
+    r"#!?\[|[{}]|\b(?:mod|fn|struct|enum|union|trait|impl|const|static|type|use|let|macro_rules)\b"
+)
+
+
+_RAW_STRING = re.compile(r'r(#*)"')
+_CHAR_LITERAL = re.compile(r"'(?:\\.|\\u\{[0-9A-Fa-f_]+\}|[^\\'])'")
+_SANITIZE_START = re.compile(r'//|/\*|"|\'|r(?=#*")')
 
 
 def _raw_string_end(text: str, index: int) -> int | None:
-    match = re.match(r'r(#*)"', text[index:])
+    match = _RAW_STRING.match(text, index)
     if match is None:
         return None
     closing = '"' + match.group(1)
-    end = text.find(closing, index + match.end())
+    end = text.find(closing, match.end())
     if end < 0:
         return None
     return end + len(closing)
 
 
 def _char_literal_end(text: str, index: int) -> int | None:
-    match = re.match(r"'(?:\\.|\\u\{[0-9A-Fa-f_]+\}|[^\\'])'", text[index:])
+    match = _CHAR_LITERAL.match(text, index)
     if match is None:
         return None
-    return index + match.end()
+    return match.end()
 
 
 def _blank(text: str, out: list[str], start: int, end: int) -> None:
@@ -313,22 +324,30 @@ def _sanitize(text: str) -> str:
     out = list(text)
     index = 0
     length = len(text)
-    while index < length:
-        char = text[index]
-        if text.startswith("//", index):
+    while True:
+        match = _SANITIZE_START.search(text, index)
+        if match is None:
+            break
+        index = match.start()
+        piece = match.group(0)
+        if piece == "//":
             newline = text.find("\n", index)
             end = length if newline < 0 else newline
-        elif text.startswith("/*", index):
+        elif piece == "/*":
             end = _block_comment_end(text, index)
-        elif char == "r" and _raw_string_end(text, index) is not None:
-            end = _raw_string_end(text, index) or index + 1
-        elif char == '"':
+        elif piece == "r":
+            end = _raw_string_end(text, index)
+            if end is None:
+                index += 1
+                continue
+        elif piece == '"':
             end = _string_end(text, index)
-        elif char == "'" and _char_literal_end(text, index) is not None:
-            end = _char_literal_end(text, index) or index + 1
         else:
-            index += 1
-            continue
+            literal_end = _char_literal_end(text, index)
+            if literal_end is None:
+                index += 1
+                continue
+            end = literal_end
         _blank(text, out, index, end)
         index = end
     return "".join(out)
@@ -458,8 +477,21 @@ def _walk_file(
         return inherited + (frames[-1].gates if frames else ())
 
     while index < length:
-        if sanitized.startswith("#[", index) or sanitized.startswith("#![", index):
-            inner = sanitized.startswith("#![", index)
+        hot = _HOT_TOKEN.search(sanitized, index)
+        if hot is None:
+            break
+        start = hot.start()
+        if start > index:
+            gap = sanitized[index:start]
+            # Visibility modifiers may sit between an item's attributes and its
+            # keyword (`#[cfg(...)] pub mod foo;` in consolidated targets); they
+            # do not clear the pending attributes.
+            if not gap.isspace() and not re.fullmatch(r"\s*pub(?:\s*\([^)]*\))?\s*", gap):
+                pending.clear()
+        index = start
+        piece = hot.group(0)
+        if piece.startswith("#"):
+            inner = piece == "#!["
             close = _matching_bracket(sanitized, index + 1)
             attribute = text[index : close + 1]
             index = close + 1
@@ -550,9 +582,8 @@ def _walk_file(
             pending.clear()
             index = keyword_match.end()
             continue
-        if not char.isspace():
-            pending.clear()
-        index += 1
+        pending.clear()
+        index = hot.end()
 
 
 # --- workspace inventory -----------------------------------------------------

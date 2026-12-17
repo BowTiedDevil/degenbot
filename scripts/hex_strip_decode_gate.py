@@ -208,7 +208,14 @@ def iter_sources(roots: tuple[str, ...] = SCAN_ROOTS) -> list[tuple[str, list[st
             if SKIP_DIRS.intersection(relative.parts[:-1]):
                 continue
             text = path.read_text(encoding="utf-8", errors="replace")
-            sources.append((relative.as_posix(), blank_comments(text).splitlines()))
+            # Only a file mentioning one of the two strip spellings can carry a
+            # violation; skipping the character-level comment blanker for the
+            # rest keeps the whole-tree gate fast without changing its answers.
+            if "strip_prefix" in text or "trim_start_matches" in text:
+                lines = blank_comments(text).splitlines()
+            else:
+                lines = []
+            sources.append((relative.as_posix(), lines))
     return sources
 
 

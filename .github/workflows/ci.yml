@@ -413,23 +413,14 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
 
-      # `test-rust-dev` is pure cargo and tolerates a missing `uv` (best-effort
-      # LIBDIR probe), which is why this job installs none: the workspace lane
-      # must keep working with no Python state. It does call `python3`: the
+      # The workspace suite now runs through nextest (`test-rust-dev` delegates
+      # to `test-rust-nextest`), so this job provisions uv + nextest before the
+      # tests rather than after them. It still asserts `python3`: the
       # `degenbot-config` env-surface adapters run the shared scanner in
       # `scripts/env_surface.py` (`scripts/hooks/ci-recipe-tools.txt` declares
-      # the dependency). The runner image ships one; assert it rather than
+      # the dependency), and the runner image ships one; assert it rather than
       # assume it, so a base-image change reds this job instead of skipping a
       # gate.
-      - name: Assert python3 for the env-surface adapters
-        run: python3 --version
-
-      - name: Run Tests
-        run: just test-rust-dev
-
-      # The replay gate runs through `test-rust-nextest`, which resolves the
-      # venv python's LIBDIR to put on LD_LIBRARY_PATH for the test binaries
-      # that link libpython -- a `uv` lookup, and the runner image ships no uv.
       - name: Install uv (nextest lane LIBDIR)
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v7
         with:
@@ -442,6 +433,12 @@ jobs:
         uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.152
+
+      - name: Assert python3 for the env-surface adapters
+        run: python3 --version
+
+      - name: Run Tests
+        run: just test-rust-dev
 
       - name: Run two-sided golden replay gate (offline, blocks merge)
         run: just test-golden-replay

@@ -47,7 +47,7 @@ use proptest::prelude::*;
 
 use degenbot_math::v2::IntHopState;
 
-use crate::evm2_fixture::{Fixture, Outcome};
+use super::evm2_fixture::{Fixture, Outcome};
 
 /// `uint112` max — the V2 pair's reserve width. The post-swap input-token
 /// balance must stay at or below this or the pair's `_update` reverts

@@ -774,7 +774,8 @@ drift would surface only when a human followed a stale row.
 `just check-tool-catalog`. It runs `cargo metadata --format-version 1
 --no-deps --locked --offline` over `rust/Cargo.toml` and asks `just` itself
 whether each referenced name resolves to an invocable recipe
-(`scripts/just_recipe_index.py`: per-name `just --show`, private recipes
+(`scripts/just_recipe_index.py`: per-name `just --show` for the single-name CLI,
+`--batch` uses one `just --dump` parse for ci-parity; private recipes
 counted -- never a justfile text grammar, and `just --summary` runs only to
 validate that the justfile parses), then reconciles the catalog in both
 directions:

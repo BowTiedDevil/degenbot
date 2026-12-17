@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot_rs"
 description = "Rust implementations used by the degenbot Python package."
 version.workspace = true
@@ -197,10 +198,7 @@ degenbot-rpc = { workspace = true, features = ["test-utils", "cassette-artifacts
 # degenbot-bot (tracing-opentelemetry 0.33 <-> opentelemetry(-sdk) 0.32).
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "testing"] }
 
-[[test]]
-name = "python_integration"
-required-features = ["auto-initialize"]
 
 [[test]]
-name = "concurrency_stress"
-required-features = ["auto-initialize"]
+name = "integration"
+path = "tests/integration.rs"

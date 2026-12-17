@@ -369,6 +369,37 @@ def test_verify_fails_when_an_offline_unit_is_not_selected(
     assert "offline unit is not selected: demo::gated::gated_item" in err
 
 
+def test_a_pub_mod_cfg_wrapper_is_inventoried(lane_module, tmp_path: Path):
+    crate = tmp_path / "rust" / "crate"
+    (crate / "src").mkdir(parents=True)
+    (crate / "src" / "lib.rs").write_text(
+        '#[cfg(feature = "obs")]\npub mod wrapped;\n', encoding="utf-8"
+    )
+    (crate / "src" / "wrapped.rs").write_text(
+        "#[test]\nfn wrapped_gated_item() {}\n", encoding="utf-8"
+    )
+    metadata = {
+        "packages": [
+            {
+                "name": "demo",
+                "manifest_path": str(crate / "Cargo.toml"),
+                "targets": [
+                    {
+                        "name": "demo",
+                        "kind": ["lib"],
+                        "src_path": str(crate / "src" / "lib.rs"),
+                        "required-features": [],
+                    }
+                ],
+            }
+        ]
+    }
+    snapshot = lane_module.enumerate_units(tmp_path, metadata)
+    units = [unit for unit in snapshot.units if unit.item == "wrapped::wrapped_gated_item"]
+    assert units
+    assert units[0].features == ("obs",)
+
+
 # --- wiring -----------------------------------------------------------------
 
 

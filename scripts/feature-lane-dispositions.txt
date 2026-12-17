@@ -1,7 +1,7 @@
 # Feature-lane dispositions (scripts/feature_lane_inventory.py).
 #
-# The inventory is mechanical: cargo metadata names every feature-gated target,
-# the module walker derives every feature-gated inline test item. This table
+# The inventory is mechanical: cargo metadata names every target, and the module
+# walker derives every feature-gated module/file and inline test item. This table
 # classifies only the units the offline lane must NOT run; every unit not named
 # here is `offline` and runs. The gate reconciles both directions -- a row that
 # names a unit the tree no longer has fails, and a mechanically `#[ignore]`d

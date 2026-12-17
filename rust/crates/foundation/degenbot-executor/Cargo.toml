@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-executor"
 description = "Pure-Rust cmd-executor domain — simulation warmup-slot storage math (Solidity mapping-slot keccak layout)."
 keywords = ["mev", "evm", "execution", "encoding"]
@@ -36,3 +37,11 @@ serde_json = { version = "^1.0" }
 
 [dev-dependencies]
 proptest = "^1.12"
+
+[[test]]
+name = "integration_1"
+path = "tests/integration_1.rs"
+
+[[test]]
+name = "integration_2"
+path = "tests/integration_2.rs"

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-cli"
 description = "The degenbot console: the clap argv facade over degenbot-cli-core (ADR-051 D2)."
 keywords = ["cli", "console", "degenbot", "mev"]
@@ -65,3 +66,7 @@ default = []
 # exports the live samples on HOTPATH_PROMETHEUS_PORT (6772).
 hotpath = ["degenbot-bot/hotpath"]
 hotpath-prometheus = ["degenbot-bot/hotpath-prometheus", "hotpath"]
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-substrate"
 description = "The strategy substrate: BotState (the live state owner), the planning workspace, pool ingress, the connector index, and executor hop views."
 keywords = ["mev", "arbitrage", "bot", "evm"]
@@ -54,3 +55,7 @@ rusqlite = { version = "^0.43", features = ["bundled"] }
 tracing-subscriber = { version = "^0.3", default-features = false, features = ["std", "fmt", "env-filter", "registry"] }
 tokio = { version = "^1.54", features = ["test-util"] }
 degenbot-rpc = { workspace = true, features = ["test-utils"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

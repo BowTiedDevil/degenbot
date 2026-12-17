@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-execution"
 description = "The ExecutionAdapter seam (ADR-025) — a pyo3-free crate owning the user-owned execution layer: the ExecutionAdapter trait + its value types (solve-result view, gate protocol, ExecutionResult, ComposerInputs) and the PayloadComposer Encode part. No default strategy ships here."
 keywords = ["mev", "execution", "evm", "transactions"]
@@ -28,3 +29,7 @@ thiserror = { version = "^2.0" }
 # `SolvePathResult` (amounts) — the solve-result view's amount side (ADR-025 D4).
 degenbot-core.workspace = true
 degenbot-pools.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

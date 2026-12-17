@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "degenbot-math"
 description = "Pure-Rust ports of canonical AMM invariant math — Uniswap V2 constant-product, V3/V4 concentrated liquidity, Curve StableSwap, Balancer (fixed-point/log-exp/weighted/stable), and Solidly/Aerodrome/Camelot stable pools. One crate, five family modules (v2, cl, curve, balancer, solidly); ADR-035."
 keywords = ["amm", "uniswap", "curve", "balancer", "solidly"]
@@ -48,3 +49,7 @@ harness = false
 [[bench]]
 name = "leaves"
 harness = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

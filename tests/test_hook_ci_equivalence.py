@@ -205,8 +205,10 @@ def test_the_whole_workspace_lane_is_the_ci_counterpart_of_the_affected_selectio
 
     `test-rust-affected` turns the outgoing diff into `-p` selections for
     `test-rust-nextest`, whose own default selection is `--workspace`; CI's
-    rust-test job runs the workspace suite. So the CI counterpart is the same
-    invocation over a superset of packages -- never a different suite.
+    rust-test job runs `test-rust-dev`, which delegates the workspace suite to
+    the same `test-rust-nextest` invocation (and adds only standalone smoke,
+    the vendor check, and doctests). So the CI counterpart is the same suite
+    over a superset of packages -- never a serial cargo-test variant.
     """
     hook = _hook(gates, "rust-test-affected")
     assert hook.coverage.relation == "equivalent"
@@ -222,6 +224,8 @@ def test_the_whole_workspace_lane_is_the_ci_counterpart_of_the_affected_selectio
     assert "cargo nextest run" in nextest
 
     workspace = "\n".join(index.body("test-rust-dev"))
+    assert "just test-rust-nextest" in workspace
+    # Doctests are the one target nextest does not run; cargo test owns that leg.
     assert "cargo test" in workspace
     assert "--workspace" in workspace
 
