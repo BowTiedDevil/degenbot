@@ -347,13 +347,32 @@ pub async fn fetch_v4_snapshots_with_progress<F: Fn(V4SnapshotReadProgress)>(
 
 const EXTSLOAD_SLOT_BATCH: usize = 1024;
 const EXTSLOAD_ENVELOPE_CALL_BATCH: usize = 128;
-const EXTSLOAD_ENVELOPE_SLOT_BUDGET: usize = 16 * 1024;
+/// The largest aggregate3 `eth_call` request the reader puts on the wire,
+/// counting the JSON-RPC wrapper and the hex-encoded calldata (two characters
+/// per byte). The default Base endpoint's WebSocket gateway rejects request
+/// bodies above ~500,000 bytes with a nonstandard
+/// `{"jsonrpc":"2.0","result":null,"id":-1}` reply (measured: 499,918 bytes
+/// answered, 500,120 bytes returned that reply), which alloy cannot parse
+/// because its `Id` rejects negative numbers; above 1 MiB it closes the socket
+/// with code 1009 `Size`. `alloy-pubsub` treats both failures as retryable
+/// backend deaths and redispatches the same request forever, so the envelope
+/// is split before it leaves the process. 256 KiB keeps a ~2x margin under the
+/// lower gateway cliff. This also subsumes the previous 16,384-slot
+/// aggregate-gas envelope, since 16,384 slots is already ~512 KiB of calldata
+/// before hex encoding.
+const EXTSLOAD_ENVELOPE_REQUEST_BYTES: usize = 256 * 1024;
+/// Wire bytes outside the hex `data` field: the JSON-RPC method/id/params
+/// wrapper and the eth_call transaction object and block pin.
+const EXTSLOAD_ENVELOPE_WRAPPER_BYTES: usize = 1024;
+/// The aggregate3 calldata a Multicall3 Call3[] header costs: selector,
+/// offset, and array length.
+const EXTSLOAD_ENVELOPE_HEADER_BYTES: usize = 4 + 32 + 32;
 const READ_WAVE_CALL_BUDGET: usize = 16 * 1024;
 
 type TickKey = (usize, Address, U256, i32);
 
-/// Keep V4 storage reads below the node's aggregate gas envelope without
-/// changing the Multicall3 batching policy used by other protocol readers.
+/// Keep V4 storage reads inside the node's request-size cap without changing
+/// the Multicall3 batching policy used by other protocol readers.
 async fn extsload_batch_with_concurrency(
     transport: &impl ContractRead,
     calls: &[(Address, Bytes)],
@@ -374,26 +393,39 @@ async fn extsload_batch_with_concurrency(
     Ok(outcomes)
 }
 
+/// The aggregate3 calldata one `extsload(bytes32[])` subcall costs: the
+/// selector plus offset, length and `slots` 32-byte words; inside an
+/// aggregate3 `(address,bool,bytes)[]` array that payload is padded to 32
+/// bytes behind the item's element offset, target, bool, offset, and length
+/// words.
+fn extsload_envelope_item_bytes(slots: usize) -> usize {
+    let inner = 4 + 32 + 32 + 32 * slots;
+    5 * 32 + inner.next_multiple_of(32)
+}
+
 fn extsload_envelope_ranges(slot_counts: &[usize]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut start = 0;
     let mut call_count = 0;
-    let mut slot_count = 0usize;
+    let mut envelope_bytes = EXTSLOAD_ENVELOPE_HEADER_BYTES;
     for (index, &request_slots) in slot_counts.iter().enumerate() {
+        let item_bytes = extsload_envelope_item_bytes(request_slots);
+        let next_request_bytes = EXTSLOAD_ENVELOPE_WRAPPER_BYTES
+            .saturating_add(envelope_bytes.saturating_add(item_bytes).saturating_mul(2));
         if call_count > 0
             && (call_count == EXTSLOAD_ENVELOPE_CALL_BATCH
-                || slot_count.saturating_add(request_slots) > EXTSLOAD_ENVELOPE_SLOT_BUDGET)
+                || next_request_bytes > EXTSLOAD_ENVELOPE_REQUEST_BYTES)
         {
             ranges.push((start, index));
             start = index;
             call_count = 0;
-            slot_count = 0;
+            envelope_bytes = EXTSLOAD_ENVELOPE_HEADER_BYTES;
         }
         // Every producer caps one request at 1024 slots. Keeping the first
         // request unconditional also makes a future oversized request a
         // one-call envelope rather than dropping it or looping forever.
         call_count += 1;
-        slot_count = slot_count.saturating_add(request_slots);
+        envelope_bytes = envelope_bytes.saturating_add(item_bytes);
     }
     if start < slot_counts.len() {
         ranges.push((start, slot_counts.len()));
@@ -952,6 +984,19 @@ mod tests {
             .collect()
     }
 
+    /// The JSON-RPC request bytes one aggregate3 `eth_call` spends on the
+    /// wire: `0x` plus two hex characters per calldata byte, plus a 1 KiB
+    /// allowance for the method/id/params wrapper (a deliberate overestimate;
+    /// the wrapper is a few hundred bytes).
+    fn aggregate3_request_bytes(transport: &ScriptedBootTransport) -> Vec<usize> {
+        transport
+            .calls()
+            .iter()
+            .filter(|(target, _)| *target == MULTICALL3_ADDRESS)
+            .map(|(_, data)| 2 * data.len() + 1024)
+            .collect()
+    }
+
     fn aggregate3_call_counts(transport: &ScriptedBootTransport) -> Vec<usize> {
         let ty: DynSolType = "(address,bool,bytes)[]"
             .parse()
@@ -1164,10 +1209,11 @@ mod tests {
                 assert_eq!(row.block, BLOCK);
             }
             assert_eq!(snapshot.liquidity_map.bitmaps.len(), 2);
+            let expected_batches = if tick_spacing == 1 { 4 } else { 3 };
             assert_eq!(
                 transport.batch_calls(),
-                3,
-                "scalar, bitmap, and tick phases each fit one Multicall3 envelope"
+                expected_batches,
+                "spacing {tick_spacing}: scalar, bitmap (the 6932-word spacing-1 domain splits under the request cap), and tick phases"
             );
             assert_eq!(transport.calls_to(pool.pool_manager), 0);
         }
@@ -1398,7 +1444,11 @@ mod tests {
                 matches!(&error, ProviderError::InvalidParams { message } if message.contains("outside")),
                 "word {word} bit {bit}: got {error:?}"
             );
-            assert_eq!(transport.batch_calls(), 2, "no tick read is attempted");
+            assert_eq!(
+                transport.batch_calls(),
+                3,
+                "no tick read is attempted: scalar plus the two bitmap envelopes of the spacing-1 domain"
+            );
         }
     }
 
@@ -1456,7 +1506,7 @@ mod tests {
             NonZeroUsize::new(4).expect("nonzero concurrency"),
         )
         .await
-        .expect("129 calls split into 128-call and one-call envelopes");
+        .expect("129 bitmap calls split into 32-call envelopes under the request cap");
 
         for (index, (snapshot, pool)) in snapshots.iter().zip(&pools).enumerate() {
             assert_eq!(snapshot.pool_id, pool.pool_id, "input order is retained");
@@ -1464,13 +1514,19 @@ mod tests {
         }
         assert_eq!(
             aggregate3_call_counts(&transport),
-            [1, 128, 1],
-            "one scalar call covers 129 pools; bitmap calls split into 128 + 1"
+            [1, 32, 32, 32, 32, 1],
+            "one scalar call covers 129 pools; bitmap calls split into 32-call envelopes under the 256 KiB request cap"
         );
         assert_eq!(
             aggregate3_envelope_slot_counts(&transport),
-            [258, 128 * 116, 116],
-            "129 spacing-60 pools read 116 words each, split at the 128-call envelope bound"
+            [258, 32 * 116, 32 * 116, 32 * 116, 32 * 116, 116],
+            "129 spacing-60 pools read 116 words each, split at the request-byte budget"
+        );
+        assert!(
+            aggregate3_request_bytes(&transport)
+                .iter()
+                .all(|bytes| *bytes <= EXTSLOAD_ENVELOPE_REQUEST_BYTES),
+            "every envelope stays inside the reader's request-byte budget"
         );
         assert_eq!(
             transport.calls_to(pools[0].pool_manager),
@@ -1518,7 +1574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extsload_envelopes_split_at_sixteen_k_slots_and_flatten_in_order() {
+    async fn extsload_envelopes_split_at_the_request_byte_budget_and_flatten_in_order() {
         let manager = Address::repeat_byte(2);
         let request_count = 17;
         let mut calls = Vec::with_capacity(request_count);
@@ -1545,7 +1601,7 @@ mod tests {
             NonZeroUsize::new(4).expect("nonzero concurrency"),
         )
         .await
-        .expect("17 requests of 1024 slots split at the 16,384-slot boundary");
+        .expect("17 requests of 1024 slots split at the request-byte budget");
 
         assert_eq!(outcomes.len(), request_count);
         for (request, outcome) in outcomes.iter().enumerate() {
@@ -1561,8 +1617,93 @@ mod tests {
         }
         assert_eq!(
             aggregate3_call_counts(&transport),
-            [16, 1],
-            "sixteen 1024-slot requests fill the slot budget; the seventeenth splits"
+            [3, 3, 3, 3, 3, 2],
+            "three 1024-slot requests fill the 256 KiB request budget; the rest split"
+        );
+        let requests = aggregate3_request_bytes(&transport);
+        assert!(
+            requests
+                .iter()
+                .all(|bytes| *bytes <= EXTSLOAD_ENVELOPE_REQUEST_BYTES),
+            "every envelope stays inside the reader's request-byte budget: {requests:?}"
+        );
+        assert_eq!(transport.calls_to(manager), 0, "no per-call fallback");
+    }
+
+    /// The observed failure shape: the 8,192-pool scalar snapshot batch packs
+    /// 16 `extsload` calls of 1,024 slots each. One aggregate3 envelope
+    /// carrying all 16 is ~1.06 MB on the wire, over the 1 MiB public WS
+    /// message cap, so the server closes with code 1009 and alloy-pubsub
+    /// redispatches the same request forever. The batch must split into
+    /// envelopes that each stay under the cap.
+    #[tokio::test]
+    async fn eight_thousand_pool_scalar_batch_fits_the_ws_message_cap() {
+        const NODE_WS_MESSAGE_CAP: usize = 1024 * 1024;
+        // Probed on the default Base endpoint: 499,918 bytes answered,
+        // 500,120 bytes replied with the unparseable `{"result":null,"id":-1}`.
+        const NODE_GATEWAY_REQUEST_CAP: usize = 500_000;
+        let manager = Address::repeat_byte(2);
+        let request_count = 16;
+        let mut calls = Vec::with_capacity(request_count);
+        let mut transport = ScriptedBootTransport::new();
+        for request in 0..request_count {
+            let mut slots = vec![B256::ZERO; EXTSLOAD_SLOT_BATCH];
+            slots[0] = slot_word(U256::from(request + 1));
+            let call = extsload(&slots);
+            transport = transport.answer(
+                manager,
+                call.clone(),
+                extsload_answer(&vec![U256::from(1_000 + request); EXTSLOAD_SLOT_BATCH]),
+            );
+            calls.push((manager, call));
+        }
+        let slot_counts = vec![EXTSLOAD_SLOT_BATCH; request_count];
+
+        let outcomes = extsload_batch_with_concurrency(
+            &transport,
+            &calls,
+            &slot_counts,
+            Some(BLOCK),
+            NonZeroUsize::new(4).expect("nonzero concurrency"),
+        )
+        .await
+        .expect("16 x 1024-slot requests split under the node's WS cap");
+
+        assert_eq!(outcomes.len(), request_count);
+        for (request, outcome) in outcomes.iter().enumerate() {
+            let data = returned_data(outcome, manager, "test extsload").expect("call returned");
+            let values = decode_extsload(data, EXTSLOAD_SLOT_BATCH).expect("exact slot count");
+            assert_eq!(
+                values.len(),
+                EXTSLOAD_SLOT_BATCH,
+                "outcome {request} is complete"
+            );
+            assert_eq!(
+                U256::from_be_bytes::<32>(values[0].0),
+                U256::from(1_000 + request),
+                "outcome {request} retained its input position"
+            );
+        }
+        let requests = aggregate3_request_bytes(&transport);
+        assert!(
+            requests.len() > 1,
+            "one 16-call envelope exceeds the node's WS message cap: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|bytes| *bytes <= EXTSLOAD_ENVELOPE_REQUEST_BYTES),
+            "every envelope stays inside the reader's 256 KiB request budget: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|bytes| *bytes < NODE_WS_MESSAGE_CAP),
+            "every envelope stays below the node's 1 MiB WS message cap: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|bytes| *bytes < NODE_GATEWAY_REQUEST_CAP),
+            "every envelope stays below the gateway's ~500 KB rejection cliff: {requests:?}"
         );
         assert_eq!(transport.calls_to(manager), 0, "no per-call fallback");
     }
@@ -1624,17 +1765,22 @@ mod tests {
         }
         assert_eq!(
             aggregate3_call_counts(&transport),
-            [1, 14, 7, 1],
-            "one scalar call, two pools in the first bitmap wave, one in the second, one tick wave"
+            [1, 3, 4, 3, 4, 3, 4, 1],
+            "one scalar call; each 6932-word bitmap domain splits under the request cap; one tick wave"
         );
         let envelope_slots = aggregate3_envelope_slot_counts(&transport);
         assert_eq!(
             envelope_slots,
-            [6, 13_864, 6_932, 1],
-            "the scalar envelope carries two slots per pool; each bitmap pool contributes its full 6932-word domain"
+            [6, 3_072, 3_860, 3_072, 3_860, 3_072, 3_860, 1],
+            "the scalar envelope carries two slots per pool; each bitmap pool contributes its full 6932-word domain, split across envelopes by the request budget"
         );
         assert_eq!(
-            envelope_slots[1] + envelope_slots[2],
+            envelope_slots[1]
+                + envelope_slots[2]
+                + envelope_slots[3]
+                + envelope_slots[4]
+                + envelope_slots[5]
+                + envelope_slots[6],
             3 * 6_932,
             "every spacing-1 domain word is read exactly once"
         );
@@ -1724,8 +1870,8 @@ mod tests {
         assert_eq!(snapshot.liquidity_map.ticks[&16_639].block, BLOCK);
         assert_eq!(
             transport.batch_calls(),
-            4,
-            "scalar, bitmap, the 16K tick wave, and the final 256-tick wave"
+            10,
+            "scalar, the two bitmap envelopes of the spacing-1 domain, the six envelopes of the 16K tick wave, and the final 256-tick wave"
         );
     }
 
