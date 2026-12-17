@@ -301,7 +301,12 @@ pub enum ExchangeSub {
 /// The `pool` command group.
 #[derive(Debug, Subcommand)]
 pub enum PoolSub {
-    /// Update liquidity pool information for activated exchanges.
+    /// Update liquidity pool information for activated exchanges across all
+    /// chains, or only the chain named by an explicit `--chain-id`.
+    ///
+    /// Without `--chain-id`, every chain with an active exchange is updated in
+    /// ascending chain-id order. The env/config session chain default does not
+    /// narrow the run; pass `--chain-id <CHAIN_ID>` to update one chain.
     ///
     /// The run is driven by the pool-sync coordinator: each pool carries its own
     /// snapshot and synced-through coordinate. One-shot runs accept `--to-block`
@@ -319,6 +324,10 @@ pub enum PoolSub {
         /// pool is pending.
         #[arg(long = "to-block", value_name = "BLOCK")]
         to_block: Option<String>,
+        /// Keep the console quiet for the whole run: no progress bar and no
+        /// progress lines. The run's final report still renders.
+        #[arg(long = "silent", action = ArgAction::SetTrue)]
+        silent: bool,
     },
     /// Reset ONE exchange: purge its pools, liquidity maps, and continuous
     /// evidence, then re-seed the cold-boot substrate a fresh activation writes.
@@ -985,9 +994,14 @@ pub fn context<'a>(cli: &Cli, env: &'a dyn EnvVars) -> CliContext<'a> {
 #[must_use]
 pub fn console_surfaces(cli: &Cli) -> Surfaces {
     match &cli.command {
-        Some(Commands::Aave {
-            command: AaveSub::Sync { silent: true, .. } | AaveSub::Update { silent: true, .. },
-        }) => Surfaces::Silent,
+        Some(
+            Commands::Pool {
+                command: PoolSub::Update { silent: true, .. },
+            }
+            | Commands::Aave {
+                command: AaveSub::Sync { silent: true, .. } | AaveSub::Update { silent: true, .. },
+            },
+        ) => Surfaces::Silent,
         _ => Surfaces::Status,
     }
 }
@@ -1139,7 +1153,11 @@ fn exchange(command: &ExchangeSub) -> ExchangeCommand {
 
 fn pool(command: &PoolSub) -> Result<PoolCommand, CliError> {
     match command {
-        PoolSub::Update { follow, to_block } => Ok(PoolCommand::Update {
+        PoolSub::Update {
+            follow,
+            to_block,
+            silent: _,
+        } => Ok(PoolCommand::Update {
             follow: *follow,
             to_block: to_block.clone(),
         }),

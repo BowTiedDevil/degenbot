@@ -667,11 +667,19 @@ pub use degenbot_pool_updater::{
     ChainSyncReport as CoordinatedSync,
 };
 
+/// One chain's result inside a multi-chain `pool update` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatedChainUpdate {
+    pub chain_id: i64,
+    pub sync: CoordinatedSync,
+    pub verified: Option<degenbot_db::VerificationPass>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolReport {
-    /// `pool update` driven through the coordinator (ADR-119 D8): the derived
-    /// per-pool state — counts, coverage floor, committed batch pins and timings
-    /// — rather than one exchange-wide stamp.
+    /// `pool update` driven through the coordinator (ADR-119 D8) for one chain:
+    /// the derived per-pool state — counts, coverage floor, committed batch pins
+    /// and timings — rather than one exchange-wide stamp.
     UpdatedCoordinated {
         chain_id: i64,
         sync: CoordinatedSync,
@@ -679,6 +687,10 @@ pub enum PoolReport {
         /// inherited data recorded one (ADR-111 D13/Q16).
         verified: Option<degenbot_db::VerificationPass>,
     },
+    /// `pool update` across every chain with active exchanges, in ascending
+    /// chain-id order (the default when no explicit `--chain-id` names one
+    /// chain). Empty when no chain has an active exchange.
+    UpdatedAllChains { chains: Vec<CoordinatedChainUpdate> },
     /// `pool reset`: ONE exchange's purge and configuration re-seed.
     Reset {
         chain_id: i64,
@@ -722,6 +734,26 @@ impl PoolReport {
                 sync,
                 verified,
             } => updated_coordinated_lines(*chain_id, sync, verified.as_ref()),
+            Self::UpdatedAllChains { chains } => {
+                if chains.is_empty() {
+                    vec![String::from(
+                        "No active exchanges on any chain; no pool was advanced.",
+                    )]
+                } else {
+                    let mut lines = Vec::new();
+                    for (index, update) in chains.iter().enumerate() {
+                        if index > 0 {
+                            lines.push(String::new());
+                        }
+                        lines.extend(updated_coordinated_lines(
+                            update.chain_id,
+                            &update.sync,
+                            update.verified.as_ref(),
+                        ));
+                    }
+                    lines
+                }
+            }
             Self::Reset {
                 chain_id,
                 exchange_id,

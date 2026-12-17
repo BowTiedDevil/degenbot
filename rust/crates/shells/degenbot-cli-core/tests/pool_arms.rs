@@ -94,7 +94,9 @@ fn pool_update_default_and_latest_take_no_target_read() {
             DROP_ENDPOINT.to_string(),
         );
         let e = MapEnv::new(map);
-        let ctx = CliContext::new(&e).with_database(db.display().to_string());
+        let ctx = CliContext::new(&e)
+            .with_database(db.display().to_string())
+            .with_chain_id("8453");
         let prompter = NoPrompt::new();
         let outcome = run(
             &Command::Pool(PoolCommand::Update {
@@ -149,7 +151,9 @@ fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = env_with_rpc();
-    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let ctx = CliContext::new(&e)
+        .with_database(db.display().to_string())
+        .with_chain_id("8453");
     let prompter = NoPrompt::new();
     let cancel = CancelHandle::new();
     cancel.cancel();
@@ -186,6 +190,69 @@ fn pool_update_cancel_with_no_active_exchanges_is_cancelled_not_complete() {
     assert!(lines[0].contains("cancelled"), "{lines:?}");
     assert!(lines[0].contains("NOT reached"), "{lines:?}");
     assert!(!lines[0].contains("complete —"), "{lines:?}");
+}
+
+#[test]
+fn pool_follow_without_chain_id_follows_every_active_chain() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    activate_uniswap_v3_on_chains(&db, &[1, 8453]);
+    let mut map = BTreeMap::new();
+    map.insert(
+        "DEGENBOT_RPC_CHAINID_1".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
+    map.insert(
+        "DEGENBOT_RPC_CHAINID_8453".to_string(),
+        "http://127.0.0.1:1".to_string(),
+    );
+    let e = MapEnv::new(map);
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let outcome = run_with_cancel(
+        &Command::Pool(PoolCommand::Update {
+            follow: true,
+            to_block: None,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+        &cancel,
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedAllChains { chains })) = outcome.report()
+    else {
+        panic!("expected UpdatedAllChains, got {:?}", outcome.report());
+    };
+    assert_eq!(
+        chains
+            .iter()
+            .map(|entry| entry.chain_id)
+            .collect::<Vec<_>>(),
+        vec![1, 8453]
+    );
+    assert!(chains.iter().all(|entry| {
+        entry.sync.outcome == degenbot_cli_core::CoordinatedOutcome::Cancelled
+            && entry.sync.policy.is_follow()
+    }));
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Chain 1: follow cancelled")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Chain 8453: follow cancelled")),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -241,7 +308,9 @@ fn pool_update_with_no_active_exchanges_advances_nothing_and_says_so() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = env_with_rpc();
-    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let ctx = CliContext::new(&e)
+        .with_database(db.display().to_string())
+        .with_chain_id("8453");
     let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
@@ -438,22 +507,161 @@ fn pool_update_pre_cancel_reports_durable_pending_pool_without_rpc() {
 }
 
 #[test]
-fn pool_update_without_a_chain_id_is_a_config_failure() {
+fn pool_update_without_a_chain_id_and_no_active_exchanges_says_so() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = MapEnv::new(BTreeMap::new());
     let ctx = CliContext::new(&e).with_database(db.display().to_string());
-    let prompter = NoPrompt::new();
     let outcome = run(
         &Command::Pool(PoolCommand::Update {
             follow: false,
-            to_block: None,
+            to_block: Some("100".to_string()),
         }),
         &ctx,
-        &prompter,
+        &NoPrompt::new(),
     );
-    assert_eq!(outcome.exit_code, ExitCode::Failure);
-    assert!(matches!(outcome.error(), Some(CliError::Config(_))));
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedAllChains { chains })) = outcome.report()
+    else {
+        panic!("expected UpdatedAllChains, got {:?}", outcome.report());
+    };
+    assert_eq!(chains.len(), 0);
+    assert_eq!(
+        outcome.report().unwrap().render_lines()[0],
+        "No active exchanges on any chain; no pool was advanced."
+    );
+}
+
+fn activate_uniswap_v3_on_chains(db_path: &Path, chains: &[i64]) {
+    ensure_supported_registrations(db_path).unwrap();
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    for chain_id in chains {
+        conn.execute(
+            "UPDATE exchanges SET active = 1 WHERE chain_id = ?1 AND name = 'uniswap_v3'",
+            rusqlite::params![chain_id],
+        )
+        .unwrap();
+    }
+}
+
+fn two_chain_node_env(node1_url: &str, base_url: &str) -> MapEnv {
+    let mut map = BTreeMap::new();
+    // An env default must not silently narrow the all-chains default.
+    map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "1".to_string());
+    map.insert("DEGENBOT_RPC_CHAINID_1".to_string(), node1_url.to_string());
+    map.insert(
+        "DEGENBOT_RPC_CHAINID_8453".to_string(),
+        base_url.to_string(),
+    );
+    MapEnv::new(map)
+}
+
+#[test]
+fn pool_update_without_chain_id_syncs_every_active_chain() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    activate_uniswap_v3_on_chains(&db, &[1, 8453]);
+    let node1 = StubNode::spawn_for_chain(1, true);
+    let node_base = StubNode::spawn_for_chain(8453, true);
+    let env = two_chain_node_env(&node1.url, &node_base.url);
+    let ctx = CliContext::new(&env).with_database(db.display().to_string());
+    let outcome = run(
+        &Command::Pool(PoolCommand::Update {
+            follow: false,
+            to_block: Some("100".to_string()),
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedAllChains { chains })) = outcome.report()
+    else {
+        panic!("expected UpdatedAllChains, got {:?}", outcome.report());
+    };
+    assert_eq!(
+        chains
+            .iter()
+            .map(|entry| entry.chain_id)
+            .collect::<Vec<_>>(),
+        vec![1, 8453]
+    );
+    assert!(chains.iter().all(|entry| entry.sync.is_complete()));
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Chain 1: complete")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Chain 8453: complete")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn pool_update_explicit_chain_id_updates_only_that_chain() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    activate_uniswap_v3_on_chains(&db, &[1, 8453]);
+    let node1 = StubNode::spawn_for_chain(1, true);
+    let node_base = StubNode::spawn_for_chain(8453, true);
+    let env = two_chain_node_env(&node1.url, &node_base.url);
+    let ctx = CliContext::new(&env)
+        .with_database(db.display().to_string())
+        .with_chain_id("1");
+    let outcome = run(
+        &Command::Pool(PoolCommand::Update {
+            follow: false,
+            to_block: Some("100".to_string()),
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let Some(CommandReport::Pool(PoolReport::UpdatedCoordinated { chain_id, sync, .. })) =
+        outcome.report()
+    else {
+        panic!(
+            "expected UpdatedCoordinated for an explicit --chain-id, got {:?}",
+            outcome.report()
+        );
+    };
+    assert_eq!(*chain_id, 1);
+    assert!(sync.is_complete());
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let base_exchange_id: i64 = conn
+        .query_row(
+            "SELECT id FROM exchanges WHERE chain_id = 8453 AND name = 'uniswap_v3'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let base_runs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM updater_run_registry WHERE projection_key = ?1",
+            rusqlite::params![format!("pool-exchange:8453:{base_exchange_id}")],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(base_runs, 0, "the unnamed chain must not have been updated");
 }
 
 #[test]
@@ -1004,7 +1212,15 @@ impl StubNode {
         Self::spawn_with(refuse_finalized, true)
     }
 
+    fn spawn_for_chain(chain_id: u64, empty_factory: bool) -> Self {
+        Self::spawn_with_chain_id(false, empty_factory, chain_id)
+    }
+
     fn spawn_with(refuse_finalized: bool, empty_factory: bool) -> Self {
+        Self::spawn_with_chain_id(refuse_finalized, empty_factory, 8453)
+    }
+
+    fn spawn_with_chain_id(refuse_finalized: bool, empty_factory: bool, chain_id: u64) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1014,7 +1230,7 @@ impl StubNode {
             while !flag.load(std::sync::atomic::Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _addr)) => {
-                        let _ = answer(&mut stream, refuse_finalized, empty_factory);
+                        let _ = answer(&mut stream, refuse_finalized, empty_factory, chain_id);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1038,6 +1254,7 @@ fn answer(
     stream: &mut std::net::TcpStream,
     refuse_finalized: bool,
     empty_factory: bool,
+    chain_id: u64,
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
     stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
@@ -1075,7 +1292,9 @@ fn answer(
     let id = request["id"].clone();
     let response = match request["method"].as_str().unwrap_or_default() {
         "eth_getLogs" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": []}),
-        "eth_chainId" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"}),
+        "eth_chainId" => {
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": format!("0x{chain_id:x}")})
+        }
         "eth_blockNumber" if empty_factory => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,

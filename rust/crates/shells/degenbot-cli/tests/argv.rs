@@ -276,6 +276,22 @@ fn pool_update_defaults_and_follow_spelling() {
 }
 
 #[test]
+fn pool_update_chain_id_is_explicit_cli_only() {
+    let mut map = BTreeMap::new();
+    map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "1".to_string());
+    let env = MapEnv::new(map);
+    let cli = parse(&["degenbot", "pool", "update"]);
+    let ctx = degenbot_cli::argv::context(&cli, &env);
+    assert!(!ctx.has_explicit_chain_id());
+    assert!(matches!(ctx.chain_id(), Ok(resolved) if resolved.value == 1));
+
+    let cli = parse(&["degenbot", "pool", "update", "--chain-id", "8453"]);
+    let ctx = degenbot_cli::argv::context(&cli, &env);
+    assert!(ctx.has_explicit_chain_id());
+    assert!(matches!(ctx.chain_id(), Ok(resolved) if resolved.value == 8453));
+}
+
+#[test]
 fn pool_reset_names_exactly_one_exchange() {
     assert_eq!(
         resolve(&[
@@ -848,6 +864,26 @@ fn aave_sync_silent_detaches_the_console_surfaces() {
         console_surfaces(&parse(&["degenbot", "aave", "update", "--silent"])),
         Surfaces::Silent,
         "both policies of the one engine render the same way"
+    );
+}
+
+#[test]
+fn pool_update_silent_detaches_the_console_surfaces() {
+    assert_eq!(
+        console_surfaces(&parse(&["degenbot", "pool", "update"])),
+        Surfaces::Status
+    );
+    assert_eq!(
+        console_surfaces(&parse(&["degenbot", "pool", "update", "--silent"])),
+        Surfaces::Silent
+    );
+    assert_eq!(
+        resolve(&["degenbot", "pool", "update", "--silent"]),
+        Command::Pool(PoolCommand::Update {
+            follow: false,
+            to_block: None,
+        }),
+        "--silent is a façade surface flag, not a command-model input"
     );
 }
 

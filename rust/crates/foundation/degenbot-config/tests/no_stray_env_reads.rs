@@ -79,6 +79,13 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
                 "DEGENBOT_LOG_FMT",
             ][..],
         );
+        // Console-level presentation plumbing (class 4): the terminal's
+        // plain-ASCII/color capability selects bar glyphs and ANSI styling;
+        // neither variable configures the bot or any run semantic.
+        m.insert(
+            "crates/shells/degenbot-cli/src/progress/pool.rs",
+            &["TERM", "NO_COLOR"][..],
+        );
         // Offline tool knobs in library code.
         m.insert(
             "crates/engine/degenbot-bot/src/profiling.rs",

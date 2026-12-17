@@ -298,6 +298,15 @@ impl<'db> PoolUpdaterDb<'db> {
         self.db().fetch_active_exchanges_by_chain(chain_id)
     }
 
+    /// Every chain id with at least one active exchange, ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn active_exchange_chain_ids(&self) -> Result<Vec<i64>, DbError> {
+        self.db().fetch_active_exchange_chain_ids()
+    }
+
     /// Record that `exchange_id`'s discovery scan began at genesis, so a later
     /// process — or this one after a restart — answers ADR-120's coverage
     /// question without re-running the scan.

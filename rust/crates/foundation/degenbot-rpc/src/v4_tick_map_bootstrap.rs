@@ -117,13 +117,97 @@ pub async fn fetch_v4_snapshots(
     block: u64,
     max_in_flight: NonZeroUsize,
 ) -> ProviderResult<Vec<V4PoolSnapshot>> {
+    fetch_v4_snapshots_with_progress(
+        transport,
+        pools,
+        block,
+        max_in_flight,
+        &|_progress: V4SnapshotReadProgress| {},
+    )
+    .await
+}
+
+/// Which phase of a V4 snapshot read is reporting progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V4SnapshotReadStage {
+    /// Slot0/liquidity scalar reads.
+    Scalars,
+    /// Spacing-bounded tick-bitmap word reads.
+    Bitmap,
+    /// Initialized tick slot reads.
+    Ticks,
+}
+
+impl V4SnapshotReadStage {
+    /// The console-facing stage name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalars => "scalars",
+            Self::Bitmap => "bitmap",
+            Self::Ticks => "ticks",
+        }
+    }
+}
+
+/// One subphase progress snapshot from a V4 snapshot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V4SnapshotReadProgress {
+    /// The phase currently reading.
+    pub stage: V4SnapshotReadStage,
+    /// Units completed in the phase.
+    pub done: u64,
+    /// Units expected in the phase, or `None` while the denominator is unknown.
+    pub total: Option<u64>,
+}
+
+/// Read complete V4 snapshots with a subphase progress callback.
+///
+/// # Errors
+///
+/// As [`fetch_v4_snapshots`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered snapshot read reports scalar, bitmap, and tick progress at the same awaits"
+)]
+pub async fn fetch_v4_snapshots_with_progress<F: Fn(V4SnapshotReadProgress)>(
+    transport: &impl ContractRead,
+    pools: &[V4PoolSnapshotSpec],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+    on_progress: &F,
+) -> ProviderResult<Vec<V4PoolSnapshot>> {
     validate_specs(pools)?;
     if pools.is_empty() {
         return Ok(Vec::new());
     }
-
+    let pool_count = u64::try_from(pools.len()).unwrap_or(u64::MAX);
+    on_progress(V4SnapshotReadProgress {
+        stage: V4SnapshotReadStage::Scalars,
+        done: 0,
+        total: Some(pool_count),
+    });
     let states = read_scalar_states(transport, pools, block, max_in_flight).await?;
+    on_progress(V4SnapshotReadProgress {
+        stage: V4SnapshotReadStage::Scalars,
+        done: pool_count,
+        total: Some(pool_count),
+    });
     let bounds: Vec<(i16, i16)> = states.iter().map(|state| state.bounds).collect();
+    let total_bitmap_words = u64::try_from(
+        bounds
+            .iter()
+            .map(|(low, high)| i32::from(*high) - i32::from(*low) + 1)
+            .sum::<i32>(),
+    )
+    .unwrap_or(u64::MAX);
+    let mut bitmap_words_done = 0u64;
+    let mut ticks_read = 0u64;
+    on_progress(V4SnapshotReadProgress {
+        stage: V4SnapshotReadStage::Bitmap,
+        done: 0,
+        total: Some(total_bitmap_words),
+    });
     let mut ledger = BitmapWordLedger::new(pools, &bounds)?;
     let mut bitmaps: Vec<HashMap<i32, U256>> = (0..pools.len()).map(|_| HashMap::new()).collect();
     let mut ticks: Vec<HashMap<i32, TickInfo>> = (0..pools.len()).map(|_| HashMap::new()).collect();
@@ -143,6 +227,10 @@ pub async fn fetch_v4_snapshots(
                 calls.len()
             )));
         }
+        let wave_words = requests
+            .iter()
+            .map(|request| u64::try_from(request.word_count).unwrap_or(u64::MAX))
+            .sum::<u64>();
         let slot_counts: Vec<usize> = requests.iter().map(|request| request.word_count).collect();
         let outcomes = extsload_batch_with_concurrency(
             transport,
@@ -188,6 +276,12 @@ pub async fn fetch_v4_snapshots(
                         tick,
                     ));
                     if tick_keys.len() >= wave_budget {
+                        let batch = u64::try_from(tick_keys.len()).unwrap_or(u64::MAX);
+                        on_progress(V4SnapshotReadProgress {
+                            stage: V4SnapshotReadStage::Ticks,
+                            done: ticks_read,
+                            total: None,
+                        });
                         flush_tick_wave(
                             transport,
                             &mut tick_keys,
@@ -196,13 +290,39 @@ pub async fn fetch_v4_snapshots(
                             max_in_flight,
                         )
                         .await?;
+                        ticks_read = ticks_read.saturating_add(batch);
+                        on_progress(V4SnapshotReadProgress {
+                            stage: V4SnapshotReadStage::Ticks,
+                            done: ticks_read,
+                            total: None,
+                        });
                     }
                 }
             }
         }
+        bitmap_words_done = bitmap_words_done.saturating_add(wave_words);
+        on_progress(V4SnapshotReadProgress {
+            stage: V4SnapshotReadStage::Bitmap,
+            done: bitmap_words_done,
+            total: Some(total_bitmap_words),
+        });
     }
     ledger.verify()?;
-    flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight).await?;
+    if !tick_keys.is_empty() {
+        let batch = u64::try_from(tick_keys.len()).unwrap_or(u64::MAX);
+        on_progress(V4SnapshotReadProgress {
+            stage: V4SnapshotReadStage::Ticks,
+            done: ticks_read,
+            total: Some(ticks_read.saturating_add(batch)),
+        });
+        flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight).await?;
+        ticks_read = ticks_read.saturating_add(batch);
+        on_progress(V4SnapshotReadProgress {
+            stage: V4SnapshotReadStage::Ticks,
+            done: ticks_read,
+            total: Some(ticks_read),
+        });
+    }
 
     Ok(pools
         .iter()

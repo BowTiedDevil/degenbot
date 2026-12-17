@@ -45,12 +45,15 @@ use degenbot_math::concentrated_liquidity::liquidity_map::{
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::liquidity_verifier::LiquidityMap as ReadLiquidityMap;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
-use degenbot_rpc::tick_map_bootstrap::fetch_tick_maps;
-use degenbot_rpc::v2_state::V2PairFamily;
+use degenbot_rpc::tick_map_bootstrap::{fetch_tick_maps_with_progress, V3SnapshotReadProgress};
+use degenbot_rpc::v2_state::{
+    read_v2_pool_states_with_progress, V2PairFamily, V2SnapshotReadProgress,
+};
 use hashbrown::HashMap;
 use rusqlite::Connection;
 
 use crate::coordinator::{AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanReceipt, SnapshotRead};
+use crate::progress;
 use crate::scan_spool::{
     decode_liquidity_delta, encode_liquidity_delta, ScanSpool, ScanSpoolCodec, SpoolDecoder,
     SpoolEncoder, SpoolRecord, SpoolSubjectKey, WindowStream,
@@ -1225,11 +1228,23 @@ impl PoolSyncAdapter for V3PoolAdapter<'_> {
             pools.push((pool.address, pool.tick_spacing));
         }
         let lane = PinnedLane::new(&self.provider, pin);
-        let maps: Vec<ReadLiquidityMap> = bridged_block_on(fetch_tick_maps(
+        let chain_id = self.chain_id;
+        let pin_number = pin.block_number();
+        let on_progress = |update: V3SnapshotReadProgress| {
+            progress::snapshot_read(
+                chain_id,
+                pin_number,
+                update.stage.as_str(),
+                update.done,
+                update.total.unwrap_or(0),
+            );
+        };
+        let maps: Vec<ReadLiquidityMap> = bridged_block_on(fetch_tick_maps_with_progress(
             &lane,
             &pools,
-            pin.block_number(),
+            pin_number,
             MAX_READS_IN_FLIGHT,
+            &on_progress,
         ))
         .map_err(|error| classify_state_read(&error))?;
         let stated = lane.stated_heights();
@@ -2102,11 +2117,23 @@ impl PoolSyncAdapter for V2PoolAdapter<'_> {
             addresses.push(pool.address);
         }
         let lane = PinnedLane::new(&self.provider, pin);
-        let states = bridged_block_on(degenbot_rpc::v2_state::read_v2_pool_states(
+        let chain_id = self.spec.chain_id;
+        let pin_number = pin.block_number();
+        let on_progress = |update: V2SnapshotReadProgress| {
+            progress::snapshot_read(
+                chain_id,
+                pin_number,
+                update.stage.as_str(),
+                update.done,
+                update.total,
+            );
+        };
+        let states = bridged_block_on(read_v2_pool_states_with_progress(
             &lane,
             &addresses,
-            pin.block_number(),
+            pin_number,
             MAX_READS_IN_FLIGHT,
+            &on_progress,
         ))
         .map_err(|error| classify_state_read(&error))?;
         let stated = lane.stated_heights();

@@ -34,6 +34,7 @@ pub mod family_sync;
 pub mod fetch;
 pub mod migration;
 pub mod migration_runner;
+pub mod progress;
 pub mod run;
 pub mod scan_spool;
 pub mod spec;

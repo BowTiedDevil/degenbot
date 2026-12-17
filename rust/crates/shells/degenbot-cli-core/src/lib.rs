@@ -74,6 +74,7 @@ pub use config::ConfigCommand;
 pub use context::CliContext;
 pub use coordinated::{COORDINATED_BATCH_SIZE, COORDINATED_MAX_IN_FLIGHT};
 pub use database::database_backup_path;
+pub use degenbot_pool_updater::progress as pool_progress;
 pub use error::{CliError, ExitCode};
 pub use exchange::{
     resolve_deployment, ExchangeCommand, ExchangeDeployment, PoolManagerDeployment,
@@ -94,9 +95,9 @@ pub use report::{
     schema_state_label, AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry,
     AaveUpdateOutcome, ActivateOutcome, AdoptionBaselineReport, AdoptionRefusalReport,
     AdoptionResolutionReport, ClearUpdaterOutcome, CommandOutcome, CommandReport, ConfigReport,
-    ConfigValue, CoordinatedBatch, CoordinatedExchange, CoordinatedOutcome, CoordinatedPolicy,
-    CoordinatedSync, CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind,
-    ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport,
+    ConfigValue, CoordinatedBatch, CoordinatedChainUpdate, CoordinatedExchange, CoordinatedOutcome,
+    CoordinatedPolicy, CoordinatedSync, CutoverOutcome, DatabaseReport, DeactivateOutcome,
+    DryRunKind, ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport,
     PoolAdoptLegacyReport, PoolReinit, PoolReport, StrategyReport,
 };
 pub use strategy::{

@@ -145,6 +145,69 @@ pub async fn read_v2_pool_states(
     block: u64,
     max_in_flight: NonZeroUsize,
 ) -> ProviderResult<Vec<V2PoolState>> {
+    read_v2_pool_states_with_progress(
+        transport,
+        pools,
+        block,
+        max_in_flight,
+        &|_progress: V2SnapshotReadProgress| {},
+    )
+    .await
+}
+
+/// Which phase of a V2 snapshot read is reporting progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2SnapshotReadStage {
+    /// Reserves/identity/family reads.
+    States,
+    /// Solidly per-pair fee reads.
+    Fees,
+}
+
+impl V2SnapshotReadStage {
+    /// The console-facing stage name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::States => "states",
+            Self::Fees => "fees",
+        }
+    }
+}
+
+/// One subphase progress snapshot from a V2 state read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V2SnapshotReadProgress {
+    /// The phase currently reading.
+    pub stage: V2SnapshotReadStage,
+    /// Units completed in the phase.
+    pub done: u64,
+    /// Units expected in the phase.
+    pub total: u64,
+}
+
+/// Read many pairs at one block with a subphase progress callback.
+///
+/// # Errors
+///
+/// As [`read_v2_pool_states`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered state read reports states and fees progress at the same awaits"
+)]
+pub async fn read_v2_pool_states_with_progress<F: Fn(V2SnapshotReadProgress)>(
+    transport: &impl ContractRead,
+    pools: &[Address],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+    on_progress: &F,
+) -> ProviderResult<Vec<V2PoolState>> {
+    let pool_count = u64::try_from(pools.len()).unwrap_or(u64::MAX);
+    on_progress(V2SnapshotReadProgress {
+        stage: V2SnapshotReadStage::States,
+        done: 0,
+        total: pool_count,
+    });
     let mut calls = Vec::with_capacity(pools.len() * 5);
     for pool in pools {
         calls.extend([
@@ -166,6 +229,11 @@ pub async fn read_v2_pool_states(
             ),
         });
     }
+    on_progress(V2SnapshotReadProgress {
+        stage: V2SnapshotReadStage::States,
+        done: pool_count,
+        total: pool_count,
+    });
 
     let mut partials = Vec::with_capacity(pools.len());
     let mut fee_indexes = Vec::new();
@@ -215,6 +283,12 @@ pub async fn read_v2_pool_states(
     }
 
     if !fee_calls.is_empty() {
+        let fee_count = u64::try_from(fee_calls.len()).unwrap_or(u64::MAX);
+        on_progress(V2SnapshotReadProgress {
+            stage: V2SnapshotReadStage::Fees,
+            done: 0,
+            total: fee_count,
+        });
         let fee_outcomes =
             multicall3_batch_with_concurrency(transport, &fee_calls, Some(block), max_in_flight)
                 .await?;
@@ -235,6 +309,11 @@ pub async fn read_v2_pool_states(
                 "getFee(address,bool)",
             )?);
         }
+        on_progress(V2SnapshotReadProgress {
+            stage: V2SnapshotReadStage::Fees,
+            done: fee_count,
+            total: fee_count,
+        });
     }
     partials.into_iter().map(PendingV2State::finish).collect()
 }

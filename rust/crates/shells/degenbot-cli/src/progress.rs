@@ -36,6 +36,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod pool;
+
+use pool::{PoolEvent, PoolRenderer};
+
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::Context;
@@ -142,6 +146,7 @@ pub struct Painter {
     bar: Option<ProgressBar>,
     record: Option<Record>,
     status: Option<Status>,
+    pool: Option<PoolRenderer>,
 }
 
 impl std::fmt::Debug for Painter {
@@ -150,6 +155,7 @@ impl std::fmt::Debug for Painter {
             .field("bar", &self.bar)
             .field("record", &self.record.is_some())
             .field("status", &self.status.is_some())
+            .field("pool", &self.pool)
             .finish()
     }
 }
@@ -164,6 +170,7 @@ impl Painter {
             bar: target.map(bar_over),
             record: None,
             status: None,
+            pool: None,
         }
     }
 
@@ -175,17 +182,20 @@ impl Painter {
         let status = Some(Status {
             out: Mutex::new(Box::new(std::io::stderr())),
         });
+        let pool = Some(PoolRenderer::console());
         if std::io::stderr().is_terminal() {
             return Self {
                 bar: Some(bar_over(ProgressDrawTarget::stderr())),
                 record: None,
                 status,
+                pool,
             };
         }
         Self {
             bar: None,
             record: (!std::io::stdout().is_terminal()).then(record_over_stdout),
             status,
+            pool,
         }
     }
 
@@ -197,6 +207,7 @@ impl Painter {
             bar: None,
             record: None,
             status: None,
+            pool: None,
         }
     }
 
@@ -207,6 +218,7 @@ impl Painter {
             bar: None,
             record: Some(record_over(out)),
             status: None,
+            pool: None,
         }
     }
 
@@ -219,6 +231,7 @@ impl Painter {
             status: Some(Status {
                 out: Mutex::new(out),
             }),
+            pool: None,
         }
     }
 
@@ -226,7 +239,7 @@ impl Painter {
     /// redirected-stdout record, or the status lines).
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.bar.is_some() || self.record.is_some() || self.status.is_some()
+        self.bar.is_some() || self.record.is_some() || self.status.is_some() || self.pool.is_some()
     }
 
     /// Paint the bar at `percent` with `message`. A no-op when no draw target
@@ -276,6 +289,15 @@ impl Painter {
         if let Some(bar) = &self.bar {
             bar.finish_and_clear();
         }
+        if let Some(pool) = &self.pool {
+            pool.finish();
+        }
+    }
+
+    fn pool_event(&self, event: &PoolEvent) {
+        if let Some(pool) = &self.pool {
+            pool.handle_event(event);
+        }
     }
 }
 
@@ -305,6 +327,12 @@ impl<S: Subscriber> tracing_subscriber::Layer<S> for Layer {
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
+        if metadata.target() == POOL_TARGET {
+            if let Some(pool_event) = PoolEvent::from_fields(&fields) {
+                self.painter.pool_event(&pool_event);
+                return;
+            }
+        }
         if let Some(percent) = fields.progress_pct {
             self.painter
                 .chunk(percent, fields.chunk_end, fields.message.as_deref());
@@ -326,14 +354,37 @@ struct Fields {
 }
 
 impl Fields {
-    /// Record one status-line field, dropping the run-constant identity fields:
-    /// the console shows one run at a time and states its identity in the run's
-    /// own opening line.
+    /// Record one field in emission order. Status-line rendering drops the
+    /// run-constant identity fields; the pool-event parser reads them.
     fn push(&mut self, field: &tracing::field::Field, value: String) {
-        if matches!(field.name(), "chain_id" | "market_id") {
-            return;
-        }
         self.pairs.push((field.name().to_string(), value));
+    }
+
+    /// Look up one recorded field by name.
+    fn get(&self, name: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Parse one recorded unsigned field.
+    fn u64(&self, name: &str) -> Option<u64> {
+        self.get(name)?.parse().ok()
+    }
+
+    /// Parse one recorded signed field.
+    fn i64(&self, name: &str) -> Option<i64> {
+        self.get(name)?.parse().ok()
+    }
+
+    /// Parse one recorded boolean field.
+    fn bool(&self, name: &str) -> Option<bool> {
+        match self.get(name)? {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
     }
 
     /// The one-line status form of the event: its message, then every other
@@ -344,6 +395,9 @@ impl Fields {
         let message = self.message.as_ref()?;
         let mut line = message.clone();
         for (name, value) in &self.pairs {
+            if matches!(name.as_str(), "chain_id" | "market_id") {
+                continue;
+            }
             let _ = write!(line, " {name}={value}");
         }
         Some(line)
@@ -357,6 +411,14 @@ impl tracing::field::Visit for Fields {
             "chunk_end" => self.chunk_end = Some(value),
             _ => self.push(field, value.to_string()),
         }
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.push(field, value.to_string());
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
@@ -653,5 +715,119 @@ mod tests {
             lines.next().is_none(),
             "one line per committed chunk: {text}"
         );
+    }
+
+    #[test]
+    fn pool_progress_events_round_trip_from_tracing_fields() {
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let painter = Arc::new(super::Painter {
+            bar: None,
+            record: None,
+            status: None,
+            pool: Some(super::PoolRenderer::with_capture(
+                Arc::clone(&captured),
+                std::time::Duration::ZERO,
+            )),
+        });
+        let subscriber = tracing_subscriber::registry().with(Layer::new(Arc::clone(&painter)));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: POOL_TARGET,
+                pool_event = "run_start",
+                mode = "one-shot",
+                target = "latest",
+                chains = %"1",
+                "pool update: run start"
+            );
+            tracing::info!(
+                target: POOL_TARGET,
+                pool_event = "chain_start",
+                chain_id = 1i64,
+                mode = "one-shot",
+                target = "latest",
+                "pool update: chain start"
+            );
+            tracing::info!(
+                target: POOL_TARGET,
+                pool_event = "exchange_start",
+                chain_id = 1i64,
+                exchange_id = 7i64,
+                exchange = "uniswap_v4",
+                "pool update: exchange start"
+            );
+            tracing::info!(
+                target: POOL_TARGET,
+                pool_event = "catch_up_start",
+                chain_id = 1i64,
+                exchange_id = 7i64,
+                exchange = "uniswap_v4",
+                from_block = 100u64,
+                through_block = 300u64,
+                head_block = 500u64,
+                "pool update: catch-up start"
+            );
+            tracing::info!(
+                target: POOL_TARGET,
+                pool_event = "catch_up_commit",
+                chain_id = 1i64,
+                exchange_id = 7i64,
+                exchange = "uniswap_v4",
+                through_block = 300u64,
+                head_block = 500u64,
+                complete = false,
+                "pool update: catch-up commit"
+            );
+        });
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("pool update · chain 1 · one-shot · target latest"));
+        assert!(text.contains("catch-up  uniswap_v4"));
+        assert!(text.contains("50%"), "missing percent in log: {text}");
+        painter.finish();
+    }
+
+    #[test]
+    fn core_progress_emitters_round_trip_through_the_layer() {
+        use degenbot_cli_core::pool_progress as emit;
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let painter = Arc::new(super::Painter {
+            bar: None,
+            record: None,
+            status: None,
+            pool: Some(super::PoolRenderer::with_capture(
+                Arc::clone(&captured),
+                std::time::Duration::ZERO,
+            )),
+        });
+        let subscriber = tracing_subscriber::registry().with(Layer::new(Arc::clone(&painter)));
+        tracing::subscriber::with_default(subscriber, || {
+            emit::run_start("one-shot", "latest", &[1]);
+            emit::chain_prepare(1, "latest");
+            emit::chain_prepared(1);
+            emit::chain_start(1, "one-shot", "latest");
+            emit::exchange_start(1, 7, "uniswap_v4");
+            emit::census_progress(1, 7, "uniswap_v4", 50, 100);
+            emit::census_done(1, 7, "uniswap_v4", 100, 0);
+            emit::catch_up_start(1, 7, "uniswap_v4", 100, 300, 500);
+            emit::catch_up_commit(1, 7, "uniswap_v4", 300, 500, false);
+            emit::snapshot_start(1, 7, "uniswap_v4", 500, 19, 100, 20, 80);
+            emit::snapshot_read(1, 500, "bitmap", 5, 10);
+            emit::snapshot_commit(1, 7, "uniswap_v4", 500, 19, 1_500);
+            emit::snapshot_abort(1, 7, "uniswap_v4", 500, 1, 100, "PrunedState");
+            emit::state(1, 7, "uniswap_v4", 100, 40, 60, 60);
+            emit::idle(1, 7, "uniswap_v4", 500);
+            emit::exchange_done(1, 7, "uniswap_v4", "complete", 5_000, 100, 100, 0);
+            emit::chain_done(1, "complete", 5_100, 100, 100, 0);
+        });
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("pool update · chain 1 · one-shot · target latest"));
+        assert!(text.contains("census  uniswap_v4  50 / 100 factories"));
+        assert!(text.contains("catch-up  uniswap_v4"));
+        assert!(text.contains("bitmap words 5 / 10"));
+        assert!(text.contains("✓ snapshot uniswap_v4 · 19 pool(s) at pin 500"));
+        assert!(text.contains("✗ snapshot uniswap_v4 · 1 pool(s) aborted at pin 500"));
+        assert!(text.contains("✓ uniswap_v4 · 100 / 100 pool(s) ready"));
+        assert!(text.contains("✓ chain 1 · complete · 100 / 100 pool(s) ready"));
+        painter.finish();
     }
 }

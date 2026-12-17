@@ -32,6 +32,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use alloy::primitives::B256;
 use degenbot_db::sync::pool_sync::{ScanFrontier, ScanFrontierAdvance, ScanFrontierOrigin};
@@ -44,6 +45,7 @@ use degenbot_db::{DbError, PoolUpdaterDb};
 use rusqlite::Connection;
 use thiserror::Error;
 
+use crate::progress::Identity as ProgressIdentity;
 use crate::scan_spool::{ScanSpool, ScanSpoolCodec, SpoolSubjectKey, DEFAULT_SPOOL_MEMORY_BUDGET};
 
 /// A family's write surface inside the coordinator's transaction: an
@@ -1793,6 +1795,8 @@ pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
     /// Whether the stored frontier was canonical-verified by the latest
     /// catch-up pass.
     last_frontier_canonical: bool,
+    /// The exchange identity progress events carry, when a driver attached one.
+    progress: Option<ProgressIdentity>,
 }
 
 /// The baseline a coordinator pass verified as canonical and anchored on.
@@ -1854,7 +1858,39 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             verified_baseline_anchor: None,
             baseline_scan_floor: None,
             last_frontier_canonical: false,
+            progress: None,
         })
+    }
+
+    /// Attach the exchange identity the console progress events name.
+    #[must_use]
+    pub fn with_progress_identity(
+        mut self,
+        chain_id: i64,
+        exchange_id: i64,
+        exchange: impl Into<String>,
+    ) -> Self {
+        self.progress = Some(ProgressIdentity::new(chain_id, exchange_id, exchange));
+        self
+    }
+
+    /// Emit the durable derived counts after one coordinator step.
+    pub(crate) fn emit_state(&self, view: &SyncReportView) {
+        if let Some(progress) = &self.progress {
+            progress.state(
+                view.total(),
+                view.ready(),
+                view.pending(),
+                view.incomplete_count(),
+            );
+        }
+    }
+
+    /// Emit that this exchange reached an idle canonical head.
+    pub(crate) fn emit_idle(&self, head: u64) {
+        if let Some(progress) = &self.progress {
+            progress.idle(head);
+        }
     }
 
     /// The exchange this coordinator serves.
@@ -2393,6 +2429,13 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         self.trace.extend(outcome.traces);
         self.commit_verified_scan_from(Some(scanned_from));
         self.last_frontier_canonical = true;
+        if let Some(progress) = &self.progress {
+            progress.catch_up_commit(
+                through.block_number(),
+                head.block_number(),
+                complete_on_success,
+            );
+        }
         let _ = (
             outcome.discoveries,
             outcome.advancing,
@@ -2834,6 +2877,14 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             }
             let baseline_anchored = self.verified_baseline_anchor.is_some();
             let empty_live: BTreeMap<PoolSubject, StoredCursor> = BTreeMap::new();
+            if let Some(progress) = &self.progress {
+                let scanned_from = if after_block == 0 {
+                    0
+                } else {
+                    after_block.saturating_add(1)
+                };
+                progress.catch_up_start(scanned_from, head.block_number(), head.block_number());
+            }
             if let Some(pass) = self.run_spooled_window(
                 after_block,
                 head,
@@ -2883,6 +2934,9 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             self.apply_scan(&empty, events, head, head, &frontier)?;
             self.commit_verified_scan_from(scanned_from);
             self.last_frontier_canonical = true;
+            if let Some(progress) = &self.progress {
+                progress.catch_up_commit(head.block_number(), head.block_number(), true);
+            }
             return Ok(CatchUpPass {
                 head,
                 complete: true,
@@ -2943,6 +2997,14 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             .map(|cursor| (cursor.subject(), cursor))
             .collect();
         let live_subjects: Vec<PoolSubject> = live.iter().map(StoredCursor::subject).collect();
+        if let Some(progress) = &self.progress {
+            let scanned_from = if after_block == 0 {
+                0
+            } else {
+                after_block.saturating_add(1)
+            };
+            progress.catch_up_start(scanned_from, through.block_number(), head.block_number());
+        }
         if let Some(pass) = self.run_spooled_window(
             after_block,
             through,
@@ -3007,6 +3069,13 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         self.apply_scan(&by_subject, events, through, head, &frontier)?;
         self.commit_verified_scan_from(scanned_from);
         self.last_frontier_canonical = true;
+        if let Some(progress) = &self.progress {
+            progress.catch_up_commit(
+                through.block_number(),
+                head.block_number(),
+                catch_up_complete,
+            );
+        }
         Ok(CatchUpPass {
             head,
             complete: catch_up_complete,
@@ -3395,16 +3464,30 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             });
         }
         self.store.begin_snapshot(&pending)?;
+        let started = Instant::now();
+        if let Some(progress) = &self.progress {
+            let (total, ready, pending_count) = self.store.report().map_or((0, 0, 0), |view| {
+                (view.total(), view.ready(), view.pending())
+            });
+            progress.snapshot_start(
+                pin.block_number(),
+                u64::try_from(pending.len()).unwrap_or(u64::MAX),
+                total,
+                ready,
+                pending_count,
+            );
+        }
         let reads = match self.adapter.read_snapshot(pin, &pending) {
             Ok(reads) => reads,
             Err(AdapterError::PrunedState) => {
-                return self.abort_batch(pin, &pending, AbortReason::PrunedState);
+                return self.abort_batch(pin, &pending, AbortReason::PrunedState, started);
             }
             Err(error) => {
                 self.abort_batch_quietly(
                     pin,
                     &pending,
                     AbortReason::PersistFailed(error.to_string()),
+                    started,
                 )?;
                 return Err(error.into());
             }
@@ -3412,7 +3495,12 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         for read in &reads {
             if read.pin_used() != pin {
                 let actual = read.pin_used();
-                self.abort_batch_quietly(pin, &pending, AbortReason::PinMismatch { actual })?;
+                self.abort_batch_quietly(
+                    pin,
+                    &pending,
+                    AbortReason::PinMismatch { actual },
+                    started,
+                )?;
                 return Err(CoordinatorError::PinMismatch {
                     expected: pin,
                     actual,
@@ -3423,7 +3511,12 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             reads.iter().map(SnapshotRead::subject).collect();
         let pending_set: BTreeSet<PoolSubject> = pending.iter().copied().collect();
         if read_subjects != pending_set || reads.len() != pending.len() {
-            self.abort_batch_quietly(pin, &pending, AbortReason::SnapshotSubjectsMismatch)?;
+            self.abort_batch_quietly(
+                pin,
+                &pending,
+                AbortReason::SnapshotSubjectsMismatch,
+                started,
+            )?;
             return Err(CoordinatorError::SnapshotSubjectsMismatch);
         }
         let canonical = match self.adapter.canonical_hash_at(pin.block_number()) {
@@ -3438,12 +3531,18 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                     pin,
                     &pending,
                     AbortReason::PersistFailed(error.to_string()),
+                    started,
                 )?;
                 return Err(error.into());
             }
         };
         if canonical != pin.block_hash() {
-            self.abort_batch_quietly(pin, &pending, AbortReason::PinReorg { actual: canonical })?;
+            self.abort_batch_quietly(
+                pin,
+                &pending,
+                AbortReason::PinReorg { actual: canonical },
+                started,
+            )?;
             return Err(CoordinatorError::PinReorg {
                 pin,
                 actual: canonical,
@@ -3467,21 +3566,29 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
                         pin,
                         &pending,
                         AbortReason::PersistFailed(other.to_string()),
+                        started,
                     )?;
                     return Err(other);
                 }
             };
             if matches!(adapter_error, AdapterError::PrunedState) {
-                return self.abort_batch(pin, &pending, AbortReason::PrunedState);
+                return self.abort_batch(pin, &pending, AbortReason::PrunedState, started);
             }
             let reason = AbortReason::PersistFailed(adapter_error.to_string());
-            self.abort_batch_quietly(pin, &pending, reason)?;
+            self.abort_batch_quietly(pin, &pending, reason, started)?;
             return Err(adapter_error.into());
         }
         self.trace.push(CoordinatorTrace::SnapshotCommitted {
             pin,
             subjects: pending.clone(),
         });
+        if let Some(progress) = &self.progress {
+            progress.snapshot_commit(
+                pin.block_number(),
+                u64::try_from(pending.len()).unwrap_or(u64::MAX),
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+        }
         // B4-C2: the committed snapshot is state at the pin, so it already
         // includes every event each discarded position named. The guards
         // those discards raised have done their work and must not outlive
@@ -3505,8 +3612,9 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         pin: BlockCoordinate,
         pending: &[PoolSubject],
         reason: AbortReason,
+        started: Instant,
     ) -> Result<StepOutcome, CoordinatorError> {
-        self.abort_batch_quietly(pin, pending, reason.clone())?;
+        self.abort_batch_quietly(pin, pending, reason.clone(), started)?;
         Ok(StepOutcome::SnapshotAborted { pin, reason })
     }
 
@@ -3515,6 +3623,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         pin: BlockCoordinate,
         pending: &[PoolSubject],
         reason: AbortReason,
+        started: Instant,
     ) -> Result<(), CoordinatorError> {
         self.store.mark_resnapshot_required(pending)?;
         self.trace.push(CoordinatorTrace::SnapshotBatchAborted {
@@ -3525,8 +3634,16 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         self.trace
             .push(CoordinatorTrace::PoolsMarkedResnapshotRequired {
                 subjects: pending.to_vec(),
-                reason: ResnapshotReason::BatchAborted(reason),
+                reason: ResnapshotReason::BatchAborted(reason.clone()),
             });
+        if let Some(progress) = &self.progress {
+            progress.snapshot_abort(
+                pin.block_number(),
+                u64::try_from(pending.len()).unwrap_or(u64::MAX),
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                &format!("{reason:?}"),
+            );
+        }
         Ok(())
     }
 }

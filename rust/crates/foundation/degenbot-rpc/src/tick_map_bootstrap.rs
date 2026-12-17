@@ -122,8 +122,92 @@ pub async fn fetch_tick_maps(
     block: u64,
     max_in_flight: NonZeroUsize,
 ) -> ProviderResult<Vec<LiquidityMap>> {
-    let bounds = read_initialized_bounds(transport, pools, block, max_in_flight).await?;
+    fetch_tick_maps_with_progress(
+        transport,
+        pools,
+        block,
+        max_in_flight,
+        &|_progress: V3SnapshotReadProgress| {},
+    )
+    .await
+}
 
+/// Which phase of a V3 snapshot read is reporting progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V3SnapshotReadStage {
+    /// Slot0/liquidity bounds reads.
+    Bounds,
+    /// Tick-bitmap word reads.
+    Bitmap,
+    /// Initialized tick reads.
+    Ticks,
+}
+
+impl V3SnapshotReadStage {
+    /// The console-facing stage name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bounds => "bounds",
+            Self::Bitmap => "bitmap",
+            Self::Ticks => "ticks",
+        }
+    }
+}
+
+/// One subphase progress snapshot from a V3 tick-map read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V3SnapshotReadProgress {
+    /// The phase currently reading.
+    pub stage: V3SnapshotReadStage,
+    /// Units completed in the phase.
+    pub done: u64,
+    /// Units expected in the phase, or `None` while the denominator is unknown.
+    pub total: Option<u64>,
+}
+
+/// Read complete V3 tick maps with a subphase progress callback.
+///
+/// # Errors
+///
+/// As [`fetch_tick_maps`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered tick-map read reports bounds, bitmap, and tick progress at the same awaits"
+)]
+pub async fn fetch_tick_maps_with_progress<F: Fn(V3SnapshotReadProgress)>(
+    transport: &impl ContractRead,
+    pools: &[(Address, i32)],
+    block: u64,
+    max_in_flight: NonZeroUsize,
+    on_progress: &F,
+) -> ProviderResult<Vec<LiquidityMap>> {
+    let pool_count = u64::try_from(pools.len()).unwrap_or(u64::MAX);
+    on_progress(V3SnapshotReadProgress {
+        stage: V3SnapshotReadStage::Bounds,
+        done: 0,
+        total: Some(pool_count),
+    });
+    let bounds = read_initialized_bounds(transport, pools, block, max_in_flight).await?;
+    on_progress(V3SnapshotReadProgress {
+        stage: V3SnapshotReadStage::Bounds,
+        done: pool_count,
+        total: Some(pool_count),
+    });
+    let total_bitmap_words = u64::try_from(
+        bounds
+            .iter()
+            .filter_map(|bound| bound.map(|(low, high)| i32::from(high) - i32::from(low) + 1))
+            .sum::<i32>(),
+    )
+    .unwrap_or(u64::MAX);
+    let mut bitmap_words_done = 0u64;
+    let mut ticks_read = 0u64;
+    on_progress(V3SnapshotReadProgress {
+        stage: V3SnapshotReadStage::Bitmap,
+        done: 0,
+        total: Some(total_bitmap_words),
+    });
     let mut bitmaps: Vec<HashMap<i32, U256>> = (0..pools.len()).map(|_| HashMap::new()).collect();
     let mut ticks: Vec<HashMap<i32, TickInfo>> = (0..pools.len()).map(|_| HashMap::new()).collect();
     let mut tick_keys = Vec::with_capacity(READ_WAVE_CALL_BUDGET);
@@ -143,6 +227,7 @@ pub async fn fetch_tick_maps(
         if word_calls.is_empty() {
             continue;
         }
+        let wave_words = u64::try_from(word_calls.len()).unwrap_or(u64::MAX);
         let word_outcomes =
             multicall3_batch_with_concurrency(transport, &word_calls, Some(block), max_in_flight)
                 .await?;
@@ -165,13 +250,45 @@ pub async fn fetch_tick_maps(
             for tick in initialized_ticks(word_key, bitmap, *tick_spacing)? {
                 tick_keys.push((*index, *pool, tick));
                 if tick_keys.len() == READ_WAVE_CALL_BUDGET {
+                    let batch = u64::try_from(tick_keys.len()).unwrap_or(u64::MAX);
+                    on_progress(V3SnapshotReadProgress {
+                        stage: V3SnapshotReadStage::Ticks,
+                        done: ticks_read,
+                        total: None,
+                    });
                     flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight)
                         .await?;
+                    ticks_read = ticks_read.saturating_add(batch);
+                    on_progress(V3SnapshotReadProgress {
+                        stage: V3SnapshotReadStage::Ticks,
+                        done: ticks_read,
+                        total: None,
+                    });
                 }
             }
         }
+        bitmap_words_done = bitmap_words_done.saturating_add(wave_words);
+        on_progress(V3SnapshotReadProgress {
+            stage: V3SnapshotReadStage::Bitmap,
+            done: bitmap_words_done,
+            total: Some(total_bitmap_words),
+        });
     }
-    flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight).await?;
+    if !tick_keys.is_empty() {
+        let batch = u64::try_from(tick_keys.len()).unwrap_or(u64::MAX);
+        on_progress(V3SnapshotReadProgress {
+            stage: V3SnapshotReadStage::Ticks,
+            done: ticks_read,
+            total: Some(ticks_read.saturating_add(batch)),
+        });
+        flush_tick_wave(transport, &mut tick_keys, &mut ticks, block, max_in_flight).await?;
+        ticks_read = ticks_read.saturating_add(batch);
+        on_progress(V3SnapshotReadProgress {
+            stage: V3SnapshotReadStage::Ticks,
+            done: ticks_read,
+            total: Some(ticks_read),
+        });
+    }
 
     Ok(pools
         .iter()

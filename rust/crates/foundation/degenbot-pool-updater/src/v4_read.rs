@@ -50,7 +50,9 @@ use degenbot_rpc::abi::{ContractRead, V4Slot0};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::liquidity_verifier::LiquidityMap;
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_rpc::v4_tick_map_bootstrap::{fetch_v4_snapshots, V4PoolSnapshot, V4PoolSnapshotSpec};
+use degenbot_rpc::v4_tick_map_bootstrap::{
+    fetch_v4_snapshots_with_progress, V4PoolSnapshot, V4PoolSnapshotSpec, V4SnapshotReadProgress,
+};
 use hashbrown::HashMap;
 use rusqlite::Connection;
 
@@ -58,6 +60,7 @@ use crate::coordinator::{
     AdapterError, PoolSyncAdapter, PoolSyncEvent, ScanReceipt, SnapshotRead,
     DISCOVERY_LOOKBACK_BLOCKS,
 };
+use crate::progress;
 use crate::scan_spool::{ScanSpool, ScanSpoolCodec, SpoolSubjectKey};
 use crate::v4_batch::{persist_v4_snapshot, V4SnapshotWrite};
 use degenbot_db::sync::PoolSyncTransaction;
@@ -803,11 +806,23 @@ where
         let specs: Vec<V4PoolSnapshotSpec> = identities.iter().map(V4ReadIdentity::spec).collect();
         let snapshots = {
             let lane = PinnedLane::new(&self.provider, pin);
-            let read = bridged_block_on(fetch_v4_snapshots(
+            let chain_id = i64::try_from(self.chain_id).unwrap_or(0);
+            let pin_number = pin.block_number();
+            let on_progress = |update: V4SnapshotReadProgress| {
+                progress::snapshot_read(
+                    chain_id,
+                    pin_number,
+                    update.stage.as_str(),
+                    update.done,
+                    update.total.unwrap_or(0),
+                );
+            };
+            let read = bridged_block_on(fetch_v4_snapshots_with_progress(
                 &lane,
                 &specs,
-                pin.block_number(),
+                pin_number,
                 self.plan.max_in_flight(),
+                &on_progress,
             ))
             .map_err(|error| classify(&error))?;
             // Every subcall stated the pin, and there was at least one: a

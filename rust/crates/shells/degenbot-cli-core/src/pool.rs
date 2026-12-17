@@ -16,8 +16,9 @@
 use std::future::Future;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
@@ -40,7 +41,9 @@ use degenbot_pool_updater::migration::adoption::{
     resolution_report, validate_marker, verify_marker_canonical, whole_run_report, AdoptionReport,
     Refusal, ResolutionReportCounts,
 };
-use degenbot_pool_updater::{verify_liquidity_map_on_chain, RunError, DEFAULT_FOLLOW_POLL_MS};
+use degenbot_pool_updater::{
+    progress, verify_liquidity_map_on_chain, RunError, DEFAULT_FOLLOW_POLL_MS,
+};
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
 use crate::block::{resolve_block_target, BlockTag, BlockTargetRequest, ToBlockSpec};
@@ -49,8 +52,8 @@ use crate::context::CliContext;
 use crate::error::{CliError, PoolUpdateFailure};
 use crate::prompt::{PromptPlan, Prompter};
 use crate::report::{
-    AdoptionBaselineReport, AdoptionRefusalReport, AdoptionResolutionReport, PoolAdoptLegacyReport,
-    PoolReinit, PoolReport,
+    AdoptionBaselineReport, AdoptionRefusalReport, AdoptionResolutionReport,
+    CoordinatedChainUpdate, PoolAdoptLegacyReport, PoolReinit, PoolReport,
 };
 
 /// The RPC retry budget the verify arm's spot reads use.
@@ -82,7 +85,9 @@ impl PoolFamily {
 /// The `pool` command group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolCommand {
-    /// Advance every active exchange's liquidity state.
+    /// Advance every active exchange's liquidity state: all chains with active
+    /// exchanges by default, or only the chain named by an explicit
+    /// `--chain-id` CLI option.
     Update {
         /// Follow every active exchange until cooperative cancellation.
         follow: bool,
@@ -712,7 +717,25 @@ fn adopt_legacy_resolution(
     Ok(PoolReport::AdoptLegacy(map_adoption_report(report)))
 }
 
-/// `pool update`.
+/// One chain's resolved inputs for a `pool update` run.
+#[derive(Debug, Clone)]
+struct PreparedChainUpdate {
+    chain_id: i64,
+    rpc_url: String,
+    requested: Option<u64>,
+    mode: &'static str,
+    target: String,
+}
+
+/// One chain's completed `pool update` result, before report assembly.
+struct ChainUpdate {
+    chain_id: i64,
+    sync: crate::report::CoordinatedSync,
+    verified: Option<degenbot_db::VerificationPass>,
+}
+
+/// `pool update`: every chain with an active exchange by default, or exactly the
+/// chain named by an explicit `--chain-id` CLI option.
 fn update(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
@@ -728,25 +751,183 @@ fn update(
             .to_string(),
         ));
     }
+    if to_block.is_some() {
+        // Validate the request syntax before any chain resolution or RPC read.
+        let _ = BlockTargetRequest::parse(to_block)?;
+    }
     let database_path = ctx.database_path()?.value;
-    let chain_id = ctx.chain_id()?.value;
-    let rpc_url = ctx.node_request_uri()?.value;
     // Self-serve registration: every supported exchange pair not found in the
     // DB registers inactive, so the update never depends on prior CREATEs.
     crate::registrations::ensure_supported_registrations(&database_path)?;
+    let cancel_flag = cancel.flag();
+    let mode = if follow { "follow" } else { "one-shot" };
+    let target_label = update_target_label(follow, to_block);
+
+    if ctx.has_explicit_chain_id() {
+        let chain_id = ctx.chain_id()?.value;
+        let chain = i64::try_from(chain_id).map_err(|_| {
+            CliError::InvalidArgument(format!("chain id {chain_id} is out of range"))
+        })?;
+        progress::run_start(mode, &target_label, &[chain]);
+        progress::chain_prepare(chain, &target_label);
+        let prepared = prepare_chain_update(ctx, chain_id, follow, to_block)?;
+        progress::chain_prepared(chain);
+        let update =
+            execute_prepared_chain(&prepared, &database_path, follow, cancel_flag.as_ref())?;
+        return Ok(PoolReport::UpdatedCoordinated {
+            chain_id: update.chain_id,
+            sync: update.sync,
+            verified: update.verified,
+        });
+    }
+
+    let (database, _schema_state) = PoolUpdaterDb::open_read_only(&database_path)?;
+    let chain_ids = database.active_exchange_chain_ids()?;
+    drop(database);
+    if chain_ids.is_empty() {
+        return Ok(PoolReport::UpdatedAllChains { chains: Vec::new() });
+    }
+    progress::run_start(mode, &target_label, &chain_ids);
+    let mut prepared = Vec::with_capacity(chain_ids.len());
+    for chain_id in chain_ids {
+        let chain_id_u64 = chain_u64(chain_id)?;
+        progress::chain_prepare(chain_id, &target_label);
+        prepared.push(prepare_chain_update(ctx, chain_id_u64, follow, to_block)?);
+        progress::chain_prepared(chain_id);
+    }
+    if prepared.len() == 1 {
+        let update =
+            execute_prepared_chain(&prepared[0], &database_path, follow, cancel_flag.as_ref())?;
+        return Ok(PoolReport::UpdatedCoordinated {
+            chain_id: update.chain_id,
+            sync: update.sync,
+            verified: update.verified,
+        });
+    }
+
+    let results = if follow {
+        execute_prepared_chains_follow(&prepared, &database_path, &cancel_flag)
+    } else {
+        prepared
+            .iter()
+            .map(|chain| execute_prepared_chain(chain, &database_path, false, cancel_flag.as_ref()))
+            .collect()
+    };
+    let mut chains = Vec::with_capacity(results.len());
+    let mut first_error = None;
+    for result in results {
+        match result {
+            Ok(update) => chains.push(CoordinatedChainUpdate {
+                chain_id: update.chain_id,
+                sync: update.sync,
+                verified: update.verified,
+            }),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(PoolReport::UpdatedAllChains { chains })
+}
+
+/// Convert a DB chain id back to the resolved console chain id type.
+fn chain_u64(chain_id: i64) -> Result<u64, CliError> {
+    u64::try_from(chain_id)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))
+}
+
+/// Resolve one chain's node URI and one-shot target — both before any provider
+/// build or DB write, so a malformed target or missing endpoint fails first.
+fn prepare_chain_update(
+    ctx: &CliContext<'_>,
+    chain_id: u64,
+    follow: bool,
+    to_block: Option<&str>,
+) -> Result<PreparedChainUpdate, CliError> {
+    let chain = i64::try_from(chain_id)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
+    let rpc_url = ctx.node_request_uri_for(chain_id)?.value;
     let requested = if follow {
         None
     } else {
         requested_stop(to_block, &rpc_url)?
     };
-    let chain = i64::try_from(chain_id)
-        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
-    // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
-    // construction — ONE build per run on the shared runtime — and the driver
-    // only injects it. A build failure is the coordinated run's own transport
-    // failure report.
+    Ok(PreparedChainUpdate {
+        chain_id: chain,
+        rpc_url,
+        requested,
+        mode: if follow { "follow" } else { "one-shot" },
+        target: update_target_label(follow, to_block),
+    })
+}
+
+/// The operator-facing target spelling the progress header carries.
+fn update_target_label(follow: bool, to_block: Option<&str>) -> String {
+    if follow {
+        "follow".to_string()
+    } else {
+        to_block.unwrap_or("head").to_string()
+    }
+}
+
+/// The operator-facing outcome label for one finished chain.
+fn progress_outcome_label(outcome: &crate::report::CoordinatedOutcome) -> &'static str {
+    use crate::report::CoordinatedOutcome;
+    match outcome {
+        CoordinatedOutcome::Complete => "complete",
+        CoordinatedOutcome::Cancelled => "cancelled",
+        CoordinatedOutcome::NoActiveExchanges => "no_active_exchanges",
+        CoordinatedOutcome::StepBudget { .. } => "step_budget",
+        CoordinatedOutcome::DiscoveryIncomplete { .. } => "discovery_incomplete",
+    }
+}
+
+/// Build the transport and run one chain's coordinated update.
+///
+/// The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
+/// construction — ONE build per chain on the shared runtime — and the driver
+/// only injects it. A build failure is the coordinated run's own transport
+/// failure report.
+fn execute_prepared_chain(
+    prepared: &PreparedChainUpdate,
+    database_path: &Path,
+    follow: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<ChainUpdate, CliError> {
+    let chain = prepared.chain_id;
+    let started = Instant::now();
+    progress::chain_start(chain, prepared.mode, &prepared.target);
+    let result = run_prepared_chain(prepared, database_path, follow, cancel_flag);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match &result {
+        Ok(update) => progress::chain_done(
+            chain,
+            progress_outcome_label(&update.sync.outcome),
+            elapsed_ms,
+            update.sync.ready,
+            update.sync.total,
+            update.sync.incomplete_count(),
+        ),
+        Err(_) => progress::chain_done(chain, "failed", elapsed_ms, 0, 0, 0),
+    }
+    result
+}
+
+fn run_prepared_chain(
+    prepared: &PreparedChainUpdate,
+    database_path: &Path,
+    follow: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<ChainUpdate, CliError> {
+    let chain = prepared.chain_id;
+    let rpc_url = &prepared.rpc_url;
     let provider = match shared_runtime_block_on(async {
-        degenbot_rpc::provider::AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
+        degenbot_rpc::provider::AlloyProvider::new(rpc_url, RPC_MAX_RETRIES).await
     }) {
         Ok(Ok(provider)) => provider,
         Ok(Err(err)) => {
@@ -756,27 +937,27 @@ fn update(
                 rpc_url: rpc_url.clone(),
                 message: format!(
                     "the run's transport could not be built: {error}{}",
-                    crate::coordinated::read_only_state_lines(&database_path, chain)
+                    crate::coordinated::read_only_state_lines(database_path, chain)
                 ),
             });
         }
         Err(cli_err) => return Err(cli_err),
     };
-    let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
+    let (database, _schema_state) = PoolUpdaterDb::open(database_path)?;
     let sync = crate::coordinated::run_coordinated_update(
         &database,
         provider,
         chain,
-        &rpc_url,
-        requested,
+        rpc_url,
+        prepared.requested,
         follow,
         POOL_FOLLOW_POLL_INTERVAL,
-        &cancel.flag(),
+        cancel_flag,
     )?;
     match sync.outcome {
         // A cancel is a terminal outcome the operator asked for, not a failure:
         // the committed batches stay durable and the report says what is left.
-        crate::report::CoordinatedOutcome::Cancelled => Ok(PoolReport::UpdatedCoordinated {
+        crate::report::CoordinatedOutcome::Cancelled => Ok(ChainUpdate {
             chain_id: chain,
             sync,
             verified: None,
@@ -798,13 +979,49 @@ fn update(
         }),
         _ => {
             let verified = database.trust_mark(chain)?;
-            Ok(PoolReport::UpdatedCoordinated {
+            Ok(ChainUpdate {
                 chain_id: chain,
                 sync,
                 verified,
             })
         }
     }
+}
+
+/// Follow every prepared chain concurrently until cooperative cancel. A chain
+/// failure cancels its siblings so no follower outlives the failed invocation.
+fn execute_prepared_chains_follow(
+    prepared: &[PreparedChainUpdate],
+    database_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Vec<Result<ChainUpdate, CliError>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter()
+            .map(|chain| {
+                let chain = chain.clone();
+                let database_path = database_path.to_path_buf();
+                let cancel_flag = Arc::clone(cancel_flag);
+                scope.spawn(move || {
+                    let result =
+                        execute_prepared_chain(&chain, &database_path, true, cancel_flag.as_ref());
+                    if result.is_err() {
+                        cancel_flag.store(true, Ordering::Release);
+                    }
+                    result
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(CliError::InvalidArgument(
+                    "a multi-chain pool update worker thread panicked".to_string(),
+                )),
+            })
+            .collect()
+    })
 }
 
 /// The operator spelling of a coordinated outcome that stopped short.

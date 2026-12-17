@@ -150,6 +150,15 @@ impl<'a> CliContext<'a> {
         Ok(resolved)
     }
 
+    /// Whether the operator explicitly passed `--chain-id` on the command line
+    /// (the CLI-override layer only, never an environment or config default).
+    #[must_use]
+    pub fn has_explicit_chain_id(&self) -> bool {
+        self.chain_id
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+    }
+
     /// Resolve the session chain id: `--chain-id` > `DEGENBOT_DEFAULT_CHAIN_ID`
     /// > `session.chain_id`.
     ///

@@ -27,7 +27,9 @@ use degenbot_db::sync::{
 };
 use degenbot_db::{DbError, PoolUpdaterDb};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
-use degenbot_rpc::factory_enumeration::{enumerate_factory_pools, FactoryEnumerator};
+use degenbot_rpc::factory_enumeration::{
+    enumerate_factory_pools_with, EnumerationOutcome, FactoryEnumerator,
+};
 use degenbot_rpc::provider::AlloyProvider;
 use hashbrown::HashMap;
 use thiserror::Error;
@@ -38,6 +40,7 @@ use crate::coordinator::{
 };
 use crate::family_sync::{V2AdapterSpec, V2PoolAdapter, V3AdapterSpec, V3PoolAdapter};
 use crate::fetch::PoolFamily;
+use crate::progress;
 use crate::spec::ExchangeSpec;
 use crate::v4_events::key_from_row;
 use crate::v4_events::V4PoolEvents;
@@ -378,7 +381,9 @@ fn run_exchange_with_fence<'db>(
     plan: V4SnapshotReadPlan,
     fence: &CoordinatorFence<'db>,
 ) -> Result<CoordinatorRunReport, CoordinatorRunError> {
-    match exchange.family {
+    let started = Instant::now();
+    progress::exchange_start(exchange.chain_id, exchange.id, &exchange.name);
+    let result = match exchange.family {
         PoolFamily::V4 => run_v4(db, provider, exchange, ceiling, cancel, plan, fence),
         PoolFamily::V2 => run_v2(
             db,
@@ -403,6 +408,39 @@ fn run_exchange_with_fence<'db>(
         PoolFamily::V3 | PoolFamily::AerodromeV3 => {
             run_v3(db, provider, exchange, ceiling, cancel, plan, fence)
         }
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match &result {
+        Ok(report) => progress::exchange_done(
+            exchange.chain_id,
+            exchange.id,
+            &exchange.name,
+            run_stop_label(&report.stop),
+            elapsed_ms,
+            report.view.ready(),
+            report.view.total(),
+            report.view.incomplete_count(),
+        ),
+        Err(_) => progress::exchange_done(
+            exchange.chain_id,
+            exchange.id,
+            &exchange.name,
+            "failed",
+            elapsed_ms,
+            0,
+            0,
+            0,
+        ),
+    }
+    result
+}
+
+fn run_stop_label(stop: &RunStop) -> &'static str {
+    match stop {
+        RunStop::Complete => "complete",
+        RunStop::Cancelled => "cancelled",
+        RunStop::StepBudget { .. } => "step_budget",
+        RunStop::DiscoveryIncomplete { .. } => "discovery_incomplete",
     }
 }
 
@@ -710,8 +748,10 @@ where
     let fence = begin_fence(db, exchanges, None, true)?;
     let result = (|| -> Result<Vec<CoordinatorRunReport>, CoordinatorRunError> {
         let mut members: Vec<ChainForeverMember<'db, 'ctx>> = Vec::with_capacity(exchanges.len());
+        let run_started = Instant::now();
         for exchange in exchanges {
             let projection = exchange_projection(db, exchange)?;
+            progress::exchange_start(exchange.chain_id, exchange.id, &exchange.name);
             let member = match exchange.family {
                 PoolFamily::V4 => {
                     let (coordinator, context) =
@@ -796,6 +836,19 @@ where
         let mut reports = Vec::with_capacity(members.len());
         for member in &members {
             reports.push(member.report(stop.clone())?);
+        }
+        let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        for (exchange, report) in exchanges.iter().zip(&reports) {
+            progress::exchange_done(
+                exchange.chain_id,
+                exchange.id,
+                &exchange.name,
+                run_stop_label(&report.stop),
+                elapsed_ms,
+                report.view.ready(),
+                report.view.total(),
+                report.view.incomplete_count(),
+            );
         }
         Ok(reports)
     })();
@@ -941,7 +994,11 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         fence: &CoordinatorFence<'_>,
         head: BlockCoordinate,
     ) -> Result<(), CoordinatorRunError> {
+        let newly_idle = self.idle_head != Some(head);
         self.idle_head = Some(head);
+        if newly_idle {
+            self.coordinator.emit_idle(head.block_number());
+        }
         self.update_status(
             fence,
             &StatusUpdate {
@@ -1013,6 +1070,7 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
             };
         }
         let view = self.coordinator.report()?;
+        self.coordinator.emit_state(&view);
         let scan_from_genesis = self.coordinator.verified_scanned_from() == Some(0);
         let covered_from_scan = (self.durable_coverage)(
             scan_from_genesis && !self.discovery_refused && !self.head_unverified,
@@ -1224,7 +1282,11 @@ where
     let chain_id = exchange.chain_id;
     let exchange_id = exchange.id;
     let store = DbPoolSyncStore::new_fenced(db, exchange_id, Rc::clone(fence));
-    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?.with_progress_identity(
+        exchange.chain_id,
+        exchange.id,
+        exchange.name.clone(),
+    );
     Ok((
         coordinator,
         RunContext {
@@ -1304,7 +1366,11 @@ fn run_v4<'db>(
     // not list its pools, so the only discovery evidence is the `Initialize` scan.
     // The uniform rule therefore leans on `covered_history` here: a V4 run whose
     // scan window was truncated cannot claim an empty registry is complete.
-    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?.with_progress_identity(
+        exchange.chain_id,
+        exchange.id,
+        exchange.name.clone(),
+    );
     drive_assembled_observed(
         coordinator,
         RunContext {
@@ -1391,7 +1457,11 @@ pub fn assemble_v4_run<'a>(
     })?;
     let store = DbPoolSyncStore::new(db, exchange.id);
     let target = resolve_target(&provider, ceiling)?;
-    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?.with_progress_identity(
+        exchange.chain_id,
+        exchange.id,
+        exchange.name.clone(),
+    );
     Ok((
         coordinator,
         RunContext {
@@ -1643,6 +1713,7 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
         }
         counted = trace.len();
         let view = coordinator.report()?;
+        coordinator.emit_state(&view);
         // An empty registry is complete ONLY when the factory names no candidate
         // either: a factory address with no committed row is evidence the run has
         // not reconciled, so `total() == 0` alone is not success.
@@ -1810,17 +1881,59 @@ fn factory_census(
             reason: format!("the head read failed: {error}"),
         }
     })?;
-    let addresses = bridged_block_on(enumerate_factory_pools(
+    let addresses =
+        enumerate_factory_with_progress(provider, exchange, enumerator, head).map_err(|error| {
+            CoordinatorRunError::Census {
+                exchange_id: exchange.id,
+                reason: format!("the factory enumeration failed: {error}"),
+            }
+        })?;
+    let (census, candidates) = scope_factory_census(db, exchange, addresses)?;
+    progress::census_done(
+        exchange.chain_id,
+        exchange.id,
+        &exchange.name,
+        u64::try_from(census.len()).unwrap_or(u64::MAX),
+        u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+    );
+    Ok((census, candidates))
+}
+
+/// Enumerate one factory's pools with progress events. The enumeration itself
+/// keeps its historical non-cancellable boundary here; the callback only reports
+/// leg progress to the console.
+fn enumerate_factory_with_progress(
+    provider: &AlloyProvider,
+    exchange: &ExchangeSpec,
+    enumerator: FactoryEnumerator,
+    head: u64,
+) -> Result<Vec<Address>, ProviderError> {
+    let never_cancel = AtomicBool::new(false);
+    let on_progress = |progress: degenbot_rpc::factory_enumeration::EnumerationProgress| {
+        progress::census_progress(
+            exchange.chain_id,
+            exchange.id,
+            &exchange.name,
+            progress.read,
+            progress.total,
+        );
+    };
+    let outcome = bridged_block_on(enumerate_factory_pools_with(
         provider,
         exchange.factory,
         enumerator,
         Some(head),
-    ))
-    .map_err(|error| CoordinatorRunError::Census {
-        exchange_id: exchange.id,
-        reason: format!("the factory enumeration failed: {error}"),
-    })?;
-    scope_factory_census(db, exchange, addresses)
+        &never_cancel,
+        &on_progress,
+    ))?;
+    match outcome {
+        EnumerationOutcome::Complete(addresses) => Ok(addresses),
+        EnumerationOutcome::Cancelled { read, total } => Err(ProviderError::Other {
+            message: format!(
+                "factory enumeration was cancelled at {read}/{total}; no partial census may advance coverage"
+            ),
+        }),
+    }
 }
 
 /// The V3 census: probe the factory's enumerator, or fall back to the committed
@@ -1841,13 +1954,18 @@ fn v3_factory_census(
             reason: format!("the head read failed: {error}"),
         }
     })?;
-    match bridged_block_on(enumerate_factory_pools(
-        provider,
-        exchange.factory,
-        FactoryEnumerator::AllPools,
-        Some(head),
-    )) {
-        Ok(addresses) => scope_factory_census(db, exchange, addresses),
+    match enumerate_factory_with_progress(provider, exchange, FactoryEnumerator::AllPools, head) {
+        Ok(addresses) => {
+            let (census, candidates) = scope_factory_census(db, exchange, addresses)?;
+            progress::census_done(
+                exchange.chain_id,
+                exchange.id,
+                &exchange.name,
+                u64::try_from(census.len()).unwrap_or(u64::MAX),
+                u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+            );
+            Ok((census, candidates))
+        }
         Err(ProviderError::ExecutionReverted { .. }) => {
             let identities = db
                 .v3_pool_identities_for_exchange(exchange.chain_id, exchange.id, &exchange.name)
@@ -1855,6 +1973,13 @@ fn v3_factory_census(
                     exchange_id: exchange.id,
                     reason: format!("reading the committed V3 pool census failed: {error}"),
                 })?;
+            progress::census_done(
+                exchange.chain_id,
+                exchange.id,
+                &exchange.name,
+                u64::try_from(identities.len()).unwrap_or(u64::MAX),
+                0,
+            );
             Ok((identities, Vec::new()))
         }
         Err(error) => Err(CoordinatorRunError::Census {
@@ -1946,7 +2071,11 @@ where
     let chain_id = exchange.chain_id;
     let exchange_id = exchange.id;
     let store = DbPoolSyncStore::new_fenced(db, exchange_id, Rc::clone(fence));
-    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?.with_progress_identity(
+        exchange.chain_id,
+        exchange.id,
+        exchange.name.clone(),
+    );
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
     let recheck = move |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
         let mut missing = Vec::new();
@@ -2024,7 +2153,11 @@ fn run_v3<'db>(
         Ok(missing)
     };
     let reported = reconciled.saturating_add(u64::try_from(candidates.len()).unwrap_or(0));
-    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange.id, &plan, &known)?.with_progress_identity(
+        exchange.chain_id,
+        exchange.id,
+        exchange.name.clone(),
+    );
     drive_assembled_observed(
         coordinator,
         RunContext {
@@ -2145,7 +2278,11 @@ where
     let chain_id = exchange.chain_id;
     let exchange_id = exchange.id;
     let target = resolve_target(&provider, ceiling)?;
-    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?;
+    let coordinator = assemble(adapter, store, exchange_id, plan, &known)?.with_progress_identity(
+        exchange.chain_id,
+        exchange.id,
+        exchange.name.clone(),
+    );
     let reconciled = u64::try_from(known.len()).unwrap_or(0);
     let recheck = move |addresses: &[Address]| -> Result<Vec<Address>, CoordinatorRunError> {
         let mut missing = Vec::new();

@@ -109,6 +109,7 @@ pub struct WorkerCensusEntry {
 /// reaches a test binary's table, never a production scrape) and is named for what
 /// it is — `census-*` or `*_test`.
 pub const REGISTERED_RESOURCE_IDS: &[&str] = &[
+    "cli_progress_heartbeat",
     "cli_sigint_listener",
     "fleet_merge_slots",
     "fleet_pool_state_updater_slots",

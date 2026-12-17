@@ -702,6 +702,20 @@ impl DegenbotDb {
         Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
     }
 
+    /// Every chain id that has at least one active exchange, ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn fetch_active_exchange_chain_ids(&self) -> Result<Vec<i64>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT chain_id FROM exchanges WHERE active = 1 ORDER BY chain_id",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
+    }
+
     /// The chain's active exchanges' derived resume states, read inside the
     /// caller's own transaction from the same subject union and sticky-floor
     /// view every report uses.

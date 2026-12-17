@@ -58,18 +58,21 @@ contract.
 
 ### `degenbot pool update`
 
-Update pool metadata and liquidity positions for all activated exchanges.
+Update pool metadata and liquidity positions for every activated exchange on
+every chain with active exchanges, or on one chain selected with `--chain-id`.
 
 ```bash
-degenbot pool update [--to-block BLOCK] [--follow]
+degenbot pool update [--chain-id CHAIN_ID] [--to-block BLOCK] [--follow] [--silent]
 ```
 
 #### Parameters
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `--to-block` | none (drive until no pool is pending) | One-shot target CEILING, not one exchange-wide pin: each pool reaches it through its own snapshot and synced-through coverage. Accepts a block number or tag/offset (`latest:-64`, `safe:128`, …). Mutually exclusive with `--follow` |
-| `--follow` | off | Follow every active exchange continuously until cooperative cancel/SIGINT; no target ceiling. Runs the same shared coordinator and returns a truthful durable partial report on cancellation |
+| `--chain-id <CHAIN_ID>` | all chains with active exchanges | Global session chain selector. When explicitly passed on the command line, `pool update` advances only that chain. Without it, every chain that has at least one active exchange is updated in ascending chain-id order; `DEGENBOT_DEFAULT_CHAIN_ID` and the config `session.chain_id` default do not narrow the run |
+| `--to-block` | none (drive until no pool is pending) | One-shot target CEILING, not one exchange-wide pin: each pool reaches it through its own snapshot and synced-through coverage. Accepts a block number or tag/offset (`latest:-64`, `safe:128`, …). Mutually exclusive with `--follow`. Resolved per chain against that chain's node for tag targets |
+| `--follow` | off | Follow every active exchange on every selected chain continuously until cooperative cancel/SIGINT; no target ceiling. Multi-chain follow runs each selected chain concurrently and returns a truthful durable partial report on cancellation |
+| `--silent` | off | Detach the console's progress bar and progress lines for the whole run. The run's final report still renders on stdout. |
 
 Retired legacy width/verification/cadence flags (`--chunk`, `--max-block-range`,
 `--checkpoint-cadence`, `--verify-all`, `--no-verify-all`,
@@ -78,9 +81,15 @@ sync` command are unknown argv at the boundary and exit 2 loudly.
 
 #### Behavior
 
-`pool update` is driven by the pool-sync coordinator. For every active exchange it
-builds the family adapter and cursor store and runs the coordinator toward the
-requested ceiling:
+`pool update` is driven by the pool-sync coordinator. Without an explicit
+`--chain-id` it enumerates the chains that have active exchanges (after the
+supported-registration pass) and updates each chain with that chain's own node
+endpoint and coordinator run; an explicit `--chain-id` updates only the named
+chain. When no chain has an active exchange the run is a success no-op that says
+so. A single selected chain keeps the single-chain report; multiple chains report
+one chain block per chain in ascending chain-id order. For every active exchange
+on each selected chain it builds the family adapter and cursor store and runs the
+coordinator toward the requested ceiling:
 
 1. **Each pool owns its cursor.** A snapshot batch reads its pools at one
 explicit pin and commits that batch atomically; a pool's synced-through
@@ -118,6 +127,22 @@ Differing pins are normal; a single exchange stamp would misstate the registry.
 
 7. **Legacy-synced exchanges refuse or anchor honestly.** An active exchange with unadopted legacy evidence refuses with typed `legacy_adoption_required` naming `degenbot pool adopt-legacy` and `--resnapshot-unresolved` instead of scanning from block 0; an invalidated legacy baseline refuses `legacy_baseline_invalidated`. A verified canonical legacy baseline anchors discovery at `after_block = baseline_block - family_lookback` (never 0), completes forward discovery without setting `covered_from_genesis=1` (ADR-120 `baseline_covered`), and defensively excludes live cursors below the baseline or floor by marking them `resnapshot_required` (see `degenbot pool adopt-legacy`).
 
+#### Live progress
+
+`pool update` reports phase-aware progress on stderr as it runs. On a terminal
+it draws one live bar per active chain (one row per chain during multi-chain
+follow): census enumeration, catch-up blocks (`through / head`, blocks/s, ETA),
+and snapshot batches (`ready / total` pools, pin, pools/s, ETA, plus per-batch
+subphase detail such as V4/V3 bitmap words or ticks). Indeterminate phases
+(census before the factory count, follow catch-up, a slow single-pool read) use
+a spinner and elapsed timer instead of a fake percentage. Completed exchanges
+and chains print a milestone line above the bar.
+
+When stderr is not a terminal, the same phases render as throttled plain lines
+on stderr (milestones plus periodic progress/heartbeat lines) and stdout stays
+reserved for the final report. `--silent` detaches every progress surface while
+leaving the report and log records intact.
+
 A one-shot cooperative cancel is a terminal success: committed batches stay
 durable and the report says what remains. A `--follow` run runs until cooperative
 cancel/SIGINT (poll cadence 250 ms while idle), then exits 0 with the durable
@@ -145,7 +170,8 @@ report.
 #### Example usage
 
 ```bash
-degenbot pool update
+degenbot pool update                         # every chain with active exchanges
+degenbot pool update --chain-id 1            # only chain 1
 degenbot pool update --to-block "latest:-128"
 degenbot pool update --follow
 ```
