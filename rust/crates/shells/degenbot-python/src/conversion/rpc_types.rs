@@ -16,13 +16,19 @@
 //! cost. An alternative would be lazy field-by-field access via `__getattr__`,
 //! but the eager-conversion approach is simpler and matches the web3.py convention.
 
+use alloy::consensus::Header as ConsensusHeader;
+#[cfg(feature = "rpc")]
 use alloy::consensus::{
-    Header as ConsensusHeader, TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant, TxEip7702,
-    TxEnvelope, TxLegacy,
+    TxEip1559, TxEip2930, TxEip4844, TxEip4844Variant, TxEip7702, TxEnvelope, TxLegacy,
 };
+#[cfg(feature = "rpc")]
 use alloy::eips::eip4895::Withdrawal;
+#[cfg(feature = "rpc")]
 use alloy::network::primitives::BlockTransactions;
-use alloy::primitives::{Address, TxKind, B256, U256};
+#[cfg(feature = "rpc")]
+use alloy::primitives::TxKind;
+use alloy::primitives::{Address, B256, U256};
+#[cfg(feature = "rpc")]
 use alloy::rpc::types::eth::Transaction;
 use alloy::rpc::types::Log;
 use pyo3::prelude::*;
@@ -386,6 +392,7 @@ fn set_opt_u64(dict: &Bound<'_, PyDict>, key: &str, val: Option<u64>) -> PyResul
     )
 }
 
+#[cfg(feature = "rpc")]
 fn set_opt_u128(dict: &Bound<'_, PyDict>, key: &str, val: Option<u128>) -> PyResult<()> {
     val.map_or_else(
         || dict.set_item(key, dict.py().None()),
@@ -413,6 +420,7 @@ fn set_opt_b256(dict: &Bound<'_, PyDict>, key: &str, val: Option<B256>) -> PyRes
     }
 }
 
+#[cfg(feature = "rpc")]
 fn tx_kind_to_py<'py>(py: Python<'py>, kind: &TxKind) -> PyResult<Bound<'py, PyAny>> {
     match kind {
         TxKind::Call(addr) => Ok(address_to_checksum_string(addr)
@@ -422,6 +430,7 @@ fn tx_kind_to_py<'py>(py: Python<'py>, kind: &TxKind) -> PyResult<Bound<'py, PyA
     }
 }
 
+#[cfg(feature = "rpc")]
 fn access_list_to_py<'py>(
     py: Python<'py>,
     access_list: &alloy::eips::eip2930::AccessList,
@@ -440,6 +449,7 @@ fn access_list_to_py<'py>(
     Ok(py_list)
 }
 
+#[cfg(feature = "rpc")]
 fn blob_hashes_to_py<'py>(
     py: Python<'py>,
     hashes: &[alloy::primitives::B256],
@@ -451,6 +461,7 @@ fn blob_hashes_to_py<'py>(
     Ok(py_list)
 }
 
+#[cfg(feature = "rpc")]
 fn set_signature_fields(
     dict: &Bound<'_, PyDict>,
     sig: &alloy::primitives::Signature,
@@ -474,6 +485,7 @@ fn set_signature_fields(
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
 fn set_legacy_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxLegacy) -> PyResult<()> {
     let py = dict.py();
 
@@ -495,6 +507,7 @@ fn set_legacy_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxLegacy) -> PyResult<()>
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
 fn set_eip2930_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip2930) -> PyResult<()> {
     let py = dict.py();
 
@@ -513,6 +526,7 @@ fn set_eip2930_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip2930) -> PyResult<(
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
 fn set_eip1559_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip1559) -> PyResult<()> {
     let py = dict.py();
 
@@ -532,6 +546,7 @@ fn set_eip1559_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip1559) -> PyResult<(
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
 fn set_eip4844_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip4844) -> PyResult<()> {
     let py = dict.py();
 
@@ -556,6 +571,7 @@ fn set_eip4844_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip4844) -> PyResult<(
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
 fn set_eip7702_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip7702) -> PyResult<()> {
     let py = dict.py();
 
@@ -593,6 +609,7 @@ fn set_eip7702_tx_fields(dict: &Bound<'_, PyDict>, tx: &TxEip7702) -> PyResult<(
     Ok(())
 }
 
+#[cfg(feature = "rpc")]
 fn transaction_to_py_dict<'py>(
     py: Python<'py>,
     tx: &Transaction<TxEnvelope>,
@@ -699,6 +716,7 @@ fn consensus_header_to_py_dict<'py>(
     Ok(dict)
 }
 
+#[cfg(feature = "rpc")]
 fn withdrawal_to_py_dict<'py>(
     py: Python<'py>,
     withdrawal: &Withdrawal,

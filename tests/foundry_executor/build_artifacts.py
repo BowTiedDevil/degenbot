@@ -267,6 +267,28 @@ def check_release_identity() -> int:
     )
 
 
+def _release_identity_marker(identity: dict, record: dict) -> str:
+    return f"{identity['toolchain_sha256']}:{record['build_id']}"
+
+
+def check_cached_release_identity(manifest: dict) -> int | None:
+    """Reuse a previously verified compile-vs-release result when it still holds.
+
+    `_up_to_date` has already validated every Vyper input, the toolchain's
+    recorded identity, and each artifact's hash before this runs, so a marker
+    recorded by a passing fresh compile under the same toolchain and designated
+    build is still sound without recompiling the six-format set.
+    """
+    admission = _admission()
+    record = _designated_record()
+    identity = admission.identity_record()
+    if manifest.get("__release_identity__") != _release_identity_marker(identity, record):
+        return None
+    for name in admission.ARTIFACT_BASENAMES:
+        print(f"{name}: identical (cached)")
+    return 0
+
+
 def check_candidate_identity(staging: Path) -> int:
     """Compile-vs-use against a staged candidate (the admission probe, ADR-118 D5).
 
@@ -358,13 +380,24 @@ def _artifact_name(src: str) -> str:
 def main() -> int:
     args = sys.argv[1:]
     vyper_version = vyper.__long_version__
-    if "--force" not in args and _up_to_date(OUT / "manifest.json", vyper_version):
+    manifest_path = OUT / "manifest.json"
+    if "--force" not in args and _up_to_date(manifest_path, vyper_version):
         print(f"artifacts up to date ({vyper_version})")
         # The generated error vocabulary is cheap and always rewritten, so a
         # deleted or hand-edited Errors.sol cannot survive a cache hit.
         generate_errors_module()
         if "--check-release" in args:
-            return check_release_identity()
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cached = check_cached_release_identity(manifest)
+            if cached is not None:
+                return cached
+            rc = check_release_identity()
+            if rc == 0:
+                record = _designated_record()
+                identity = _admission().identity_record()
+                manifest["__release_identity__"] = _release_identity_marker(identity, record)
+                manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            return rc
         if "--check-build" in args:
             return check_candidate_identity(Path(args[args.index("--check-build") + 1]))
         return 0
@@ -402,7 +435,7 @@ def main() -> int:
         }
     manifest["__vyper__"] = vyper_version
     manifest["__inputs__"] = _inputs_digest()
-    (OUT / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     for name, info in manifest.items():
         if not isinstance(info, dict):
             print(f"{name}: {info}")
@@ -410,7 +443,13 @@ def main() -> int:
         print(f"{name:34s} runtime_sha256={info['runtime_sha256'][:16]}")
     generate_errors_module()
     if "--check-release" in args:
-        return check_release_identity()
+        rc = check_release_identity()
+        if rc == 0:
+            record = _designated_record()
+            identity = _admission().identity_record()
+            manifest["__release_identity__"] = _release_identity_marker(identity, record)
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return rc
     if "--check-build" in args:
         return check_candidate_identity(Path(args[args.index("--check-build") + 1]))
     return 0

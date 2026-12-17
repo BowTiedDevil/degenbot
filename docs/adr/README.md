@@ -119,7 +119,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [086](ADR-086-provider-one-contract-two-adapters.md) | Provider sync/async — one contract, two call-convention adapters | accepted |
 | [087](ADR-087-deletion-is-the-retirement.md) | Deletion is the retirement — retirement tripwires rejected | accepted (reaffirms and enforces ADR-047 D4; D4 amended — code/test tombstones only, prose review-owned) |
 | [088](ADR-088-release-profile-default-16.md) | Release profile default 16 codegen units — one pin, no per-crate list | accepted |
-| [089](ADR-089-evm2-pilot-flag-gated-parallel-engine.md) | The evm2 pilot — the engine on production paths, the JIT on by default (Linux builds), the dependency pinned at a rev with no `version` key | accepted |
+| [089](ADR-089-evm2-pilot-flag-gated-parallel-engine.md) | The evm2 pilot — the engine on production paths, the JIT an explicit Linux opt-in feature, the dependency pinned at a rev with no `version` key | accepted |
 | [090](ADR-090-v4-hook-black-box-finalist-requote.md) | V4 hooked pools — approximate search, sender-honest finalist re-quote, exact-only execution | accepted (implemented) |
 | [091](ADR-091-retire-revm-completely.md) | Retire revm completely — evm2 sole EVM; Tier-3 oracles ported; reth is the independent interpreter | implemented |
 | [092](ADR-092-regenerable-math-oracles.md) | Frozen math oracles are regenerable — one generator per snapshot, the deployed contract is the authority | accepted |

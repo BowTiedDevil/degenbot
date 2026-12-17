@@ -224,11 +224,14 @@ if [ ! -s "${tools_file}" ]; then
 fi
 
 # The job's own YAML text, comments stripped: prose never provisions a tool,
-# and a comment mentioning `cargo nextest` must not read as an install. Pure
-# bash on purpose -- a runner whose awk handles a construct differently than the
-# development host's is a portability trap this gate cannot afford.
-job_steps() {
-    local want="$1" cur="" in_jobs=0 line
+# and a comment mentioning `cargo nextest` must not read as an install. One
+# pass over the workflow fills every job's block; the per-job toolchain
+# reconciliation below never rescans ci.yml. Pure bash on purpose -- a runner
+# whose awk handles a construct differently than the development host's is a
+# portability trap this gate cannot afford.
+declare -A job_steps_by_job=()
+load_job_steps() {
+    local cur="" in_jobs=0 line
     while IFS= read -r line; do
         if [ "${line}" = "jobs:" ]; then
             in_jobs=1
@@ -243,6 +246,7 @@ job_steps() {
             "  "*":")
                 if [[ "${line#  }" =~ ^([A-Za-z0-9_-]+):$ ]]; then
                     cur="${BASH_REMATCH[1]}"
+                    job_steps_by_job["${cur}"]=""
                     continue
                 fi
                 ;;
@@ -254,17 +258,16 @@ job_steps() {
         if [[ "${line}" =~ ^[[:space:]]*# ]]; then
             continue
         fi
-        if [ "${cur}" = "${want}" ]; then
-            printf '%s\n' "${line}"
+        if [ -n "${cur}" ]; then
+            job_steps_by_job["${cur}"]+="${line}"$'\n'
         fi
     done < "${ci}"
-    return 0
 }
 
 # The recipes a job invokes, read from its `run:` bodies only (single-line and
 # `run: |` blocks), so a recipe named in a comment or a step name is not a call.
 job_recipes() {
-    local line indent run_indent=-1
+    local block="$1" line indent run_indent=-1
     while IFS= read -r line; do
         indent="${line%%[! ]*}"
         indent="${#indent}"
@@ -277,7 +280,7 @@ job_recipes() {
             *"run: |"|*"run: |-"|*"run: >"|*"run: >-") run_indent="${indent}" ;;
             *"run: "*) printf '%s\n' "${line}" ;;
         esac
-    done < <(job_steps "$1") | grep -oE 'just [a-z0-9_-]+' | cut -d' ' -f2 | sort -u || true
+    done <<< "${block}" | grep -oE 'just [a-z0-9_-]+' | cut -d' ' -f2 | sort -u || true
     return 0
 }
 
@@ -320,9 +323,11 @@ tool_list() { printf '%s' "$1" | tr ',' ' '; }
 
 declare -A ci_recipes=()
 
+load_job_steps
+
 for job in "${jobs[@]}"; do
-    steps="$(job_steps "${job}")"
-    mapfile -t recipes_of_job < <(job_recipes "${job}")
+    steps="${job_steps_by_job[${job}]:-}"
+    mapfile -t recipes_of_job < <(job_recipes "${steps}")
     [ "${#recipes_of_job[@]}" -gt 0 ] || continue
     for recipe in "${recipes_of_job[@]}"; do
         ci_recipes["${recipe}"]=1

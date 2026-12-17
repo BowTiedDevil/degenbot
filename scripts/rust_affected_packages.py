@@ -1,4 +1,4 @@
-"""Select the Rust test subjects an outgoing diff invalidates, as `-p` flags.
+"""Select the Rust test subjects an outgoing diff invalidates, as a nextest filter.
 
 The pre-push tier certifies the lint contract over the whole tree and the tests
 of what is about to be pushed. Which tests is a dependency question, not a
@@ -318,7 +318,7 @@ def _metadata() -> dict[str, Any]:
 
 
 def main(argv: list[str]) -> int:
-    """Print the `-p` flags for the outgoing diff, or an override path list.
+    """Print an exact nextest `package()` filter for the outgoing diff.
 
     Args:
         argv: Positional paths override the diff as modified rows (a debugging and test seam).
@@ -334,9 +334,9 @@ def main(argv: list[str]) -> int:
     except SelectionRefused as refusal:
         sys.stderr.write(f"rust_affected_packages: {refusal}\n")
         return 1
-    flags = "".join(f"-p {name} " for name in names)
-    if flags:
-        sys.stdout.write(f"{flags}\n")
+    if names:
+        expression = " or ".join(f"package(={name})" for name in names)
+        sys.stdout.write(f"{expression}\n")
     return 0
 
 

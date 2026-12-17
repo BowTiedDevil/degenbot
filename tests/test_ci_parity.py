@@ -636,16 +636,16 @@ def test_a_release_base_without_shared_history_fails_the_step(tmp_path: Path) ->
 
 
 def test_a_job_without_the_llvm_toolchain_fails(tmp_path: Path) -> None:
-    """A job that compiles default features needs the LLVM 23 composite action."""
-    mutated = _mutate(
-        tmp_path,
-        CI_YML,
-        "      - uses: ./.github/actions/llvm23\n\n      - name: Compile workspace at MSRV",
-        "\n      - name: Compile workspace at MSRV",
+    """A job that builds the explicit evm2-jit feature needs LLVM 23."""
+    old_step = (
+        "      - uses: ./.github/actions/llvm23\n\n"
+        "      - name: Sync the uv environment (the wheel build needs maturin)"
     )
+    new_step = "\n      - name: Sync the uv environment (the wheel build needs maturin)"
+    mutated = _mutate(tmp_path, CI_YML, old_step, new_step)
 
     result = _run_ci_parity(CI=str(mutated))
 
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "msrv" in result.stderr
+    assert "python-wheel" in result.stderr
     assert "llvm23" in result.stderr

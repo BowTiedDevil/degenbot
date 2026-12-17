@@ -1681,8 +1681,9 @@ inherits release's semantics and drops only the two packaging keys (`lto`,
 # Build the two default pure-Rust entry points
 cargo build --manifest-path rust/Cargo.toml
 
-# Build the extension (same as `just build-rust-extension`)
-cargo build --locked -p degenbot_rs --features extension-module --manifest-path rust/Cargo.toml
+# Build the extension on Linux (adds the explicit evm2-jit feature; same as
+# `just build-rust-extension`). Omit `evm2-jit` on macOS/Windows.
+cargo build --locked -p degenbot_rs --features extension-module,evm2-jit --manifest-path rust/Cargo.toml
 
 # Standalone smoke + the dev-profile workspace suite, then the release-profile suite
 just test-rust
@@ -1713,17 +1714,18 @@ exhaustive build.
 | Binding defaults | `degenbot_rs` with its broad default domain features, without `extension-module` | `just check-rust-binding-default` |
 | Binding no-default | `degenbot_rs` with no domain feature on (`--no-default-features`): the no-bot module tree, and the shape that proves every export carries the gate its module needs | `just check-rust-binding-no-default` |
 | Binding no-default tests | the same no-domain shape, executed: the build's runtime answers (the Aave observation factory's typed `ObservationUnavailable` arm) are proven by tests, not inferred from a compile | `just test-rust-binding-no-default` |
-| Development wheel | the binding's `dev-features` alias: `pyo3/extension-module`, `degenbot-bot/hotpath`, `degenbot-bot/hotpath-prometheus`, `degenbot-pools/hotpath`, and `otel`; `allocator-ctrl` and `mimalloc` stay explicit opt-ins for A/B probes | `just check-rust-dev-features` |
-| Release wheel | `extension-module` (forwards to `pyo3/extension-module`) plus `degenbot_rs` defaults; no dev-only profiling or telemetry features | `just check-rust-extension-release` or `just build-rust-extension` |
+| Development wheel | the binding's `dev-features` alias: `pyo3/extension-module`, `degenbot-bot/hotpath`, `degenbot-bot/hotpath-prometheus`, `degenbot-pools/hotpath`, and `otel`, plus the explicit `evm2-jit` feature on Linux (`scripts/build_extension.sh`); `allocator-ctrl` and `mimalloc` stay explicit opt-ins for A/B probes | `just check-rust-dev-features` (alias) or `just dev` (Linux adds JIT) |
+| Release wheel | `extension-module` (forwards to `pyo3/extension-module`) plus `degenbot_rs` defaults, and the explicit `evm2-jit` feature on Linux; no dev-only profiling or telemetry features | `just check-rust-extension-release` or `just build-rust-extension` |
 | Diagnostic | Workspace `--all-features`, including test-only and mutually exclusive variants | `just check-rust-all-features` |
 
 The development-wheel list is the binding manifest's canonical `dev-features`
 alias selected by `just dev`; `just bootstrap` installs locked Python
 dependencies without building the project through a second path. Release wheels
-are built with `maturin --release --features pyo3/extension-module`; that
-release command
-replaces the development feature list and keeps the binding crate's defaults,
-while excluding the development-only features above. The release profile keeps
+are built with `maturin --release --features pyo3/extension-module` on
+macOS/Windows and `--features pyo3/extension-module,evm2-jit` on Linux; that
+release command replaces the development feature list and keeps the binding
+crate's defaults, while the Linux entries explicitly enable the JIT and all
+entries exclude the development-only features above. The release profile keeps
 thin LTO, stripping, and the intentional per-package codegen-unit policy; the
 extension-release recipe checks this same feature set with Cargo's release
 profile.

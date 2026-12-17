@@ -1,4 +1,4 @@
-"""The scripts that turn cargo metadata and a diff into shell-consumable flags.
+"""The scripts that turn cargo metadata and a diff into a shell-consumable test filter.
 
 The mapping is a pure function over a metadata payload and the diff's change rows, so it is
 proven here rather than through a shell pipeline: the pre-push tier's test
@@ -383,7 +383,7 @@ def test_the_cli_reports_a_refusal_without_a_traceback(
     assert "rust/tools/notes.toml" in capsys.readouterr().err
 
 
-def test_the_cli_emits_package_flags(
+def test_the_cli_emits_a_nextest_package_filter(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -402,7 +402,7 @@ def test_the_cli_emits_package_flags(
         rap, "_run", lambda argv, *, check=False: _completed(0, json.dumps(metadata))
     )
     assert rap.main(["rust/engine/backend/src/lib.rs"]) == 0
-    assert capsys.readouterr().out == "-p backend -p codegen \n"
+    assert capsys.readouterr().out == "package(=backend) or package(=codegen)\n"
 
 
 def test_a_metadata_field_reads_top_level_values() -> None:

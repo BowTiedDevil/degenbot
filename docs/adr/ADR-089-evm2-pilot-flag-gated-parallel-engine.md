@@ -48,10 +48,20 @@ Linux build still gets the runner by default, while macOS/Windows builds have no
 `evm2-jit`, `evm2-jit-llvm`, or `llvm-sys` node and ship the interpreter — the
 fail-soft makes that the same engine uncompiled (`simulation.sim_jit` keeps its
 default-true and finds no runner; no verdict moves). The umbrella's `jit`
-feature and its `default` entry are gone with it, and LLVM 23 stays a hard
-requirement of every Linux builder, release CI included. The rationale (the
+feature and its `default` entry are gone with it, and LLVM 23 stayed a hard
+requirement of every Linux builder, release CI included, until the
+explicit-feature amendment below. The rationale (the
 JIT's compiled-artifact loader is ELF-only; no x86_64 macOS LLVM 23 exists) and
 the release consequences: `docs/llvm-release-ci.md`.
+
+**The explicit JIT feature (2026-12-17).** The target-scoped default is gone:
+both consumers now declare an explicit `evm2-jit` feature that forwards to
+`degenbot-simulation/evm2-jit` and is excluded from default features. Ordinary
+workspace/default builds, clippy, MSRV, and CI test jobs therefore link no LLVM
+23 and run the interpreter. The Linux wheel and dev-extension configurations
+enable `evm2-jit` explicitly (`scripts/build_extension.sh`, the Linux release
+matrix entries); macOS/Windows remain interpreter-only; optional Linux consumers
+opt in with `--features evm2-jit`. The fail-soft contract is unchanged.
 
 **The registration-warmup retirement (2026-11-02).** The inverted
 `code_warmup` port (a fresh registration queued its pool's runtime bytecode and

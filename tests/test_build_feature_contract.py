@@ -34,6 +34,47 @@ def test_python_package_build_uses_release_equivalent_defaults() -> None:
     assert "dev-features" not in binding["features"].get("default", [])
 
 
+def test_evm2_jit_is_an_explicit_opt_in_not_a_target_scope() -> None:
+    """Default/workspace builds must not pull LLVM 23; JIT is an opt-in feature."""
+    manifests = [
+        BINDING_MANIFEST,
+        REPO_ROOT / "rust/crates/facade/degenbot/Cargo.toml",
+    ]
+    for path in manifests:
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        assert "evm2-jit" in manifest["features"], path
+        assert "evm2-jit" not in manifest["features"].get("default", []), path
+        target_deps = [
+            dependency
+            for target in manifest.get("target", {}).values()
+            for dependency in target.get("dependencies", {}).values()
+        ]
+        assert not any(
+            "evm2-jit" in dependency.get("features", []) for dependency in target_deps
+        ), f"{path} must not enable evm2-jit through a target-scoped dependency"
+
+
+def test_linux_extension_builds_enable_jit_explicitly() -> None:
+    script = (REPO_ROOT / "scripts/build_extension.sh").read_text(encoding="utf-8")
+    release = (REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    assert 'if [ "$(uname -s)" = "Linux" ]' in script
+    assert 'jit_feature=",evm2-jit"' in script
+    assert 'maturin develop --features "dev-features${jit_feature}"' in script
+    assert 'maturin build --features "dev-features${jit_feature}"' in script
+    assert release.count('features: "--features pyo3/extension-module,evm2-jit"') == 2
+    assert 'features: "--features pyo3/extension-module"' in release
+
+
+def test_only_the_wheel_job_provisions_llvm_and_python_matrix_is_trimmed() -> None:
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+    assert ci.count("- uses: ./.github/actions/llvm23") == 1
+    assert '          - "3.13"' not in ci
+    assert '          - "3.14"' not in ci
+    assert '          - "3.15"' in ci
+
+
 def test_development_features_have_one_canonical_alias() -> None:
     binding = tomllib.loads(BINDING_MANIFEST.read_text(encoding="utf-8"))
     justfile = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
@@ -43,7 +84,8 @@ def test_development_features_have_one_canonical_alias() -> None:
     assert "uv sync --locked --dev --no-install-project" in justfile
     # The canonical dev-feature install lives in the shared build primitive
     # (scripts/build_extension.sh), which `just dev` and coverage route through.
-    assert "uv run --no-sync maturin develop --features dev-features" in build_script
+    expected = 'uv run --no-sync maturin develop --features "dev-features${jit_feature}"'
+    assert expected in build_script
     cargo_check = (
         "cargo check --locked -p degenbot_rs --all-targets --manifest-path "
         "rust/Cargo.toml --features dev-features"

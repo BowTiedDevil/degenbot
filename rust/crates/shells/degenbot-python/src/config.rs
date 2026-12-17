@@ -43,6 +43,7 @@ impl RetryPolicy {
     ///
     /// Valid by construction: the frozen class has no setter and its
     /// constructor is the only door, so the conversion needs no bounds check.
+    #[cfg(feature = "bot")]
     pub(crate) fn to_core(&self) -> ::degenbot_core::retry::RetryPolicy {
         ::degenbot_core::retry::RetryPolicy {
             max_attempts: self.max_attempts,
@@ -331,6 +332,7 @@ pub(crate) fn install_verdict() {
 /// `build_batch_executor_py` converts the SAME load the Python verdict
 /// projects, so the executor's policy values cannot disagree with
 /// `resolved_config().values`.
+#[cfg(feature = "simulation")]
 pub(crate) fn installed_bot_config() -> &'static ::degenbot_config::BotConfig {
     &verdict().layers.config
 }
@@ -440,6 +442,7 @@ impl ConfigValues {
 
     /// The typed tree behind the projection (the executor-policy conversion
     /// face reads it so the policy and the values share one verdict).
+    #[cfg(feature = "simulation")]
     pub(crate) fn bot_config(&self) -> &::degenbot_config::BotConfig {
         &self.config
     }
@@ -1204,6 +1207,7 @@ mod tests {
 
     /// The readiness resolution's settled settlement URLs, or `None` when the
     /// resolution refuses or the arm is inactive.
+    #[cfg(feature = "submission")]
     fn readiness_settlement_endpoints(cfg: &BotConfig) -> Option<Vec<String>> {
         match ::degenbot_config::strategy_readiness(cfg) {
             Ok(readiness) => match readiness.settlement {

@@ -163,7 +163,7 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
         .find(|t| t["comm"] == "gil-probe")
         .and_then(|t| t["futex_addr"].as_str().map(str::to_owned));
 
-    let mut doc = serde_json::json!({
+    let doc = serde_json::json!({
         "pid": pid,
         "captured_at_ns": mono_ns(),
         "note": "std_thread_id matches the OTel span 'thread.id' tag; join os_threads (what each thread waits on) with span_threads (what each thread last did). likely_gil_futex = the futex the gil-probe thread waits on (GIL waiters share it; the GIL holder is NOT among the waiters).",
@@ -176,10 +176,12 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
     // tracker's active holds (thread + #[track_caller] acquire site) so a
     // dump names a stuck read-guard holder outright.
     #[cfg(feature = "bot")]
-    {
+    let doc = {
+        let mut doc = doc;
         doc["state_lock_holds"] =
             serde_json::Value::String(degenbot_substrate::state_lock::dump_active_holds());
-    }
+        doc
+    };
 
     match serde_json::to_string(&doc) {
         Ok(s) => match std::fs::write(&path, s) {

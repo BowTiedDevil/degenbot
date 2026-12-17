@@ -26,13 +26,10 @@
 //! drift apart.
 //!
 //! **Isolation, stated precisely.** This package's `sql-ledger` forward is the only place the
-//! statement-ledger *feature* is turned on, but the lane's resolved tree is not this package
-//! alone: it reaches the `degenbot` facade, and the facade's Linux target-scoped
-//! `degenbot-simulation/evm2-jit` dependency puts the vendored JIT family in the tree (20
-//! `evm2-jit` lines, with no fixture-tools feature in the chain). That is the product graph
-//! the facade already had, inherited rather than forwarded — closing it would take a facade
-//! feature or dependency redesign. `cargo tree` here proves which forwards are active; it
-//! does not prove transitive absence.
+//! statement-ledger *feature* is turned on. The package reaches no `degenbot` facade package,
+//! and the facade's `evm2-jit` forward is explicit opt-in (no target-scoped default), so the
+//! vendored JIT family is absent from this package's lanes. `cargo tree` here proves which
+//! forwards are active; it does not prove transitive absence of non-optional dependencies.
 //!
 //! Lane feature: `sql-ledger`. The three SQL-ledger programs this package carries — the
 //! offline Aave capture generator (`generate_aave_adversarial_captures`) and the two live span

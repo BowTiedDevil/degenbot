@@ -90,7 +90,7 @@ fi
 # in seconds, instead of costing a retry ladder per member. config.json is the
 # index's own root document, so a 200 here means the rest of the audit can trust
 # per-member status codes.
-if ! curl -fsS -o /dev/null --max-time 15 --retry 3 --retry-connrefused "$index_url/config.json" 2>/dev/null; then
+if ! curl -fsS -o /dev/null --max-time 15 --retry 3 --retry-delay 1 --retry-connrefused "$index_url/config.json" 2>/dev/null; then
   echo "crates_io_pending: index unreachable at $index_url; state unknown" >&2
   exit 2
 fi

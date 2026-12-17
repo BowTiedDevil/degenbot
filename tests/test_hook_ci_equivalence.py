@@ -203,8 +203,8 @@ def test_the_whole_workspace_lane_is_the_ci_counterpart_of_the_affected_selectio
 ) -> None:
     """The push leg narrows the same nextest run whose default is the workspace.
 
-    `test-rust-affected` turns the outgoing diff into `-p` selections for
-    `test-rust-nextest`, whose own default selection is `--workspace`; CI's
+    `test-rust-affected` turns the outgoing diff into a nextest package filter
+    for `test-rust-nextest`, whose selection stays the canonical `--workspace`; CI's
     rust-test job runs `test-rust-dev`, which delegates the workspace suite to
     the same `test-rust-nextest` invocation (and adds only standalone smoke,
     the vendor check, and doctests). So the CI counterpart is the same suite
@@ -217,7 +217,7 @@ def test_the_whole_workspace_lane_is_the_ci_counterpart_of_the_affected_selectio
 
     affected = "\n".join(index.body("test-rust-affected"))
     assert "scripts/rust_affected_packages.py" in affected
-    assert "just test-rust-nextest $packages" in affected
+    assert 'just test-rust-nextest -E "$filter"' in affected
 
     nextest = "\n".join(index.body("test-rust-nextest"))
     assert 'selection="--workspace"' in nextest
@@ -244,3 +244,20 @@ def test_the_clippy_recipe_denies_warnings_on_the_strict_tier(index) -> None:
     assert "--workspace" in body
     assert "--deny warnings" in body
     assert "scripts/toolchain_tier.sh" in body
+
+
+def test_clippy_and_nextest_share_the_canonical_gated_feature_set(index) -> None:
+    """The lint and test universes differ by codegen only, not feature resolution."""
+    clippy = "\n".join(index.body("lint-rust-check"))
+    nextest = "\n".join(index.body("test-rust-nextest"))
+
+    assert "--features {{gated_features}}" in clippy
+    assert 'fixed_features="{{gated_features}}"' in nextest
+
+
+def test_golden_replay_reuses_the_workspace_selection(index) -> None:
+    """The golden gate filters tests, never the feature-unifying package selection."""
+    body = "\n".join(index.body("test-golden-replay"))
+
+    assert "just test-rust-nextest -E 'binary(concentrated_liquidity_golden_replay)'" in body
+    assert "-p degenbot-pools" not in body

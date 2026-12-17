@@ -71,6 +71,7 @@ jobs:
               - 'uv.lock'
             python:
               - 'rust/**'
+              - 'rust-toolchain.toml'
               - 'src/**'
               - 'tests/**'
               - 'contracts/vyper/**'
@@ -295,8 +296,6 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
 
-      - uses: ./.github/actions/llvm23
-
       - name: Compile workspace at MSRV
         run: just check-msrv
 
@@ -334,12 +333,6 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
 
-      # The evm2 JIT links LLVM 23 (llvm-sys) and the umbrella's default features
-      # carry `jit`, so a default-feature compile needs a toolchain the runner
-      # image does not ship. The action takes the distro toolchain when the image
-      # has one and the pinned prebuilt otherwise (docs/llvm-release-ci.md).
-      - uses: ./.github/actions/llvm23
-
       - name: Check formatting
         run: just fmt-check
 
@@ -354,9 +347,6 @@ jobs:
 
       - name: Check dev-only extension features
         run: just check-rust-dev-features
-
-      - name: Check release-equivalent extension features
-        run: just check-rust-extension-release
 
       # The fixture SQL-ledger tool lane compiles the four `[[bin]]` targets that
       # replay through the statement ledger. It is compile-only on purpose: the
@@ -402,8 +392,6 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-
-      - uses: ./.github/actions/llvm23
 
       # Architecture and hygiene tests shell out to ripgrep; ubuntu-latest no
       # longer preinstalls it. Provision the same dependency as the devcontainer.
@@ -505,10 +493,10 @@ jobs:
         run: just test-rust-release
 
   rust-artifacts:
-    # The packaging path: the development extension build (maturin, dev profile)
-    # and the publish oracle over every member that can package. Both need the
-    # venv (maturin rides the dev group) and LLVM 23 (the cdylib carries `jit`).
-    name: Rust (extension build + publish dry-run)
+    # The packaging path: the publish oracle over every member that can package.
+    # The extension build and release feature check moved to `python-wheel`, the
+    # single job that provisions LLVM 23 for the Linux extension.
+    name: Rust (publish dry-run)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -534,22 +522,6 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-
-      - uses: ./.github/actions/llvm23
-
-      # `scripts/build_extension.sh` builds through `uv run maturin`, so the lock
-      # venv (which owns maturin) has to exist first. No extension install from
-      # uv sync itself: the build step produces it.
-      - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: true
-
-      - name: Sync the uv environment (no extension build)
-        run: uv sync --locked --dev --no-install-project
-
-      - name: Build extension
-        run: just build-rust-extension
 
       # The publish oracle over every member that can package: catches
       # manifest/file-inclusion regressions on every rust change, long before
@@ -829,8 +801,7 @@ jobs:
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
 
-      # The cdylib links the evm2 JIT's LLVM 23, like every other Linux build of
-      # default features.
+      # The Linux wheel explicitly enables `evm2-jit`, so its cdylib links LLVM 23.
       - uses: ./.github/actions/llvm23
 
       - name: Sync the uv environment (the wheel build needs maturin)
@@ -838,6 +809,11 @@ jobs:
 
       - name: Build the extension wheel
         run: just build-rust-extension-wheel dist
+
+      # The release-equivalent extension feature shape check shares this job's
+      # LLVM 23 provisioning; default/workspace lint jobs stay LLVM-free.
+      - name: Check release-equivalent extension features
+        run: just check-rust-extension-release
 
       - name: Upload the extension wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -852,8 +828,9 @@ jobs:
     # python-test-anvil jobs, which were byte-identical environments (uv +
     # Rust toolchain + maturin develop) differing only in their final
     # commands. The 3.12 floor leg absorbs the lint steps, the anvil tier,
-    # and both fleet profiles; the other legs run the test suite only. 3.15 is
-    # the ceiling leg.
+    # and the pinned fleet profile; the 3.15 ceiling leg runs the test suite
+    # only. One abi3-py3.12 wheel covers the intermediate Python versions, so
+    # 3.13/3.14 repeated no distinct FFI/runtime behavior and were dropped.
     name: Python ${{ matrix.python-version }} (fleet ${{ matrix.fleet-profile }})
     # `python-wheel` produces the artifact every leg installs. Without this edge
     # the legs race the build and fail on `Artifact not found`; both jobs carry
@@ -875,8 +852,6 @@ jobs:
         # all others stay auto.
         python-version:
           - "3.12"
-          - "3.13"
-          - "3.14"
           - "3.15"
         fleet-profile:
           - auto
@@ -911,8 +886,6 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-
-      - uses: ./.github/actions/llvm23
 
       # The extension arrives as the artifact `python-wheel` built once: these
       # legs used to run `just dev` (maturin) against identical source.
@@ -1039,8 +1012,6 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
-
-      - uses: ./.github/actions/llvm23
 
       - name: Sync the uv environment (no extension build)
         run: uv sync --locked --dev --no-install-project

@@ -227,6 +227,7 @@ fn driver_boot(_py: Python<'_>) {
 // `init`.
 #[pymodule]
 mod _ffi {
+    #[cfg(feature = "bot")]
     use degenbot_core::op_info;
     use pyo3::prelude::*;
 
@@ -626,6 +627,7 @@ mod _ffi {
         // name still present in the environment (detection, not compatibility).
         degenbot_core::telemetry::warn_retired_env_names();
 
+        #[cfg(any(feature = "rpc", feature = "fork", feature = "bot"))]
         register_exception_types(m)?;
         register_submodules_in_sys(m)
     }
@@ -654,6 +656,7 @@ mod _ffi {
     /// (only `#[pyclass]`/`#[pyfunction]`/`#[pymodule]` items do), so they
     /// cannot take `#[pymodule_export]` — this is the one imperative
     /// registration island left on the root module.
+    #[cfg(any(feature = "rpc", feature = "fork", feature = "bot"))]
     fn register_exception_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
         let py = m.py();
         // The chain-identity refusal (ADR-062 D8): a distinct type so a driver
@@ -808,7 +811,8 @@ mod _ffi {
         // remainder appends push-by-push so each name carries its own gate
         // mirroring the registration site above (order carries no meaning —
         // the sys.modules entries are independent set_items).
-        let mut names: Vec<&'static str> = vec!["solady", "eip_1559", "diagnostics"];
+        let mut names: Vec<&'static str> = Vec::new();
+        names.extend(["solady", "eip_1559", "diagnostics"]);
         #[cfg(feature = "concentrated-liquidity-math")]
         names.push("concentrated_liquidity_math");
         #[cfg(feature = "balancer-math")]

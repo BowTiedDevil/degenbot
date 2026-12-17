@@ -1181,7 +1181,9 @@ def _cargo_fetch(tree: Path, index_url: str, cargo_home: Path) -> subprocess.Com
         capture_output=True,
         text=True,
         timeout=300,
-        env={**os.environ, "CARGO_HOME": str(cargo_home)},
+        # The loopback registry is deterministic; disable Cargo's network retry
+        # ladder so the deliberate corrupt-bytes refusal fails without backoff.
+        env={**os.environ, "CARGO_HOME": str(cargo_home), "CARGO_NET_RETRY": "0"},
     )
 
 

@@ -18,9 +18,10 @@
 #   dev-venv      a `uv sync` run whose arguments include `--dev`, i.e. the
 #                 lock's dev group (pyproject's vyper, maturin, and pytest pins)
 #   llvm23        the `.github/actions/llvm23` composite, which supplies the LLVM
-#                 23 that `llvm-sys` 231 links (docs/llvm-release-ci.md). Every
-#                 recipe that compiles default features needs it: the Linux
-#                 target scope pulls evm2-jit into both consumers.
+#                 23 that `llvm-sys` 231 links (docs/llvm-release-ci.md). Only
+#                 recipes that explicitly compile the evm2-jit feature need it:
+#                 the Linux wheel/dev-extension builds and the release extension
+#                 feature check. Default/workspace builds stay LLVM-free.
 #   foundry       a `foundry-rs/foundry-toolchain` install step, which supplies
 #                 `forge` and `anvil` for the executor contract lane.
 #   tier3-libs    a `tier3-oracle/bootstrap-libs.sh` run, which fetches the
@@ -40,15 +41,14 @@
 # `lint-comment-hygiene`'s ripgrep -- declares no `requires` name, so an empty
 # column is not a claim that the recipe has no dependency: read its body.
 
-build-rust-extension|llvm23,uv,dev-venv|
 build-rust-extension-wheel|llvm23,uv,dev-venv|
-check-consumer-probes|uv,dev-venv,llvm23|
+check-consumer-probes|uv,dev-venv|
 check-dev-tools||
 check-executor-release-ratchet-index|uv,dev-venv|
-check-msrv|llvm23|
-check-rust-consumer|llvm23|
-check-rust-default|llvm23|
-check-rust-dev-features|llvm23|
+check-msrv||
+check-rust-consumer||
+check-rust-default||
+check-rust-dev-features||
 check-rust-extension-release|llvm23|
 check-uv-lock|uv|
 fmt-check||
@@ -58,8 +58,8 @@ lint-comment-hygiene||
 lint-commits||
 lint-markdown-check||
 lint-python-check|uv|
-lint-rust-check|llvm23|
-lint-stub-drift|llvm23|
+lint-rust-check||
+lint-stub-drift||
 lint-stubtest|uv,dev-venv|
 lint-tripwire-ratchet|uv,dev-venv|
 publish-dry-run||
@@ -67,8 +67,8 @@ test-executor-offline|uv,dev-venv,foundry,tier3-libs|
 test-golden-replay|cargo-nextest,uv|
 test-python-noise-gate|uv,dev-venv|
 test-rust-binding-no-default|cargo-nextest,uv|
-test-rust-dev|cargo-nextest,uv,llvm23,python3|
-test-rust-feature-lanes|cargo-nextest,uv,llvm23|
+test-rust-dev|cargo-nextest,uv,python3|
+test-rust-feature-lanes|cargo-nextest,uv|
 test-rust-release||
 test-rust-policy-lane|cargo-nextest,uv|
 verify-tier3-artifacts||

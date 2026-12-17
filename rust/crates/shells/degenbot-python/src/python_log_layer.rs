@@ -402,6 +402,7 @@ pub(crate) fn resolve_otlp_endpoint(
 /// rule); an INVALID key/action (a table that parses but names an unknown
 /// bucket or action) is a boot error — the bail path panics loudly at the
 /// mgr call site after logging.
+#[cfg(feature = "bot")]
 pub(crate) fn read_failure_policy_overrides(
     config_file: Option<&std::path::Path>,
 ) -> Result<Vec<(String, String)>, String> {

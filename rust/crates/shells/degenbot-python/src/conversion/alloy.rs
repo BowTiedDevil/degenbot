@@ -23,8 +23,35 @@ use crate::abi_types::type_::BitWidth;
 use crate::abi_types::value::AbiValue;
 use crate::conversion::cache::{bytes_to_int, bytes_to_int_signed};
 use alloy::primitives::{I256, U256};
-use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
-use pyo3::{exceptions::PyValueError, prelude::*, PyTypeInfo};
+#[cfg(any(
+    feature = "abi",
+    feature = "bot",
+    feature = "db",
+    feature = "execution",
+    feature = "fork",
+    feature = "price",
+    feature = "rpc",
+    feature = "simulation"
+))]
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyAny;
+#[cfg(any(
+    feature = "abi",
+    feature = "bot",
+    feature = "db",
+    feature = "execution",
+    feature = "fork",
+    feature = "price",
+    feature = "rpc",
+    feature = "simulation"
+))]
+use pyo3::types::PyDict;
+#[cfg(feature = "abi")]
+use pyo3::types::{PyBool, PyBytes, PyList, PyString, PyTuple};
+#[cfg(any(feature = "abi", feature = "price", feature = "simulation"))]
+use pyo3::PyTypeInfo;
+#[cfg(feature = "abi")]
 use std::str::FromStr;
 
 /// Wrapper for Alloy `U256` that implements `IntoPyObject`.
@@ -79,6 +106,15 @@ pub fn i256_to_py<'py>(py: Python<'py>, val: &I256) -> PyResult<Bound<'py, PyAny
 ///
 /// Returns `PyValueError` if the object cannot be converted to `U256`,
 /// or if the integer is negative, or if the value exceeds 256 bits.
+#[cfg(any(
+    feature = "bot",
+    feature = "db",
+    feature = "execution",
+    feature = "fork",
+    feature = "price",
+    feature = "rpc",
+    feature = "simulation"
+))]
 pub(crate) fn extract_python_u256(obj: &Bound<'_, PyAny>) -> PyResult<U256> {
     if let Ok(int_val) = obj.extract::<i128>() {
         if int_val < 0 {
@@ -118,6 +154,7 @@ pub(crate) fn extract_python_u256(obj: &Bound<'_, PyAny>) -> PyResult<U256> {
 ///
 /// Returns `PyValueError` if the object is not an integer or does not fit in
 /// 256 signed bits.
+#[cfg(any(feature = "price", feature = "simulation"))]
 pub(crate) fn extract_python_i256(obj: &Bound<'_, PyAny>) -> PyResult<I256> {
     if let Ok(int_val) = obj.extract::<i128>() {
         return I256::try_from(int_val)
@@ -263,6 +300,15 @@ mod tests {
         });
     }
 
+    #[cfg(any(
+        feature = "bot",
+        feature = "db",
+        feature = "execution",
+        feature = "fork",
+        feature = "price",
+        feature = "rpc",
+        feature = "simulation"
+    ))]
     #[test]
     fn test_extract_python_u256() {
         pyo3::Python::attach(|py| {

@@ -150,9 +150,9 @@ SQL-ledger lane still resolves it); (b) the `hotpath`
 no-op stub is non-optional in `degenbot-pools`. Removing any of these is a product
 dependency redesign, not a tool-surface change. The fixture lanes resolve no
 `degenbot` facade package and no facade-forced feature: `degenbot-fixture-tools`'s
-product edges are default-features edges, so the Linux target-scoped
-`degenbot-simulation/evm2-jit` carriage (a facade dependency) is absent from both
-fixture lanes, and `degenbot-executor-fixture-tools` carries no facade edge at all.
+product edges are default-features edges, so the explicit opt-in
+`degenbot-simulation/evm2-jit` feature (a facade passthrough, not a default) is
+absent from both fixture lanes, and `degenbot-executor-fixture-tools` carries no facade edge at all.
 
 Every tool package is `publish = false`, outside `default-members` (`degenbot` and
 `degenbot-cli` remain the only defaults), and reachable only by explicit `-p` selection.

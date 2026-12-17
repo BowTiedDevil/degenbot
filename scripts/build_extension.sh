@@ -26,20 +26,28 @@ crate="degenbot_rs"
 mode="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
 
+# The Linux wheel/dev extension ships the evm2 JIT runner; macOS/Windows have
+# no LLVM 23 toolchain and stay interpreter-only. The feature is explicit so
+# an ordinary workspace/default build links no LLVM.
+jit_feature=""
+if [ "$(uname -s)" = "Linux" ]; then
+    jit_feature=",evm2-jit"
+fi
+
 case "$mode" in
     develop)
-        uv run --no-sync maturin develop --features dev-features "$@"
+        uv run --no-sync maturin develop --features "dev-features${jit_feature}" "$@"
         ;;
     build)
-        cargo build --locked --manifest-path "$manifest" -p "$crate" --features extension-module "$@"
+        cargo build --locked --manifest-path "$manifest" -p "$crate" --features "extension-module${jit_feature}" "$@"
         ;;
     wheel)
-        uv run --no-sync maturin build --features dev-features "$@"
+        uv run --no-sync maturin build --features "dev-features${jit_feature}" "$@"
         ;;
 
     coverage)
         RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg tokio_unstable -C instrument-coverage" \
-            uv run --no-sync maturin develop --features dev-features "$@"
+            uv run --no-sync maturin develop --features "dev-features${jit_feature}" "$@"
         ;;
     *)
         printf 'usage: %s {develop|build|wheel|coverage}\n' "$(basename "$0")" >&2

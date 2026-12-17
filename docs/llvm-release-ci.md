@@ -1,10 +1,11 @@
 # LLVM 23 on the release builders
 
 The shipped Python extension links the evm2 JIT on Linux, and the JIT links
-LLVM 23. Both consumers' `evm2-jit` forward is target-scoped to Linux (the
-decision below), so an LLVM 23 toolchain is a **hard requirement of every Linux
-job that compiles the workspace or the extension** — release CI included — and of
-none on macOS/Windows, whose builds link no LLVM at all. This page is the
+LLVM 23. The JIT is an **explicit opt-in feature** (`evm2-jit`) on both
+consumers. Only the Linux wheel and dev-extension configurations enable it, so
+an LLVM 23 toolchain is a **hard requirement of those builds** — release wheels
+and the Linux dev extension included — and of none in ordinary workspace/default
+builds, CI lint/MSRV/test jobs, or macOS/Windows builds. This page is the
 operator side of that requirement: where it lands, the change that provisions it,
 and the measurements behind the choices.
 
@@ -12,20 +13,20 @@ and the measurements behind the choices.
 
 `degenbot-simulation`'s `evm2-jit` feature turns on `evm2-jit-llvm`, which
 depends on `llvm-sys` — locked at **231.0.2**, i.e. LLVM 23.1
-(`rust/Cargo.lock`). Both consumers enable it from a **target-scoped dependency
-declaration**, not from a feature list:
+(`rust/Cargo.lock`). Both consumers expose it as an **explicit opt-in feature**
+and keep it out of their defaults:
 
 ```toml
-# rust/crates/shells/degenbot-python/Cargo.toml (the binding; the umbrella's
-# copy drops `optional` because its edge is non-optional)
-[target.'cfg(target_os = "linux")'.dependencies]
-degenbot-simulation = { workspace = true, optional = true, features = ["evm2-jit"] }
+# rust/crates/shells/degenbot-python/Cargo.toml (the umbrella's copy forwards
+# `degenbot-simulation/evm2-jit` directly, without `simulation`)
+evm2-jit = ["simulation", "degenbot-simulation/evm2-jit"]
 ```
 
-Features on a platform-specific declaration are additive and unify into the same
-package, so on a Linux build the pair merges into `evm2-jit` whenever `simulation`
-is on (always, in `default`), and on macOS/Windows no `evm2-jit`,
-`evm2-jit-llvm`, or `llvm-sys` node exists in the graph at all.
+The Linux wheel and dev-extension configurations enable `evm2-jit` explicitly
+(`scripts/build_extension.sh` on Linux; the Linux entries in the release wheel
+matrix). Ordinary workspace/default builds, clippy, MSRV, CI test jobs, and
+macOS/Windows builds have no `evm2-jit`, `evm2-jit-llvm`, or `llvm-sys` node in
+the graph at all.
 
 `llvm-sys`'s build script discovers a toolchain in exactly two places:
 
@@ -46,12 +47,12 @@ The devcontainer satisfies this through Fedora 45's `llvm-devel`
 | `release.yml` job | Compiles LLVM-linked code | Provisioned by this change |
 | --- | --- | --- |
 | `validate-branch` | no | — |
-| `ci` (`uses: ./ci.yml`) | **yes** — `just lint-rust-check`, `test-rust`, `build-rust-extension` all build default features on Linux runners, where the target scope pulls `evm2-jit` into both consumers | **no — see "Not applied" below** |
+| `ci` (`uses: ./ci.yml`) | only `python-wheel` (Linux dev wheel plus the release-equivalent feature check) — default/workspace lint, MSRV, test, publish dry-run, and Python matrix jobs stay LLVM-free | yes in `python-wheel` via `.github/actions/llvm23` |
 | `build-wheels` (Linux x86_64, Linux aarch64) | yes — inside the manylinux container | yes |
-| `build-wheels` (macOS universal2, Windows MSVC) | **no** — the target scope leaves them JIT-less | — |
+| `build-wheels` (macOS universal2, Windows MSVC) | **no** — the matrix does not enable `evm2-jit`, so they are JIT-less | — |
 | `build-sdist` | no — packages sources only | — |
 | `test-wheels` | no — installs the already-linked wheel | — |
-| `publish-crates-io` | **yes** — `cargo publish --dry-run --workspace` verifies each package by building it, and on a Linux runner the umbrella `degenbot` package builds with the target-scoped JIT | yes |
+| `publish-crates-io` | **no** — the published umbrellas build default features, which exclude the explicit `evm2-jit` feature | — |
 | `publish-to-pypi` / `publish-to-test-pypi` / `github-release` | no | — |
 
 Two of those are easy to miss and both would have failed the next release before
@@ -141,25 +142,22 @@ Four behaviours are load-bearing:
     bash scripts/provision-llvm23.sh --check
   ```
 
-- `publish-crates-io` gains a provisioning step before the verify. The job runs
-  on a Linux runner, so the target scope puts the JIT in the verify build exactly
-  as it does in the Linux wheels. It resolves the script the same way that job
-  already resolves the audit tooling (tagged tree, else `origin/main`), so a
-  resume of a tag that predates this change still works.
+- `publish-crates-io` needs **no** LLVM provisioning now: `evm2-jit` is excluded
+  from the default features of the published umbrellas, so the crates.io verify
+  build stays interpreter-only and LLVM-free.
 - The macOS and Windows legs carry **no LLVM provisioning and build no LLVM**:
-  with the forward target-scoped to Linux (decision below), their wheels are
+  with `evm2-jit` not enabled on those entries (decision below), their wheels are
   interpreter-only.
 
 ### `ci.yml` (applied) and `.github/actions/llvm23`
 
-Every Linux job in `ci.yml` that compiles default features needs the same
-toolchain, so the two provisioning steps live in one composite action
-(`.github/actions/llvm23`) that six jobs use: `rust-lint`, `rust-test`,
-`rust-artifacts`, `msrv`, `stub-drift`, and `python` (whose `just bootstrap`
-builds the extension through `just dev`). `rust-release-tests` needs none — its
-selection is `degenbot-substrate` + `degenbot-simulation`, pyo3-free and
-JIT-free — and neither does `rust-policy-lanes`, whose two policy crates enable
-no `evm2-jit`.
+Only the Linux wheel job needs the toolchain, so the provisioning steps live in
+one composite action (`.github/actions/llvm23`) used by `python-wheel`, which
+builds the extension wheel and runs `check-rust-extension-release`. `rust-lint`,
+`rust-test`, `msrv`, `stub-drift`, `rust-artifacts`, and the Python matrix
+`python` job all compile default/workspace features without `evm2-jit` and
+provision no LLVM. `rust-release-tests` and `rust-policy-lanes` remain JIT-free
+as well.
 
 The action is **distro-first**: it probes for a `llvm-config-23` already on
 `PATH` and, when one answers LLVM 23, exports that directory and skips the
@@ -222,7 +220,7 @@ PATH, and the same tree built and linked:
 | --- | --- |
 | `just build-rust-extension` | `Finished dev profile … in 14.13s` (warm; 58.69s cold) |
 | `just check-rust-extension-release` | `Finished release profile [optimized] … in 27.79s` |
-| `just check-rust-consumer` | `Finished dev profile … in 6.03s` — the umbrella `degenbot` with the Linux target-scoped JIT, i.e. the shape the crates.io verify builds |
+| `just check-rust-consumer` | `Finished dev profile … in 6.03s` — measured before the explicit feature change; the umbrella now builds without `evm2-jit`, matching the crates.io verify shape |
 
 `--check` reports `discovered /tmp/…/bin/llvm-config (LLVM 23.1.4)`, and stdout
 carries the two `export` lines and nothing else, so `eval "$(…)"` cannot trip
@@ -275,21 +273,24 @@ things stand:
   "elf"]` in `evm2-jit-llvm/Cargo.toml`), so a Windows wheel would carry a JIT
   that cannot load a program.
 
-**The operator decided on 2026-10-31: the JIT ships on Linux only.** The carrier
-is the target-scoped forward in both consumers ("The requirement, exactly"
-above); the runner code needs no separate `cfg` because it is already gated on
-the `evm2-jit` feature — the interpreter is the feature-off path, unchanged.
+**The operator decided on 2026-10-31: the JIT ships on Linux only.** It is now
+an explicit opt-in feature in both consumers (amended 2026-12-17: the earlier
+target-scoped default was removed), so the Linux wheel/dev extension enables it
+explicitly and default/workspace builds stay LLVM-free. The runner code needs no
+separate `cfg` because it is already gated on the `evm2-jit` feature — the
+interpreter is the feature-off path, unchanged.
 
-What that means for the wheels, all landed in the same change:
+What that means for the wheels:
 
-- **Linux (x86_64, aarch64)** — unchanged: the target scope pulls `evm2-jit` in,
+- **Linux (x86_64, aarch64)** — the release matrix adds `evm2-jit` explicitly,
   the manylinux container provisions LLVM 23, and the wheel carries the JIT.
-- **macOS universal2 / Windows MSVC** — no `evm2-jit`, `evm2-jit-llvm`, or
-  `llvm-sys` node, no LLVM provisioning, interpreter-only wheels. The schema key
-  keeps its default (`sim_jit = true`) and the fail-soft semantics already handle
-  a build with no runner: every frame interprets, no verdict moves.
-- The release matrix no longer carries a fail-loud placeholder for the question:
-  there is nothing left to fail on.
+- **macOS universal2 / Windows MSVC** — the matrix passes only
+  `pyo3/extension-module`, so no `evm2-jit`, `evm2-jit-llvm`, or `llvm-sys` node
+  exists, no LLVM provisioning, interpreter-only wheels. The schema key keeps its
+  default (`sim_jit = true`) and the fail-soft semantics already handle a build
+  with no runner: every frame interprets, no verdict moves.
+- Ordinary Linux workspace/default builds (clippy, MSRV, tests, CI lint/test
+  jobs) also stay LLVM-free because `evm2-jit` is not in the default feature set.
 
 Rejected, in ascending cost, for the record:
 

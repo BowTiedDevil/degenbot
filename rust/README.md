@@ -137,8 +137,8 @@ bounded feature lanes keep an instrument from *enabling* a capability family it
 does not measure — a lane is a **tool-owned forward**, not a promise that the
 resolved tree shrinks: the product crates a lane reaches still carry their own
 dependencies, so the fixture SQL-ledger lane inherits the facade's Linux
-target-scoped `degenbot-simulation/evm2-jit` dependency and the vendored JIT
-family with it. See [tools/README.md](tools/README.md) for the current catalog of
+explicit opt-in `evm2-jit` feature and the vendored JIT family with it. See
+[tools/README.md](tools/README.md) for the current catalog of
 every instrument: its command, feature lane, inputs, write behavior, and gate status.
 
 | Package and path | Purpose |
@@ -311,7 +311,9 @@ select or forward it, but must not duplicate its gate list.
   `degenbot-runs` owns its tracing feature; `degenbot-order-index` owns its
   envelope feature.
 - `degenbot/otel` is a narrow passthrough to `degenbot-bot/otel`, so the
-  feature is reachable from the external product facade.
+  feature is reachable from the external product facade. Its `evm2-jit` feature
+  is the explicit opt-in forward to `degenbot-simulation/evm2-jit`; default
+  workspace builds stay LLVM-free and interpreter-only.
 - `degenbot_rs` owns Python domain selection, `extension-module`, PyO3
   auto-initialization, and the opt-in mimalloc passthrough. Its
   `extension-module` feature forwards to `pyo3/extension-module`.
@@ -406,11 +408,13 @@ samples, and `--workspace` when a command must cover every member.
 
 The development-wheel feature list is exactly `extension-module`,
 `degenbot-bot/hotpath`, `degenbot-bot/hotpath-prometheus`,
-`degenbot-pools/hotpath`, and `otel`. Development and release builds both use
-Rust's system allocator; `mimalloc` and `degenbot-bot/allocator-ctrl` remain
-explicit opt-ins for allocator A/B investigations. Release wheels retain
-`degenbot_rs` defaults and `pyo3/extension-module`; they exclude
-development-only profiling and telemetry features.
+`degenbot-pools/hotpath`, and `otel`, plus the explicit `evm2-jit` feature on
+Linux (added by `scripts/build_extension.sh`; macOS/Windows stay JIT-less).
+Development and release builds both use Rust's system allocator; `mimalloc` and
+`degenbot-bot/allocator-ctrl` remain explicit opt-ins for allocator A/B
+investigations. Release wheels retain `degenbot_rs` defaults and
+`pyo3/extension-module`; the Linux wheel entries also enable `evm2-jit`, and they
+exclude development-only profiling and telemetry features.
 
 ### Architecture gates
 

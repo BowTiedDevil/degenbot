@@ -105,6 +105,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             manylinux: '2_34'
+            features: "--features pyo3/extension-module,evm2-jit"
             args: ""
           # Linux ARM64 on a native arm runner, so the manylinux container runs
           # without QEMU user-mode emulation — linking the LLVM archives is
@@ -115,23 +116,26 @@ jobs:
             # maturin-action carries no 2_34 mapping for aarch64, so the image
             # is named explicitly.
             container: quay.io/pypa/manylinux_2_34_aarch64
+            features: "--features pyo3/extension-module,evm2-jit"
             args: ""
           # macOS universal2 (single wheel for both Intel and Apple Silicon).
-          # JIT-less by construction: the JIT's forward is target-scoped to
-          # Linux, so this build links no LLVM, and no x86_64 macOS LLVM 23 exists
-          # to link against anyway. The interpreter fail-soft makes it the same
-          # engine, uncompiled. docs/llvm-release-ci.md.
+          # JIT-less by construction: the explicit `evm2-jit` feature is enabled
+          # only on the Linux entries, so this build links no LLVM, and no
+          # x86_64 macOS LLVM 23 exists to link against anyway. The interpreter
+          # fail-soft makes it the same engine, uncompiled. docs/llvm-release-ci.md.
           # An Intel host is what builds universal2: maturin compiles the
           # x86_64 slice natively and cross-compiles the arm64 one. The arm64
           # labels cannot produce the x86_64 slice at all.
           - os: macos-15-intel
             target: universal2-apple-darwin
+            features: "--features pyo3/extension-module"
             args: "--target universal2-apple-darwin"
           # Windows x86_64. JIT-less for the same reason, and independently so:
           # the JIT's compiled-artifact loader is ELF-only, so a Windows wheel
           # could not load a compiled program even if one were built.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            features: "--features pyo3/extension-module"
             args: ""
 
     steps:
@@ -147,12 +151,11 @@ jobs:
           # Only the aarch64 entry names an image; an empty value means the
           # action's own default for the target and manylinux tag.
           container: ${{ matrix.container }}
-          # `--features pyo3/extension-module` explicitly selects only extension
-          # mode for the shipped wheel; the binding's `dev-features` alias is
-          # never selected here. Its hotpath macros
-          # expand to no-op `lib_off` stubs, with zero runtime penalty. See
-          # rust/crates/engine/degenbot-bot/src/profiling.rs.
-          args: --release --out dist --features pyo3/extension-module ${{ matrix.args }}
+          # The Linux entries explicitly add `evm2-jit` (the binding's opt-in JIT
+          # feature); the binding's `dev-features` alias is never selected here.
+          # Its hotpath macros expand to no-op `lib_off` stubs, with zero runtime
+          # penalty. See rust/crates/engine/degenbot-bot/src/profiling.rs.
+          args: --release --out dist ${{ matrix.features }} ${{ matrix.args }}
           # `evm2-jit-llvm` links llvm-sys 231, so the manylinux container needs
           # an LLVM 23 toolchain before maturin runs. The before-script is
           # spliced into the same shell as the maturin invocation, so its
@@ -480,32 +483,6 @@ jobs:
             jq . <<<"$plan"
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
-
-      - name: Provide the LLVM 23 toolchain
-        # `cargo publish --dry-run` verifies a package by building it, and this
-        # job runs on Linux, where the target-scoped forward pulls evm2-jit into
-        # both consumers — so the verify links the evm2 JIT's LLVM 23 exactly
-        # like the wheels do. Resolution mirrors the audit tooling above: the
-        # tagged tree supplies the code, this workflow supplies the machinery, so
-        # a tag that predates the script still resumes from main's copy.
-        run: |
-          tooling=scripts/provision-llvm23.sh
-          if git cat-file -e "HEAD:$tooling" 2>/dev/null; then
-            echo "llvm tooling: the tagged tree's copy"
-          elif git cat-file -e "origin/main:$tooling" 2>/dev/null; then
-            git show "origin/main:$tooling" > "$tooling"
-            chmod +x "$tooling"
-            echo "llvm tooling: main's copy (the tag predates it)"
-          else
-            echo "::error::neither the tagged tree nor main carries $tooling — merge the LLVM 23 provisioning before resuming a tag" >&2
-            exit 1
-          fi
-          bash -n "$tooling"
-          bash "$tooling" --system-deps --github-env
-          # $GITHUB_ENV only reaches LATER steps, so this step re-exports the
-          # (already provisioned, so cheap) prefix to assert discovery here.
-          eval "$(bash "$tooling")"
-          bash "$tooling" --check
 
       - name: Pre-publish verification (verify exactly what will be uploaded)
         # Release policy: never publish without verify (ADR-020). The verify

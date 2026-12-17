@@ -29,9 +29,9 @@ workspace = true
 # `degenbot-simulation`) exactly as the
 # `fixture-sql-ledger` lane does, and the ledger FEATURE is the only thing the lane
 # still adds. No umbrella facade edge exists: the default tree reaches no
-# `degenbot` package and no facade-forced feature (the Linux target-scoped
-# `degenbot-simulation/evm2-jit` carriage rides the facade edge, and this
-# package has no facade edge). Edges point only from this tool package to
+# `degenbot` package and no facade-forced feature (the facade's `evm2-jit`
+# forward is explicit opt-in, and this package has no facade edge). Edges point
+# only from this tool package to
 # product crates; no product
 # crate may depend on a tool -- which is precisely why the capture generator belongs
 # here: `degenbot-rpc` already depends on `degenbot-pools`, so the generator could not
@@ -148,8 +148,8 @@ default = []
 #
 # A forward is not a resolved tree. The package's product edges are
 # default-features edges: no lane of this package carries the vendored JIT
-# family (`degenbot-simulation/evm2-jit` is the facade's Linux target-scoped
-# carriage, and this package has no facade edge).
+# family (`degenbot-simulation/evm2-jit` is the facade's explicit opt-in
+# feature, and this package has no facade edge).
 #
 # The feature carries the ledger and NOTHING ELSE. It has no `dep:` entries:
 # the default binaries (the recorders, the recapture, and the capture generator) need

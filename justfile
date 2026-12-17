@@ -9,12 +9,12 @@
 # list the gated units, then with this ride's set to see the difference):
 #
 #   degenbot-simulation/evm2-jit     12 units (jit.rs, frame_replay_jit.rs,
-#                                    jit_spine.rs). Opt-in JIT lane: it needs the
-#                                    evm2-jit build toolchain and llvm-sys, which
-#                                    no CI runner provisions and which would put
-#                                    an LLVM link into every workspace test
-#                                    binary. Stayed out on purpose; the CI rust
-#                                    job states the same exclusion.
+#                                    jit_spine.rs). Explicit opt-in JIT lane: it
+#                                    needs the evm2-jit build toolchain and
+#                                    llvm-sys, which ordinary workspace builds
+#                                    and CI test runners do not provision. The
+#                                    Linux wheel/dev extension and the engine-lab
+#                                    `engine-jit` lane enable it explicitly.
 #   degenbot-arbitrage/order-index   4 units (admission.rs). Rides its own
 #                                    configuration lane instead:
 #                                    `test-rust-policy-lane <package> order-index`
@@ -336,7 +336,7 @@ check-nextest-filters:
     python3 scripts/hooks/nextest_filter_resolution.py
 
 test-golden-replay:
-    just test-rust-nextest -p degenbot-pools -E 'binary(concentrated_liquidity_golden_replay)'
+    just test-rust-nextest -E 'binary(concentrated_liquidity_golden_replay)'
     cd rust && cargo run --locked -q -p degenbot-solver-lab --features capture-fixtures --bin concentrated_liquidity_solve_replay -- crates/foundation/degenbot-pools/tests/fixtures/concentrated_liquidity_capture_offline.jsonl
     cd rust && cargo run --locked -q -p degenbot-solver-lab --features capture-fixtures --bin concentrated_liquidity_solve_replay -- crates/foundation/degenbot-pools/tests/fixtures/heavy_concentrated_liquidity_solve_captures.jsonl
     just check-walk-budgets
@@ -373,6 +373,11 @@ test-golden-replay:
 # every crate's suite, catching cross-crate fallout (signature changes
 # rippling into dependents, e.g. examples/settlement_bot) that a scoped run
 # never sees.
+#
+# `test-rust-affected` therefore keeps the workspace selection and narrows by
+# nextest's exact `package(=...)` filter, never `-p`, so the pre-push leg reuses
+# the canonical feature graph and warm artifacts.
+#
 # The pre-push test leg: the packages the outgoing diff touches plus every
 # package that depends on them, so a foundation-crate edit re-runs the
 # dependents that consume it. An edit to a workspace-wide build input
@@ -393,13 +398,13 @@ gc-objects:
 test-rust-affected:
     #!/usr/bin/env bash
     set -euo pipefail
-    packages="$(python3 scripts/rust_affected_packages.py)"
-    if [ -z "$packages" ]; then
+    filter="$(python3 scripts/rust_affected_packages.py)"
+    if [ -z "$filter" ]; then
         echo "pre-push: the outgoing diff touches no Rust package; no test leg runs."
         exit 0
     fi
-    echo "pre-push: testing what this push changes: $packages"
-    just test-rust-nextest $packages
+    echo "pre-push: testing what this push changes: $filter"
+    just test-rust-nextest -E "$filter"
 
 # Run degenbot-pools with live walk counters and capture fixtures. Default
 # builds flush WalkStats to zero, so count-identity checks must use this lane
@@ -1405,12 +1410,12 @@ crates-io-pending *args:
 # reference toolchain this is CI-identical (`--deny warnings`); on any other
 # supported toolchain it runs clippy's deny-by-default floor only, because the
 # lint surface drifts with the toolchain and CI is the strict authority.
-# `--all-features` stays off; the two named features carried here are the lab
-# gates, `degenbot-simulation/test-harness` and `degenbot-pools/cache-lab`,
-# each of which keeps a lab `src` module (not a build variant) out of the
-# shipped crate root, so the lab keeps its `--deny warnings` coverage. The
-# feature-OFF production shape — every dependent compiling without either — is
-# `check-rust-default`'s claim.
+# `--all-features` stays off; the canonical `gated_features` list carried here
+# matches `test-rust-nextest`, so clippy and nextest share one feature
+# resolution and differ only by codegen. Each lab feature keeps a lab `src`
+# module (not a build variant) out of the shipped crate root, so the lab keeps
+# its `--deny warnings` coverage. The feature-OFF production shape — every
+# dependent compiling without them — is `check-rust-default`'s claim.
 lint-rust-check: check-toolchain check-publication-plan check-tool-catalog
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1458,8 +1463,16 @@ check-rust-dev-features:
 # Check the release-equivalent extension feature set in the release profile.
 # The release maturin command uses `pyo3/extension-module`; this package feature
 # forwards to the same PyO3 feature while retaining the binding crate defaults.
+# On Linux the released wheel also enables the explicit `evm2-jit` feature; other
+# platforms stay interpreter-only, matching the wheel matrix.
 check-rust-extension-release:
-    cargo check --locked --release -p degenbot_rs --lib --manifest-path rust/Cargo.toml --features extension-module
+    #!/usr/bin/env bash
+    set -euo pipefail
+    features="extension-module"
+    if [ "$(uname -s)" = "Linux" ]; then
+        features="$features,evm2-jit"
+    fi
+    cargo check --locked --release -p degenbot_rs --lib --manifest-path rust/Cargo.toml --features "$features"
 
 # Exhaustive all-features compilation is an explicit diagnostic, not the
 # default gate. It intentionally includes test-only and mutually exclusive
@@ -1729,7 +1742,7 @@ check-dependency-charter:
 # and never runs pools' examples, so it cannot satisfy C5.
 check-consumer-probes:
     cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-pools --features capture-fixtures --example solve_path_probe
-    {{ pytest_run }} tests/standalone_parity/test_solve_surface_probe.py -q -p no:cacheprovider
+    {{ pytest_run }} tests/standalone_parity/test_solve_surface_probe.py -q -n 0 -p no:cacheprovider
     {{py_run}} degenbot config show --resolved > /dev/null
 
 # Build Rust extension module in the release-equivalent feature set. This uses
