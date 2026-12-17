@@ -67,6 +67,22 @@ use crate::v4_read::PinnedLane;
 /// under that cap.
 const MAX_BLOCKS_PER_REQUEST: u64 = 2_000;
 
+/// Concurrent `eth_getLogs` requests the V3 family keeps in flight. The
+/// address-filtered live stream issues one request per address chunk per block
+/// sub-range, so the default four leaves node capacity unused on a wide
+/// catch-up window.
+const V3_LOG_FETCH_CONCURRENCY: usize = 16;
+
+/// Block span one V3 `eth_getLogs` request covers. The live pool stream is
+/// address-filtered (at most 1000 addresses per request), so a 10,000-block
+/// span stays far below the node result cap while amortizing the per-chunk
+/// header validation that otherwise dominates a long catch-up.
+const V3_MAX_BLOCKS_PER_REQUEST: u64 = 10_000;
+
+/// Addresses one V3 live-pool filter carries when the node accepts them. The
+/// fetcher still splits adaptively when a node enforces a smaller cap.
+const V3_MAX_ADDRESSES_PER_FILTER: usize = 4_096;
+
 /// The concurrent-read bound one batch's snapshot reads are scheduled with.
 const MAX_READS_IN_FLIGHT: NonZeroUsize = match NonZeroUsize::new(16) {
     Some(bound) => bound,
@@ -545,7 +561,9 @@ impl<'db> V3PoolAdapter<'db> {
         }
         Ok(Self {
             db,
-            fetcher: LogFetcher::new(Arc::clone(&provider), MAX_BLOCKS_PER_REQUEST),
+            fetcher: LogFetcher::new(Arc::clone(&provider), V3_MAX_BLOCKS_PER_REQUEST)
+                .with_concurrency(V3_LOG_FETCH_CONCURRENCY)
+                .with_max_addresses_per_filter(V3_MAX_ADDRESSES_PER_FILTER),
             provider,
             exchange_id,
             chain_id,
@@ -941,7 +959,9 @@ impl<'db> V3PoolAdapter<'db> {
     /// bounded RPC subchunks inside one commit window).
     #[must_use]
     pub fn with_max_blocks_per_request(mut self, max_blocks_per_request: u64) -> Self {
-        self.fetcher = LogFetcher::new(Arc::clone(&self.provider), max_blocks_per_request);
+        self.fetcher = LogFetcher::new(Arc::clone(&self.provider), max_blocks_per_request)
+            .with_concurrency(V3_LOG_FETCH_CONCURRENCY)
+            .with_max_addresses_per_filter(V3_MAX_ADDRESSES_PER_FILTER);
         self
     }
 
@@ -977,17 +997,23 @@ impl<'db> V3PoolAdapter<'db> {
             degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC,
             degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC,
         ];
-        let factory_addresses = Some(vec![factory.to_checksum(None)]);
-        let streams: Vec<(Option<Vec<String>>, Vec<B256>)> = if has_live {
-            vec![
-                (factory_addresses, creation_topics.to_vec()),
-                (None, pool_topics.to_vec()),
-            ]
-        } else {
-            // A factory never emits `Mint`/`Burn`; the cold scan only needs
-            // its creation events.
-            vec![(factory_addresses, creation_topics.to_vec())]
-        };
+        // A factory never emits `Mint`/`Burn`; the cold scan only needs its
+        // creation events. The live pool stream filters addresses server-side to
+        // the pools this adapter already knows, because some Base RPCs refuse an
+        // address-less `eth_getLogs` and the chain-wide answer is mostly other
+        // V3 pools' activity the decoder would immediately drop.
+        let pool_addresses: Vec<String> = self
+            .pools
+            .values()
+            .map(|pool| pool.address.to_checksum(None))
+            .collect();
+        let mut streams: Vec<(Option<Vec<String>>, Vec<B256>)> = vec![(
+            Some(vec![factory.to_checksum(None)]),
+            creation_topics.to_vec(),
+        )];
+        if has_live && !pool_addresses.is_empty() {
+            streams.push((Some(pool_addresses), pool_topics.to_vec()));
+        }
         let mut candidate_keys: BTreeMap<Address, SpoolSubjectKey> = BTreeMap::new();
         let mut candidate_spacings: BTreeMap<Address, i32> = BTreeMap::new();
         let mut pending_creations: Vec<PendingV3Creation> = Vec::new();

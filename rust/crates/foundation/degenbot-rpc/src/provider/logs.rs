@@ -741,6 +741,7 @@ async fn drain_join_set<T: 'static>(join_set: &mut tokio::task::JoinSet<T>) {
 pub struct LogFetcher {
     provider: Arc<AlloyProvider>,
     max_blocks_per_request: u64,
+    max_addresses_per_filter: usize,
     max_concurrent_requests: usize,
     max_merge_branches: usize,
     max_merged_logs: usize,
@@ -753,10 +754,22 @@ impl LogFetcher {
         Self {
             provider,
             max_blocks_per_request,
+            max_addresses_per_filter: DEFAULT_MAX_ADDRESSES_PER_FILTER,
             max_concurrent_requests: 4, // Default concurrency limit
             max_merge_branches: DEFAULT_MAX_MERGE_BRANCHES,
             max_merged_logs: DEFAULT_MAX_MERGED_LOGS,
         }
+    }
+
+    /// Set the proactive address cap per `eth_getLogs` filter.
+    ///
+    /// The default stays at Reth's 1000-address cap. A node that accepts more
+    /// addresses can take one wider filter per block sub-range; a strict node's
+    /// address-cap error still splits the list adaptively in `fetch_range_bounded`.
+    #[must_use]
+    pub fn with_max_addresses_per_filter(mut self, max_addresses: usize) -> Self {
+        self.max_addresses_per_filter = max_addresses.max(1);
+        self
     }
 
     /// Set the maximum number of concurrent requests.
@@ -819,13 +832,13 @@ impl LogFetcher {
         // All string→typed parsing happens here, not per-chunk.
         let base_filter = Arc::new(LogFilter::new(from_block, to_block, addresses, topics)?);
         let address_chunks: Arc<Vec<Arc<[Address]>>> =
-            if base_filter.addresses.len() <= DEFAULT_MAX_ADDRESSES_PER_FILTER {
+            if base_filter.addresses.len() <= self.max_addresses_per_filter {
                 Arc::new(vec![Arc::clone(&base_filter.addresses)])
             } else {
                 Arc::new(
                     base_filter
                         .addresses
-                        .chunks(DEFAULT_MAX_ADDRESSES_PER_FILTER)
+                        .chunks(self.max_addresses_per_filter)
                         .map(Arc::from)
                         .collect(),
                 )
@@ -955,12 +968,12 @@ impl LogFetcher {
 
         let base_filter = Arc::new(LogFilter::new(from_block, to_block, addresses, topics)?);
         let address_chunks: Arc<Vec<Arc<[Address]>>> = Arc::new(
-            if base_filter.addresses.len() <= DEFAULT_MAX_ADDRESSES_PER_FILTER {
+            if base_filter.addresses.len() <= self.max_addresses_per_filter {
                 vec![Arc::clone(&base_filter.addresses)]
             } else {
                 base_filter
                     .addresses
-                    .chunks(DEFAULT_MAX_ADDRESSES_PER_FILTER)
+                    .chunks(self.max_addresses_per_filter)
                     .map(Arc::from)
                     .collect()
             },

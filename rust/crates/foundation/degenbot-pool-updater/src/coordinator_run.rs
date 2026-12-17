@@ -1084,10 +1084,11 @@ impl<'ctx, A: PoolSyncAdapter, S: PoolSyncStore> ForeverMember<'ctx, A, S> {
         self.baseline_covered = baseline_covered;
         let missing = (self.recheck)(self.candidates.as_slice())?;
         let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
-        let discovery_incomplete = !(covered_from_scan || baseline_covered)
-            || self.discovery_refused
+        let catch_up_complete = self.coordinator.catch_up_complete();
+        let discovery_incomplete = self.discovery_refused
             || self.head_unverified
-            || !missing.is_empty();
+            || (catch_up_complete
+                && (!(covered_from_scan || baseline_covered) || !missing.is_empty()));
         let complete = !discovery_incomplete && view.is_complete_for(head);
         let lifecycle = if discovery_incomplete || view.incomplete_count() > 0 || !complete {
             Lifecycle::CatchingUp
@@ -1741,10 +1742,11 @@ fn drive_assembled_observed<A: PoolSyncAdapter, S: PoolSyncStore>(
         // factory candidate that still has no row, so no subtraction can absorb one.
         let missing = (recheck)(candidates.as_slice())?;
         let unreconciled_count = u64::try_from(missing.len()).unwrap_or(0);
-        let discovery_incomplete = !(covered_from_scan || baseline_covered)
-            || discovery_refused
+        let catch_up_complete = coordinator.catch_up_complete();
+        let discovery_incomplete = discovery_refused
             || head_unverified
-            || !missing.is_empty();
+            || (catch_up_complete
+                && (!(covered_from_scan || baseline_covered) || !missing.is_empty()));
         let reached = !discovery_incomplete
             && target.map_or_else(
                 || view.total() == 0 || view.incomplete_count() == 0,

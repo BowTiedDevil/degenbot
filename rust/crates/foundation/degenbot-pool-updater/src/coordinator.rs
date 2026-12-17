@@ -1795,6 +1795,9 @@ pub struct PoolSyncCoordinator<A: PoolSyncAdapter, S: PoolSyncStore> {
     /// Whether the stored frontier was canonical-verified by the latest
     /// catch-up pass.
     last_frontier_canonical: bool,
+    /// Whether the latest serialized step's catch-up pass reached its head
+    /// instead of committing one bounded chunk.
+    last_catch_up_complete: bool,
     /// The exchange identity progress events carry, when a driver attached one.
     progress: Option<ProgressIdentity>,
 }
@@ -1858,6 +1861,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             verified_baseline_anchor: None,
             baseline_scan_floor: None,
             last_frontier_canonical: false,
+            last_catch_up_complete: false,
             progress: None,
         })
     }
@@ -2122,6 +2126,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
     /// (see [`StepOutcome::SnapshotAborted`]).
     pub fn step(&mut self) -> Result<StepOutcome, CoordinatorError> {
         let pass = self.catch_up_to_fresh_head()?;
+        self.last_catch_up_complete = pass.complete;
         if !pass.complete {
             // A bounded catch-up chunk committed; snapshotting waits until the
             // live cohort reaches the fresh head so pending-discard ordering
@@ -2133,6 +2138,14 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             return Ok(StepOutcome::CaughtUpOnly { head: pass.head });
         }
         self.snapshot_batch(pass.head, pending)
+    }
+
+    /// Whether the latest serialized step's catch-up pass reached its head.
+    /// Drivers use this to keep stepping through bounded catch-up chunks before
+    /// treating an unreconciled candidate set as terminal discovery failure.
+    #[must_use]
+    pub const fn catch_up_complete(&self) -> bool {
+        self.last_catch_up_complete
     }
 
     /// Run serialized steps until the derived report is complete for
@@ -2812,8 +2825,13 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
         // frontier whose claim write crashed) scan from genesis to establish or
         // repair the claim.
         let durable_discovery_covered = self.store.discovery_covered_from_genesis()?;
+        // A verified legacy baseline is a durable discovery anchor too: its
+        // floor replaces genesis, and a scanner may resume from the stored
+        // frontier above that floor instead of rescanning the prefix on every
+        // bounded catch-up chunk.
+        let discovery_anchored = durable_discovery_covered || baseline_floor.is_some();
         let frontier_anchor = stored_frontier
-            .filter(|_| !frontier_stale && durable_discovery_covered)
+            .filter(|_| !frontier_stale && discovery_anchored)
             .filter(|frontier| frontier.coordinate().block_number() <= head.block_number())
             .map(|frontier| frontier.coordinate());
         let cursors: Vec<StoredCursor> = self
@@ -2948,7 +2966,7 @@ impl<A: PoolSyncAdapter, S: PoolSyncStore> PoolSyncCoordinator<A, S> {
             .map(BlockCoordinate::block_number)
             .min()
             .unwrap_or(head.block_number());
-        let mut default_after = if durable_discovery_covered {
+        let mut default_after = if discovery_anchored {
             coverage_floor.saturating_sub(self.adapter.discovery_lookback_blocks())
         } else {
             0

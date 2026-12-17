@@ -1441,6 +1441,79 @@ fn a_partially_discovered_candidate_set_is_never_complete() {
     }
 }
 
+/// An adopted legacy baseline with a multi-chunk catch-up must drive every
+/// chunk before declaring an unreconciled candidate terminal: the candidate's
+/// creation event sits in the second chunk, so the old first-chunk
+/// `DiscoveryIncomplete` stop missed it.
+#[test]
+fn an_adopted_baseline_candidate_is_discovered_across_catch_up_chunks() {
+    const BASELINE: u64 = 10_000;
+    const HEAD: u64 = 210_000;
+    const CREATION: u64 = 110_500;
+    let (_dir, path, exchange_id) = seeded_v2();
+    let candidate = Address::repeat_byte(0xb5);
+    let mut second = stub_pool();
+    second.pool = candidate;
+    let mut state = StubState::new(CHAIN as u64, HEAD, vec![stub_pool(), second]);
+    state.latest = HEAD;
+    state.finalized = HEAD - 2;
+    state.honor_log_address_filter = true;
+    state.logs.push(common::bootstrap_node::v2_pair_created_log(
+        FACTORY,
+        candidate,
+        Address::repeat_byte(0x01),
+        Address::repeat_byte(0x02),
+        CREATION,
+        1,
+    ));
+    let stub = StubNode::spawn(state);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO exchange_discovery_state              (exchange_id, legacy_adopted_block, legacy_adopted_hash, legacy_adopted_source,               legacy_baseline_verification, legacy_baseline_invalidated, resolved_by_resnapshot)              VALUES (?1, ?2, ?3, 'operator_attestation', 'verified', 0, 0)",
+            params![
+                exchange_id,
+                i64::try_from(BASELINE).unwrap(),
+                block_hash(BASELINE)
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pool_sync_cursors              (subject_kind, subject_id, exchange_id, state, snapshot_block, snapshot_hash,               synced_through_block, synced_through_hash)              VALUES ('pool', 1, ?1, 'catching_up', ?2, ?3, ?2, ?3)",
+            params![
+                exchange_id,
+                i64::try_from(BASELINE).unwrap(),
+                block_hash(BASELINE)
+            ],
+        )
+        .unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let (fixture, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    let updater = PoolUpdaterDb::borrow_fixture(fixture.handle());
+    let report = run_exchange_sync(
+        &updater,
+        provider(&stub),
+        &spec(exchange_id),
+        Some(HEAD),
+        &cancel,
+        plan(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.view.total(),
+        2,
+        "the second-chunk creation is discovered: {:?}",
+        report.stop
+    );
+    assert!(
+        report.is_complete(),
+        "the adopted-baseline run completes after all catch-up chunks: {:?}",
+        report.stop
+    );
+    assert!(report.unreconciled.is_empty());
+}
+
 /// The other direction: BOTH candidates inside the window reconcile and complete —
 /// a rule that never completes would be as wrong as one that always does.
 #[test]

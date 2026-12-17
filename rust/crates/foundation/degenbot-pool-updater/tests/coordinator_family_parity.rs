@@ -384,13 +384,24 @@ fn family_scans_request_only_state_bearing_topics() {
                     vec![v2_creation],
                     "V2 asks only for PairCreated: {params}"
                 ),
-                Family::V3 => assert!(
-                    topics == vec![v3_creation]
-                        || (topics.len() == 2
-                            && topics.contains(&v3_mint)
-                            && topics.contains(&v3_burn)),
-                    "V3 asks for PoolCreated or Mint/Burn only: {params}"
-                ),
+                Family::V3 => {
+                    assert!(
+                        topics == vec![v3_creation]
+                            || (topics.len() == 2
+                                && topics.contains(&v3_mint)
+                                && topics.contains(&v3_burn)),
+                        "V3 asks for PoolCreated or Mint/Burn only: {params}"
+                    );
+                    let addresses = params[0].get("address");
+                    assert!(
+                        addresses.is_some_and(|value| match value {
+                            serde_json::Value::String(text) => !text.is_empty(),
+                            serde_json::Value::Array(items) => !items.is_empty(),
+                            _ => false,
+                        }),
+                        "V3 requests must carry an address filter so address-less eth_getLogs refusals cannot fail the scan: {params}"
+                    );
+                }
             }
             for banned in [v2_sync, v2_swap, v3_swap] {
                 assert!(
