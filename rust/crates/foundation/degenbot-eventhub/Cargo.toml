@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.8" }
+alloy = { version = "^2.9" }
 degenbot-core.workspace = true
 parking_lot = { version = "^0.13" }
 serde_json = { version = "^1.0" }

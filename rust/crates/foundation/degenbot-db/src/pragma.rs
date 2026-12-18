@@ -125,13 +125,14 @@ fn enable_wal(conn: &Connection) -> Result<(), DbError> {
 }
 
 /// Whether a `SQLite` failure is the busy/locked contention a retry may clear.
-/// A busy handler reports an EXTENDED code; the primary code is the low byte.
 fn is_busy_locked(error: &rusqlite::Error) -> bool {
     let rusqlite::Error::SqliteFailure(failure, _) = error else {
         return false;
     };
-    let primary = failure.extended_code & 0xFF;
-    primary == rusqlite::ffi::SQLITE_BUSY || primary == rusqlite::ffi::SQLITE_LOCKED
+    matches!(
+        failure.code,
+        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+    )
 }
 
 #[cfg(test)]

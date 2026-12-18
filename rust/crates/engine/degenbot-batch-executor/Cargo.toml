@@ -14,7 +14,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.8", features = ["full"] }
+alloy = { version = "^2.9", features = ["full"] }
 # The resolved verdict (`BotConfig`) the executor policy converts FROM: the
 # single configuration authority (ADR-065) lives in this foundation crate,
 # and the engine←foundation direction is the existing dependency edge (the

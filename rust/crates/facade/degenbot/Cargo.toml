@@ -22,7 +22,7 @@ workspace = true
 # built from `crates/shells/degenbot-python/`) is a separate workspace member that
 # DOES pull pyo3; the umbrella never depends on it.
 [dependencies]
-alloy = { version = "^2.8", features = ["full"] }
+alloy = { version = "^2.9", features = ["full"] }
 serde = { version = "^1.0", features = ["derive"] }
 degenbot-config.workspace = true
 degenbot-aave.workspace = true
@@ -217,7 +217,7 @@ tempfile = { version = "^3.27" }
 # compiles no zstd (ADR-084 D3).
 degenbot-rpc = { workspace = true, features = ["cassette-artifacts"] }
 async-trait = "0.1"
-alloy = { version = "^2.8", features = ["full"] }
+alloy = { version = "^2.9", features = ["full"] }
 # The engine (ADR-089 cutover) — the parity tests drive the evm2 in-memory DB.
 # From upstream (ADR-096) — test-only, never part of the
 # shipped dependency set.

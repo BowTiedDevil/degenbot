@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.8" }
+alloy = { version = "^2.9" }
 degenbot-abi.workspace = true
 degenbot-core.workspace = true
 # The species manifest (ADR-059 D3) lives in `degenbot-db` beside its loader;

@@ -36,7 +36,7 @@ degenbot-rpc.workspace = true
 degenbot-uniswap.workspace = true
 # Address/bytes primitives + the alloy `Provider` trait the block-tag
 # resolution path reads `eth_getBlockByNumber` through.
-alloy = { version = "^2.8", features = ["full"] }
+alloy = { version = "^2.9", features = ["full"] }
 # The updater cores own their runtime; the arms build a short-lived one only to
 # resolve a tag+offset block identifier (or drive an on-chain verify) before the
 # core's own runtime is built.
@@ -61,7 +61,7 @@ futures-util = "^0.3"
 # test build never needs a system SQLite. The `sql-ledger` feature carries the
 # probe suites' `degenbot-db::fixture::FixtureDb` capability.
 degenbot-db = { workspace = true, features = ["sql-ledger"] }
-rusqlite = { version = "^0.43", features = ["bundled"] }
+rusqlite = { version = "^0.44", features = ["bundled"] }
 tempfile = { version = "^3.27" }
 
 [[test]]

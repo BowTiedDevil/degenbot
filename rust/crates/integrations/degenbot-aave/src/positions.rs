@@ -544,12 +544,13 @@ fn is_retryable_sqlite(error: &rusqlite::Error) -> bool {
     let rusqlite::Error::SqliteFailure(failure, _) = error else {
         return false;
     };
-    // A busy handler reports an EXTENDED code; the primary code is the low byte.
-    let primary = failure.extended_code & 0xFF;
-    matches!(primary, code if code == rusqlite::ffi::SQLITE_BUSY
-        || code == rusqlite::ffi::SQLITE_LOCKED
-        || code == rusqlite::ffi::SQLITE_IOERR
-        || code == rusqlite::ffi::SQLITE_INTERRUPT)
+    matches!(
+        failure.code,
+        rusqlite::ErrorCode::DatabaseBusy
+            | rusqlite::ErrorCode::DatabaseLocked
+            | rusqlite::ErrorCode::SystemIoFailure
+            | rusqlite::ErrorCode::OperationInterrupted
+    )
 }
 
 /// The typed refusal a read-session failure turns into: the substrate's own

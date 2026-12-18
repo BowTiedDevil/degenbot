@@ -19,7 +19,7 @@ workspace = true
 # SQLite lookups. Verified pyo3-free under default features by 
 # `just check-no-pyo3-in-cores`.
 [dependencies]
-alloy = { version = "^2.8" }
+alloy = { version = "^2.9" }
 # Species-manifest decode (ADR-059 D3): `serde`/`toml` parse the embedded
 # `species.toml` into typed structs with `deny_unknown_fields`, so a typo'd
 # species key fails at first use. `toml` already resolves in the workspace
@@ -44,7 +44,7 @@ parking_lot = { version = "^0.13" }
 # only here so libsqlite3-sys is compiled once for the whole workspace.
 # See ADR-010/ADR-011 before reining this in — the on-disk SQLite version
 # this ships is the one creating/reading the Alembic-era .db files.
-rusqlite = { version = "^0.43", features = ["bundled", "backup"] }
+rusqlite = { version = "^0.44", features = ["bundled", "backup"] }
 # JSON is this crate's one machine encoding: the `sql-ledger` goldens'
 # statement ledger / DB dump and the Aave market checkpoint payload
 # (`sync/continuous/checkpoint.rs`) that a continuous recovery base is stored

@@ -57,7 +57,7 @@ degenbot-core.workspace = true
 # `INITIAL_EXECUTE_GAS` pins (the same constant evm2's `Version::tx_gas_limit_cap`
 # installs at Osaka). `rpc-client` + `json-rpc` are the probe support's scripted
 # transport (`alloy::rpc::client`, `alloy::rpc::json_rpc`, `alloy::transports`).
-alloy = { version = "^2.8", features = ["eips", "rpc-client", "json-rpc"] }
+alloy = { version = "^2.9", features = ["eips", "rpc-client", "json-rpc"] }
 # `probe_support`'s scripted dispatch chain: the JSON its transport serves, the
 # `tower::Service` seam that transport implements, and the raw EIP-7928 list
 # bytes the scaling corpus serves its heads. Fixture-only edges: they ride the
@@ -69,7 +69,7 @@ tower = { version = "0.5", default-features = false, optional = true }
 tokio = { version = "^1.54", features = ["rt", "rt-multi-thread", "sync", "time"] }
 # The scaling corpus's raw EIP-7928 list bytes — fixture-only, like the two
 # crates above.
-alloy-eip7928 = { version = "0.4.13", features = ["rlp"], optional = true }
+alloy-eip7928 = { version = "0.4.14", features = ["rlp"], optional = true }
 parking_lot = "^0.13"
 tracing = { version = "^0.1" }
 # The net-profit order index — used (feature `order-index`) to make the pre-sim
@@ -111,7 +111,7 @@ probe-support = [
 # behind `probe-support`, so `cargo test` without it skips the module instead of
 # dying on a cfg'd-out import.
 [dev-dependencies]
-tracing-subscriber = { version = "0.3.23", features = ["registry", "ansi"] }
+tracing-subscriber = { version = "0.3.24", features = ["registry", "ansi"] }
 # The crate's own dispatch test modules read the scripted chain's JSON and its
 # `tower` transport; dev edges are unconditional so a plain `cargo test` carries
 # them even with the `probe-support` feature off.
@@ -121,7 +121,7 @@ tower = { version = "0.5", default-features = false }
 tokio = { version = "^1.54", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 degenbot-rpc = { workspace = true, features = ["test-utils"] }
 # the dispatch unit suite's delaying transport
-alloy-json-rpc = "2.8.0"
+alloy-json-rpc = "2.9.0"
 
 [[test]]
 name = "integration_1"
