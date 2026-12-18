@@ -63,7 +63,7 @@ pub const V3_TICK_BITMAP_MAPPING_SLOT: u64 = 6;
 const MASK_128: U256 = U256::from_limbs([u64::MAX, u64::MAX, 0, 0]);
 /// Mask selecting the low 160 bits of a `U256` (the `uint160 sqrtPriceX96`
 /// field width in V3 `slot0`).
-const MASK_160: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX & 0xFF, 0]);
+const MASK_160: U256 = U256::from_limbs([u64::MAX, u64::MAX, u64::MAX & 0xFFFF_FFFF, 0]);
 
 /// The decoded/encodable packed fields of a V3 `slot0` storage word.
 ///
@@ -344,6 +344,11 @@ mod tests {
         "0x00016601680168000a040cef000000000008dca6028b78f02240aced87bb387d";
     const V3_PINNED_SQRT_PRICE_X96: &str = "46013657643641178635361266647644285"; // decimal
     const V3_PINNED_TICK: i32 = 265455;
+    /// A pinned slot0 whose sqrtPriceX96 sets bit 159, exercising the full
+    /// uint160 width (bits [136,160) previously lost to an 0xFF limb mask).
+    const V3_PINNED_SLOT0_FULL_UINT160_HEX: &str =
+        "0x000105000200010003ffff9c8000000000000000000000000000000000001234";
+    const V3_FULL_UINT160_SQRT_PRICE_X96: &str = "730750818665451459101842416358141509827966276148";
     const V3_PINNED_LIQUIDITY_HEX: &str =
         "0x000000000000000000000000000000000000000000000000006b5d49e99f8835";
     const V3_PINNED_LIQUIDITY: u128 = 30_220_394_541_582_389;
@@ -389,6 +394,28 @@ mod tests {
             encode_v3_slot0(parts),
             pinned,
             "round-trip encode(decode(pinned)) must equal pinned byte-exact"
+        );
+    }
+
+    #[test]
+    fn v3_slot0_preserves_the_full_uint160_price() {
+        let pinned = u256_from_hex(V3_PINNED_SLOT0_FULL_UINT160_HEX);
+        let decoded = decode_v3_slot0(pinned);
+        assert_eq!(
+            decoded.sqrt_price_x96,
+            u256_from_dec(V3_FULL_UINT160_SQRT_PRICE_X96),
+            "sqrtPriceX96 occupies the full low 160 bits"
+        );
+        assert_eq!(decoded.tick, -100);
+        assert_eq!(decoded.observation_index, 3);
+        assert_eq!(decoded.observation_cardinality, 1);
+        assert_eq!(decoded.observation_cardinality_next, 2);
+        assert_eq!(decoded.fee_protocol, 5);
+        assert!(decoded.unlocked);
+        assert_eq!(
+            encode_v3_slot0(decoded),
+            pinned,
+            "byte-exact round-trip of a full-width uint160 slot0"
         );
     }
 

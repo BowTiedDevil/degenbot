@@ -695,13 +695,14 @@ mod tests {
     }
 
     /// Bitmap reads cover only words that can contain a tick at the pool's
-    /// spacing: 6932 words at spacing 1, 694 at spacing 10, and 36 at spacing
-    /// 200. All three spacing classes still fit one tick-read batch here.
+    /// spacing: 6932 words at spacing 1, 694 at spacing 10, 116 at spacing
+    /// 60, and 36 at spacing 200. The first twelve words at spacing 1 need
+    /// seven bitmap batches; the other spacing classes still fit one.
     #[tokio::test]
     async fn batch_counts_follow_the_spacing_bounded_domain() {
         // Two set bits in word 0: bits 1 and 2.
         let bitmap = U256::from(0b110u8);
-        for tick_spacing in [1, 10, 200] {
+        for tick_spacing in [1, 10, 60, 200] {
             let expected: Vec<i32> = [1, 2].iter().map(|bit| bit * tick_spacing).collect();
             let mut transport = scripted_words(&[(0, bitmap)]);
             for tick in &expected {
